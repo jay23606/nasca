@@ -1,11 +1,41 @@
 /-
-# `lake exe oracle` (placeholder)
+# `lake exe oracle`: write the differential-oracle vectors
 
-Writes one differential-oracle vector file per model to `formal/oracle/`
-(or to the directory given as the only argument). The vector generator
-arrives in T1.10; this placeholder keeps the executable target resolvable
-from the T1.1 skeleton.
+Evaluates the five Lean models (`Evidence`, `Citation`, `Discovery`, `Merge`,
+`Probe`) over exhaustive or fixed representative inputs and writes one JSON
+file per model to `formal/oracle/` (or to the directory given as the only
+argument). `src/core/formal_oracle.rs` replays the inputs through the Rust
+`src/core/` functions and asserts the same outputs. See `formal/README.md`,
+"Differential oracle", and the encoding note in each JSON file.
 -/
-def main (_args : List String) : IO UInt32 := do
-  IO.println "nasca oracle export placeholder: vectors arrive in T1.10"
+import OracleExport.Gen
+import OracleExport.EvidenceVectors
+import OracleExport.CitationVectors
+import OracleExport.DiscoveryVectors
+import OracleExport.MergeVectors
+import OracleExport.ProbeVectors
+
+open Nasca.Oracle
+
+def allVectors : List Vectors := [
+  EvidenceVectors.vectors,
+  CitationVectors.vectors,
+  DiscoveryVectors.vectors,
+  MergeVectors.vectors,
+  ProbeVectors.vectors
+]
+
+def main (args : List String) : IO UInt32 := do
+  if args.length > 1 then
+    IO.eprintln "usage: lake exe oracle [OUT_DIR]"
+    return 2
+  let dir : System.FilePath :=
+    match args with
+    | [d] => d
+    | _ => "oracle"
+  IO.FS.createDirAll dir
+  for v in allVectors do
+    let path := dir / s!"{v.model}.json"
+    IO.FS.writeFile path v.render
+    IO.println s!"wrote {path}"
   return 0

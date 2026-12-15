@@ -1,0 +1,82 @@
+# OracleExport
+
+`lake exe oracle` (run from `formal/`) evaluates the five executable Lean
+models under `formal/NascaProofs/` and writes:
+
+- `formal/oracle/Evidence.json`
+- `formal/oracle/Citation.json`
+- `formal/oracle/Discovery.json`
+- `formal/oracle/Merge.json`
+- `formal/oracle/Probe.json`
+
+The generator is a pure function of the Lean model definitions: inputs are
+enumerated exhaustively where the domain is finite/small and otherwise come
+from fixed representative sets. There is no PRNG (`"seed": 0`), so rerunning
+the command reproduces the files byte for byte. An optional single argument
+overrides the output directory: `lake exe oracle /tmp/out`.
+
+## Vector file schema
+
+Each file is JSON with `model`, `lean`, `generator`, `seed`, `notes`, and
+`functions`. Every `functions[]` entry has `lean` (the modelled name), `rust`
+(the `src/core/` mirror it is compared with), and `cases[]`, where each case is
+`{"input": ..., "output": ...}` on one line.
+
+Value encoding (also repeated in each file's `notes`):
+
+- Structs are JSON objects with the exact Lean field names
+  (e.g. `CitationFacts.fileExists`, `PointerEntry.refTarget`).
+- Nullary constructors are JSON strings using their exact Lean names
+  (e.g. `"cited"`, `"requestField"`, `"adapterStatic"`, `"confirmed"`).
+- Constructors with fields are JSON arrays `["constructor", field...]`
+  (e.g. `["observed", 3]`, `["kept", "static"]`, `["present", "string"]`).
+- `Option T` is `null` for `none`, otherwise the encoding of `T` (e.g. `Option Nat` is a JSON number or `null`; `Probe.expected` is a primitive-type string or `null`; Discovery `lookupRoute` is a route object or `null`).
+- Lists are JSON arrays; `Bool` is JSON `true`/`false`.
+
+The Rust replay in `src/core/formal_oracle.rs` (T2.7) decodes each case with
+these rules, calls the corresponding `src/core/` function, and asserts exact
+equality with `output`.
+
+### Lean JSON name → Rust name mapping
+
+Lean fields are lowerCamelCase and Rust fields are snake_case; Lean nullary
+constructors are lowerCamelCase and Rust variants are UpperCamelCase. The
+T2.7 decoder must map:
+
+- Fields: `fileExists`→`file_exists`, `rangeValid`→`range_valid`,
+  `spanWithinCap`→`span_within_cap`, `snippetMatches`→`snippet_matches`,
+  `anchorMatches`→`anchor_matches`, `sourceKind`→`source_kind`,
+  `refTarget`→`ref_target`, `statusOk`→`status_ok`.
+- Constructors/variants: `llmDraft`→`LlmDraft`,
+  `deterministicStatic`→`DeterministicStatic`, `adapterStatic`→`AdapterStatic`,
+  `agentRegistered`→`AgentRegistered`, `staticFallback`→`StaticFallback`,
+  `requestField`→`RequestField`, `responseField`→`ResponseField`,
+  `statusCode`→`StatusCode`, `typeMismatch`→`TypeMismatch`,
+  `missingRequired`→`MissingRequired`, `undocumentedField`→`UndocumentedField`,
+  `unexpectedStatus`→`UnexpectedStatus`.
+- Probe `citation` is an opaque numeric `Option Nat` token (`null`, `0`, `7`,
+  `42`); the Rust mirror uses the same numeric token abstraction.
+
+## Coverage
+
+- **Evidence**: `ElementKind.isStructural` (8), `isAdmissible` (8 kinds x 7
+  evidence values), `mergeEvidence` and `Evidence.le` (7 x 7 ordered pairs),
+  `applyProbe` (2 x 7 transitions).
+- **Citation**: `CitationFacts.all` (32-mask truth table), `verifyElement`
+  (2 sources x 32 masks), `filterBatch` (12 representative batches including
+  all 64 source x mask elements), `batchCounts` (including all 24
+  permutations of a 4-element batch).
+- **Discovery**: all rank tables, `RouteKey.lt`/`le` on 21 x 21 key pairs,
+  `pick` on all 8 x 8 same-key pairs, `insertSorted`, `sourceGrade`,
+  `Candidate.toRoute`, `mergeCandidates`/`mergeDiscovered` (including all 24
+  permutations of a 4-claim set and a 56-claim all-method set), and
+  `lookupRoute`.
+- **Merge**: `kindRank`, `refRank`, `claimLt` (24 x 24 entries), `mergeEntry`
+  (evidence/kind/ref/pointer cases), `insertEntry`, `canonicalize` (including
+  all 24 permutations of a duplicate-pointer table), `admissibleEntry`,
+  `resolves`, and `assembleSpec` (inadmissible, dangling-ref, duplicate,
+  unsorted, comprehensive and permutation cases).
+- **Probe**: `verdictOf` (all 256 observation combinations), `emitsTask`,
+  `confirm`, `applyVerdict` (5 verdicts x 7 evidence x 3 citation tokens),
+  and `reconcile` (all 256 observations against a fixed state plus every
+  verdict x 21 states).
