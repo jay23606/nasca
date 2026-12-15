@@ -13,10 +13,9 @@ Lean only: no Mathlib, no Lake dependencies, toolchain pinned in
 with no `sorry`, no `native_decide`, and every theorem must rest on Lean's
 standard axioms alone.
 
-> **Status (T1.1):** this is the empty project skeleton. The module files
-> under `NascaProofs/` are placeholder headers; definitions and theorems
-> arrive in T1.2–T1.9, the oracle exporter in T1.10, and the check scripts in
-> T1.11. The theorem table below is the planned contract from the blueprint.
+> **Status:** Evidence, Citation, Discovery and Probe models and proofs are
+> implemented (T1.2–T1.8). Merge, Audit, the oracle exporter and the check
+> scripts arrive in T1.7–T1.11.
 
 ```bash
 cd formal
@@ -75,9 +74,7 @@ silence is not read as a guarantee.
 
 ### `Discovery.lean` (`src/core/discovery.rs`)
 
-Planned theorem names are provisional until T1.6 settles the model.
-
-| Theorem (planned) | Rust behaviour |
+| Theorem | Rust behaviour |
 | --- | --- |
 | `adapter_static_precedence` | Deterministic `adapterStatic` discovery takes precedence over `agentRegistered` for the same canonical `(Method, Path)` without double-counting. |
 | `merge_order_independent` | `mergeDiscovered` is order-independent across adapters. |
