@@ -24,10 +24,13 @@ upgrades fields from `cited` to `observed`.
 
 ## Status
 
-Early development. See the issue tracker for the build plan.
+Early development. See the [task board](https://github.com/users/nrynss/projects/4)
+and [task index](docs/tasks.md) for the build plan.
 
 ## Documentation
 
+- [docs/implementation.md](docs/implementation.md) — architecture and build blueprint
+- [docs/tasks.md](docs/tasks.md) — phased task index
 - [docs/](docs/) — quickstart, evidence and citations, adapters, probing,
   CLI and MCP, Nasca ❤️ Lean, and benchmarks.
 
