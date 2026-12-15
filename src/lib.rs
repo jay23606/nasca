@@ -1,0 +1,17 @@
+//! Nasca: draw the lines on the ground; Vimanam flies over them.
+//!
+//! Library crate backing the `nasca` binary. The module tree mirrors the
+//! three-layer architecture in `docs/implementation.md`:
+//!
+//! - [`core`]: pure, rule-for-rule mirrors of the Lean models in `formal/`
+//! - [`adapters`]: framework-specific static discovery
+//! - [`io`]: storage, citation checks, OpenAPI emission, probing, Vimanam CLI
+//! - [`app`]: shared service layer over `.nasca/state.db`
+//! - [`cli`] and [`mcp`]: co-equal interfaces over [`app::App`]
+
+pub mod adapters;
+pub mod app;
+pub mod cli;
+pub mod core;
+pub mod io;
+pub mod mcp;

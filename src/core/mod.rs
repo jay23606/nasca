@@ -1,0 +1,11 @@
+//! Pure core models, rule-for-rule mirrors of `formal/NascaProofs/`.
+//!
+//! Everything in this module is 100% pure: zero I/O, zero HTTP, zero
+//! filesystem access. See `docs/implementation.md`, section 3.
+
+pub mod citation;
+pub mod discovery;
+pub mod evidence;
+pub mod formal_oracle;
+pub mod merge;
+pub mod probe;
