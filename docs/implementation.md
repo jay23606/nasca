@@ -1,0 +1,465 @@
+# Nasca Architecture & Build Blueprint
+
+> **Nasca draws the lines on the ground; Vimanam flies over them.**
+
+Build-ready specification for **`github.com/noemaforge/nasca`** (crates.io crate `nasca`, binary `nasca`), designed to be authored end-to-end inside **Fireworks Nexus** (Nexus Auto with all open models).
+
+---
+
+## 1. Overview & Design Principles
+
+- **Goal:** Point Nasca at a codebase with no API spec and produce an **OpenAPI 3.1.0** document (`openapi.yaml`) where every operation, parameter, header, schema field, status code, and auth requirement cites the `file:line` it came from — and optional live probing upgrades fields from `cited` to `observed`.
+- **Repo & crate:** `noemaforge/nasca` (`nasca` on crates.io, `nasca` binary).
+- **Build method:** 100% authored through Fireworks Nexus Auto (all open models).
+- **Zero LLM calls in the binary:** `nasca` contains no model client and requires no API key. Reading handlers and drafting descriptions runs in the user's coding agent (`nexus claude`, `nexus codex`, `nexus opencode`) over **MCP** or **CLI**.
+- **Output format:** Clean **OpenAPI 3.1.0** (`openapi.yaml`) + JSON Pointer–indexed **`evidence.json`** sidecar by default (`--inline-evidence` adds `x-evidence` extensions on request).
+- **Vimanam integration:** External CLI dependency on **`vimanam 2.7.0`** on `PATH` (not bundled as a Rust crate dependency). Nasca remains useful standalone if `vimanam` is absent, and uses `vimanam 2.7.0` for structural hygiene (`#167`, `#238`, `#241`), skill trees (`#239`), and multi-commit breaking-change diffs (`#246`, `#209`).
+
+---
+
+## 2. Three-Layer Architecture & Repository Layout
+
+```
+┌───────────────────────────────────────────────────────────────────────┐
+│  1. formal/  (Lean 4.37.0, pure, zero Mathlib)                        │
+│     Proves trust-boundary invariants; emits formal/oracle/*.json      │
+└──────────────────────────────────┬────────────────────────────────────┘
+                                   │ differential oracle (cargo test)
+                                   ▼
+┌───────────────────────────────────────────────────────────────────────┐
+│  2. nasca binary  (Rust, NO LLM calls)                                │
+│     src/core/     — 100% pure, rule-for-rule mirror of Lean models    │
+│     src/adapters/ — FrameworkAdapter trait (rust-axum, python-ha)     │
+│     src/io/       — citation reader, SQLite WAL, YAML/JSON, probe,    │
+│                     vimanam 2.7.0 CLI runner                          │
+│     src/app.rs    — shared service layer over .nasca/state.db         │
+│       ├── src/cli/ — human + --json CLI (`clap`)                      │
+│       └── src/mcp/ — stdio MCP server (`rmcp`, co-equal from day 1)   │
+└──────────────────────────────────┬────────────────────────────────────┘
+                                   │ .nasca/state.db (SQLite WAL)
+                                   ▼
+┌───────────────────────────────────────────────────────────────────────┐
+│  3. Nexus Agent  (`nexus claude` / `codex` / `opencode`)              │
+│     Connects via `nasca mcp` (or CLI `--json`)                        │
+│     Built-in MCP prompt `nasca_spec_repo` + thin skills/nasca/SKILL.md│
+└───────────────────────────────────────────────────────────────────────┘
+```
+
+### Repository Tree (`noemaforge/nasca`)
+
+```text
+nasca/
+├── Cargo.toml
+├── README.md
+├── LICENSE
+├── formal/
+│   ├── lean-toolchain               # leanprover/lean4:v4.37.0
+│   ├── lakefile.toml
+│   ├── models.toml                  # maps each Lean module to src/core/*.rs
+│   ├── README.md                    # theorem table, model boundaries, audit commands
+│   ├── NascaProofs.lean
+│   ├── NascaProofs/
+│   │   ├── Evidence.lean
+│   │   ├── Citation.lean
+│   │   ├── Discovery.lean
+│   │   ├── Merge.lean
+│   │   ├── Probe.lean
+│   │   └── Audit.lean               # #print axioms for every theorem
+│   ├── OracleExport/
+│   │   └── Main.lean                # `lake exe oracle` -> formal/oracle/*.json
+│   └── oracle/
+│       ├── Evidence.json
+│       ├── Citation.json
+│       ├── Discovery.json
+│       ├── Merge.json
+│       └── Probe.json
+├── scripts/formal/
+│   ├── check-axiom-audit.sh
+│   ├── check-oracle.sh
+│   └── check-model-drift.py
+├── src/
+│   ├── main.rs
+│   ├── lib.rs
+│   ├── app.rs                       # shared service layer backing CLI & MCP
+│   ├── core/                        # 100% pure: zero I/O, zero HTTP, zero fs
+│   │   ├── mod.rs
+│   │   ├── evidence.rs
+│   │   ├── citation.rs
+│   │   ├── discovery.rs
+│   │   ├── merge.rs
+│   │   ├── probe.rs
+│   │   └── formal_oracle.rs         # replays formal/oracle/*.json under cargo test
+│   ├── adapters/
+│   │   ├── mod.rs                   # FrameworkAdapter trait + registry
+│   │   ├── rust_axum.rs             # Kindread / axum + serde
+│   │   └── python_ha.rs             # Home Assistant / aiohttp HomeAssistantView
+│   ├── io/
+│   │   ├── mod.rs
+│   │   ├── store.rs                 # .nasca/state.db (SQLite WAL)
+│   │   ├── citation_reader.rs       # repo-confined snippet & anchor checks
+│   │   ├── openapi_emit.rs          # sole OpenAPI 3.1.0 YAML + evidence.json writer
+│   │   ├── vimanam.rs               # shells out to `vimanam` 2.7.0 CLI
+│   │   └── probe_runner.rs          # ordered HTTP runner + variable capture
+│   ├── cli/
+│   │   ├── mod.rs
+│   │   └── commands.rs
+│   └── mcp/
+│       ├── mod.rs
+│       ├── server.rs                # rmcp stdio server + nasca_spec_repo prompt
+│       └── tools.rs                 # typed tool wrappers over App
+├── skills/nasca/SKILL.md            # thin skill wrapper for skill-driven agents
+├── docs/                            # first-class MDX documentation
+│   ├── quickstart.mdx
+│   ├── evidence-and-citations.mdx
+│   ├── adapters.mdx
+│   ├── probing.mdx
+│   ├── cli-and-mcp.mdx
+│   ├── nasca-hearts-lean.mdx
+│   └── benchmarks/
+│       ├── kindread.mdx
+│       └── home-assistant.mdx
+└── site/                            # Astro Starlight site for vimanam.dev/nasca
+```
+
+---
+
+## 3. Formal Specification First (`formal/NascaProofs/`)
+
+Follow Vimanam's formal verification discipline:
+
+- **Toolchain:** `formal/lean-toolchain` pinned to `leanprover/lean4:v4.37.0`.
+- **No Mathlib, no Lake dependencies:** pure Lean 4 standard library only.
+- **Proof hygiene:** `lake build --wfail` must pass with **zero `sorry`**, **no `native_decide`**, and every theorem verified by `#print axioms` in `Audit.lean` to depend only on standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
+- **Open-model-friendly proof style:** Keep Lean types finite or shallowly inductive (tables, `decide`, `omega`, shallow `List` induction). Never pull raw strings, `HashMap`, or recursive JSON ASTs into Lean proofs — Rust computes the boolean/enum facts and `src/core/` mirrors the Lean decision functions rule-for-rule.
+
+### The Five Lean Modules
+
+| Lean Module | Mirrors Rust | Core Model | Proved Guarantees |
+|---|---|---|---|
+| **`Evidence.lean`** | `src/core/evidence.rs` | `Evidence` (`inferred \| cited \| static \| observed (n : Nat)`), `ElementKind` (`operation \| param \| requestField \| responseField \| statusCode \| header \| security \| description`), `mergeEvidence`, `isAdmissible`, `applyProbe` | `merge_comm`, `merge_assoc`, `merge_idem` (join-semilattice: order-independent parallel assembly); `structural_never_inferred` (no structural element may be `inferred`); `observed_positive` (`n >= 1`); `probe_confirm_monotone`; `probe_mismatch_never_upgrades`. |
+| **`Citation.lean`** | `src/core/citation.rs` | `CitationFacts` (`fileExists`, `rangeValid`, `spanWithinCap`, `snippetMatches`, `anchorMatches` : `Bool`), `SourceKind` (`llmDraft \| deterministicStatic`), `DropReason`, `verifyElement`, `filterBatch` | `kept_implies_valid` (gate soundness: nothing enters `kept` unless every citation check holds or source is `deterministicStatic`); `accounting_conservation` (`proposed.length = kept.length + dropped.length`); `citation_never_observed` (citation check alone never fabricates `observed`); `counts_perm_invariant`. |
+| **`Discovery.lean`** | `src/core/discovery.rs` | Canonical `(Method, Path)` route identity, `DiscoverySource` (`adapterStatic \| agentRegistered`), `Transport` (`http \| sse \| websocket \| staticFallback`), `mergeDiscovered` | Deterministic `adapterStatic` takes precedence over `agentRegistered` without double-counting; merge is order-independent across adapters; **trust isolation**: no adapter can bypass the citation gate or emit `observed` evidence. |
+| **`Merge.lean`** | `src/core/merge.rs` | Flat canonical pointer table (`pointer : Nat`, `kind : ElementKind`, `evidence : Evidence`, `refTarget : Option Nat`), `assembleSpec` | `assemble_subset_of_verified` (no fabrication: every emitted pointer traces to a verified input); `every_spec_element_has_evidence` (100% sidecar provenance coverage); `resolved_refs_closed` (every `$ref` target resolves inside `components/schemas`, no dangling pointers). |
+| **`Probe.lean`** | `src/core/probe.rs` | Finite `PrimType` (`null \| bool \| int \| number \| string \| array \| object`), `ObservedPresence` (`missing \| present PrimType`), `ProbeVerdict` (`confirmed \| typeMismatch \| missingRequired \| undocumentedField \| unexpectedStatus`), `reconcile` | `mismatch_emits_task` (every non-confirmed verdict emits a requeue task); `mismatch_not_observed` (mismatches never upgrade evidence to `observed`); `confirmed_preserves_citation` (live confirmation strengthens evidence while keeping the original `file:line` citation); `confirmed_no_requeue` (clean runs terminate). |
+
+### Differential Oracle & Drift Checks
+
+- **`OracleExport/Main.lean`** (`lake exe oracle`): evaluates `Evidence`, `Citation`, `Discovery`, `Merge`, and `Probe` over exhaustive/representative generated inputs and writes `formal/oracle/*.json`.
+- **`src/core/formal_oracle.rs`**: `cargo test --lib formal_oracle` replays every vector in `formal/oracle/*.json` through the Rust `src/core/` functions and asserts exact equality.
+- **`formal/models.toml` + `scripts/formal/check-model-drift.py`**: pins hashes/fingerprints of `src/core/*.rs` against the Lean modules so any core edit flags model review.
+
+---
+
+## 4. Pluggable Framework Adapters (`src/adapters/`)
+
+Nasca separates framework-specific scanning from the Lean-verified core via a clean trait modeled on Vimanam's format adapters:
+
+```rust
+pub trait FrameworkAdapter: Send + Sync {
+    /// Stable adapter identifier (e.g. "rust-axum", "python-ha").
+    fn id(&self) -> &'static str;
+
+    /// Cheap auto-detection on a target repository.
+    fn detect(&self, repo: &Path) -> bool;
+
+    /// Deterministically discover Phase 1.5 shared schemas and Phase 2 routes.
+    fn discover(&self, repo: &Path, includes: &[GlobPattern]) -> Result<AdapterDiscovery>;
+
+    /// Framework symbol spellings accepted for a non-200 HTTP status code.
+    fn status_symbols(&self, code: u16) -> &'static [&'static str];
+
+    /// Return-expression markers that justify an implicit 200 OK citation.
+    fn implicit_ok_markers(&self) -> &'static [&'static str];
+}
+```
+
+### Built-in v1 Adapters
+
+1. **`rust-axum` (`src/adapters/rust_axum.rs`)** — primary target: **Kindread (`ai-ville`)**
+   - **Route discovery:** Balanced-token scanner for `.route(...)` (handles multiline calls such as `.route(\n "/api/operator/presets/{name}",\n delete(delete_operator_preset),\n)` and chained handlers like `get(get_runs).post(post_run)`), plus detection of `.fallback(...)` (`static_fallback`) and merged routers (`.merge(...)`).
+   - **Transport classification:** Marks SSE endpoints (`Sse<...>`) as `sse`, WebSocket upgrades (`WebSocketUpgrade`) as `websocket`, and SPA/asset fallbacks as `static_fallback`.
+   - **Shared schema discovery (Phase 1.5):** Scans `#[derive(..., Serialize, ...)]` / `#[derive(..., Deserialize, ...)]` structs and enums (recording `#[serde(rename = "...")]` / `#[serde(default)]` attributes), producing `schema` tasks eligible for `static` evidence.
+   - **Status & OK markers:** `StatusCode::OK`, `StatusCode::CREATED`, `StatusCode::NO_CONTENT`, `StatusCode::BAD_REQUEST`, `StatusCode::UNAUTHORIZED`, `StatusCode::FORBIDDEN`, `StatusCode::NOT_FOUND`, `StatusCode::CONFLICT`, `StatusCode::UNPROCESSABLE_ENTITY`, `StatusCode::INTERNAL_SERVER_ERROR`, etc.; implicit `200` markers `Json(`, `IntoResponse`, `(StatusCode::OK`.
+
+2. **`python-ha` (`src/adapters/python_ha.rs`)** — primary target: **Home Assistant (`home-assistant/core`)**
+   - **Scoped scanning:** Respects `--include` globs (e.g. `homeassistant/components/{api,history,logbook,config,calendar,camera,intent,search}/**`) so huge monorepos don't scan 2,000 unrelated integrations.
+   - **Route discovery:** Scans `class *View(HomeAssistantView):` subclasses, extracting `url`, `extra_urls`, `requires_auth` (default `True`), and `async def get|post|put|patch|delete` methods, classifying `HomeAssistantWebSocket` / `/api/websocket` as `websocket` and `camera_proxy` binary responses as `http` (non-JSON media type).
+   - **Shared schema discovery (Phase 1.5):** Scans `TypedDict`, `@dataclass`, and `vol.Schema` helper definitions inside the included components.
+   - **Status & OK markers:** `HTTPStatus.OK`, `HTTPStatus.CREATED`, `HTTPStatus.BAD_REQUEST`, `HTTPStatus.UNAUTHORIZED`, `HTTPStatus.FORBIDDEN`, `HTTPStatus.NOT_FOUND`, `HTTPStatus.UNPROCESSABLE_ENTITY`, `HTTPStatus.INTERNAL_SERVER_ERROR`, etc.; implicit `200` markers `self.json(`, `self.json_message(`, `web.Response(`.
+
+3. **Fallback (`nasca_register_route` / `nasca register-route`)**
+   - Always available for unsupported frameworks (Express, Next.js, FastAPI, Rails, Go) or dynamically computed routes. Requires a valid code citation and never overrides an identical `(Method, Path)` already discovered by a deterministic adapter (`Discovery.lean`).
+
+---
+
+## 5. `DraftFragment` Contract & Deterministic Citation Gate
+
+**Models never write raw OpenAPI 3.1 YAML.** Agents submit a typed `DraftFragment` JSON payload; `nasca` verifies every citation deterministically and Rust (`src/io/openapi_emit.rs`) is the sole emitter of OpenAPI 3.1.0 YAML.
+
+### `DraftFragment` JSON Contract (two variants)
+
+#### Variant A: `schema` (Phase 1.5 — shared `components/schemas`)
+
+```json
+{
+  "kind": "schema",
+  "task_id": "schema:RunSummary",
+  "name": "RunSummary",
+  "source_kind": "deterministic_static",
+  "citation": {
+    "file": "sim/src/domain.rs",
+    "start_line": 120,
+    "end_line": 132,
+    "snippet": "pub struct RunSummary {\n    pub id: String,\n    pub seed: u64,\n}"
+  },
+  "description": "Summary metadata for a simulation run.",
+  "properties": {
+    "id": {
+      "schema_type": "string",
+      "required": true,
+      "citation": {
+        "file": "sim/src/domain.rs",
+        "start_line": 121,
+        "end_line": 121,
+        "snippet": "    pub id: String,"
+      }
+    },
+    "seed": {
+      "schema_type": "integer",
+      "required": true,
+      "citation": {
+        "file": "sim/src/domain.rs",
+        "start_line": 122,
+        "end_line": 122,
+        "snippet": "    pub seed: u64,"
+      }
+    }
+  }
+}
+```
+
+#### Variant B: `route` (Phase 2 — per-operation fragment referencing schemas via `$ref`)
+
+```json
+{
+  "kind": "route",
+  "task_id": "route:POST /api/runs",
+  "method": "POST",
+  "path": "/api/runs",
+  "transport": "http",
+  "operation_citation": {
+    "file": "sim/src/server.rs",
+    "start_line": 334,
+    "end_line": 334,
+    "snippet": ".route(\"/api/runs\", get(get_runs).post(post_run))"
+  },
+  "handler_citation": {
+    "file": "sim/src/server.rs",
+    "start_line": 480,
+    "end_line": 484,
+    "snippet": "async fn post_run(\n    State(state): State<AppState>,\n    Json(req): Json<CreateRunRequest>,\n) -> Result<(StatusCode, Json<RunSummary>), Response>"
+  },
+  "summary": "Create a new simulation run.",
+  "security": {
+    "scheme": "bearer",
+    "name": "operatorPasscode",
+    "citation": {
+      "file": "sim/src/server.rs",
+      "start_line": 485,
+      "end_line": 487,
+      "snippet": "if let Err(resp) = require_write_gate(&state, &headers, addr) {"
+    }
+  },
+  "parameters": [],
+  "request_body": {
+    "content_type": "application/json",
+    "schema_ref": "CreateRunRequest",
+    "citation": {
+      "file": "sim/src/server.rs",
+      "start_line": 482,
+      "end_line": 482,
+      "snippet": "    Json(req): Json<CreateRunRequest>,"
+    }
+  },
+  "responses": {
+    "201": {
+      "content_type": "application/json",
+      "schema_ref": "RunSummary",
+      "headers": {},
+      "citation": {
+        "file": "sim/src/server.rs",
+        "start_line": 505,
+        "end_line": 505,
+        "snippet": "Ok((StatusCode::CREATED, Json(summary)))"
+      }
+    }
+  }
+}
+```
+
+*(Inline object fields are also permitted on `request_body` / `responses` when no shared struct exists — e.g., `serde_json::json!{}` or Python dict literals — with each property carrying its own `citation`, verified as `cited` rather than `static`.)*
+
+### Citation Gate Rules (`src/io/citation_reader.rs`)
+
+1. **Repo confinement:** Reject absolute paths, `..` traversal, and symlinks resolving outside `repo_root`.
+2. **Range & anti-gaming span cap:** Require `1 <= start_line <= end_line <= total_lines` and `end_line - start_line <= 15` (so a model cannot cite an entire 300-line handler to smuggle a substring match).
+3. **Snippet normalization:** Trim trailing whitespace per line and compare `[start_line..=end_line]` verbatim against `citation.snippet`.
+4. **Comment stripping:** Strip `//` and `#` line comments before running anchor checks so field names mentioned in comments never pass as code evidence.
+5. **Element-aware anchor checks:**
+   - **`Operation`:** Matches the discovered router declaration or canonical route path/method.
+   - **`Field` / `Parameter` / `Header` / `$ref`:** Identifier-boundary regex (`\b<ident>\b`), also accepting explicit serialization renames (`#[serde(rename = "<name>")]` or Python dict key strings `"<name>"`).
+   - **`StatusCode`:**
+     - **`200`:** May cite either an explicit `200`/status symbol **or** an adapter `implicit_ok_marker` (`Json(`, `self.json(`, etc.).
+     - **Non-`200` (`201`, `204`, `400`, `401`, `404`, `422`, ...):** MUST match the numeric literal OR an adapter-declared symbol (`StatusCode::NOT_FOUND`, `HTTPStatus.NOT_FOUND`, etc.).
+   - **`Security`:** Matches cited auth guard, middleware call, or `requires_auth` declaration; `nasca assemble` lifts verified schemes into `components.securitySchemes`.
+   - **`Description`:** Permitted with `Evidence::Inferred` **only** when attached to a parent element that passed verification.
+
+Every failed element is dropped, logged to `.nasca/state.db` (`drops` table) with its exact `DropReason`, and returned immediately in the tool/CLI response so the agent sees what failed and why.
+
+---
+
+## 6. SQLite State Schema (`.nasca/state.db`, WAL Mode)
+
+Single SQLite database in WAL mode lets `nasca mcp` (including parallel subagents) and human CLI invocations run concurrently against the same repo without race conditions:
+
+1. **`meta`**: `repo_path TEXT`, `git_commit TEXT`, `adapters_json TEXT`, `created_at TEXT`.
+2. **`tasks`**: `id TEXT PRIMARY KEY`, `kind TEXT` (`schema` | `route` | `requeue`), `target_key TEXT`, `transport TEXT`, `discovery_source TEXT`, `status TEXT` (`pending` | `claimed` | `done` | `excluded`), `claim_id TEXT`, `claimed_at TEXT`, `payload_json TEXT`.
+   - Lease TTL (e.g. 5 minutes) allows safe stale-claim recovery if an agent crashes mid-batch.
+3. **`verified_fragments`**: `task_id TEXT PRIMARY KEY`, `kind TEXT`, `target_key TEXT`, `fragment_json TEXT`, `evidence_json TEXT`, `updated_at TEXT`.
+4. **`drops`**: `id INTEGER PRIMARY KEY`, `task_id TEXT`, `element_kind TEXT`, `pointer TEXT`, `drop_reason TEXT`, `citation_json TEXT`, `created_at TEXT` (append-only audit trail ensuring `proposed == kept + dropped`).
+5. **`probe_runs`**: `id INTEGER PRIMARY KEY`, `base_url TEXT`, `started_at TEXT`, `finished_at TEXT`, `summary_json TEXT`.
+
+---
+
+## 7. Co-Equal CLI & Stdio MCP Surface
+
+Both interfaces delegate to `src/app.rs` (`App`) and return the same structured payloads.
+
+| Operation | CLI Subcommand (`--json` supported on all) | MCP Tool (`nasca mcp`) | Purpose |
+|---|---|---|---|
+| Init workspace | `nasca init [REPO]` | `nasca_init` (optional auto-init) | Initialize `.nasca/state.db` and pin repo root + git SHA |
+| Discover | `nasca discover [--include GLOB...]` | `nasca_discover` | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + exclusions |
+| Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N]` | `nasca_next` | Lease next batch with source spans + verified `$ref` schema index |
+| Register fallback | `nasca register-route --method M --path P --citation ...` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
+| Submit fragment | `nasca submit <FILE\|->` | `nasca_submit` | Verify citations, store kept elements, log drops, return counts |
+| Assemble spec | `nasca assemble [--inline-evidence]` | `nasca_assemble` | Emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` sidecar |
+| Hygiene check | `nasca check` | `nasca_check` | Run `vimanam 2.7.0`, ingest Contract v2 JSON, enqueue `requeue` tasks |
+| Live probe | `nasca probe --config nasca.probe.toml [--allow-remote]` | `nasca_probe` | Execute probe plan, upgrade `cited` → `observed`, enqueue mismatches |
+| Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene & probe stats |
+| MCP server | `nasca mcp` | *(server entrypoint)* | Serve tools + **`nasca_spec_repo` MCP prompt** over `rmcp` stdio |
+
+### Why Stdio Is Default (and How HTTP Remains Additive)
+
+- **Zero daemon lifecycle:** Nexus spawns `nasca mcp --repo .` on session start and closes it on exit — no background processes or port collisions across repos.
+- **Zero auth / Origin-guard surface:** Local stdio pipes cannot be hit by cross-origin browser requests.
+- **Universal Nexus support:** Works out-of-the-box with `nexus claude`, `nexus codex`, and `nexus opencode`.
+- **Future HTTP:** Because handlers live in `App` and `rmcp` separates service handlers from transports, adding `nasca mcp --http 127.0.0.1:<port>` later is a pure transport swap.
+
+---
+
+## 8. Vimanam `2.7.0` Integration (`nasca check` + Downstream)
+
+Nasca targets **Vimanam `2.7.0`** directly:
+
+1. **OpenAPI 3.1.0 native support (`#167`):** `nasca assemble` emits `openapi: "3.1.0"` with JSON Schema 2020-12 (`type: ["string", "null"]` rather than `nullable: true`).
+2. **Hygiene loop (`nasca check` via `#238` + `#241`):**
+   - Invokes `vimanam openapi.yaml` requesting Contract v2 JSON for a single spec (`#238`) with de-duplicated counts (`#241`).
+   - Maps actionable hygiene findings (missing response schema, unresolved `$ref`, unused component schema, missing operation description) into `requeue` tasks in `.nasca/state.db`.
+   - If `vimanam` is not on `PATH` or `< 2.7.0`, `nasca check` reports a clear warning and exits cleanly without blocking standalone `assemble`/`probe`/`report`.
+3. **Downstream deliverables:**
+   - **Agent skill tree (`#239`):** `vimanam openapi.yaml --output-mode skill -o ./ha-skill` generates a redistributable Home Assistant skill tree from Nasca's verified spec.
+   - **Breaking-change drift (`#246` + `#209`):** Run Nasca on two historical commits of Kindread (e.g. via `git worktree`), then run `vimanam diff` to demonstrate catching real breaking changes across commits with a dated timeline and accept file.
+
+---
+
+## 9. Live Probing Specification (`nasca.probe.toml`)
+
+```toml
+base_url = "http://127.0.0.1:8080"
+# Refuses non-localhost unless `--allow-remote` is passed.
+
+[auth]
+# Optional header expansion from environment variables only (never hardcoded secrets)
+header = "Authorization"
+value = "Bearer ${NASCA_PROBE_TOKEN}"
+
+[[steps]]
+name = "create-run"
+method = "POST"
+path = "/api/runs"
+json = { seed = 42 }
+expect_status = [200, 201]
+save = { run_id = "$.id" }
+
+[[steps]]
+name = "get-run-config"
+method = "GET"
+path = "/api/runs/{{run_id}}/config"
+expect_status = [200]
+
+[[steps]]
+name = "delete-run"
+method = "DELETE"
+path = "/api/runs/{{run_id}}"
+expect_status = [200, 204]
+```
+
+### Probe Rules
+
+- **Localhost safety lock:** Only `127.0.0.1`, `localhost`, and `[::1]` are allowed by default; remote hosts require `--allow-remote` and an explicit confirmation flag.
+- **Unauthenticated auth check:** For routes citing `security` (e.g. `bearer`), optionally run an unauthenticated probe first to confirm `401`/`403` and upgrade the security element to `observed`.
+- **`$ref` traversal:** When a response references `#/components/schemas/RunSummary`, field confirmations upgrade `observed(n)` on the shared schema itself while preserving its original `file:line` citation.
+- **Verdicts (`src/core/probe.rs`):**
+  - `confirmed` → increments `observed` count; never requeues.
+  - `typeMismatch` / `missingRequired` / `undocumentedField` / `unexpectedStatus` → never sets `observed`; creates a `requeue` task containing the real HTTP status and sanitized response JSON so the Nexus agent can fix the draft with real code + live evidence.
+- **Non-JSON routes:** `sse` (`text/event-stream`) and binary responses (e.g. `image/jpeg`) are verified on status code + `Content-Type` header only, without attempting JSON parsing.
+
+---
+
+## 10. Target Verification Plans
+
+### Target A: Kindread (`nrynss/ai-ville`, local repo `/home/nryn/work/ai-ville`)
+
+- **Surface:** Rust `axum` + SQLite in `sim/src/server.rs` (20 route registrations / 21 HTTP operations across `/api/runs/*`, `/api/operator/*`, `/healthz`, `/api/health`, plus SSE `/api/runs/{id}/replay/stream` and WebSocket `/ws/runs/{id}`).
+- **Evidence mix:** Typed `serde` structs (`domain.rs`, `protocol.rs`, `operator.rs`) give `static` schemas alongside inline `serde_json::json!{}` payloads (`cited`).
+- **Live probing:** Boots in <1s against a throwaway SQLite DB using `MockBrain` and `allow_ungated_writes` (plus a gated run to probe `401` auth rejection on `/api/operator/*`).
+- **Drift demo:** Run Nasca against an earlier commit and `HEAD` (160 commits total) and diff with `vimanam 2.7.0`.
+
+### Target B: Home Assistant (`home-assistant/core`)
+
+- **Surface:** Scoped core REST API (`--include "homeassistant/components/{api,history,logbook,config,calendar,camera,intent,search}/**"`, ~25–40 `HomeAssistantView` endpoints over Python `aiohttp`).
+- **Live probing:** Local Home Assistant core instance on SQLite with the built-in `demo:` integration (`light.bed_light`, sensors, climate, history) + long-lived access token in `${HA_TOKEN}`.
+- **Spot-check & skill output:** Compare generated operations/fields against <https://developers.home-assistant.io/docs/api/rest/> and package the verified spec into an agent skill tree using `vimanam --output-mode skill`.
+
+---
+
+## 11. Documentation as First-Class Citizen & `vimanam.dev/nasca`
+
+Documentation lives inside `noemaforge/nasca` and is written alongside each build stage — never left to the end:
+
+- **`README.md`:** Problem statement, 30-second quickstart (CLI + `nasca mcp` config for `nexus claude` / `codex` / `opencode`), evidence grades (`static` / `cited` / `observed` / `inferred`), and live Kindread + Home Assistant scorecards.
+- **`formal/README.md`:** Vimanam-style specification: theorem table, model boundaries (what Lean proves vs. what Rust/HTTP handles), and reproducible check commands.
+- **`docs/*.mdx`:**
+  - `quickstart.mdx`
+  - `evidence-and-citations.mdx`
+  - `adapters.mdx`
+  - `probing.mdx`
+  - `cli-and-mcp.mdx`
+  - `nasca-hearts-lean.mdx`
+  - `benchmarks/kindread.mdx` & `benchmarks/home-assistant.mdx`
+- **Starlight site & `vimanam.dev/nasca`:** `site/` inside `noemaforge/nasca` builds an Astro Starlight site matching Vimanam's doc quality, deployed to Cloudflare and exposed at **`vimanam.dev/nasca`** (via Cloudflare Worker route with `base: '/nasca'`, or `nasca.vimanam.dev` with a `/nasca` redirect and cross-link from `vimanam.dev`).
+
+---
+
+## 12. Build Order (via Nexus Auto)
+
+1. **Lean 4.37.0 Specs & Oracle (`formal/`):**
+   Initialize `noemaforge/nasca`, write `Evidence`, `Citation`, `Discovery`, `Merge`, `Probe`, `Audit`, `OracleExport`, and `formal/README.md`. Pass `lake build --wfail`, axiom audit, and generate `formal/oracle/*.json`.
+2. **Rust Core, State, Adapters, CLI, MCP & Core Docs:**
+   Implement `src/core/` passing `cargo test --lib formal_oracle`, `.nasca/state.db` (SQLite WAL), `rust-axum` and `python-ha` adapters, citation gate, OpenAPI 3.1 + `evidence.json` emitter, `src/app.rs`, `clap` CLI, `rmcp` stdio MCP server (`nasca mcp`), and initial `README.md` + `docs/*.mdx`.
+3. **End-to-End Kindread (`ai-ville`) Verification:**
+   Connect `nexus claude` to `nasca mcp`, spec all Kindread routes, run `nasca probe` with `MockBrain`, run `nasca check` against `vimanam 2.7.0`, and produce a 2-commit `vimanam diff` drift report.
+4. **End-to-End Home Assistant Verification:**
+   Run `nasca` on scoped Home Assistant core REST views, probe locally against `demo:` integration, spot-check against official REST docs, and generate the Vimanam agent skill tree.
+5. **Benchmarks, Site & Submission:**
+   Publish benchmark MDX pages + Starlight `site/` at `vimanam.dev/nasca`, record demo video (including *"My favorite feature about Fireworks Nexus is…"* with a real example from the build), capture redacted Nexus dashboard screenshot, and submit on HackerSquad.
