@@ -80,6 +80,61 @@ def verifyElement (sourceKind : SourceKind) (facts : CitationFacts) : VerifyResu
     else if !facts.anchorMatches then .dropped .anchorMismatch
     else .kept .cited
 
+/-- One element proposed to the citation gate: where it came from and the
+boolean citation checks computed for it. -/
+structure ProposedElement where
+  sourceKind : SourceKind
+  facts : CitationFacts
+  deriving DecidableEq, Repr
+
+/-- `filterBatch`: verify every proposed element in order, partitioning the
+batch into kept evidence and dropped elements with their explicit
+`DropReason`. -/
+def filterBatch : List ProposedElement → List Evidence × List DropReason
+  | [] => ([], [])
+  | e :: rest =>
+    match verifyElement e.sourceKind e.facts with
+    | .kept evidence =>
+      let (kept, dropped) := filterBatch rest
+      (evidence :: kept, dropped)
+    | .dropped reason =>
+      let (kept, dropped) := filterBatch rest
+      (kept, reason :: dropped)
+
+/-- The kept and dropped counts of a batch. -/
+def batchCounts (batch : List ProposedElement) : Nat × Nat :=
+  let (kept, dropped) := filterBatch batch
+  (kept.length, dropped.length)
+
+/-- Recursive count of a batch, used to prove permutation invariance. -/
+private def countResults : List ProposedElement → Nat × Nat
+  | [] => (0, 0)
+  | e :: rest =>
+    let (kept, dropped) := countResults rest
+    match verifyElement e.sourceKind e.facts with
+    | .kept _ => (kept + 1, dropped)
+    | .dropped _ => (kept, dropped + 1)
+
+private theorem countResults_eq (batch : List ProposedElement) :
+    countResults batch = batchCounts batch := by
+  induction batch with
+  | nil => rfl
+  | cons e rest ih =>
+    unfold countResults
+    cases hres : countResults rest with
+    | mk k d =>
+      have hbd : (k, d) =
+          ((filterBatch rest).1.length, (filterBatch rest).2.length) := by
+        rw [← hres, ih]
+        unfold batchCounts
+        cases filterBatch rest <;> rfl
+      have hk : k = (filterBatch rest).1.length := congrArg Prod.fst hbd
+      have hd : d = (filterBatch rest).2.length := congrArg Prod.snd hbd
+      unfold batchCounts
+      unfold filterBatch
+      cases verifyElement e.sourceKind e.facts <;>
+        simp [hk, hd, List.length_cons]
+
 /-- Gate soundness: nothing enters `kept` unless every citation check holds or
 the source is `deterministicStatic`. -/
 theorem kept_implies_valid (sourceKind : SourceKind) (facts : CitationFacts)
@@ -109,5 +164,50 @@ theorem citation_never_observed (sourceKind : SourceKind) (facts : CitationFacts
     cases facts.spanWithinCap <;> simp
     cases facts.snippetMatches <;> simp
     cases facts.anchorMatches <;> simp
+
+/-- Accounting conservation: every proposed element is either kept or dropped
+with a reason, so `proposed.length = kept.length + dropped.length`. -/
+theorem accounting_conservation (batch : List ProposedElement) :
+    batch.length = (filterBatch batch).1.length + (filterBatch batch).2.length := by
+  induction batch with
+  | nil => rfl
+  | cons e rest ih =>
+    unfold filterBatch
+    cases verifyElement e.sourceKind e.facts with
+    | kept evidence =>
+      simp only [List.length_cons]
+      omega
+    | dropped reason =>
+      simp only [List.length_cons]
+      omega
+
+private theorem countResults_cons (e : ProposedElement)
+    (rest : List ProposedElement) :
+    countResults (e :: rest) =
+      match verifyElement e.sourceKind e.facts with
+      | .kept _ => ((countResults rest).1 + 1, (countResults rest).2)
+      | .dropped _ => ((countResults rest).1, (countResults rest).2 + 1) := by
+  simp only [countResults]
+
+private theorem countResults_perm {xs ys : List ProposedElement}
+    (h : List.Perm xs ys) : countResults xs = countResults ys := by
+  induction h with
+  | nil => rfl
+  | cons e _ ih =>
+    rw [countResults_cons, countResults_cons, ih]
+  | swap x y rest =>
+    rw [countResults_cons, countResults_cons]
+    rw [countResults_cons, countResults_cons]
+    cases verifyElement x.sourceKind x.facts <;>
+      cases verifyElement y.sourceKind y.facts <;>
+      simp only <;>
+      omega
+  | trans _ _ ih₁ ih₂ => exact ih₁.trans ih₂
+
+/-- Kept/dropped counts are invariant under permutation of the proposed batch. -/
+theorem counts_perm_invariant {xs ys : List ProposedElement}
+    (h : List.Perm xs ys) : batchCounts xs = batchCounts ys := by
+  rw [← countResults_eq xs, ← countResults_eq ys]
+  exact countResults_perm h
 
 end Nasca.Citation
