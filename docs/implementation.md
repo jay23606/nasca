@@ -325,7 +325,7 @@ Single SQLite database in WAL mode lets `nasca mcp` (including parallel subagent
 1. **`meta`**: `repo_path TEXT`, `git_commit TEXT`, `adapters_json TEXT`, `created_at TEXT`.
 2. **`tasks`**: `id TEXT PRIMARY KEY`, `kind TEXT` (`schema` | `route` | `requeue`), `target_key TEXT`, `transport TEXT`, `discovery_source TEXT`, `status TEXT` (`pending` | `claimed` | `done` | `excluded`), `claim_id TEXT`, `claimed_at TEXT`, `payload_json TEXT`.
    - Lease TTL (e.g. 5 minutes) allows safe stale-claim recovery if an agent crashes mid-batch.
-3. **`verified_fragments`**: `task_id TEXT PRIMARY KEY`, `kind TEXT`, `target_key TEXT`, `fragment_json TEXT`, `evidence_json TEXT`, `updated_at TEXT`.
+3. **`verified_fragments`**: `task_id TEXT PRIMARY KEY`, `kind TEXT`, `target_key TEXT`, `fragment_json TEXT`, `evidence_json TEXT`, `updated_at TEXT`, `kept_element_count INTEGER NOT NULL DEFAULT 1` (schema v2, so kept-element conservation is counted separately from fragment rows).
 4. **`drops`**: `id INTEGER PRIMARY KEY`, `task_id TEXT`, `element_kind TEXT`, `pointer TEXT`, `drop_reason TEXT`, `citation_json TEXT`, `created_at TEXT` (append-only audit trail ensuring `proposed == kept + dropped`).
 5. **`probe_runs`**: `id INTEGER PRIMARY KEY`, `base_url TEXT`, `started_at TEXT`, `finished_at TEXT`, `summary_json TEXT`.
 
