@@ -1,0 +1,55 @@
+# Which Rust each Lean model in formal/NascaProofs/ describes, and a
+# fingerprint of that Rust as it was when the model was last read against it.
+# scripts/formal/check-model-drift.py reads this file: a model whose Rust no
+# longer matches its `read_digest` is flagged until the model is re-read and
+# bumped. See formal/README.md, "Keeping the models in step with the Rust".
+#
+# One [[model]] per modelled .lean file under formal/NascaProofs/ other than
+# Audit.lean, which reads no Rust of its own:
+#
+#   lean          the model file, from the repository root.
+#   read_against  set by --bump: a commit with the bumped refs, so a drift
+#                 report can name only the refs that changed (a hint; the
+#                 report searches history when it is gone).
+#   read_digest   `v1:sha256:` over the refs, sorted, and each ref's code with
+#                 comments and #[cfg(test)] items blanked and whitespace
+#                 collapsed outside literals. Never edit it by hand: after
+#                 re-reading the model, run
+#                   python3 -I scripts/formal/check-model-drift.py --bump Evidence
+#                 Omitted at T1.1 because src/core/*.rs does not exist yet; the
+#                 first model read in T2.2-T2.6 sets it via --bump.
+#   rust          the Rust it models. A bare path is the whole file;
+#                 `path#name` is every item called `name` in it (fn, enum,
+#                 struct, ..., and the impl blocks of a type of that name).
+#                 An item ref does not cover the helpers it calls: list those
+#                 too when the model depends on them.
+
+[[model]]
+lean = "formal/NascaProofs/Evidence.lean"
+rust = [
+  "src/core/evidence.rs",
+]
+
+[[model]]
+lean = "formal/NascaProofs/Citation.lean"
+rust = [
+  "src/core/citation.rs",
+]
+
+[[model]]
+lean = "formal/NascaProofs/Discovery.lean"
+rust = [
+  "src/core/discovery.rs",
+]
+
+[[model]]
+lean = "formal/NascaProofs/Merge.lean"
+rust = [
+  "src/core/merge.rs",
+]
+
+[[model]]
+lean = "formal/NascaProofs/Probe.lean"
+rust = [
+  "src/core/probe.rs",
+]

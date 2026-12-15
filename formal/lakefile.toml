@@ -1,0 +1,21 @@
+name = "nasca-proofs"
+version = "0.1.0"
+defaultTargets = ["NascaProofs"]
+
+# Every module under NascaProofs/, imported or not, so a new model is always
+# checked (an unimported one would otherwise be skipped by `lake build`).
+[[lean_lib]]
+name = "NascaProofs"
+globs = ["NascaProofs", "NascaProofs.+"]
+
+# The differential oracle: `lake exe oracle` evaluates the model definitions
+# over generated inputs and writes formal/oracle/*.json, which
+# src/core/formal_oracle.rs replays against the Rust. Not a default target, so
+# `lake build` builds the proofs alone. See README.md, "Differential oracle".
+[[lean_lib]]
+name = "OracleExport"
+globs = ["OracleExport.+"]
+
+[[lean_exe]]
+name = "oracle"
+root = "OracleExport.Main"

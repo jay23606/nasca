@@ -1,7 +1,7 @@
 /target
 /.nasca
-/formal/.lake
-/formal/build
+/formal/.lake/
+/formal/build/
 *.swp
 .DS_Store
 .env
