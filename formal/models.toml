@@ -16,8 +16,7 @@
 #                 collapsed outside literals. Never edit it by hand: after
 #                 re-reading the model, run
 #                   python3 -I scripts/formal/check-model-drift.py --bump Evidence
-#                 Omitted at T1.1 because src/core/*.rs does not exist yet; the
-#                 first model read in T2.2-T2.6 sets it via --bump.
+#                 or --bump-all after re-reading every model.
 #   rust          the Rust it models. A bare path is the whole file;
 #                 `path#name` is every item called `name` in it (fn, enum,
 #                 struct, ..., and the impl blocks of a type of that name).
@@ -26,30 +25,40 @@
 
 [[model]]
 lean = "formal/NascaProofs/Evidence.lean"
+read_against = "ec3ef99f526f"
+read_digest = "v1:sha256:fe5c40c5dae059efb3b95fc559c77227d68d6c637e1ed56c2c21ec67a6a23adb"
 rust = [
   "src/core/evidence.rs",
 ]
 
 [[model]]
 lean = "formal/NascaProofs/Citation.lean"
+read_against = "ec3ef99f526f"
+read_digest = "v1:sha256:becf5fe0e879e0e6978741c970b42b118fb415cefe6a9b8a862759062e62186f"
 rust = [
   "src/core/citation.rs",
 ]
 
 [[model]]
 lean = "formal/NascaProofs/Discovery.lean"
+read_against = "ec3ef99f526f"
+read_digest = "v1:sha256:4ef1fb45cc9566575a07f1b0a27eb2feb2a84b9487ffd0f680ecdc13b6040762"
 rust = [
   "src/core/discovery.rs",
 ]
 
 [[model]]
 lean = "formal/NascaProofs/Merge.lean"
+read_against = "ec3ef99f526f"
+read_digest = "v1:sha256:3ce739c2e71432eff6d9131aedbcaa0f596f1a29ddb6eda48c74078dd4f29387"
 rust = [
   "src/core/merge.rs",
 ]
 
 [[model]]
 lean = "formal/NascaProofs/Probe.lean"
+read_against = "ec3ef99f526f"
+read_digest = "v1:sha256:0b5b7c6b4edaac8b7609761b9983d6a6e0908173930450b2dc79b3816e3ddbaa"
 rust = [
   "src/core/probe.rs",
 ]
