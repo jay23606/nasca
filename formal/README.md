@@ -13,9 +13,9 @@ Lean only: no Mathlib, no Lake dependencies, toolchain pinned in
 with no `sorry`, no `native_decide`, and every theorem must rest on Lean's
 standard axioms alone.
 
-> **Status:** Evidence, Citation, Discovery and Probe models and proofs are
-> implemented (T1.2–T1.8). Merge, Audit, the oracle exporter and the check
-> scripts arrive in T1.7–T1.11.
+> **Status:** Evidence, Citation, Discovery, Merge and Probe models and proofs
+> are implemented (T1.2–T1.8). Audit, the oracle exporter and the check
+> scripts arrive in T1.9–T1.11.
 
 ```bash
 cd formal
