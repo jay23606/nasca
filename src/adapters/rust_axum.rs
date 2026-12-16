@@ -6,9 +6,70 @@
 //! `.route(...)`, `.fallback(...)`, `.fallback_service(...)`, `.route_service(...)`
 //! and `.merge(...)` plus transport classification from handler definitions
 //! (`Sse<...>` / `text/event-stream` -> `sse`, `WebSocketUpgrade` / `WebSocket`
-//! / `extract::ws` -> `websocket`, fallback -> `static_fallback`). Shared schema
-//! discovery, status symbols and implicit-OK markers belong to T3.7 and stay
-//! empty here.
+//! / `extract::ws` -> `websocket`, fallback -> `static_fallback`).
+//!
+//! T3.7 owns Phase 1.5 shared schema discovery and the status/OK anchor
+//! tables. Serde structs and enums are found from `#[derive(...)]` attributes
+//! that include `Serialize` or `Deserialize`; `#[serde(...)]` container and
+//! field attributes (`rename`, `rename_all`, `rename_all_fields`, `default`,
+//! `skip`, `skip_serializing_if`, `flatten`, `tag`, `content`, `untagged`) are
+//! honored. The current `AdapterSchema` contract carries a schema name and
+//! citations only (declaration plus one span per property), so the field type
+//! mapping decided here is internal: `property_spans` is keyed by the
+//! effective wire name and each span is the exact field declaration window.
+//!
+//! # Serde to `SchemaType` mapping
+//!
+//! | Rust type | `SchemaType` |
+//! | --- | --- |
+//! | `String`, `&str`, `char`, `Cow<_, str>`, `Uuid`, `PathBuf`, date/time types | `string` |
+//! | `u8`..`u128`, `usize`, `i8`..`i128`, `isize` | `integer` |
+//! | `f32`, `f64` | `number` |
+//! | `bool` | `boolean` |
+//! | `Vec<T>`, `[T]`, `[T; N]`, sets, tuples | `array` (every tuple element type is retained internally; the contract records the first) |
+//! | `HashMap<K, V>`, `BTreeMap<K, V>`, `serde_json::Value`, `serde_json::Map` | `object` |
+//! | `std::time::Duration` | `object` (`serde` emits `{ "secs": u64, "nanos": u32 }`) |
+//! | `()` and `PhantomData<T>` | `null` |
+//! | `Option<T>` | `T` with `optional = true` and `required = false` |
+//! | any other named type | `object` with the type name recorded as a `$ref`-like target |
+//!
+//! Tuple structs and `#[serde(transparent)]` structs project their single
+//! inner type transparently: a named serde type expands into that schema's
+//! properties, while a scalar contributes no synthetic `0` object property.
+//! Multi-field tuple structs are arrays and keep one property per element.
+//!
+//! `required` is true only when a field is not `Option`, has no
+//! `#[serde(default)]` (field or container), and has no `skip_serializing_if`
+//! / directional skip: a property that can be omitted from either direction of
+//! the wire representation is treated as optional because one shared schema
+//! serves both requests and responses. Directional serde forms
+//! (`rename(serialize = "...", deserialize = "...")`, likewise
+//! `rename_all` / `rename_all_fields`) deterministically pick the
+//! `serialize` spelling (the name the server emits), falling back to
+//! `deserialize`.
+//!
+//! `#[serde(flatten)]` is resolved in a second pass over all scanned files:
+//! when the flattened type is a serde schema discovered in the same run, its
+//! properties are inlined with their own exact citations (transitively, with
+//! cycles cut). External shapes (`serde_json::Value`, `HashMap`, types from
+//! other crates) have no discoverable named fields and therefore contribute no
+//! property; this is a documented limitation of static discovery.
+//!
+//! Macro invocation token trees (`quote! { ... }`, `json!(...)`, ...) are
+//! skipped like `macro_rules!` templates so they cannot produce phantom
+//! schemas. A documented allowlist of item-defining macros (`cfg_if`,
+//! `pin_project`, `pin_project_lite`, `paste`, `bitflags`) is transparent
+//! instead: their brace bodies are scanned for real items.
+//!
+//! Enums are projected into the same property map. Every variant is recorded
+//! by its wire name (unit variants as `string`, newtype variants with the
+//! inner mapping, tuple variants as `array`, struct variants as `object`) as a
+//! discriminator inventory. Tagged enums additionally expose the `tag`
+//! (required string) and, for adjacent tagging, `content` properties;
+//! internally tagged enums also inline the fields of struct variants. Untagged
+//! enums fall back to the Rust variant name because there is no wire
+//! discriminator. Because the current schema contract has no enum/oneOf
+//! element, these properties are the only available projection of an enum.
 //!
 //! Unsupported or unanchorable forms are reported as [`AdapterExclusion`]s
 //! rather than silently dropped: `.route_service(...)` (`route_service`),
@@ -26,12 +87,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::core::discovery::{Method, Transport};
-use crate::core::fragment::Citation;
+use crate::core::fragment::{Citation, SchemaType, SourceKind};
 use crate::io::citation_reader::{MAX_SPAN_LINE_DIFF, operation_anchor_matches, strip_comments};
 
 use super::{
-    AdapterDiscovery, AdapterError, AdapterExclusion, AdapterRoute, FrameworkAdapter, GlobPattern,
-    route_key,
+    AdapterDiscovery, AdapterError, AdapterExclusion, AdapterRoute, AdapterSchema,
+    FrameworkAdapter, GlobPattern, route_key,
 };
 
 /// Canonical catch-all path used for `.fallback(...)` / `.fallback_service(...)`
@@ -111,21 +172,35 @@ impl FrameworkAdapter for RustAxumAdapter {
             }
         }
 
+        let mut drafts = Vec::new();
+        let mut seen_schemas = HashSet::new();
+        for file in &scanned {
+            for draft in scan_schema_items(&file.source, &file.lines, &file.rel) {
+                if seen_schemas.insert(draft.name.clone()) {
+                    drafts.push(draft);
+                }
+            }
+        }
+        resolve_flattened(&mut drafts);
+        let mut schemas: Vec<AdapterSchema> = drafts
+            .into_iter()
+            .map(SchemaDraft::into_adapter_schema)
+            .collect();
+        schemas.sort_by(|left, right| left.name.cmp(&right.name));
+
         Ok(AdapterDiscovery {
             routes,
-            schemas: Vec::new(),
+            schemas,
             exclusions,
         })
     }
 
-    fn status_symbols(&self, _code: u16) -> &'static [&'static str] {
-        // T3.7 owns the status-symbol table.
-        &[]
+    fn status_symbols(&self, code: u16) -> &'static [&'static str] {
+        status_symbols_for(code)
     }
 
     fn implicit_ok_markers(&self) -> &'static [&'static str] {
-        // T3.7 owns the implicit-200 marker table.
-        &[]
+        IMPLICIT_OK_MARKERS
     }
 }
 
@@ -1149,6 +1224,1940 @@ fn is_valid_route_path(path: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Serde schema discovery (Phase 1.5)
+// ---------------------------------------------------------------------------
+
+/// Implicit-200 return-expression markers for axum handlers (blueprint §4).
+const IMPLICIT_OK_MARKERS: &[&str] = &["Json(", "IntoResponse", "(StatusCode::OK"];
+
+/// Item-defining macros scanned transparently: their brace bodies contain
+/// real `struct`/`enum` definitions (conditionally compiled items, pinned
+/// structs, pasted names, flag structs), unlike template macros such as
+/// `quote!` or `json!` whose token trees are skipped.
+const TRANSPARENT_ITEM_MACROS: &[&str] = &[
+    "cfg_if",
+    "pin_project",
+    "pin_project_lite",
+    "paste",
+    "bitflags",
+];
+
+/// Axum/Rust status symbol spellings accepted for `code`.
+fn status_symbols_for(code: u16) -> &'static [&'static str] {
+    match code {
+        200 => &["StatusCode::OK"],
+        201 => &["StatusCode::CREATED"],
+        202 => &["StatusCode::ACCEPTED"],
+        204 => &["StatusCode::NO_CONTENT"],
+        206 => &["StatusCode::PARTIAL_CONTENT"],
+        301 => &["StatusCode::MOVED_PERMANENTLY"],
+        302 => &["StatusCode::FOUND"],
+        304 => &["StatusCode::NOT_MODIFIED"],
+        307 => &["StatusCode::TEMPORARY_REDIRECT"],
+        308 => &["StatusCode::PERMANENT_REDIRECT"],
+        400 => &["StatusCode::BAD_REQUEST"],
+        401 => &["StatusCode::UNAUTHORIZED"],
+        402 => &["StatusCode::PAYMENT_REQUIRED"],
+        403 => &["StatusCode::FORBIDDEN"],
+        404 => &["StatusCode::NOT_FOUND"],
+        405 => &["StatusCode::METHOD_NOT_ALLOWED"],
+        406 => &["StatusCode::NOT_ACCEPTABLE"],
+        408 => &["StatusCode::REQUEST_TIMEOUT"],
+        409 => &["StatusCode::CONFLICT"],
+        410 => &["StatusCode::GONE"],
+        411 => &["StatusCode::LENGTH_REQUIRED"],
+        412 => &["StatusCode::PRECONDITION_FAILED"],
+        413 => &["StatusCode::PAYLOAD_TOO_LARGE"],
+        414 => &["StatusCode::URI_TOO_LONG"],
+        415 => &["StatusCode::UNSUPPORTED_MEDIA_TYPE"],
+        416 => &["StatusCode::RANGE_NOT_SATISFIABLE"],
+        418 => &["StatusCode::IM_A_TEAPOT"],
+        422 => &["StatusCode::UNPROCESSABLE_ENTITY"],
+        423 => &["StatusCode::LOCKED"],
+        425 => &["StatusCode::TOO_EARLY"],
+        426 => &["StatusCode::UPGRADE_REQUIRED"],
+        428 => &["StatusCode::PRECONDITION_REQUIRED"],
+        429 => &["StatusCode::TOO_MANY_REQUESTS"],
+        431 => &["StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE"],
+        451 => &["StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS"],
+        500 => &["StatusCode::INTERNAL_SERVER_ERROR"],
+        501 => &["StatusCode::NOT_IMPLEMENTED"],
+        502 => &["StatusCode::BAD_GATEWAY"],
+        503 => &["StatusCode::SERVICE_UNAVAILABLE"],
+        504 => &["StatusCode::GATEWAY_TIMEOUT"],
+        505 => &["StatusCode::HTTP_VERSION_NOT_SUPPORTED"],
+        507 => &["StatusCode::INSUFFICIENT_STORAGE"],
+        511 => &["StatusCode::NETWORK_AUTHENTICATION_REQUIRED"],
+        _ => &[],
+    }
+}
+
+/// One Rust attribute block attached to an item, field, or variant.
+#[derive(Debug, Clone)]
+struct AttrBlock {
+    start: usize,
+    end: usize,
+    path: String,
+    body: Option<(usize, usize)>,
+    inner: bool,
+}
+
+/// Last path segment of an attribute path (`serde::derive` -> `derive`).
+fn attr_path_last(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path).trim()
+}
+
+/// Parse one `#[...]` / `#![...]` attribute starting at `hash`.
+fn parse_attr_block(source: &str, hash: usize) -> Option<AttrBlock> {
+    let bytes = source.as_bytes();
+    if bytes.get(hash) != Some(&b'#') {
+        return None;
+    }
+    let mut pos = hash + 1;
+    let mut inner = false;
+    if bytes.get(pos) == Some(&b'!') {
+        inner = true;
+        pos += 1;
+    }
+    pos = skip_trivia_until(source, pos, bytes.len());
+    if bytes.get(pos) != Some(&b'[') {
+        return None;
+    }
+    let close = find_matching_delim(source, pos, b'[', b']')?;
+    let mut cursor = skip_trivia_until(source, pos + 1, close);
+    let path_start = cursor;
+    if cursor >= close || !is_ident_start(bytes[cursor]) {
+        return Some(AttrBlock {
+            start: hash,
+            end: close + 1,
+            path: String::new(),
+            body: None,
+            inner,
+        });
+    }
+    let mut path_end = scan_ident_end(source, cursor);
+    loop {
+        let separator = skip_trivia_until(source, path_end, close);
+        if separator + 1 < close && bytes[separator] == b':' && bytes[separator + 1] == b':' {
+            cursor = skip_trivia_until(source, separator + 2, close);
+            if cursor < close && is_ident_start(bytes[cursor]) {
+                path_end = scan_ident_end(source, cursor);
+                continue;
+            }
+        }
+        break;
+    }
+    let path = source[path_start..path_end].to_owned();
+    let after = skip_trivia_until(source, path_end, close);
+    let body = if bytes.get(after) == Some(&b'(') {
+        find_matching_delim(source, after, b'(', b')').map(|body_close| (after + 1, body_close))
+    } else {
+        None
+    };
+    Some(AttrBlock {
+        start: hash,
+        end: close + 1,
+        path,
+        body,
+        inner,
+    })
+}
+
+/// Serde container/field options that affect the projected schema.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SerdeAttrs {
+    rename: Option<String>,
+    rename_all: Option<RenameRule>,
+    rename_all_fields: Option<RenameRule>,
+    default: bool,
+    skip: bool,
+    skip_serializing: bool,
+    skip_deserializing: bool,
+    skip_serializing_if: Option<String>,
+    flatten: bool,
+    tag: Option<String>,
+    content: Option<String>,
+    untagged: bool,
+    transparent: bool,
+}
+
+/// `serde(rename_all = "...")` casing rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenameRule {
+    Lower,
+    Upper,
+    Pascal,
+    Camel,
+    Snake,
+    ScreamingSnake,
+    Kebab,
+    ScreamingKebab,
+}
+
+impl RenameRule {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "lowercase" => Some(Self::Lower),
+            "UPPERCASE" => Some(Self::Upper),
+            "PascalCase" => Some(Self::Pascal),
+            "camelCase" => Some(Self::Camel),
+            "snake_case" => Some(Self::Snake),
+            "SCREAMING_SNAKE_CASE" => Some(Self::ScreamingSnake),
+            "kebab-case" => Some(Self::Kebab),
+            "SCREAMING-KEBAB-CASE" => Some(Self::ScreamingKebab),
+            _ => None,
+        }
+    }
+
+    /// serde's `RenameRule::apply_to_field` exactly: field names are assumed
+    /// to already be `snake_case`, so `lowercase`/`snake_case` keep the name,
+    /// `UPPERCASE`/`SCREAMING_SNAKE_CASE` only uppercase it (underscores stay),
+    /// `PascalCase` capitalizes after each `_`, and `camelCase` lowercases the
+    /// first character of the Pascal form.
+    fn apply_to_field(self, field: &str) -> String {
+        match self {
+            Self::Lower | Self::Snake => field.to_owned(),
+            Self::Upper | Self::ScreamingSnake => field.to_ascii_uppercase(),
+            Self::Pascal => {
+                let mut pascal = String::new();
+                let mut capitalize_next = true;
+                for ch in field.chars() {
+                    if ch == '_' {
+                        capitalize_next = true;
+                    } else if capitalize_next {
+                        pascal.push(ch.to_ascii_uppercase());
+                        capitalize_next = false;
+                    } else {
+                        pascal.push(ch);
+                    }
+                }
+                pascal
+            }
+            Self::Camel => lowercase_first(&Self::Pascal.apply_to_field(field)),
+            Self::Kebab => field.replace('_', "-"),
+            Self::ScreamingKebab => Self::ScreamingSnake.apply_to_field(field).replace('_', "-"),
+        }
+    }
+
+    /// serde's `RenameRule::apply_to_variant` exactly: variants are assumed to
+    /// be `PascalCase`, `snake_case` inserts `_` before every uppercase
+    /// character (so `HTTPStatus` -> `h_t_t_p_status`), and `camelCase` only
+    /// lowercases the first character.
+    fn apply_to_variant(self, variant: &str) -> String {
+        match self {
+            Self::Pascal => variant.to_owned(),
+            Self::Lower => variant.to_ascii_lowercase(),
+            Self::Upper => variant.to_ascii_uppercase(),
+            Self::Camel => lowercase_first(variant),
+            Self::Snake => {
+                let mut snake = String::new();
+                for (index, ch) in variant.char_indices() {
+                    if index > 0 && ch.is_uppercase() {
+                        snake.push('_');
+                    }
+                    snake.push(ch.to_ascii_lowercase());
+                }
+                snake
+            }
+            Self::ScreamingSnake => Self::Snake.apply_to_variant(variant).to_ascii_uppercase(),
+            Self::Kebab => Self::Snake.apply_to_variant(variant).replace('_', "-"),
+            Self::ScreamingKebab => Self::ScreamingSnake
+                .apply_to_variant(variant)
+                .replace('_', "-"),
+        }
+    }
+}
+
+/// Lowercase the first character without assuming an ASCII byte boundary.
+fn lowercase_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_lowercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Parse the contents of one `#[serde(...)]` attribute into `attrs`.
+fn parse_serde_attr(source: &str, body: (usize, usize), attrs: &mut SerdeAttrs) {
+    let (start, end) = body;
+    let bytes = source.as_bytes();
+    let mut i = start;
+    while i < end {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next.min(end);
+            continue;
+        }
+        if i >= end {
+            break;
+        }
+        if !is_ident_start(bytes[i]) {
+            i = advance_char(source, i);
+            continue;
+        }
+        let ident_end = scan_ident_end(source, i).min(end);
+        let key = &source[i..ident_end];
+        let after = skip_trivia_until(source, ident_end, end);
+        match key {
+            "rename"
+            | "rename_all"
+            | "rename_all_fields"
+            | "tag"
+            | "content"
+            | "skip_serializing_if" => {
+                let value = if bytes.get(after) == Some(&b'=') {
+                    let value_start = skip_trivia_until(source, after + 1, end);
+                    parse_string_literal_at(source, value_start, end).map(|(value, value_end)| {
+                        i = value_end;
+                        value
+                    })
+                } else if bytes.get(after) == Some(&b'(') {
+                    find_matching_delim(source, after, b'(', b')').and_then(|close| {
+                        i = close + 1;
+                        directional_serde_string(source, after + 1, close)
+                    })
+                } else {
+                    None
+                };
+                if let Some(value) = value {
+                    match key {
+                        "rename" => attrs.rename = Some(value),
+                        "rename_all" => attrs.rename_all = RenameRule::parse(&value),
+                        "rename_all_fields" => {
+                            attrs.rename_all_fields = RenameRule::parse(&value);
+                        }
+                        "tag" => attrs.tag = Some(value),
+                        "content" => attrs.content = Some(value),
+                        "skip_serializing_if" => attrs.skip_serializing_if = Some(value),
+                        _ => {}
+                    }
+                    continue;
+                }
+                i = i.max(after).max(ident_end);
+                continue;
+            }
+            "default" => {
+                attrs.default = true;
+                if bytes.get(after) == Some(&b'=') {
+                    i = skip_serde_value(source, after + 1, end);
+                } else {
+                    i = ident_end;
+                }
+                continue;
+            }
+            "skip" => {
+                attrs.skip = true;
+                i = ident_end;
+                continue;
+            }
+            "skip_serializing" => {
+                attrs.skip_serializing = true;
+                i = ident_end;
+                continue;
+            }
+            "skip_deserializing" => {
+                attrs.skip_deserializing = true;
+                i = ident_end;
+                continue;
+            }
+            "flatten" => {
+                attrs.flatten = true;
+                i = ident_end;
+                continue;
+            }
+            "untagged" => {
+                attrs.untagged = true;
+                i = ident_end;
+                continue;
+            }
+            "transparent" => {
+                attrs.transparent = true;
+                i = ident_end;
+                continue;
+            }
+            _ => {
+                if bytes.get(after) == Some(&b'(') {
+                    i = find_matching_delim(source, after, b'(', b')')
+                        .map_or(end, |close| close + 1);
+                } else if bytes.get(after) == Some(&b'=') {
+                    i = skip_serde_value(source, after + 1, end);
+                } else {
+                    i = ident_end;
+                }
+                continue;
+            }
+        }
+    }
+}
+
+/// Parse `serialize = "...", deserialize = "..."` inside a serde option.
+///
+/// Deterministic choice for the shared schema: the `serialize` spelling wins
+/// (the name the server emits on the wire), falling back to `deserialize`
+/// when only that direction is given.
+fn directional_serde_string(source: &str, start: usize, end: usize) -> Option<String> {
+    let bytes = source.as_bytes();
+    let mut serialize = None;
+    let mut deserialize = None;
+    let mut i = start;
+    while i < end {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next.min(end);
+            continue;
+        }
+        if i >= end {
+            break;
+        }
+        if is_ident_start(bytes[i]) {
+            let ident_end = scan_ident_end(source, i).min(end);
+            let key = &source[i..ident_end];
+            let after = skip_trivia_until(source, ident_end, end);
+            if (key == "serialize" || key == "deserialize") && bytes.get(after) == Some(&b'=') {
+                let value_start = skip_trivia_until(source, after + 1, end);
+                if let Some((value, value_end)) = parse_string_literal_at(source, value_start, end)
+                {
+                    if key == "serialize" {
+                        serialize = Some(value);
+                    } else {
+                        deserialize = Some(value);
+                    }
+                    i = value_end;
+                    continue;
+                }
+            }
+            i = ident_end;
+            continue;
+        }
+        i = advance_char(source, i);
+    }
+    serialize.or(deserialize)
+}
+
+/// Skip one serde option value (`= "..."` or `= path`) and return its end.
+fn skip_serde_value(source: &str, start: usize, end: usize) -> usize {
+    let pos = skip_trivia_until(source, start, end);
+    if let Some((_, after)) = parse_string_literal_at(source, pos, end) {
+        return after;
+    }
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut i = pos;
+    while i < end {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next.min(end);
+            continue;
+        }
+        if i >= end {
+            break;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return i,
+            _ => {}
+        }
+        i = advance_char(source, i);
+    }
+    end
+}
+
+/// Whether a `derive(...)` body names `Serialize` or `Deserialize`.
+fn derive_includes_serde(source: &str, body: (usize, usize)) -> bool {
+    let (start, end) = body;
+    let bytes = source.as_bytes();
+    let mut i = start;
+    while i < end {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next.min(end);
+            continue;
+        }
+        if i >= end {
+            break;
+        }
+        if is_ident_start(bytes[i]) {
+            let ident_end = scan_ident_end(source, i).min(end);
+            let ident = &source[i..ident_end];
+            if ident == "Serialize" || ident == "Deserialize" {
+                return true;
+            }
+            i = ident_end;
+            continue;
+        }
+        i = advance_char(source, i);
+    }
+    false
+}
+
+/// Whether a `cfg_attr(...)` body contains a serde `derive(...)`.
+fn cfg_attr_derives_serde(source: &str, body: (usize, usize)) -> bool {
+    let (start, end) = body;
+    let bytes = source.as_bytes();
+    let mut i = start;
+    while i < end {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next.min(end);
+            continue;
+        }
+        if i >= end {
+            break;
+        }
+        if is_ident_start(bytes[i]) {
+            let ident_end = scan_ident_end(source, i).min(end);
+            if &source[i..ident_end] == "derive" {
+                let after = skip_trivia_until(source, ident_end, end);
+                if bytes.get(after) == Some(&b'(')
+                    && let Some(close) = find_matching_delim(source, after, b'(', b')')
+                    && derive_includes_serde(source, (after + 1, close))
+                {
+                    return true;
+                }
+            }
+            i = ident_end;
+            continue;
+        }
+        i = advance_char(source, i);
+    }
+    false
+}
+
+/// Collect the bodies of every `serde(...)` option nested inside a
+/// `cfg_attr(...)` body, so `#[cfg_attr(feature, serde(rename_all = "..."))]`
+/// behaves like the unconditional form. Nested `cfg_attr`s are scanned
+/// linearly, which keeps the result deterministic.
+fn cfg_attr_serde_bodies(source: &str, body: (usize, usize)) -> Vec<(usize, usize)> {
+    let (start, end) = body;
+    let bytes = source.as_bytes();
+    let mut bodies = Vec::new();
+    let mut i = start;
+    while i < end {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next.min(end);
+            continue;
+        }
+        if i >= end {
+            break;
+        }
+        if is_ident_start(bytes[i]) {
+            let ident_end = scan_ident_end(source, i).min(end);
+            if &source[i..ident_end] == "serde" {
+                let after = skip_trivia_until(source, ident_end, end);
+                if bytes.get(after) == Some(&b'(')
+                    && let Some(close) = find_matching_delim(source, after, b'(', b')')
+                {
+                    bodies.push((after + 1, close));
+                    i = close + 1;
+                    continue;
+                }
+            }
+            i = ident_end;
+            continue;
+        }
+        i = advance_char(source, i);
+    }
+    bodies
+}
+
+/// Collected item-level attributes relevant to schema discovery.
+#[derive(Debug, Default, Clone)]
+struct ItemAttrs {
+    derive_serde: bool,
+    serde: SerdeAttrs,
+}
+
+fn collect_item_attrs(source: &str, attrs: &[AttrBlock]) -> ItemAttrs {
+    let mut result = ItemAttrs::default();
+    for attr in attrs {
+        match attr_path_last(&attr.path) {
+            "derive" => {
+                if let Some(body) = attr.body
+                    && derive_includes_serde(source, body)
+                {
+                    result.derive_serde = true;
+                }
+            }
+            "serde" => {
+                if let Some(body) = attr.body {
+                    parse_serde_attr(source, body, &mut result.serde);
+                }
+            }
+            "cfg_attr" => {
+                if let Some(body) = attr.body {
+                    if cfg_attr_derives_serde(source, body) {
+                        result.derive_serde = true;
+                    }
+                    for serde_body in cfg_attr_serde_bodies(source, body) {
+                        parse_serde_attr(source, serde_body, &mut result.serde);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+fn collect_serde_attrs(source: &str, attrs: &[AttrBlock]) -> SerdeAttrs {
+    let mut serde = SerdeAttrs::default();
+    for attr in attrs {
+        match attr_path_last(&attr.path) {
+            "serde" => {
+                if let Some(body) = attr.body {
+                    parse_serde_attr(source, body, &mut serde);
+                }
+            }
+            "cfg_attr" => {
+                if let Some(body) = attr.body {
+                    for serde_body in cfg_attr_serde_bodies(source, body) {
+                        parse_serde_attr(source, serde_body, &mut serde);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    serde
+}
+
+/// Mapped shape of one Rust field type.
+///
+/// `items` holds every element schema the model can see: one entry for
+/// `Vec<T>`/`[T; N]`, and one per element for tuples (`(A, B)` keeps both), so
+/// tuple element types are not lost even though `PropertyInfo` records only
+/// the first one for the current shared-schema contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TypeInfo {
+    schema_type: SchemaType,
+    optional: bool,
+    items: Vec<TypeInfo>,
+    type_name: Option<String>,
+}
+
+impl TypeInfo {
+    fn new(schema_type: SchemaType) -> Self {
+        Self {
+            schema_type,
+            optional: false,
+            items: Vec::new(),
+            type_name: None,
+        }
+    }
+
+    fn optional(mut self) -> Self {
+        self.optional = true;
+        self
+    }
+
+    fn with_item(mut self, item: TypeInfo) -> Self {
+        self.items.push(item);
+        self
+    }
+
+    fn with_items(mut self, items: impl IntoIterator<Item = TypeInfo>) -> Self {
+        self.items.extend(items);
+        self
+    }
+
+    fn first_item(&self) -> Option<&TypeInfo> {
+        self.items.first()
+    }
+
+    fn named(mut self, name: impl Into<String>) -> Self {
+        self.type_name = Some(name.into());
+        self
+    }
+}
+
+/// One discovered property: effective wire name, mapped type, and citation.
+///
+/// The Phase 1.5 `AdapterSchema` contract carries only the name and citation,
+/// so the typed metadata is used by the adapter's own mapping decisions and
+/// tests until a later contract extension can surface it.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PropertyInfo {
+    name: String,
+    schema_type: SchemaType,
+    required: bool,
+    citation: Citation,
+    item_type: Option<SchemaType>,
+    type_name: Option<String>,
+    /// Marker for `#[serde(flatten)]` (or a transparent/newtype projection):
+    /// resolved into the target schema's properties in the second pass.
+    flattened: bool,
+    /// Name of the flattened/transparent target type, when it is a named type.
+    flatten_target: Option<String>,
+}
+
+impl PropertyInfo {
+    fn direct(name: String, ty: &TypeInfo, required: bool, citation: Citation) -> Self {
+        Self {
+            name,
+            schema_type: ty.schema_type,
+            required,
+            citation,
+            item_type: ty.first_item().map(|item| item.schema_type),
+            type_name: ty.type_name.clone(),
+            flattened: false,
+            flatten_target: None,
+        }
+    }
+
+    fn flatten(name: String, ty: &TypeInfo, citation: Citation) -> Self {
+        Self {
+            name,
+            schema_type: ty.schema_type,
+            required: false,
+            citation,
+            item_type: ty.first_item().map(|item| item.schema_type),
+            type_name: ty.type_name.clone(),
+            flattened: true,
+            flatten_target: ty.type_name.clone(),
+        }
+    }
+}
+
+/// Wire shape of a discovered schema, used by the adapter's mapping logic and
+/// tests. `AdapterSchema` itself only carries the name and property citations.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SchemaShape {
+    Object,
+    Array(Vec<TypeInfo>),
+    Scalar(TypeInfo),
+    Reference(String),
+}
+
+/// One discovered serde type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SchemaDraft {
+    name: String,
+    citation: Citation,
+    properties: Vec<PropertyInfo>,
+    #[allow(dead_code)]
+    shape: SchemaShape,
+}
+
+impl SchemaDraft {
+    fn into_adapter_schema(self) -> AdapterSchema {
+        let mut schema =
+            AdapterSchema::new(self.name, SourceKind::DeterministicStatic, self.citation);
+        for property in self.properties {
+            if property.flattened {
+                continue;
+            }
+            schema
+                .property_spans
+                .entry(property.name)
+                .or_insert(property.citation);
+        }
+        schema
+    }
+}
+
+/// Second pass: inline flattened/transparent properties whose target is a
+/// serde schema discovered in the same run.
+///
+/// Targets that are not discovered schemas (external types such as
+/// `serde_json::Value`, `HashMap`, or a type defined in another crate)
+/// contribute no property; this is documented in the module docs.
+fn resolve_flattened(drafts: &mut [SchemaDraft]) {
+    let lookup: HashMap<String, usize> = drafts
+        .iter()
+        .enumerate()
+        .map(|(index, draft)| (draft.name.clone(), index))
+        .collect();
+    let raw: Vec<Vec<PropertyInfo>> = drafts
+        .iter()
+        .map(|draft| draft.properties.clone())
+        .collect();
+    let mut memo: Vec<Option<Vec<PropertyInfo>>> = vec![None; drafts.len()];
+    for (index, draft) in drafts.iter_mut().enumerate() {
+        let (resolved, _tainted) =
+            resolve_properties(index, &raw, &lookup, &mut memo, &mut HashSet::new());
+        draft.properties = resolved;
+    }
+}
+
+/// Resolve one schema's properties, returning the properties and whether a
+/// flatten cycle was cut while computing them.
+///
+/// Tainted results are never memoized: their content depends on which nodes
+/// happened to be on the `visiting` stack, so caching them would make later
+/// resolutions order-dependent (for example `B` resolved while `A` was on the
+/// stack would miss `C`'s fields that `A` can reach after the cycle is cut).
+fn resolve_properties(
+    index: usize,
+    raw: &[Vec<PropertyInfo>],
+    lookup: &HashMap<String, usize>,
+    memo: &mut [Option<Vec<PropertyInfo>>],
+    visiting: &mut HashSet<usize>,
+) -> (Vec<PropertyInfo>, bool) {
+    if let Some(resolved) = &memo[index] {
+        return (resolved.clone(), false);
+    }
+    if !visiting.insert(index) {
+        // Flatten cycle: drop the cyclic contribution rather than recurse.
+        return (Vec::new(), true);
+    }
+    let mut out: Vec<PropertyInfo> = Vec::new();
+    let mut tainted = false;
+    // Direct fields win over inlined flattened fields.
+    for property in raw[index].iter().filter(|property| !property.flattened) {
+        push_unique_property(&mut out, property.clone());
+    }
+    for property in raw[index].iter().filter(|property| property.flattened) {
+        let Some(target) = &property.flatten_target else {
+            continue;
+        };
+        let Some(&target_index) = lookup.get(target) else {
+            continue;
+        };
+        let (expanded, child_tainted) =
+            resolve_properties(target_index, raw, lookup, memo, visiting);
+        tainted |= child_tainted;
+        for property in expanded {
+            push_unique_property(&mut out, property);
+        }
+    }
+    visiting.remove(&index);
+    if !tainted {
+        memo[index] = Some(out.clone());
+    }
+    (out, tainted)
+}
+
+fn push_unique_property(properties: &mut Vec<PropertyInfo>, property: PropertyInfo) {
+    if properties
+        .iter()
+        .any(|existing| existing.name == property.name)
+    {
+        return;
+    }
+    properties.push(property);
+}
+
+/// Map a Rust type spelling to the core schema type model.
+fn parse_type(type_text: &str) -> TypeInfo {
+    let stripped = strip_comments(type_text, true);
+    let trimmed = stripped.trim();
+    let without_ref = strip_reference(trimmed);
+    parse_type_inner(without_ref.trim())
+}
+
+/// Strip `&`, an optional lifetime, and `mut` from the front of a type.
+fn strip_reference(mut text: &str) -> &str {
+    loop {
+        let Some(rest) = text.strip_prefix('&') else {
+            return text;
+        };
+        text = rest.trim_start();
+        if text.starts_with('\'') {
+            let after_quote = &text[1..];
+            let end = after_quote
+                .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .unwrap_or(after_quote.len());
+            text = after_quote[end..].trim_start();
+        }
+        if let Some(rest) = text.strip_prefix("mut") {
+            let boundary = rest
+                .chars()
+                .next()
+                .is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_'));
+            if boundary {
+                text = rest.trim_start();
+            }
+        }
+    }
+}
+
+fn parse_type_inner(text: &str) -> TypeInfo {
+    let text = strip_reference(text.trim()).trim();
+    if text.is_empty() {
+        return TypeInfo::new(SchemaType::Null);
+    }
+    if let Some(rest) = text.strip_prefix('[')
+        && let Some(inner) = rest.strip_suffix(']')
+    {
+        let item_text = split_top_level(inner, ';')
+            .first()
+            .copied()
+            .unwrap_or(inner);
+        return TypeInfo::new(SchemaType::Array).with_item(parse_type_inner(item_text));
+    }
+    if text.starts_with('(') && text.ends_with(')') {
+        let inner = &text[1..text.len() - 1];
+        if inner.trim().is_empty() {
+            return TypeInfo::new(SchemaType::Null);
+        }
+        let parts: Vec<TypeInfo> = split_top_level(inner, ',')
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .map(parse_type_inner)
+            .collect();
+        return TypeInfo::new(SchemaType::Array).with_items(parts);
+    }
+    if let Some((base, args)) = split_generic(text) {
+        let base_name = base.rsplit("::").next().unwrap_or(base).trim();
+        match base_name {
+            "Option" => return parse_type_inner(first_arg(args)).optional(),
+            "Vec" | "VecDeque" | "HashSet" | "BTreeSet" | "LinkedList" | "BinaryHeap"
+            | "ArrayVec" => {
+                return TypeInfo::new(SchemaType::Array)
+                    .with_item(parse_type_inner(first_arg(args)));
+            }
+            "HashMap" | "BTreeMap" | "IndexMap" | "Map" | "JsonMap" => {
+                return TypeInfo::new(SchemaType::Object);
+            }
+            "Box" | "Arc" | "Rc" | "Cell" | "RefCell" | "Mutex" | "RwLock" | "Pin" => {
+                return parse_type_inner(first_arg(args));
+            }
+            "Cow" => {
+                // `Cow<'a, T>`: the last top-level argument is the borrowed
+                // type, which may itself be generic (`HashMap<String, u8>`).
+                let last = split_top_level(args, ',').last().copied().unwrap_or(args);
+                return parse_type_inner(last);
+            }
+            "DateTime" | "NaiveDate" | "NaiveDateTime" | "NaiveTime" => {
+                return TypeInfo::new(SchemaType::String);
+            }
+            "Duration" => return TypeInfo::new(SchemaType::Object),
+            "PhantomData" => return TypeInfo::new(SchemaType::Null),
+            "Json" => return TypeInfo::new(SchemaType::Object),
+            _ => return TypeInfo::new(SchemaType::Object).named(base_name),
+        }
+    }
+    let base = text.rsplit("::").next().unwrap_or(text).trim();
+    match base {
+        "String" | "str" | "char" | "Uuid" | "Url" | "PathBuf" | "Path" | "IpAddr" | "Ipv4Addr"
+        | "Ipv6Addr" | "DateTime" | "NaiveDate" | "NaiveDateTime" | "NaiveTime" => {
+            TypeInfo::new(SchemaType::String)
+        }
+        // serde serializes `std::time::Duration` as `{ "secs": u64, "nanos": u32 }`.
+        "Duration" => TypeInfo::new(SchemaType::Object),
+        "bool" => TypeInfo::new(SchemaType::Boolean),
+        "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128"
+        | "isize" => TypeInfo::new(SchemaType::Integer),
+        "f32" | "f64" => TypeInfo::new(SchemaType::Number),
+        "Value" | "Object" | "Null" => TypeInfo::new(SchemaType::Object),
+        _ => TypeInfo::new(SchemaType::Object).named(base),
+    }
+}
+
+/// Split `Base<...>` into the base spelling and the outer argument list.
+fn split_generic(text: &str) -> Option<(&str, &str)> {
+    let open = text.find('<')?;
+    if !text.ends_with('>') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    for (index, byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'<' => depth += 1,
+            b'>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (index == bytes.len() - 1)
+                        .then(|| (&text[..open], &text[open + 1..index]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn first_arg(args: &str) -> &str {
+    split_top_level(args, ',')
+        .first()
+        .copied()
+        .unwrap_or(args)
+        .trim()
+}
+
+/// Split on `separator` at bracket depth zero.
+fn split_top_level(text: &str, separator: char) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0isize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b'>' if !(i > 0 && bytes[i - 1] == b'-') => depth -= 1,
+            b')' | b']' | b'}' => depth -= 1,
+            byte if byte == separator as u8 && depth == 0 => {
+                parts.push(text[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(text[start..].trim());
+    parts
+}
+
+/// Find the end (comma or `limit`) of a field/type expression.
+fn find_field_end(source: &str, start: usize, limit: usize) -> usize {
+    let bytes = source.as_bytes();
+    let mut i = start;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while i < limit {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        if i >= limit {
+            break;
+        }
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' if !(i > 0 && bytes[i - 1] == b'-') => angle = angle.saturating_sub(1),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b',' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => return i,
+            _ => {}
+        }
+        i = advance_char(source, i);
+    }
+    limit
+}
+
+/// Position of the first non-attribute, non-visibility token of a field.
+fn field_type_start(source: &str, start: usize, end: usize) -> usize {
+    let bytes = source.as_bytes();
+    let mut i = skip_trivia_until(source, start, end);
+    loop {
+        if i >= end {
+            return end;
+        }
+        if bytes[i] == b'#' {
+            if let Some(block) = parse_attr_block(source, i) {
+                i = skip_trivia_until(source, block.end, end);
+                continue;
+            }
+            return i;
+        }
+        if is_ident_start(bytes[i]) {
+            let ident_end = scan_ident_end(source, i);
+            if &source[i..ident_end] == "pub" {
+                let after = skip_trivia_until(source, ident_end, end);
+                if bytes.get(after) == Some(&b'(')
+                    && let Some(close) = find_matching_delim(source, after, b'(', b')')
+                {
+                    i = skip_trivia_until(source, close + 1, end);
+                    continue;
+                }
+                i = skip_trivia_until(source, ident_end, end);
+                continue;
+            }
+        }
+        return i;
+    }
+}
+
+/// Build a property from a field declaration.
+fn build_property(
+    rust_name: &str,
+    ty: TypeInfo,
+    serde: &SerdeAttrs,
+    rename_all: Option<RenameRule>,
+    default_all: bool,
+    citation: Citation,
+) -> PropertyInfo {
+    let name = serde.rename.clone().unwrap_or_else(|| match rename_all {
+        Some(rule) => rule.apply_to_field(rust_name),
+        None => rust_name.to_owned(),
+    });
+    let required = !serde.default
+        && !default_all
+        && !ty.optional
+        && serde.skip_serializing_if.is_none()
+        && !serde.skip_serializing
+        && !serde.skip_deserializing;
+    PropertyInfo::direct(name, &ty, required, citation)
+}
+
+/// Parse named fields inside `open..close` (`{ ... }`).
+fn parse_named_fields(
+    source: &str,
+    lines: &LineMap,
+    rel: &str,
+    open: usize,
+    close: usize,
+    rename_all: Option<RenameRule>,
+    default_all: bool,
+) -> Vec<PropertyInfo> {
+    let bytes = source.as_bytes();
+    let mut properties = Vec::new();
+    let mut attrs: Vec<AttrBlock> = Vec::new();
+    let mut attr_start: Option<usize> = None;
+    let mut i = open + 1;
+    while i < close {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        if i >= close {
+            break;
+        }
+        if bytes[i] == b'#' {
+            if let Some(block) = parse_attr_block(source, i) {
+                if attr_start.is_none() {
+                    attr_start = Some(i);
+                }
+                i = block.end;
+                attrs.push(block);
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if is_ident_start(bytes[i]) {
+            let (ident_end, logical_name) = scan_logical_ident(source, i);
+            if logical_name == "pub" {
+                let after = skip_trivia_until(source, ident_end, close);
+                if bytes.get(after) == Some(&b'(')
+                    && let Some(group) = find_matching_delim(source, after, b'(', b')')
+                {
+                    i = group + 1;
+                } else {
+                    i = ident_end;
+                }
+                continue;
+            }
+            let rust_name = logical_name;
+            let name_start = i;
+            let after = skip_trivia_until(source, ident_end, close);
+            if bytes.get(after) != Some(&b':') {
+                attrs.clear();
+                attr_start = None;
+                i = ident_end;
+                continue;
+            }
+            let field_end = find_field_end(source, after + 1, close);
+            let type_text = &source[after + 1..field_end];
+            let start = attr_start.unwrap_or(name_start);
+            let citation_end = if field_end < close {
+                field_end
+            } else {
+                close.saturating_sub(1)
+            };
+            let serde = collect_serde_attrs(source, &attrs);
+            if !serde.skip {
+                let ty = parse_type(type_text);
+                let citation = property_citation(lines, rel, start, citation_end, name_start);
+                if serde.flatten {
+                    properties.push(PropertyInfo::flatten(rust_name, &ty, citation));
+                } else {
+                    properties.push(build_property(
+                        &rust_name,
+                        ty,
+                        &serde,
+                        rename_all,
+                        default_all,
+                        citation,
+                    ));
+                }
+            }
+            attrs.clear();
+            attr_start = None;
+            i = if field_end < close {
+                field_end + 1
+            } else {
+                close
+            };
+            continue;
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            attrs.clear();
+            attr_start = None;
+        }
+        i = advance_char(source, i);
+    }
+    properties
+}
+
+/// Result of scanning a tuple struct/newtype body.
+struct TupleScan {
+    properties: Vec<PropertyInfo>,
+    types: Vec<TypeInfo>,
+}
+
+/// Parse tuple-struct fields inside `open..close` (`( ... )`).
+fn parse_tuple_fields(
+    source: &str,
+    lines: &LineMap,
+    rel: &str,
+    open: usize,
+    close: usize,
+) -> TupleScan {
+    let bytes = source.as_bytes();
+    let mut properties = Vec::new();
+    let mut types = Vec::new();
+    let mut index = 0usize;
+    let mut segment_start = open + 1;
+    let mut i = open + 1;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while i <= close {
+        let at_end = i >= close;
+        let is_separator =
+            !at_end && bytes[i] == b',' && angle == 0 && paren == 0 && bracket == 0 && brace == 0;
+        if at_end || is_separator {
+            let type_start = field_type_start(source, segment_start, i);
+            if type_start < i {
+                let ty = parse_type(&source[type_start..i]);
+                let citation = property_citation(
+                    lines,
+                    rel,
+                    type_start,
+                    i.saturating_sub(1).max(type_start),
+                    type_start,
+                );
+                properties.push(build_property(
+                    &index.to_string(),
+                    ty.clone(),
+                    &SerdeAttrs::default(),
+                    None,
+                    false,
+                    citation,
+                ));
+                types.push(ty);
+                index += 1;
+            }
+            segment_start = i + 1;
+        } else {
+            match bytes[i] {
+                b'<' => angle += 1,
+                b'>' if !(i > 0 && bytes[i - 1] == b'-') => angle = angle.saturating_sub(1),
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                b'{' => brace += 1,
+                b'}' => brace = brace.saturating_sub(1),
+                _ => {}
+            }
+        }
+        i = advance_char(source, i);
+    }
+    TupleScan { properties, types }
+}
+
+/// Struct body shapes.
+enum StructBody {
+    Unit,
+    Tuple { open: usize, close: usize },
+    Named { open: usize, close: usize },
+}
+
+/// Locate a struct body starting after the struct name.
+fn find_struct_body(source: &str, from: usize) -> Option<(StructBody, usize)> {
+    let bytes = source.as_bytes();
+    let mut i = from;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut seen_where = false;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' if !(i > 0 && bytes[i - 1] == b'-') => angle = angle.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'(' if angle == 0 && bracket == 0 && paren == 0 && !seen_where => {
+                let close = find_matching_delim(source, i, b'(', b')')?;
+                let semi = find_top_level_semi(source, close + 1)?;
+                return Some((StructBody::Tuple { open: i, close }, semi + 1));
+            }
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'{' if angle == 0 && bracket == 0 && paren == 0 => {
+                let close = find_matching_delim(source, i, b'{', b'}')?;
+                return Some((StructBody::Named { open: i, close }, close + 1));
+            }
+            b';' if angle == 0 && bracket == 0 && paren == 0 => {
+                return Some((StructBody::Unit, i + 1));
+            }
+            _ => {}
+        }
+        if is_ident_start(bytes[i]) {
+            let end = scan_ident_end(source, i);
+            if &source[i..end] == "where" {
+                seen_where = true;
+            }
+            i = end;
+            continue;
+        }
+        i = advance_char(source, i);
+    }
+    None
+}
+
+/// First `;` at bracket depth zero from `from`.
+fn find_top_level_semi(source: &str, from: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut i = from;
+    let mut depth = 0isize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b'>' if !(i > 0 && bytes[i - 1] == b'-') => depth -= 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b';' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i = advance_char(source, i);
+    }
+    None
+}
+
+/// Build a declaration citation containing the item name and within the span
+/// cap: attributes are preferred, but the window always keeps the name.
+/// Citation for a property declaration: exact lines from `start` to `end`,
+/// clamped so the identifier at `anchor` stays inside the span cap even when a
+/// long attribute block precedes the field.
+fn property_citation(
+    lines: &LineMap,
+    rel: &str,
+    start: usize,
+    end: usize,
+    anchor: usize,
+) -> Citation {
+    let start_line = lines.line_index(start);
+    let end_line = lines.line_index(end);
+    let anchor_line = lines.line_index(anchor);
+    let cap = MAX_SPAN_LINE_DIFF as usize;
+    let start_line = start_line.max(anchor_line.saturating_sub(cap));
+    lines.citation(rel, start_line, end_line)
+}
+
+fn declaration_citation(
+    lines: &LineMap,
+    rel: &str,
+    attrs: &[AttrBlock],
+    name_start: usize,
+    header: usize,
+) -> Citation {
+    let name_line = lines.line_index(name_start);
+    let header_line = lines.line_index(header);
+    let attr_line = attrs
+        .first()
+        .map_or(name_line, |attr| lines.line_index(attr.start));
+    let mut start = attr_line.min(name_line);
+    let mut end = header_line.max(name_line);
+    let cap = MAX_SPAN_LINE_DIFF as usize;
+    if end - start > cap {
+        end = end.min(name_line + cap);
+        start = end.saturating_sub(cap);
+    }
+    lines.citation(rel, start, end)
+}
+
+struct ItemParse {
+    schema: Option<SchemaDraft>,
+    next: usize,
+}
+
+fn parse_struct_item(
+    source: &str,
+    lines: &LineMap,
+    rel: &str,
+    keyword: usize,
+    attrs: &[AttrBlock],
+) -> ItemParse {
+    let bytes = source.as_bytes();
+    let name_start = skip_trivia_until(source, keyword + "struct".len(), bytes.len());
+    if name_start >= bytes.len() || !is_ident_start(bytes[name_start]) {
+        return ItemParse {
+            schema: None,
+            next: keyword + "struct".len(),
+        };
+    }
+    let (name_end, name) = scan_logical_ident(source, name_start);
+    let Some((body, next)) = find_struct_body(source, name_end) else {
+        return ItemParse {
+            schema: None,
+            next: name_end,
+        };
+    };
+    let item_attrs = collect_item_attrs(source, attrs);
+    if !item_attrs.derive_serde {
+        return ItemParse { schema: None, next };
+    }
+    let (properties, shape) = match &body {
+        StructBody::Named { open, close } => {
+            let properties = parse_named_fields(
+                source,
+                lines,
+                rel,
+                *open,
+                *close,
+                item_attrs.serde.rename_all,
+                item_attrs.serde.default,
+            );
+            if item_attrs.serde.transparent && properties.len() == 1 {
+                let property = properties.into_iter().next().expect("one property");
+                if let Some(target) = &property.type_name {
+                    let ty = TypeInfo {
+                        schema_type: property.schema_type,
+                        optional: false,
+                        items: property.item_type.into_iter().map(TypeInfo::new).collect(),
+                        type_name: Some(target.clone()),
+                    };
+                    (
+                        vec![PropertyInfo::flatten(
+                            "value".to_owned(),
+                            &ty,
+                            property.citation,
+                        )],
+                        SchemaShape::Reference(target.clone()),
+                    )
+                } else {
+                    let ty = TypeInfo {
+                        schema_type: property.schema_type,
+                        optional: false,
+                        items: property.item_type.into_iter().map(TypeInfo::new).collect(),
+                        type_name: None,
+                    };
+                    (Vec::new(), SchemaShape::Scalar(ty))
+                }
+            } else {
+                (properties, SchemaShape::Object)
+            }
+        }
+        StructBody::Tuple { open, close } => {
+            let scan = parse_tuple_fields(source, lines, rel, *open, *close);
+            match scan.types.as_slice() {
+                [] => (Vec::new(), SchemaShape::Object),
+                [single] => {
+                    let shape = match &single.type_name {
+                        Some(target) => SchemaShape::Reference(target.clone()),
+                        None => SchemaShape::Scalar(single.clone()),
+                    };
+                    let properties = if single.type_name.is_some() {
+                        let citation = scan
+                            .properties
+                            .first()
+                            .map_or_else(|| lines.citation(rel, 0, 0), |p| p.citation.clone());
+                        vec![PropertyInfo::flatten("0".to_owned(), single, citation)]
+                    } else {
+                        Vec::new()
+                    };
+                    (properties, shape)
+                }
+                _ => (scan.properties, SchemaShape::Array(scan.types)),
+            }
+        }
+        StructBody::Unit => (Vec::new(), SchemaShape::Object),
+    };
+    let header = match body {
+        StructBody::Named { open, .. } => open,
+        StructBody::Tuple { close, .. } => close,
+        StructBody::Unit => name_end,
+    };
+    ItemParse {
+        schema: Some(SchemaDraft {
+            name,
+            citation: declaration_citation(lines, rel, attrs, name_start, header),
+            properties,
+            shape,
+        }),
+        next,
+    }
+}
+
+/// Payload shape of an enum variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VariantPayload {
+    Unit,
+    Newtype(TypeInfo),
+    Tuple(Vec<TypeInfo>),
+    Struct(Vec<PropertyInfo>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VariantInfo {
+    rust_name: String,
+    wire_name: String,
+    citation: Citation,
+    payload: VariantPayload,
+}
+
+fn parse_enum_variants(
+    source: &str,
+    lines: &LineMap,
+    rel: &str,
+    open: usize,
+    close: usize,
+    container: &SerdeAttrs,
+) -> Vec<VariantInfo> {
+    let bytes = source.as_bytes();
+    let mut variants = Vec::new();
+    let mut attrs: Vec<AttrBlock> = Vec::new();
+    let mut attr_start: Option<usize> = None;
+    let mut i = open + 1;
+    while i < close {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        if i >= close {
+            break;
+        }
+        if bytes[i] == b'#' {
+            if let Some(block) = parse_attr_block(source, i) {
+                if attr_start.is_none() {
+                    attr_start = Some(i);
+                }
+                i = block.end;
+                attrs.push(block);
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if !is_ident_start(bytes[i]) {
+            if !bytes[i].is_ascii_whitespace() {
+                attrs.clear();
+                attr_start = None;
+            }
+            i = advance_char(source, i);
+            continue;
+        }
+        let name_start = i;
+        let (name_end, rust_name) = scan_logical_ident(source, i);
+        let serde = collect_serde_attrs(source, &attrs);
+        let after = skip_trivia_until(source, name_end, close);
+        let mut payload = VariantPayload::Unit;
+        let mut payload_end = name_end;
+        let mut next = after;
+        if bytes.get(after) == Some(&b'=') {
+            let comma = find_field_end(source, after + 1, close);
+            payload_end = comma.min(close.saturating_sub(1));
+            next = if comma < close { comma + 1 } else { close };
+        } else if bytes.get(after) == Some(&b'(') {
+            if let Some(group_close) = find_matching_delim(source, after, b'(', b')') {
+                let types = parse_tuple_payload(source, after + 1, group_close);
+                payload = match types.as_slice() {
+                    [single] => VariantPayload::Newtype(single.clone()),
+                    _ => VariantPayload::Tuple(types),
+                };
+                payload_end = group_close;
+                let comma = find_field_end(source, group_close + 1, close);
+                next = if comma < close { comma + 1 } else { close };
+            }
+        } else if bytes.get(after) == Some(&b'{') {
+            if let Some(group_close) = find_matching_delim(source, after, b'{', b'}') {
+                let field_rule = serde.rename_all.or(container.rename_all_fields);
+                payload = VariantPayload::Struct(parse_named_fields(
+                    source,
+                    lines,
+                    rel,
+                    after,
+                    group_close,
+                    field_rule,
+                    serde.default,
+                ));
+                payload_end = group_close;
+                let comma = find_field_end(source, group_close + 1, close);
+                next = if comma < close { comma + 1 } else { close };
+            }
+        } else {
+            let comma = find_field_end(source, after, close);
+            next = if comma < close { comma + 1 } else { close };
+        }
+        if !serde.skip {
+            let wire_name = serde
+                .rename
+                .clone()
+                .unwrap_or_else(|| match container.rename_all {
+                    Some(rule) => rule.apply_to_variant(&rust_name),
+                    None => rust_name.clone(),
+                });
+            let start = attr_start.unwrap_or(name_start);
+            variants.push(VariantInfo {
+                rust_name,
+                wire_name,
+                citation: property_citation(lines, rel, start, payload_end, name_start),
+                payload,
+            });
+        }
+        attrs.clear();
+        attr_start = None;
+        i = next.max(name_end);
+    }
+    variants
+}
+
+/// Parse the types of a tuple-variant payload.
+fn parse_tuple_payload(source: &str, start: usize, end: usize) -> Vec<TypeInfo> {
+    let bytes = source.as_bytes();
+    let mut types = Vec::new();
+    let mut segment_start = start;
+    let mut i = start;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while i <= end {
+        let at_end = i >= end;
+        let is_separator =
+            !at_end && bytes[i] == b',' && angle == 0 && paren == 0 && bracket == 0 && brace == 0;
+        if at_end || is_separator {
+            let type_start = field_type_start(source, segment_start, i);
+            if type_start < i {
+                types.push(parse_type(&source[type_start..i]));
+            }
+            segment_start = i + 1;
+        } else {
+            match bytes[i] {
+                b'<' => angle += 1,
+                b'>' if !(i > 0 && bytes[i - 1] == b'-') => angle = angle.saturating_sub(1),
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                b'{' => brace += 1,
+                b'}' => brace = brace.saturating_sub(1),
+                _ => {}
+            }
+        }
+        i = advance_char(source, i);
+    }
+    types
+}
+
+fn payload_type(payload: &VariantPayload) -> TypeInfo {
+    match payload {
+        VariantPayload::Unit => TypeInfo::new(SchemaType::String),
+        VariantPayload::Newtype(ty) => ty.clone(),
+        VariantPayload::Tuple(_) => TypeInfo::new(SchemaType::Array),
+        VariantPayload::Struct(_) => TypeInfo::new(SchemaType::Object),
+    }
+}
+
+fn variant_property(variant: &VariantInfo, all_unit: bool) -> PropertyInfo {
+    let ty = payload_type(&variant.payload);
+    PropertyInfo {
+        name: variant.wire_name.clone(),
+        schema_type: if all_unit {
+            SchemaType::String
+        } else {
+            ty.schema_type
+        },
+        required: false,
+        citation: variant.citation.clone(),
+        item_type: ty.first_item().map(|item| item.schema_type),
+        type_name: ty.type_name,
+        flattened: false,
+        flatten_target: None,
+    }
+}
+
+/// Project an enum into the shared-schema property map (see the module docs
+/// for the tagging rules).
+fn enum_properties(
+    container: &SerdeAttrs,
+    variants: &[VariantInfo],
+    declaration: &Citation,
+) -> Vec<PropertyInfo> {
+    let mut properties = Vec::new();
+    if let Some(tag) = &container.tag {
+        properties.push(PropertyInfo {
+            name: tag.clone(),
+            schema_type: SchemaType::String,
+            required: true,
+            citation: declaration.clone(),
+            item_type: None,
+            type_name: None,
+            flattened: false,
+            flatten_target: None,
+        });
+        if let Some(content) = &container.content {
+            properties.push(PropertyInfo {
+                name: content.clone(),
+                schema_type: SchemaType::Object,
+                required: false,
+                citation: declaration.clone(),
+                item_type: None,
+                type_name: None,
+                flattened: false,
+                flatten_target: None,
+            });
+        }
+    }
+    let all_unit = variants
+        .iter()
+        .all(|variant| matches!(variant.payload, VariantPayload::Unit));
+    for variant in variants {
+        let mut property = variant_property(variant, all_unit);
+        if container.untagged {
+            // No wire discriminator exists: keep the Rust variant name.
+            property.name = variant.rust_name.clone();
+        }
+        if !properties
+            .iter()
+            .any(|existing| existing.name == property.name)
+        {
+            properties.push(property);
+        }
+    }
+    if container.tag.is_some() && container.content.is_none() {
+        for variant in variants {
+            if let VariantPayload::Struct(fields) = &variant.payload {
+                for field in fields {
+                    if !properties
+                        .iter()
+                        .any(|existing| existing.name == field.name)
+                    {
+                        properties.push(field.clone());
+                    }
+                }
+            }
+        }
+    }
+    properties
+}
+
+fn parse_enum_item(
+    source: &str,
+    lines: &LineMap,
+    rel: &str,
+    keyword: usize,
+    attrs: &[AttrBlock],
+) -> ItemParse {
+    let bytes = source.as_bytes();
+    let name_start = skip_trivia_until(source, keyword + "enum".len(), bytes.len());
+    if name_start >= bytes.len() || !is_ident_start(bytes[name_start]) {
+        return ItemParse {
+            schema: None,
+            next: keyword + "enum".len(),
+        };
+    }
+    let (name_end, name) = scan_logical_ident(source, name_start);
+    let mut i = name_end;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut body = None;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' if !(i > 0 && bytes[i - 1] == b'-') => angle = angle.saturating_sub(1),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' if angle == 0 && paren == 0 && bracket == 0 => {
+                if let Some(close) = find_matching_delim(source, i, b'{', b'}') {
+                    body = Some((i, close));
+                }
+                break;
+            }
+            b';' if angle == 0 && paren == 0 && bracket == 0 => break,
+            _ => {}
+        }
+        i = advance_char(source, i);
+    }
+    let Some((open, close)) = body else {
+        return ItemParse {
+            schema: None,
+            next: name_end,
+        };
+    };
+    let item_attrs = collect_item_attrs(source, attrs);
+    let schema = if item_attrs.derive_serde {
+        let variants = parse_enum_variants(source, lines, rel, open, close, &item_attrs.serde);
+        let citation = declaration_citation(lines, rel, attrs, name_start, open);
+        let properties = enum_properties(&item_attrs.serde, &variants, &citation);
+        Some(SchemaDraft {
+            name,
+            citation,
+            properties,
+            shape: SchemaShape::Object,
+        })
+    } else {
+        None
+    };
+    ItemParse {
+        schema,
+        next: close + 1,
+    }
+}
+
+/// Scan one Rust file for serde-derived structs and enums.
+fn scan_schema_items(source: &str, lines: &LineMap, rel: &str) -> Vec<SchemaDraft> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut attrs: Vec<AttrBlock> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'#' {
+            if let Some(block) = parse_attr_block(source, i) {
+                i = block.end;
+                if !block.inner {
+                    attrs.push(block);
+                }
+                continue;
+            }
+            attrs.clear();
+            i += 1;
+            continue;
+        }
+        if is_ident_start(bytes[i]) {
+            let end = scan_ident_end(source, i);
+            // Macro invocation token trees are normally templates
+            // (`quote! { ... }`, `json!(...)`): skip them so they cannot
+            // produce phantom schemas. Item-defining macros in the documented
+            // allowlist are transparent instead: their brace bodies contain
+            // real items and are scanned normally.
+            let word = &source[i..end];
+            let bang = skip_trivia_until(source, end, bytes.len());
+            if bytes.get(bang) == Some(&b'!') {
+                let open = skip_trivia_until(source, bang + 1, bytes.len());
+                if let Some(&delimiter) = bytes.get(open) {
+                    if delimiter == b'{' && TRANSPARENT_ITEM_MACROS.contains(&word) {
+                        attrs.clear();
+                        i = open + 1;
+                        continue;
+                    }
+                    let close_byte = match delimiter {
+                        b'{' => Some(b'}'),
+                        b'(' => Some(b')'),
+                        b'[' => Some(b']'),
+                        _ => None,
+                    };
+                    if let Some(close_byte) = close_byte
+                        && let Some(close) =
+                            find_matching_delim(source, open, delimiter, close_byte)
+                    {
+                        attrs.clear();
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            match word {
+                "pub" => {
+                    let after = skip_trivia_until(source, end, bytes.len());
+                    if bytes.get(after) == Some(&b'(')
+                        && let Some(close) = find_matching_delim(source, after, b'(', b')')
+                    {
+                        i = close + 1;
+                    } else {
+                        i = end;
+                    }
+                    continue;
+                }
+                "struct" => {
+                    let parsed = parse_struct_item(source, lines, rel, i, &attrs);
+                    if let Some(schema) = parsed.schema {
+                        out.push(schema);
+                    }
+                    i = parsed.next;
+                    attrs.clear();
+                    continue;
+                }
+                "enum" => {
+                    let parsed = parse_enum_item(source, lines, rel, i, &attrs);
+                    if let Some(schema) = parsed.schema {
+                        out.push(schema);
+                    }
+                    i = parsed.next;
+                    attrs.clear();
+                    continue;
+                }
+                "macro_rules" => {
+                    let bang = skip_trivia_until(source, end, bytes.len());
+                    if bytes.get(bang) == Some(&b'!') {
+                        let name_end = scan_ident_end(
+                            source,
+                            skip_trivia_until(source, bang + 1, bytes.len()),
+                        );
+                        let open = skip_trivia_until(source, name_end, bytes.len());
+                        if let Some(&delimiter) = bytes.get(open) {
+                            let close_byte = match delimiter {
+                                b'{' => Some(b'}'),
+                                b'(' => Some(b')'),
+                                b'[' => Some(b']'),
+                                _ => None,
+                            };
+                            if let Some(close_byte) = close_byte
+                                && let Some(close) =
+                                    find_matching_delim(source, open, delimiter, close_byte)
+                            {
+                                attrs.clear();
+                                i = close + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    attrs.clear();
+                    i = end;
+                    continue;
+                }
+                "fn" | "impl" | "trait" | "use" | "mod" | "const" | "static" | "type" | "union"
+                | "extern" | "crate" | "async" | "unsafe" | "where" | "let" | "macro" => {
+                    attrs.clear();
+                    i = end;
+                    continue;
+                }
+                _ => {
+                    attrs.clear();
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if matches!(bytes[i], b';' | b'{' | b'}') {
+            attrs.clear();
+        }
+        i = advance_char(source, i);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Lexical helpers: comments, strings, raw strings, char literals
 // ---------------------------------------------------------------------------
 
@@ -1171,6 +3180,21 @@ fn scan_ident_end(source: &str, start: usize) -> usize {
         end += 1;
     }
     end
+}
+
+/// Scan a Rust identifier, unwrapping raw identifiers (`r#type` -> `type`).
+/// Returns the end offset and the logical name.
+fn scan_logical_ident(source: &str, start: usize) -> (usize, String) {
+    let bytes = source.as_bytes();
+    let end = scan_ident_end(source, start);
+    if &source[start..end] == "r" && bytes.get(end) == Some(&b'#') {
+        let raw_start = end + 1;
+        if raw_start < bytes.len() && is_ident_start(bytes[raw_start]) {
+            let raw_end = scan_ident_end(source, raw_start);
+            return (raw_end, source[raw_start..raw_end].to_owned());
+        }
+    }
+    (end, source[start..end].to_owned())
 }
 
 fn skip_noncode_at(source: &str, index: usize) -> Option<usize> {
@@ -2393,5 +4417,995 @@ async fn fallback() {}
             .expect_err("missing repo must fail cleanly");
         assert!(err.to_string().contains("rust-axum"));
         assert!(err.to_string().contains("failed to read directory"));
+    }
+
+    // ------------------------------------------------------------------
+    // Serde schema discovery.
+    // ------------------------------------------------------------------
+
+    fn scan_source(source: &str) -> Vec<SchemaDraft> {
+        let lines = LineMap::new(source);
+        scan_schema_items(source, &lines, "src/domain.rs")
+    }
+
+    fn find_draft<'a>(drafts: &'a [SchemaDraft], name: &str) -> &'a SchemaDraft {
+        drafts
+            .iter()
+            .find(|draft| draft.name == name)
+            .unwrap_or_else(|| {
+                let found: Vec<&str> = drafts.iter().map(|draft| draft.name.as_str()).collect();
+                panic!("missing schema {name}; found {found:?}")
+            })
+    }
+
+    fn find_property<'a>(draft: &'a SchemaDraft, name: &str) -> &'a PropertyInfo {
+        draft
+            .properties
+            .iter()
+            .find(|property| property.name == name)
+            .unwrap_or_else(|| {
+                let found: Vec<&str> = draft
+                    .properties
+                    .iter()
+                    .map(|property| property.name.as_str())
+                    .collect();
+                panic!("missing property {name} in {}; found {found:?}", draft.name)
+            })
+    }
+
+    fn find_schema<'a>(discovery: &'a AdapterDiscovery, name: &str) -> &'a AdapterSchema {
+        discovery
+            .schemas
+            .iter()
+            .find(|schema| schema.name == name)
+            .unwrap_or_else(|| {
+                let found: Vec<&str> = discovery
+                    .schemas
+                    .iter()
+                    .map(|schema| schema.name.as_str())
+                    .collect();
+                panic!("missing schema {name}; found {found:?}")
+            })
+    }
+
+    #[test]
+    fn serde_struct_captures_typed_fields_renames_and_requiredness() {
+        let source = r#"use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentProfile {
+    pub id: String,
+    pub seed: u64,
+    pub ratio: f64,
+    pub active: bool,
+    pub tags: Vec<String>,
+    pub scores: [u32; 3],
+    pub counts: HashMap<String, u32>,
+    #[serde(rename = "displayName")]
+    pub display_name: String,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    pub parent: Option<Box<AgentProfile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub genome: Genome,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Genome {
+    pub species: String,
+}
+"#;
+        let drafts = scan_source(source);
+        let profile = find_draft(&drafts, "AgentProfile");
+        assert_eq!(profile.properties.len(), 12);
+
+        let id = find_property(profile, "id");
+        assert_eq!(id.schema_type, SchemaType::String);
+        assert!(id.required);
+
+        assert_eq!(
+            find_property(profile, "seed").schema_type,
+            SchemaType::Integer
+        );
+        assert_eq!(
+            find_property(profile, "ratio").schema_type,
+            SchemaType::Number
+        );
+        assert_eq!(
+            find_property(profile, "active").schema_type,
+            SchemaType::Boolean
+        );
+
+        let tags = find_property(profile, "tags");
+        assert_eq!(tags.schema_type, SchemaType::Array);
+        assert_eq!(tags.item_type, Some(SchemaType::String));
+
+        let scores = find_property(profile, "scores");
+        assert_eq!(scores.schema_type, SchemaType::Array);
+        assert_eq!(scores.item_type, Some(SchemaType::Integer));
+
+        assert_eq!(
+            find_property(profile, "counts").schema_type,
+            SchemaType::Object
+        );
+
+        // `#[serde(rename)]` replaces the Rust field name.
+        let display = find_property(profile, "displayName");
+        assert_eq!(display.schema_type, SchemaType::String);
+        assert!(
+            profile
+                .properties
+                .iter()
+                .all(|property| property.name != "display_name")
+        );
+
+        // Option and `#[serde(default)]` are not required.
+        assert!(!find_property(profile, "nickname").required);
+        // `Option<Box<AgentProfile>>` unwraps to the custom type.
+        let parent = find_property(profile, "parent");
+        assert!(!parent.required);
+        assert_eq!(parent.schema_type, SchemaType::Object);
+        assert_eq!(parent.type_name.as_deref(), Some("AgentProfile"));
+        // `skip_serializing_if` may omit the property from the wire form.
+        assert!(!find_property(profile, "note").required);
+        // Custom struct types map to object with a `$ref`-like type name.
+        let genome = find_property(profile, "genome");
+        assert_eq!(genome.schema_type, SchemaType::Object);
+        assert_eq!(genome.type_name.as_deref(), Some("Genome"));
+    }
+
+    #[test]
+    fn serde_rename_all_rules_and_explicit_renames_apply_to_property_names() {
+        let source = r#"#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Camel { pub run_id: String, pub http_status_code: u16 }
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Pascal { pub run_id: String }
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Kebab { pub run_id: String }
+
+#[derive(Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub struct Screaming { pub run_id: String }
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct Snake { pub runID: String }
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+pub struct LowerField { pub run_id: String }
+
+#[derive(Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub struct UpperField { pub run_id: String }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CamelUpperField { pub runID: String }
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum HttpPascal { HTTPStatus }
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpSnake { HTTPStatus }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HttpCamel { HTTPStatus }
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HttpLower { HTTPStatus }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplicitWins {
+    #[serde(rename = "explicit_name")]
+    pub run_id: String,
+}
+"#;
+        let drafts = scan_source(source);
+        let names = |schema: &str| -> Vec<String> {
+            find_draft(&drafts, schema)
+                .properties
+                .iter()
+                .map(|property| property.name.clone())
+                .collect()
+        };
+        assert_eq!(names("Camel"), ["runId", "httpStatusCode"]);
+        assert_eq!(names("Pascal"), ["RunId"]);
+        assert_eq!(names("Kebab"), ["run-id"]);
+        assert_eq!(names("Screaming"), ["RUN_ID"]);
+        // serde's field rules assume snake_case input: snake_case and
+        // lowercase leave the name untouched, UPPERCASE keeps underscores.
+        assert_eq!(names("Snake"), ["runID"]);
+        assert_eq!(names("LowerField"), ["run_id"]);
+        assert_eq!(names("UpperField"), ["RUN_ID"]);
+        assert_eq!(names("CamelUpperField"), ["runID"]);
+        // serde's variant rules assume PascalCase input: PascalCase keeps the
+        // name, snake_case splits every uppercase character.
+        assert_eq!(names("HttpPascal"), ["HTTPStatus"]);
+        assert_eq!(names("HttpSnake"), ["h_t_t_p_status"]);
+        assert_eq!(names("HttpCamel"), ["hTTPStatus"]);
+        assert_eq!(names("HttpLower"), ["httpstatus"]);
+        assert_eq!(names("ExplicitWins"), ["explicit_name"]);
+    }
+
+    #[test]
+    fn serde_enums_project_unit_tagged_and_untagged_variants() {
+        let source = r#"#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Pending,
+    Running,
+    #[serde(rename = "finished")]
+    Done,
+    #[serde(skip)]
+    Hidden,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", content = "payload", rename_all = "camelCase")]
+pub enum TurnOpWire {
+    Move { dx: i32, dy: i32 },
+    Speak(String),
+    End,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+pub enum InternallyTagged {
+    Started { at: u64 },
+    Stopped,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum Untagged {
+    Text(String),
+    Count(u64),
+}
+"#;
+        let drafts = scan_source(source);
+
+        let status = find_draft(&drafts, "RunStatus");
+        let names: Vec<&str> = status
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        assert_eq!(names, ["pending", "running", "finished"]);
+        assert!(
+            status
+                .properties
+                .iter()
+                .all(|property| property.schema_type == SchemaType::String)
+        );
+
+        let turn = find_draft(&drafts, "TurnOpWire");
+        let tag = find_property(turn, "type");
+        assert!(tag.required);
+        assert_eq!(tag.schema_type, SchemaType::String);
+        let payload = find_property(turn, "payload");
+        assert!(!payload.required);
+        assert_eq!(payload.schema_type, SchemaType::Object);
+        // Variant wire names are kept as a discriminator inventory even for
+        // tagged enums.
+        let names: Vec<&str> = turn
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        assert_eq!(names, ["type", "payload", "move", "speak", "end"]);
+
+        let internal = find_draft(&drafts, "InternallyTagged");
+        assert!(find_property(internal, "kind").required);
+        assert_eq!(
+            find_property(internal, "at").schema_type,
+            SchemaType::Integer
+        );
+        assert_eq!(
+            find_property(internal, "Started").schema_type,
+            SchemaType::Object
+        );
+
+        let untagged = find_draft(&drafts, "Untagged");
+        let names: Vec<&str> = untagged
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        assert_eq!(names, ["Text", "Count"]);
+        assert_eq!(
+            find_property(untagged, "Text").schema_type,
+            SchemaType::String
+        );
+        assert_eq!(
+            find_property(untagged, "Count").schema_type,
+            SchemaType::Integer
+        );
+    }
+
+    #[test]
+    fn multiline_derive_and_commented_serde_attributes_are_parsed() {
+        let source = r#"#[derive(
+    Debug, // derive debug
+    Clone,
+    /* serde */ Serialize,
+)]
+#[serde(
+    rename_all = "camelCase", // container rule
+)]
+pub struct MultilineAttrs {
+    #[serde(
+        rename = "identifier", // explicit
+    )]
+    pub id: String,
+    #[serde(default)] // defaulted
+    pub count: u32,
+}
+
+#[derive(Debug)]
+pub struct NotSerde {
+    pub ignored: String,
+}
+"#;
+        let drafts = scan_source(source);
+        assert_eq!(drafts.len(), 1);
+        let schema = find_draft(&drafts, "MultilineAttrs");
+        let names: Vec<&str> = schema
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        assert_eq!(names, ["identifier", "count"]);
+        assert!(!find_property(schema, "count").required);
+    }
+
+    #[test]
+    fn only_serde_derived_types_are_discovered() {
+        let source = r###"#[derive(Debug, Clone)]
+pub struct Plain {
+    pub id: String,
+}
+
+#[derive(Deserialize)]
+pub struct Incoming {
+    pub id: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct Outgoing {
+    pub id: String,
+}
+
+#[derive(Default)]
+pub struct Marker;
+
+#[derive(Serialize)]
+#[serde(rename = "RenamedContainer")]
+pub struct Original {
+    pub id: String,
+}
+
+// #[derive(Serialize)]
+// pub struct Commented;
+
+const SNIPPET: &str = "#[derive(Serialize)] pub struct InString { pub id: String }";
+const RAW: &str = r##"#[derive(Serialize)] pub struct InRawString { pub id: String }"##;
+"###;
+        let drafts = scan_source(source);
+        let names: Vec<&str> = drafts.iter().map(|draft| draft.name.as_str()).collect();
+        assert_eq!(names, ["Incoming", "Outgoing", "Original"]);
+    }
+
+    #[test]
+    fn schema_discovery_respects_includes_and_skips_non_source_dirs() {
+        let api_source = r#"#[derive(Serialize)]
+pub struct Shared {
+    pub id: String,
+}
+"#;
+        let web_source = r#"#[derive(Serialize)]
+pub struct Shared {
+    pub id: String,
+}
+
+#[derive(Serialize)]
+pub struct WebOnly {
+    pub id: String,
+}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/api/domain.rs", api_source),
+            ("src/web/domain.rs", web_source),
+            ("target/generated.rs", api_source),
+            ("vendor/crate/domain.rs", api_source),
+            ("node_modules/pkg/domain.rs", api_source),
+            (".hidden/domain.rs", api_source),
+        ]);
+
+        let all = discover(&repo, &[]);
+        let names: Vec<&str> = all
+            .schemas
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .collect();
+        assert_eq!(names, ["Shared", "WebOnly"]);
+        // Duplicate names keep the first deterministic file's claim.
+        assert_eq!(
+            find_schema(&all, "Shared").declaration_span.file,
+            "src/api/domain.rs"
+        );
+
+        let api_only = discover(&repo, &[GlobPattern::new("src/api/**")]);
+        let names: Vec<&str> = api_only
+            .schemas
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .collect();
+        assert_eq!(names, ["Shared"]);
+
+        let none = discover(&repo, &[GlobPattern::new("crates/**/*.rs")]);
+        assert!(none.schemas.is_empty());
+    }
+
+    #[test]
+    fn schema_citations_are_exact_and_within_span_cap() {
+        let mut source = String::from(
+            "#[derive(\n    Debug,\n    Clone,\n    Serialize,\n)]\npub struct LongStruct {\n",
+        );
+        for index in 0..40 {
+            source.push_str(&format!("    pub field_{index}: String,\n"));
+        }
+        source.push_str("}\n");
+        let (_dir, repo) = write_repo(&[("src/domain.rs", &source)]);
+        let discovery = discover(&repo, &[]);
+        let schema = find_schema(&discovery, "LongStruct");
+        assert_citation_matches(&repo, &schema.declaration_span);
+        assert!(schema.declaration_span.snippet.contains("LongStruct"));
+        assert_eq!(schema.property_spans.len(), 40);
+        for citation in schema.property_spans.values() {
+            assert_citation_matches(&repo, citation);
+        }
+        assert_eq!(schema.discovery_source, DiscoverySource::AdapterStatic);
+        assert_eq!(schema.source_kind, SourceKind::DeterministicStatic);
+    }
+
+    #[test]
+    fn tuple_and_unit_structs_are_discovered() {
+        let source = r#"#[derive(Serialize)]
+pub struct NewtypeId(pub String);
+
+#[derive(Serialize)]
+pub struct Pair(u32, String);
+
+#[derive(Serialize)]
+pub struct Marker;
+
+#[derive(Serialize)]
+#[serde(transparent)]
+pub struct TransparentWrapper {
+    pub inner: Inner,
+}
+
+#[derive(Serialize)]
+#[serde(transparent)]
+pub struct TransparentScalar {
+    pub value: u64,
+}
+
+#[derive(Serialize)]
+pub struct Inner {
+    pub value: u32,
+}
+"#;
+        let mut drafts = scan_source(source);
+
+        // A newtype projects the inner type transparently: there is no
+        // synthetic `0` object property, the shape is the inner scalar.
+        let newtype = find_draft(&drafts, "NewtypeId");
+        assert!(newtype.properties.is_empty());
+        assert_eq!(
+            newtype.shape,
+            SchemaShape::Scalar(TypeInfo::new(SchemaType::String))
+        );
+
+        // Multi-field tuples are arrays and keep every element type.
+        let pair = find_draft(&drafts, "Pair");
+        let names: Vec<&str> = pair
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        assert_eq!(names, ["0", "1"]);
+        let SchemaShape::Array(types) = &pair.shape else {
+            panic!("multi-field tuple must be an array: {:?}", pair.shape);
+        };
+        assert_eq!(types.len(), 2);
+        assert_eq!(types[0].schema_type, SchemaType::Integer);
+        assert_eq!(types[1].schema_type, SchemaType::String);
+
+        assert!(find_draft(&drafts, "Marker").properties.is_empty());
+
+        // #[serde(transparent)] follows the single field: a named inner type
+        // is expanded in the flatten resolution pass, a scalar yields no
+        // object properties.
+        let wrapper = find_draft(&drafts, "TransparentWrapper");
+        assert_eq!(wrapper.shape, SchemaShape::Reference("Inner".to_owned()));
+        let scalar = find_draft(&drafts, "TransparentScalar");
+        assert!(scalar.properties.is_empty());
+        assert!(matches!(scalar.shape, SchemaShape::Scalar(_)));
+
+        resolve_flattened(&mut drafts);
+        let wrapper = find_draft(&drafts, "TransparentWrapper");
+        let names: Vec<&str> = wrapper
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        assert_eq!(names, ["value"]);
+    }
+
+    #[test]
+    fn raw_identifiers_are_unwrapped() {
+        let source = r#"#[derive(Serialize)]
+pub struct RawIdent {
+    pub r#type: String,
+    #[serde(rename = "match")]
+    pub r#match: bool,
+}
+"#;
+        let drafts = scan_source(source);
+        let schema = find_draft(&drafts, "RawIdent");
+        let names: Vec<&str> = schema
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        assert_eq!(names, ["type", "match"]);
+        assert_eq!(
+            find_property(schema, "type").schema_type,
+            SchemaType::String
+        );
+        assert_eq!(
+            find_property(schema, "match").schema_type,
+            SchemaType::Boolean
+        );
+    }
+
+    #[test]
+    fn type_mapping_handles_references_wrappers_and_collections() {
+        for (text, expected, item) in [
+            ("&'a str", SchemaType::String, None),
+            ("Option<&'a str>", SchemaType::String, None),
+            (
+                "Vec<Option<u64>>",
+                SchemaType::Array,
+                Some(SchemaType::Integer),
+            ),
+            ("[u8; 32]", SchemaType::Array, Some(SchemaType::Integer)),
+            ("Box<HashMap<String, Value>>", SchemaType::Object, None),
+            (
+                "(u32, String)",
+                SchemaType::Array,
+                Some(SchemaType::Integer),
+            ),
+            ("fn(u32) -> Result<u8, E>", SchemaType::Object, None),
+            ("serde_json::Value", SchemaType::Object, None),
+            ("PhantomData<u8>", SchemaType::Null, None),
+            ("Cow<'a, str>", SchemaType::String, None),
+            ("Cow<'a, HashMap<String, u8>>", SchemaType::Object, None),
+            ("DateTime<Utc>", SchemaType::String, None),
+            ("chrono::NaiveDateTime", SchemaType::String, None),
+            ("std::time::Duration", SchemaType::Object, None),
+        ] {
+            let ty = parse_type(text);
+            assert_eq!(ty.schema_type, expected, "{text}");
+            assert_eq!(ty.first_item().map(|item| item.schema_type), item, "{text}");
+        }
+        assert!(parse_type("Option<u8>").optional);
+        assert!(!parse_type("u8").optional);
+        // Tuple element types are all retained in the internal model even
+        // though the shared-schema contract records only the first one.
+        let tuple = parse_type("(u8, String, bool)");
+        assert_eq!(tuple.items.len(), 3);
+        assert_eq!(tuple.items[0].schema_type, SchemaType::Integer);
+        assert_eq!(tuple.items[1].schema_type, SchemaType::String);
+        assert_eq!(tuple.items[2].schema_type, SchemaType::Boolean);
+    }
+
+    #[test]
+    fn serde_default_skip_and_flatten_attributes_are_honored() {
+        let source = r#"#[derive(Serialize)]
+#[serde(default)]
+pub struct Defaulted {
+    pub id: String,
+    #[serde(skip)]
+    pub hidden: String,
+    #[serde(flatten)]
+    pub extra: Extra,
+    #[serde(flatten)]
+    pub raw: serde_json::Value,
+    #[serde(flatten)]
+    pub map: HashMap<String, u8>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+#[derive(Serialize)]
+pub struct Extra {
+    pub value: u32,
+}
+"#;
+        let mut drafts = scan_source(source);
+        resolve_flattened(&mut drafts);
+        let defaulted = find_draft(&drafts, "Defaulted");
+        let names: Vec<&str> = defaulted
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        // `extra` is a discovered serde schema, so its `value` property is
+        // inlined with its own span. `serde_json::Value` and `HashMap` are
+        // external shapes with no named fields to inline: they are dropped.
+        assert_eq!(names, ["id", "note", "value"]);
+        assert!(!find_property(defaulted, "id").required);
+        assert!(!find_property(defaulted, "note").required);
+        assert_eq!(
+            find_property(defaulted, "value").citation.file,
+            "src/domain.rs"
+        );
+    }
+
+    #[test]
+    fn nested_flatten_expands_transitively_and_stops_at_cycles() {
+        let source = r#"#[derive(Serialize)]
+pub struct Root {
+    pub id: String,
+    #[serde(flatten)]
+    pub a: A,
+}
+
+#[derive(Serialize)]
+pub struct A {
+    pub a: u8,
+    #[serde(flatten)]
+    pub b: B,
+}
+
+#[derive(Serialize)]
+pub struct B {
+    pub b: u8,
+    #[serde(flatten)]
+    pub back: Root,
+}
+"#;
+        let mut drafts = scan_source(source);
+        resolve_flattened(&mut drafts);
+        let root = find_draft(&drafts, "Root");
+        let names: Vec<&str> = root
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        assert_eq!(names, ["id", "a", "b"]);
+    }
+
+    #[test]
+    fn flatten_cycles_do_not_poison_memoized_resolutions() {
+        let source = r#"#[derive(Serialize)]
+pub struct A {
+    #[serde(flatten)]
+    pub b: B,
+    #[serde(flatten)]
+    pub c: C,
+}
+
+#[derive(Serialize)]
+pub struct B {
+    #[serde(flatten)]
+    pub a: A,
+}
+
+#[derive(Serialize)]
+pub struct C {
+    pub c: u8,
+}
+"#;
+        let mut drafts = scan_source(source);
+        resolve_flattened(&mut drafts);
+        // B is first resolved while A is on the visiting stack; that
+        // cycle-truncated result must not be memoized, because B can still
+        // reach C through A.
+        let b = find_draft(&drafts, "B");
+        assert!(
+            b.properties.iter().any(|property| property.name == "c"),
+            "B must keep C's properties through the cycle: {:?}",
+            b.properties
+        );
+        let a = find_draft(&drafts, "A");
+        assert!(a.properties.iter().any(|property| property.name == "c"));
+    }
+
+    #[test]
+    fn macro_invocation_templates_do_not_create_phantom_schemas() {
+        let source = r#"#[derive(Serialize)]
+pub struct Real {
+    pub id: String,
+}
+
+quote! {
+    #[derive(Serialize)]
+    pub struct PhantomFromQuote {
+        pub id: String,
+    }
+}
+
+json!({
+    "derive": "Serialize",
+    "struct": "PhantomFromJson",
+});
+
+macro_rules! template {
+    () => {
+        #[derive(Serialize)]
+        pub struct PhantomFromTemplate;
+    };
+}
+"#;
+        let drafts = scan_source(source);
+        let names: Vec<&str> = drafts.iter().map(|draft| draft.name.as_str()).collect();
+        assert_eq!(names, ["Real"]);
+    }
+
+    #[test]
+    fn long_attribute_blocks_keep_the_field_identifier_in_span() {
+        let mut source = String::from("#[derive(Serialize)]\npub struct ManyAttrs {\n");
+        for index in 0..18 {
+            source.push_str(&format!("    #[serde(alias = \"alias_{index}\")]\n"));
+        }
+        source.push_str("    pub id: String,\n}\n");
+        let (_dir, repo) = write_repo(&[("src/domain.rs", &source)]);
+        let discovery = discover(&repo, &[]);
+        let schema = find_schema(&discovery, "ManyAttrs");
+        let citation = &schema.property_spans["id"];
+        assert_citation_matches(&repo, citation);
+        assert!(citation.snippet.contains("pub id: String"), "{citation:?}");
+        // The attribute block cannot fit under the 16-line cap, so the
+        // window starts later but still contains the field line.
+        assert!(citation.start_line > 1, "{citation:?}");
+    }
+
+    #[test]
+    fn directional_serde_rename_forms_pick_serialize() {
+        let source = r#"#[derive(Serialize)]
+pub struct Directional {
+    #[serde(rename(serialize = "ser_name", deserialize = "de_name"))]
+    pub value: String,
+    #[serde(rename(deserialize = "only_de"))]
+    pub other: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all(serialize = "camelCase", deserialize = "snake_case"))]
+pub struct DirectionalAll {
+    pub run_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all_fields(serialize = "camelCase", deserialize = "snake_case"))]
+pub enum DirectionalFields {
+    Variant { run_id: String },
+}
+"#;
+        let drafts = scan_source(source);
+        let directional = find_draft(&drafts, "Directional");
+        let names: Vec<&str> = directional
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        // `serialize` wins when both directions are present; a
+        // deserialize-only spelling is still used.
+        assert_eq!(names, ["ser_name", "only_de"]);
+        let all = find_draft(&drafts, "DirectionalAll");
+        assert_eq!(all.properties[0].name, "runId");
+        let fields = find_draft(&drafts, "DirectionalFields");
+        assert_eq!(
+            find_property(fields, "runId").schema_type,
+            SchemaType::String
+        );
+    }
+
+    #[test]
+    fn cfg_attr_derive_and_multiline_field_types_are_discovered() {
+        let source = r#"#[cfg_attr(feature = "schema", derive(Serialize))]
+pub struct Conditional {
+    pub id: String,
+}
+
+#[derive(Serialize)]
+pub struct MultilineField {
+    pub payload: Option<
+        HashMap<
+            String,
+            Vec<u8>,
+        >,
+    >,
+}
+"#;
+        let drafts = scan_source(source);
+        let names: Vec<&str> = drafts.iter().map(|draft| draft.name.as_str()).collect();
+        assert_eq!(names, ["Conditional", "MultilineField"]);
+        let multiline = find_draft(&drafts, "MultilineField");
+        let payload = find_property(multiline, "payload");
+        assert_eq!(payload.schema_type, SchemaType::Object);
+        assert!(payload.citation.end_line > payload.citation.start_line);
+    }
+
+    #[test]
+    fn cfg_attr_wrapped_serde_options_are_parsed() {
+        let source = r#"#[derive(Serialize)]
+#[cfg_attr(feature = "schema", serde(rename_all = "camelCase"))]
+pub struct CfgSerde {
+    #[cfg_attr(feature = "schema", serde(rename = "identifier", default))]
+    pub id: String,
+    #[cfg_attr(
+        feature = "schema",
+        serde(skip_serializing_if = "String::is_empty"),
+    )]
+    pub note: String,
+}
+"#;
+        let drafts = scan_source(source);
+        let schema = find_draft(&drafts, "CfgSerde");
+        let names: Vec<&str> = schema
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        assert_eq!(names, ["identifier", "note"]);
+        assert!(!find_property(schema, "identifier").required);
+        assert!(!find_property(schema, "note").required);
+    }
+
+    #[test]
+    fn item_defining_macros_are_scanned_transparently() {
+        let source = r#"cfg_if! {
+    if #[cfg(feature = "sim")] {
+        #[derive(Serialize)]
+        pub struct FromCfgIf {
+            pub id: String,
+        }
+    } else {
+        #[derive(Serialize)]
+        pub struct ElseCfgIf {
+            pub other: u8,
+        }
+    }
+}
+
+pin_project! {
+    #[derive(Serialize)]
+    pub struct Pinned {
+        #[pin]
+        pub inner: String,
+    }
+}
+
+quote! {
+    #[derive(Serialize)]
+    pub struct Phantom { pub id: String }
+}
+"#;
+        let drafts = scan_source(source);
+        let names: Vec<&str> = drafts.iter().map(|draft| draft.name.as_str()).collect();
+        assert_eq!(names, ["FromCfgIf", "ElseCfgIf", "Pinned"]);
+    }
+
+    #[test]
+    fn status_symbols_and_implicit_ok_markers_match_the_axum_blueprint() {
+        let adapter = RustAxumAdapter;
+        for (code, symbol) in [
+            (200, "StatusCode::OK"),
+            (201, "StatusCode::CREATED"),
+            (202, "StatusCode::ACCEPTED"),
+            (204, "StatusCode::NO_CONTENT"),
+            (301, "StatusCode::MOVED_PERMANENTLY"),
+            (304, "StatusCode::NOT_MODIFIED"),
+            (400, "StatusCode::BAD_REQUEST"),
+            (401, "StatusCode::UNAUTHORIZED"),
+            (402, "StatusCode::PAYMENT_REQUIRED"),
+            (403, "StatusCode::FORBIDDEN"),
+            (404, "StatusCode::NOT_FOUND"),
+            (405, "StatusCode::METHOD_NOT_ALLOWED"),
+            (408, "StatusCode::REQUEST_TIMEOUT"),
+            (409, "StatusCode::CONFLICT"),
+            (413, "StatusCode::PAYLOAD_TOO_LARGE"),
+            (415, "StatusCode::UNSUPPORTED_MEDIA_TYPE"),
+            (418, "StatusCode::IM_A_TEAPOT"),
+            (422, "StatusCode::UNPROCESSABLE_ENTITY"),
+            (429, "StatusCode::TOO_MANY_REQUESTS"),
+            (500, "StatusCode::INTERNAL_SERVER_ERROR"),
+            (501, "StatusCode::NOT_IMPLEMENTED"),
+            (502, "StatusCode::BAD_GATEWAY"),
+            (503, "StatusCode::SERVICE_UNAVAILABLE"),
+            (504, "StatusCode::GATEWAY_TIMEOUT"),
+        ] {
+            assert_eq!(adapter.status_symbols(code), [symbol], "code {code}");
+        }
+        for code in [100u16, 203, 305, 407, 599] {
+            assert!(adapter.status_symbols(code).is_empty(), "code {code}");
+        }
+        assert_eq!(
+            adapter.implicit_ok_markers(),
+            ["Json(", "IntoResponse", "(StatusCode::OK"]
+        );
+    }
+
+    #[test]
+    fn adapter_anchor_rules_accept_axum_status_symbols_and_ok_markers() {
+        let dir = tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("server.rs"),
+            "async fn missing() -> StatusCode {\n    StatusCode::NOT_FOUND\n}\nasync fn ok() -> Json<Value> {\n    Json(value)\n}\n",
+        )
+        .expect("write server");
+        let reader = CitationReader::new(dir.path()).expect("reader");
+        let adapter = RustAxumAdapter;
+        let bound = crate::adapters::AdapterAnchorRules::new(&adapter);
+
+        let status_request = ElementRequest::new(
+            "route:GET /missing",
+            ElementKind::StatusCode,
+            "/responses/404",
+            SourceKind::LlmDraft,
+            crate::io::citation_reader::Citation {
+                file: "server.rs".to_owned(),
+                start_line: 2,
+                end_line: 2,
+                snippet: "    StatusCode::NOT_FOUND".to_owned(),
+            },
+            AnchorTarget::status_code(404),
+        );
+        assert!(
+            reader
+                .verify_element_citation(&status_request, &bound.rules())
+                .is_kept()
+        );
+
+        let ok_request = ElementRequest::new(
+            "route:GET /ok",
+            ElementKind::StatusCode,
+            "/responses/200",
+            SourceKind::LlmDraft,
+            crate::io::citation_reader::Citation {
+                file: "server.rs".to_owned(),
+                start_line: 5,
+                end_line: 5,
+                snippet: "    Json(value)".to_owned(),
+            },
+            AnchorTarget::status_code(200),
+        );
+        assert!(
+            reader
+                .verify_element_citation(&ok_request, &bound.rules())
+                .is_kept()
+        );
+        assert!(
+            !reader
+                .verify_element_citation(&ok_request, &AnchorRules::empty())
+                .is_kept()
+        );
     }
 }
