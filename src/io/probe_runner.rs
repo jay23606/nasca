@@ -49,6 +49,15 @@ use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+use crate::core::discovery::Transport;
+use crate::core::evidence::{ElementKind, Evidence};
+use crate::core::fragment::{
+    Citation, PropertyDraft, ResponseDraft, RouteFragment, SchemaFragment, SchemaType,
+};
+use crate::core::probe::{
+    Observation, ObservedPresence, PrimType, ProbeVerdict, confirm, verdict_of,
+};
+use crate::io::pointer::{append_token, route_pointer, schema_pointer};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::{Host, Url};
@@ -2106,6 +2115,1003 @@ fn parse_json_path(path: &str) -> Result<Vec<JsonPathSegment>, String> {
     Ok(segments)
 }
 
+// ---------------------------------------------------------------------------
+// T5.3: Verdict reconciliation against drafted fragments
+// ---------------------------------------------------------------------------
+
+/// Which drafted fragments one probe step reconciles against.
+///
+/// The caller (T5.4 `App::probe`) builds one target per step by matching the
+/// step's method and canonical path template against the verified route
+/// fragments; [`Self::matches_step`] performs that match so both the runner
+/// and the App share one canonicalization rule.
+#[derive(Debug, Clone)]
+pub struct ProbeTarget<'a> {
+    /// Step name from the probe plan this target reconciles.
+    pub step_name: &'a str,
+    /// Canonical route task id (`route:<METHOD> <path>`).
+    pub route_task_id: &'a str,
+    /// The drafted route fragment.
+    pub route: &'a RouteFragment,
+    /// Shared component schemas reachable from the route's `$ref`s, keyed by
+    /// schema name (`RunSummary` -> `SchemaFragment`).
+    pub schemas: BTreeMap<String, &'a SchemaFragment>,
+}
+
+impl ProbeTarget<'_> {
+    /// Whether this target's route matches a probe step.
+    ///
+    /// A step-name match takes precedence over method/path matching; callers
+    /// should construct one target per step so the name uniquely identifies
+    /// the intended target. Otherwise the method compares case-insensitively
+    /// by canonical spelling and paths compare after canonicalization:
+    /// `{{var}}` placeholders in the step template and
+    /// `{name}`/`:name`/`<name>` placeholders in the route path both collapse
+    /// to `{}` (per `crate::adapters::canonical_route_path`), so
+    /// `/api/runs/{{run_id}}/config` matches `/api/runs/{id}/config`. A
+    /// trailing `?query` on the step path template is stripped before
+    /// canonicalization so plan paths carrying a query still match a route.
+    #[must_use]
+    pub fn matches_step(&self, step: &StepOutcome) -> bool {
+        if self.step_name == step.name.as_str() {
+            return true;
+        }
+        self.route
+            .method
+            .as_str()
+            .eq_ignore_ascii_case(step.method.as_str())
+            && canonical_step_path(&step.path_template)
+                == crate::adapters::canonical_route_path(&self.route.path)
+    }
+}
+
+/// Canonicalize a probe step path template for route matching.
+///
+/// Any query component after `?` is stripped first (route fragments carry
+/// path templates only), then `{{var}}` placeholders collapse to `{}` (they
+/// are not simple route placeholders), then the shared adapter
+/// canonicalization collapses `{name}`/`:name`/`<name>` placeholders.
+fn canonical_step_path(template: &str) -> String {
+    let path = template
+        .split_once('?')
+        .map_or(template, |(path, _query)| path);
+    let collapsed = collapse_placeholders(path);
+    crate::adapters::canonical_route_path(&collapsed)
+}
+
+/// Replace every `{{name}}` occurrence with `{}`.
+fn collapse_placeholders(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find("}}") {
+            Some(end) => {
+                out.push_str("{}");
+                rest = &after[end + 2..];
+            }
+            None => {
+                // Unclosed: keep verbatim (T5.1 rejects these at parse time).
+                out.push_str(rest);
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One evidence upgrade produced by reconciliation.
+///
+/// Confirmed live observations upgrade the element to `observed(n)` while the
+/// original `file:line` citation is preserved unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceUpdate {
+    /// Fragment task owning the element (`route:...` or `schema:...`).
+    pub task_id: String,
+    /// Canonical RFC 6901 pointer of the upgraded element.
+    pub pointer: String,
+    /// Stable model spelling of the element kind.
+    pub element_kind: String,
+    /// New evidence grade spelling (`observed:<n>`), matching
+    /// [`crate::app::KeptElementRecord::evidence`].
+    pub evidence: String,
+    /// The element's original citation, preserved unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation: Option<Citation>,
+}
+
+/// One mismatch requeue task produced by reconciliation.
+///
+/// Carries the real HTTP status and a sanitized response JSON excerpt so the
+/// drafting agent can fix the fragment with live evidence. Never carries auth
+/// header values or unsanitized secrets.
+///
+/// # Mapping to `app::RequeuePayload`
+///
+/// `io` does not depend on `app`, so callers persist a `ProbeRequeue` through
+/// the helper accessors here:
+///
+/// - `RequeuePayload.task_id` = [`Self::requeue_task_id`] (`requeue:<target_key>`);
+/// - `RequeuePayload.target_key` = [`Self::target_key`];
+/// - `RequeuePayload.reason` = [`Self::verdict`] — the verdict spelling maps
+///   directly to the stable `RequeuePayload.reason` code: `typeMismatch`,
+///   `missingRequired`, `undocumentedField`, or `unexpectedStatus`;
+/// - `RequeuePayload.http_status` = [`Self::http_status`];
+/// - `RequeuePayload.response_json` = [`Self::response_json_string`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeRequeue {
+    /// Fragment task id owning the mismatching element (`route:...` or
+    /// `schema:...`).
+    pub task_id: String,
+    /// Canonical target key of the owning task (`METHOD /path` for routes or
+    /// schema name for shared schemas).
+    pub target_key: String,
+    /// Canonical pointer of the mismatching element, when one is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<String>,
+    /// Stable model spelling of the element kind, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_kind: Option<String>,
+    /// Verdict spelling (`typeMismatch`, `missingRequired`,
+    /// `undocumentedField`, `unexpectedStatus`), matching
+    /// `RequeuePayload.reason`.
+    pub verdict: String,
+    /// What the drafted schema expected, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    /// What the live response showed, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<String>,
+    /// The real HTTP status of the response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Sanitized response JSON excerpt (see [`sanitize_response_json`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_json: Option<serde_json::Value>,
+}
+
+impl ProbeRequeue {
+    /// Canonical requeue task id: `requeue:<target_key>`.
+    ///
+    /// Matches `app::RequeuePayload::task_id` and the `tasks.id` row for a
+    /// requeued target.
+    #[must_use]
+    pub fn requeue_task_id(&self) -> String {
+        format!("requeue:{}", self.target_key)
+    }
+
+    /// The sanitized response JSON serialized as the string stored in
+    /// `app::RequeuePayload::response_json`, or `None` when there is no
+    /// captured body.
+    #[must_use]
+    pub fn response_json_string(&self) -> Option<String> {
+        self.response_json
+            .as_ref()
+            .and_then(|value| serde_json::to_string(value).ok())
+    }
+}
+
+/// Result of reconciling one probe run against drafted fragments.
+///
+/// Pure: no store writes, no HTTP. T5.4 persists [`Self::updates`] into
+/// `verified_fragments.evidence_json` and enqueues [`Self::requeues`] as
+/// requeue tasks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReconciliationResult {
+    /// Evidence upgrades in canonical pointer order.
+    pub updates: Vec<EvidenceUpdate>,
+    /// Mismatch requeue tasks, deduplicated by `(task_id, pointer, verdict)`
+    /// with the first witness's `http_status` and `response_json` retained.
+    pub requeues: Vec<ProbeRequeue>,
+    /// Number of confirmed observations (including status/header checks).
+    pub confirmed: usize,
+    /// Number of mismatch observations.
+    pub mismatched: usize,
+    /// Steps that produced no reconciliation (errors, no target, no response).
+    pub skipped: usize,
+}
+
+/// Current evidence grades by canonical pointer, used to increment existing
+/// `observed(n)` counts on reconfirmation.
+pub type ExistingEvidence = BTreeMap<String, Evidence>;
+
+/// Map a drafted [`SchemaType`] to the probe model's [`PrimType`].
+///
+/// `Integer` and `Number` stay distinct tags, mirroring the Lean model (no
+/// numeric coercion): a drafted `number` field observed with a JSON integer
+/// is a `typeMismatch`.
+#[must_use]
+pub fn schema_type_to_prim(schema_type: SchemaType) -> PrimType {
+    match schema_type {
+        SchemaType::String => PrimType::String,
+        SchemaType::Integer => PrimType::Int,
+        SchemaType::Number => PrimType::Number,
+        SchemaType::Boolean => PrimType::Bool,
+        SchemaType::Array => PrimType::Array,
+        SchemaType::Object => PrimType::Object,
+        SchemaType::Null => PrimType::Null,
+    }
+}
+
+/// Map a live JSON value to the probe model's [`PrimType`].
+///
+/// JSON integers map to [`PrimType::Int`] and non-integral numbers to
+/// [`PrimType::Number`], mirroring the Lean model's distinct tags.
+#[must_use]
+pub fn json_value_to_prim(value: &serde_json::Value) -> PrimType {
+    match value {
+        serde_json::Value::Null => PrimType::Null,
+        serde_json::Value::Bool(_) => PrimType::Bool,
+        serde_json::Value::Number(number) => {
+            if number.is_i64() || number.is_u64() {
+                PrimType::Int
+            } else {
+                PrimType::Number
+            }
+        }
+        serde_json::Value::String(_) => PrimType::String,
+        serde_json::Value::Array(_) => PrimType::Array,
+        serde_json::Value::Object(_) => PrimType::Object,
+    }
+}
+
+/// Map a live JSON value to the probe model's [`ObservedPresence`].
+#[must_use]
+pub fn json_value_to_presence(value: Option<&serde_json::Value>) -> ObservedPresence {
+    match value {
+        None => ObservedPresence::Missing,
+        Some(value) => ObservedPresence::Present(json_value_to_prim(value)),
+    }
+}
+
+/// Reconcile one probe run against the drafted fragments it targeted.
+///
+/// For every step with a matching [`ProbeTarget`]:
+///
+/// - An unexpected HTTP status requeues the whole operation (verdict
+///   `unexpectedStatus`) and upgrades nothing.
+/// - When the status matched the plan but no response draft matches (exact
+///   key, `NXX` range key, or `default`), the status element is requeued as
+///   `undocumentedField` — no phantom `EvidenceUpdate` is emitted.
+/// - Non-JSON routes (SSE/WebSocket/static-fallback transports, or a drafted
+///   or observed response media type that is not JSON) are verified on status
+///   code plus `Content-Type` only: when both media types exist they must be
+///   compatible, otherwise the status element is requeued as `typeMismatch`
+///   with no status update; when they agree or either is absent the status
+///   element is confirmed. Parsed JSON is never used on non-JSON routes (the
+///   T5.2 runner still attempts JSON parsing on any non-empty body; T5.3
+///   simply ignores that parsed body unless the route is JSON).
+/// - Empty or unparseable bodies on JSON routes confirm the status and, when
+///   the draft expects a body, requeue the response as `typeMismatch` with
+///   observed `invalid-json` and no captured response JSON.
+/// - JSON responses reconcile field-by-field against the drafted response
+///   schema (shared `$ref` schema or inline properties), including nested
+///   object properties and, when a non-empty array is observed, the first
+///   array element's `/items`. An absent or empty array property skips
+///   `/items` entirely (no confirm, no requeue). Confirmed fields upgrade
+///   to `observed(n)` — through `$ref` into the shared schema itself — while
+///   preserving their original citations. Mismatches requeue with the real
+///   status and the once-sanitized response excerpt.
+/// - Duplicate confirmations of the same pointer across steps accumulate on
+///   one working evidence map, producing a single update per pointer with the
+///   final cumulative grade (`observed:2`, or `existing observed:1` ->
+///   `observed:3`).
+/// - When `[auth]` is configured and the optional unauthenticated probe
+///   returned `401`/`403` for a route declaring `security`, the security
+///   element upgrades to `observed(n)`; any other unauthenticated status
+///   requeues the security element.
+///
+/// Deterministic: updates sort by pointer, requeues deduplicate by
+/// `(task_id, pointer, verdict)` and keep first-witness order. Deduplication
+/// retains the first witness's `http_status` and `response_json`; later
+/// witnesses with the same key are dropped even if their bodies differ.
+#[must_use]
+pub fn reconcile_run(
+    run: &ProbeRunResult,
+    targets: &[ProbeTarget<'_>],
+    existing: &ExistingEvidence,
+) -> ReconciliationResult {
+    let mut reconciler = Reconciler {
+        working: existing.clone(),
+        updates: BTreeMap::new(),
+        requeues: Vec::new(),
+        confirmed: 0,
+        mismatched: 0,
+        skipped: 0,
+        step_status: None,
+        sanitized_response: None,
+    };
+    for step in &run.steps {
+        let Some(target) = targets
+            .iter()
+            .find(|target| target.matches_step(step))
+            .cloned()
+        else {
+            reconciler.skipped += 1;
+            continue;
+        };
+        reconciler.reconcile_step(step, &target);
+    }
+    let mut seen = BTreeSet::new();
+    // `Vec::retain` preserves the first witness in place, so the retained
+    // requeue keeps its original `http_status` and `response_json`.
+    reconciler.requeues.retain(|requeue| {
+        seen.insert((
+            requeue.task_id.clone(),
+            requeue.pointer.clone(),
+            requeue.verdict.clone(),
+        ))
+    });
+    ReconciliationResult {
+        updates: reconciler.updates.into_values().collect(),
+        requeues: reconciler.requeues,
+        confirmed: reconciler.confirmed,
+        mismatched: reconciler.mismatched,
+        skipped: reconciler.skipped,
+    }
+}
+
+struct Reconciler {
+    /// Mutable working evidence grade map seeded from `existing`, so repeated
+    /// confirmations within one run accumulate rather than overwrite.
+    working: BTreeMap<String, Evidence>,
+    /// One update per pointer, keyed by pointer for canonical order and
+    /// cumulative merging.
+    updates: BTreeMap<String, EvidenceUpdate>,
+    requeues: Vec<ProbeRequeue>,
+    confirmed: usize,
+    mismatched: usize,
+    skipped: usize,
+    /// Concrete HTTP status of the step currently being reconciled.
+    step_status: Option<u16>,
+    /// Response JSON of the current step, sanitized once and reused for every
+    /// requeue emitted while reconciling that step.
+    sanitized_response: Option<serde_json::Value>,
+}
+
+impl Reconciler {
+    fn reconcile_step(&mut self, step: &StepOutcome, target: &ProbeTarget<'_>) {
+        self.step_status = step.status;
+        self.sanitized_response = step.response_json.as_ref().map(sanitize_response_json);
+        let Some(status) = step.status else {
+            self.skipped += 1;
+            return;
+        };
+        if !step.status_matched {
+            self.mismatched += 1;
+            self.requeues.push(ProbeRequeue {
+                task_id: target.route_task_id.to_owned(),
+                target_key: target.route.target_key(),
+                pointer: Some(route_pointer(
+                    target.route.method.as_str(),
+                    &target.route.path,
+                )),
+                element_kind: Some(ElementKind::Operation.as_str().to_owned()),
+                verdict: ProbeVerdict::UnexpectedStatus.as_str().to_owned(),
+                expected: Some(
+                    step.expected_status
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+                observed: Some(status.to_string()),
+                http_status: Some(status),
+                response_json: self.sanitized_response.clone(),
+            });
+            return;
+        }
+
+        // Unauthenticated security check: 401/403 confirms the guard; any
+        // other status requeues the security element.
+        if let Some(unauthenticated) = step.unauthenticated_status
+            && let Some(security) = target.route.security.as_ref()
+            && (unauthenticated == 401 || unauthenticated == 403)
+        {
+            let pointer = append_token(
+                &route_pointer(target.route.method.as_str(), &target.route.path),
+                "security",
+            );
+            self.confirm_element(
+                &pointer,
+                ElementKind::Security,
+                target.route_task_id,
+                Evidence::Cited,
+                Some(security.citation.clone()),
+            );
+        } else if let Some(unauthenticated) = step.unauthenticated_status
+            && let Some(_security) = target.route.security.as_ref()
+        {
+            self.mismatched += 1;
+            self.requeues.push(ProbeRequeue {
+                task_id: target.route_task_id.to_owned(),
+                target_key: target.route.target_key(),
+                pointer: Some(append_token(
+                    &route_pointer(target.route.method.as_str(), &target.route.path),
+                    "security",
+                )),
+                element_kind: Some(ElementKind::Security.as_str().to_owned()),
+                verdict: ProbeVerdict::UnexpectedStatus.as_str().to_owned(),
+                expected: Some("401,403".to_owned()),
+                observed: Some(unauthenticated.to_string()),
+                http_status: Some(unauthenticated),
+                response_json: None,
+            });
+        }
+
+        let Some((matched_key, draft)) = match_response(target.route, status) else {
+            // Status matched the plan but the fragment drafts no response for
+            // it: requeue the status element as undocumented rather than
+            // emitting a phantom pointer that does not exist in the fragment.
+            let sanitized = self.sanitized_response.clone();
+            self.mismatched += 1;
+            self.requeues.push(ProbeRequeue {
+                task_id: target.route_task_id.to_owned(),
+                target_key: target.route.target_key(),
+                pointer: Some(response_status_pointer(target.route, &status.to_string())),
+                element_kind: Some(ElementKind::StatusCode.as_str().to_owned()),
+                verdict: ProbeVerdict::UndocumentedField.as_str().to_owned(),
+                expected: None,
+                observed: Some(status.to_string()),
+                http_status: Some(status),
+                response_json: sanitized,
+            });
+            return;
+        };
+
+        let draft_content_type = draft.content_type.as_deref();
+        let observed_content_type = step.response_content_type.as_deref();
+        let non_json_route = target.route.transport != Transport::Http
+            || draft_content_type.is_some_and(|content_type| !is_json_media_type(content_type))
+            || observed_content_type.is_some_and(|content_type| !is_json_media_type(content_type));
+        if non_json_route {
+            if let (Some(draft_ct), Some(observed_ct)) = (draft_content_type, observed_content_type)
+                && !media_types_compatible(draft_ct, observed_ct)
+            {
+                let sanitized = self.sanitized_response.clone();
+                self.mismatched += 1;
+                self.requeues.push(ProbeRequeue {
+                    task_id: target.route_task_id.to_owned(),
+                    target_key: target.route.target_key(),
+                    pointer: Some(response_status_pointer(target.route, matched_key)),
+                    element_kind: Some(ElementKind::StatusCode.as_str().to_owned()),
+                    verdict: ProbeVerdict::TypeMismatch.as_str().to_owned(),
+                    expected: Some(draft_ct.to_owned()),
+                    observed: Some(observed_ct.to_owned()),
+                    http_status: Some(status),
+                    response_json: sanitized,
+                });
+                return;
+            }
+            // Agreement or an absent media type: confirm status only. The T5.2
+            // runner still attempts JSON parsing on any non-empty body; T5.3
+            // simply does not use parsed JSON for non-JSON routes.
+            self.confirm_status(target, matched_key, draft);
+            return;
+        }
+
+        let Some(response) = &step.response_json else {
+            // Empty or unparseable body on a JSON route. `StepOutcome` exposes
+            // only parsed JSON (`response_json: None`) plus the observed
+            // Content-Type for both cases, so handle them deterministically:
+            // confirm the matched status and, when the draft expects a body,
+            // requeue the response as `invalid-json` with no response JSON.
+            self.confirm_status(target, matched_key, draft);
+            let expects_body = draft.schema_ref.is_some()
+                || !draft.properties.is_empty()
+                || observed_content_type.is_some_and(is_json_media_type);
+            if expects_body {
+                self.mismatched += 1;
+                self.requeues.push(ProbeRequeue {
+                    task_id: target.route_task_id.to_owned(),
+                    target_key: target.route.target_key(),
+                    pointer: Some(response_status_pointer(target.route, matched_key)),
+                    // The pointer is the response status entry, which
+                    // `flatten_route_fragment` types as `statusCode`; the
+                    // requeue concerns that response body contract.
+                    element_kind: Some(ElementKind::StatusCode.as_str().to_owned()),
+                    verdict: ProbeVerdict::TypeMismatch.as_str().to_owned(),
+                    expected: Some("json".to_owned()),
+                    observed: Some("invalid-json".to_owned()),
+                    http_status: Some(status),
+                    response_json: None,
+                });
+            }
+            return;
+        };
+
+        self.confirm_status(target, matched_key, draft);
+        self.reconcile_fields(status, target, matched_key, draft, response);
+    }
+
+    /// Confirm the response status element at the matched draft key while
+    /// preserving the draft citation.
+    fn confirm_status(
+        &mut self,
+        target: &ProbeTarget<'_>,
+        matched_key: &str,
+        draft: &ResponseDraft,
+    ) {
+        let pointer = response_status_pointer(target.route, matched_key);
+        self.confirm_element(
+            &pointer,
+            ElementKind::StatusCode,
+            target.route_task_id,
+            Evidence::Cited,
+            Some(draft.citation.clone()),
+        );
+    }
+
+    /// Reconcile every field of a JSON response against the drafted schema.
+    fn reconcile_fields(
+        &mut self,
+        status: u16,
+        target: &ProbeTarget<'_>,
+        matched_key: &str,
+        draft: &ResponseDraft,
+        response: &serde_json::Value,
+    ) {
+        let response_ptr = response_status_pointer(target.route, matched_key);
+        let object = match response {
+            serde_json::Value::Object(map) => map,
+            _ => {
+                // A non-object JSON body: requeue the response body as a type
+                // mismatch.
+                let sanitized = self.sanitized_response.clone();
+                self.mismatched += 1;
+                self.requeues.push(ProbeRequeue {
+                    task_id: target.route_task_id.to_owned(),
+                    target_key: target.route.target_key(),
+                    pointer: Some(response_ptr),
+                    // The pointer is the response status entry, which
+                    // `flatten_route_fragment` types as `statusCode`.
+                    element_kind: Some(ElementKind::StatusCode.as_str().to_owned()),
+                    verdict: ProbeVerdict::TypeMismatch.as_str().to_owned(),
+                    expected: Some("object".to_owned()),
+                    observed: Some(prim_spelling(json_value_to_prim(response)).to_owned()),
+                    http_status: Some(status),
+                    response_json: sanitized,
+                });
+                return;
+            }
+        };
+
+        if let Some(schema_name) = draft.schema_ref.as_deref() {
+            let Some(schema) = target.schemas.get(schema_name) else {
+                // Dangling ref at probe time: requeue as undocumented.
+                let sanitized = self.sanitized_response.clone();
+                self.mismatched += 1;
+                self.requeues.push(ProbeRequeue {
+                    task_id: target.route_task_id.to_owned(),
+                    target_key: target.route.target_key(),
+                    pointer: Some(response_ptr),
+                    // The pointer is the response status entry, which
+                    // `flatten_route_fragment` types as `statusCode`.
+                    element_kind: Some(ElementKind::StatusCode.as_str().to_owned()),
+                    verdict: ProbeVerdict::UndocumentedField.as_str().to_owned(),
+                    expected: Some(schema_name.to_owned()),
+                    observed: None,
+                    http_status: Some(status),
+                    response_json: sanitized,
+                });
+                return;
+            };
+            let base = schema_pointer(schema_name);
+            let schema_task = schema.task_id.as_str();
+            self.reconcile_properties(
+                object,
+                &schema.properties,
+                &base,
+                schema_task,
+                schema.name.as_str(),
+                SchemaOrigin::Shared,
+            );
+        } else {
+            let target_key = target.route.target_key();
+            self.reconcile_properties(
+                object,
+                &draft.properties,
+                &response_ptr,
+                target.route_task_id,
+                &target_key,
+                SchemaOrigin::Inline,
+            );
+        }
+    }
+
+    /// Reconcile one object level: documented fields (recursing into nested
+    /// objects and the first array element) and undocumented extras.
+    fn reconcile_properties(
+        &mut self,
+        object: &serde_json::Map<String, serde_json::Value>,
+        properties: &BTreeMap<String, PropertyDraft>,
+        base_pointer: &str,
+        owning_task: &str,
+        target_key: &str,
+        origin: SchemaOrigin,
+    ) {
+        let element_kind = origin.element_kind();
+        for (name, draft) in properties {
+            let observed = object.get(name);
+            let presence = json_value_to_presence(observed);
+            let expected = schema_type_to_prim(draft.schema_type);
+            let observation = Observation {
+                status_ok: true,
+                expected: Some(expected),
+                required: draft.required,
+                observed: presence,
+            };
+            let verdict = verdict_of(observation);
+            let pointer = append_token(&append_token(base_pointer, "properties"), name);
+            if verdict == ProbeVerdict::Confirmed {
+                self.confirm_element(
+                    &pointer,
+                    element_kind,
+                    owning_task,
+                    origin.default_grade(draft.schema_type),
+                    Some(draft.citation.clone()),
+                );
+                // Recurse into nested object properties.
+                if let Some(serde_json::Value::Object(nested)) = observed
+                    && !draft.properties.is_empty()
+                {
+                    self.reconcile_properties(
+                        nested,
+                        &draft.properties,
+                        &pointer,
+                        owning_task,
+                        target_key,
+                        origin,
+                    );
+                }
+                // Reconcile the array `/items` element only when an element
+                // was actually observed: an absent or empty array says nothing
+                // about the element schema, so skip `/items` entirely (no
+                // confirm and no requeue).
+                if let Some(items) = draft.items.as_deref()
+                    && let Some(first) = match observed {
+                        Some(serde_json::Value::Array(elements)) => elements.first(),
+                        _ => None,
+                    }
+                {
+                    let items_presence = json_value_to_presence(Some(first));
+                    let items_expected = schema_type_to_prim(items.schema_type);
+                    let items_observation = Observation {
+                        status_ok: true,
+                        expected: Some(items_expected),
+                        required: true,
+                        observed: items_presence,
+                    };
+                    let items_verdict = verdict_of(items_observation);
+                    let items_pointer = append_token(&pointer, "items");
+                    if items_verdict == ProbeVerdict::Confirmed {
+                        self.confirm_element(
+                            &items_pointer,
+                            element_kind,
+                            owning_task,
+                            origin.default_grade(items.schema_type),
+                            Some(items.citation.clone()),
+                        );
+                        if let serde_json::Value::Object(nested) = first
+                            && !items.properties.is_empty()
+                        {
+                            self.reconcile_properties(
+                                nested,
+                                &items.properties,
+                                &items_pointer,
+                                owning_task,
+                                target_key,
+                                origin,
+                            );
+                        }
+                    } else {
+                        let sanitized = self.sanitized_response.clone();
+                        self.mismatched += 1;
+                        self.requeues.push(ProbeRequeue {
+                            task_id: owning_task.to_owned(),
+                            target_key: target_key.to_owned(),
+                            pointer: Some(items_pointer),
+                            element_kind: Some(element_kind.as_str().to_owned()),
+                            verdict: items_verdict.as_str().to_owned(),
+                            expected: Some(prim_spelling(items_expected).to_owned()),
+                            observed: match items_presence {
+                                ObservedPresence::Missing => None,
+                                ObservedPresence::Present(prim) => {
+                                    Some(prim_spelling(prim).to_owned())
+                                }
+                            },
+                            http_status: self.step_status,
+                            response_json: sanitized,
+                        });
+                    }
+                }
+            } else {
+                let sanitized = self.sanitized_response.clone();
+                self.mismatched += 1;
+                self.requeues.push(ProbeRequeue {
+                    task_id: owning_task.to_owned(),
+                    target_key: target_key.to_owned(),
+                    pointer: Some(pointer),
+                    element_kind: Some(element_kind.as_str().to_owned()),
+                    verdict: verdict.as_str().to_owned(),
+                    expected: Some(prim_spelling(expected).to_owned()),
+                    observed: match presence {
+                        ObservedPresence::Missing => None,
+                        ObservedPresence::Present(prim) => Some(prim_spelling(prim).to_owned()),
+                    },
+                    http_status: self.step_status,
+                    response_json: sanitized,
+                });
+            }
+        }
+
+        // Undocumented extras present in the response.
+        for (name, value) in object {
+            if !properties.contains_key(name) {
+                let sanitized = self.sanitized_response.clone();
+                self.mismatched += 1;
+                self.requeues.push(ProbeRequeue {
+                    task_id: owning_task.to_owned(),
+                    target_key: target_key.to_owned(),
+                    pointer: Some(append_token(
+                        &append_token(base_pointer, "properties"),
+                        name,
+                    )),
+                    element_kind: Some(element_kind.as_str().to_owned()),
+                    verdict: ProbeVerdict::UndocumentedField.as_str().to_owned(),
+                    expected: None,
+                    observed: Some(prim_spelling(json_value_to_prim(value)).to_owned()),
+                    http_status: self.step_status,
+                    response_json: sanitized,
+                });
+            }
+        }
+    }
+
+    /// Record one confirmed element against the working evidence map: upgrade
+    /// to `observed(n)`, preserve the original citation, and merge into the
+    /// single update for that pointer.
+    fn confirm_element(
+        &mut self,
+        pointer: &str,
+        element_kind: ElementKind,
+        task_id: &str,
+        default_grade: Evidence,
+        citation: Option<Citation>,
+    ) {
+        self.confirmed += 1;
+        let current = self.working.get(pointer).copied().unwrap_or(default_grade);
+        let upgraded = confirm(current);
+        self.working.insert(pointer.to_owned(), upgraded);
+        self.updates.insert(
+            pointer.to_owned(),
+            EvidenceUpdate {
+                task_id: task_id.to_owned(),
+                pointer: pointer.to_owned(),
+                element_kind: element_kind.as_str().to_owned(),
+                evidence: upgraded.as_str(),
+                citation,
+            },
+        );
+    }
+}
+
+/// Where a drafted property lives: a shared `$ref` schema or an inline
+/// response object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaOrigin {
+    Shared,
+    Inline,
+}
+
+impl SchemaOrigin {
+    /// Default grade for an element not present in `existing`: shared
+    /// deterministic schemas are `static`, inline fields are `cited`.
+    fn default_grade(self, _schema_type: SchemaType) -> Evidence {
+        match self {
+            Self::Shared => Evidence::Static,
+            Self::Inline => Evidence::Cited,
+        }
+    }
+
+    /// Element kind for property/items updates: schema-fragment properties are
+    /// `requestField` (matching `app.rs`'s `KeptElementRecord` for shared
+    /// schema fragments); inline route response properties are `responseField`.
+    fn element_kind(self) -> ElementKind {
+        match self {
+            Self::Shared => ElementKind::RequestField,
+            Self::Inline => ElementKind::ResponseField,
+        }
+    }
+}
+
+/// Find the response draft matching a concrete status, preferring the exact
+/// key, then the `NXX` range key, then the `default` fallback. Returns the
+/// matched map key alongside its draft so pointers target the key actually
+/// stored in the fragment.
+fn match_response(route: &RouteFragment, status: u16) -> Option<(&str, &ResponseDraft)> {
+    let exact = status.to_string();
+    if let Some((key, draft)) = route.responses.get_key_value(&exact) {
+        return Some((key.as_str(), draft));
+    }
+    let range = format!("{}XX", status / 100);
+    if let Some((key, draft)) = route.responses.get_key_value(&range) {
+        return Some((key.as_str(), draft));
+    }
+    route
+        .responses
+        .get_key_value("default")
+        .map(|(key, draft)| (key.as_str(), draft))
+}
+
+/// Canonical pointer of a response status entry under a route operation.
+fn response_status_pointer(route: &RouteFragment, key: &str) -> String {
+    let route_ptr = route_pointer(route.method.as_str(), &route.path);
+    append_token(&append_token(&route_ptr, "responses"), key)
+}
+
+/// Normalize a media type for comparison: strip parameters after `;`, trim,
+/// and lowercase.
+fn normalized_media_type(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Whether a media type is JSON (`application/json`, `application/foo+json`).
+fn is_json_media_type(content_type: &str) -> bool {
+    let mime = normalized_media_type(content_type);
+    mime == "application/json" || mime.ends_with("+json")
+}
+
+/// Whether two media types are compatible for Content-Type verification:
+/// normalized equality (parameters and case ignored), or both JSON media
+/// types (so a drafted `application/json` matches an observed JSON media type
+/// with parameters or a vendor `+json` spelling).
+fn media_types_compatible(draft: &str, observed: &str) -> bool {
+    let draft = normalized_media_type(draft);
+    let observed = normalized_media_type(observed);
+    draft == observed || (is_json_media_type(&draft) && is_json_media_type(&observed))
+}
+
+/// Stable model spelling of a [`PrimType`].
+fn prim_spelling(prim: PrimType) -> &'static str {
+    match prim {
+        PrimType::Null => "null",
+        PrimType::Bool => "bool",
+        PrimType::Int => "int",
+        PrimType::Number => "number",
+        PrimType::String => "string",
+        PrimType::Array => "array",
+        PrimType::Object => "object",
+    }
+}
+
+impl ProbeVerdict {
+    /// Stable model spelling of the verdict.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::TypeMismatch => "typeMismatch",
+            Self::MissingRequired => "missingRequired",
+            Self::UndocumentedField => "undocumentedField",
+            Self::UnexpectedStatus => "unexpectedStatus",
+        }
+    }
+}
+
+/// Sanitize a live response JSON excerpt for a requeue task.
+///
+/// - Field names that look secret-bearing (`token`, `password`, `secret`,
+///   `authorization`, `api_key`, `access_key`, `credentials`, `cookie`,
+///   `set-cookie`, `jwt`, `passphrase`, `session`, `bearer`, plus `sessionId`,
+///   case- and separator-insensitive, at any depth) are replaced with
+///   `"[redacted]"`.
+/// - Strings longer than 256 characters truncate with an ellipsis marker.
+/// - Arrays keep at most 8 elements; objects keep at most 32 entries
+///   (deterministically, since inputs are `BTreeMap`-ordered via serde_json
+///   preserve_order off); nesting is capped at depth 6.
+pub fn sanitize_response_json(value: &serde_json::Value) -> serde_json::Value {
+    sanitize_value(value, 0)
+}
+
+fn sanitize_value(value: &serde_json::Value, depth: usize) -> serde_json::Value {
+    const MAX_DEPTH: usize = 6;
+    const MAX_ARRAY: usize = 8;
+    const MAX_OBJECT: usize = 32;
+    const MAX_STRING: usize = 256;
+    match value {
+        serde_json::Value::Null => serde_json::Value::Null,
+        serde_json::Value::Bool(boolean) => serde_json::Value::Bool(*boolean),
+        serde_json::Value::Number(number) => serde_json::Value::Number(number.clone()),
+        serde_json::Value::String(text) => {
+            if text.chars().count() > MAX_STRING {
+                let truncated: String = text.chars().take(MAX_STRING).collect();
+                serde_json::Value::String(format!("{truncated}…[truncated]"))
+            } else {
+                serde_json::Value::String(text.clone())
+            }
+        }
+        serde_json::Value::Array(items) => {
+            if depth >= MAX_DEPTH {
+                return serde_json::Value::String("[depth-limit]".to_owned());
+            }
+            serde_json::Value::Array(
+                items
+                    .iter()
+                    .take(MAX_ARRAY)
+                    .map(|item| sanitize_value(item, depth + 1))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Object(map) => {
+            if depth >= MAX_DEPTH {
+                return serde_json::Value::String("[depth-limit]".to_owned());
+            }
+            let mut out = serde_json::Map::new();
+            for (key, item) in map.iter().take(MAX_OBJECT) {
+                if is_secret_key(key) {
+                    out.insert(
+                        key.clone(),
+                        serde_json::Value::String("[redacted]".to_owned()),
+                    );
+                } else {
+                    out.insert(key.clone(), sanitize_value(item, depth + 1));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+    }
+}
+
+/// Whether a field name looks secret-bearing.
+fn is_secret_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "token"
+            | "tokens"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "secrets"
+            | "authorization"
+            | "auth"
+            | "apikey"
+            | "apikeys"
+            | "accesskey"
+            | "accesskeys"
+            | "credentials"
+            | "credential"
+            | "accesstoken"
+            | "refreshtoken"
+            | "sessionid"
+            | "session"
+            | "privatekey"
+            | "cookie"
+            | "setcookie"
+            | "jwt"
+            | "passphrase"
+            | "bearer"
+    ) || normalized.ends_with("token")
+        || normalized.ends_with("password")
+        || normalized.ends_with("secret")
+        || normalized.ends_with("apikey")
+        || normalized.ends_with("accesskey")
+        || normalized.ends_with("privatekey")
+        || normalized.ends_with("secretkey")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4045,5 +5051,1502 @@ expect_status = [200]
         .expect("remote policy allows remote base_url");
         assert_eq!(allowed.base_url(), "https://api.example.com");
         assert_eq!(allowed.policy(), BaseUrlPolicy::new(true, true));
+    }
+    // -------------------------------------------------------------------
+    // T5.3: verdict reconciliation
+    // -------------------------------------------------------------------
+
+    fn t53_citation(file: &str, snippet: &str) -> Citation {
+        Citation {
+            file: file.to_owned(),
+            start_line: 1,
+            end_line: 1,
+            snippet: snippet.to_owned(),
+        }
+    }
+
+    fn t53_property(
+        schema_type: SchemaType,
+        required: bool,
+        file: &str,
+        snippet: &str,
+    ) -> PropertyDraft {
+        PropertyDraft {
+            schema_type,
+            required,
+            citation: t53_citation(file, snippet),
+            description: None,
+            properties: BTreeMap::new(),
+            items: None,
+        }
+    }
+
+    fn t53_schema() -> SchemaFragment {
+        let mut properties = BTreeMap::new();
+        properties.insert(
+            "id".to_owned(),
+            t53_property(
+                SchemaType::String,
+                true,
+                "sim/src/domain.rs",
+                "pub id: String,",
+            ),
+        );
+        properties.insert(
+            "seed".to_owned(),
+            t53_property(
+                SchemaType::Integer,
+                true,
+                "sim/src/domain.rs",
+                "pub seed: u64,",
+            ),
+        );
+        SchemaFragment {
+            task_id: "schema:RunSummary".to_owned(),
+            name: "RunSummary".to_owned(),
+            source_kind: crate::core::fragment::SourceKind::DeterministicStatic,
+            citation: t53_citation("sim/src/domain.rs", "pub struct RunSummary {"),
+            description: None,
+            properties,
+        }
+    }
+
+    fn t53_route(
+        security: Option<crate::core::fragment::SecurityDraft>,
+        transport: Transport,
+    ) -> RouteFragment {
+        let mut responses = BTreeMap::new();
+        responses.insert(
+            "200".to_owned(),
+            ResponseDraft {
+                content_type: Some("application/json".to_owned()),
+                schema_ref: Some("RunSummary".to_owned()),
+                properties: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                citation: t53_citation("sim/src/server.rs", "Json(summary)"),
+                description: None,
+            },
+        );
+        RouteFragment {
+            task_id: "route:GET /api/runs/{id}".to_owned(),
+            method: crate::core::discovery::Method::Get,
+            path: "/api/runs/{id}".to_owned(),
+            transport,
+            operation_citation: t53_citation("sim/src/server.rs", ".route(\"/api/runs/{id}\""),
+            handler_citation: t53_citation("sim/src/server.rs", "async fn get_run("),
+            summary: None,
+            description: None,
+            security,
+            parameters: Vec::new(),
+            request_body: None,
+            responses,
+        }
+    }
+
+    fn t53_step(
+        name: &str,
+        path_template: &str,
+        status: u16,
+        matched: bool,
+        response: Option<serde_json::Value>,
+    ) -> StepOutcome {
+        let response_content_type = response.as_ref().map(|_| "application/json".to_owned());
+        StepOutcome {
+            name: name.to_owned(),
+            method: Method::Get,
+            path_template: path_template.to_owned(),
+            path_resolved: None,
+            status: Some(status),
+            status_matched: matched,
+            expected_status: vec![200],
+            unauthenticated_status: None,
+            saved_variables: BTreeMap::new(),
+            response_json: response,
+            response_content_type,
+            error: None,
+        }
+    }
+
+    fn t53_run(steps: Vec<StepOutcome>) -> ProbeRunResult {
+        ProbeRunResult {
+            base_url: "http://127.0.0.1:8080".to_owned(),
+            auth_configured: false,
+            steps,
+        }
+    }
+
+    fn t53_target<'a>(route: &'a RouteFragment, schema: &'a SchemaFragment) -> ProbeTarget<'a> {
+        ProbeTarget {
+            step_name: "get-run",
+            route_task_id: "route:GET /api/runs/{id}",
+            route,
+            schemas: BTreeMap::from([("RunSummary".to_owned(), schema)]),
+        }
+    }
+
+    #[test]
+    fn reconcile_confirms_fields_through_ref_schema_preserving_citations() {
+        let schema = t53_schema();
+        let route = t53_route(None, Transport::Http);
+        let response = serde_json::json!({ "id": "run", "seed": 7 });
+        let run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(response),
+        )]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+
+        assert_eq!(result.skipped, 0);
+        assert_eq!(result.mismatched, 0);
+        assert_eq!(result.confirmed, 3, "{result:?}");
+        assert_eq!(result.requeues.len(), 0);
+
+        // Status element upgrades on the route task with the draft citation.
+        let status_update = result
+            .updates
+            .iter()
+            .find(|update| update.element_kind == "statusCode")
+            .expect("status update");
+        assert_eq!(
+            status_update.pointer,
+            "/paths/GET ~1api~1runs~1{id}/responses/200"
+        );
+        assert_eq!(status_update.task_id, "route:GET /api/runs/{id}");
+        assert_eq!(status_update.element_kind, "statusCode");
+        assert_eq!(status_update.evidence, "observed:1");
+        assert_eq!(
+            status_update.citation,
+            Some(route.responses["200"].citation.clone())
+        );
+
+        // $ref traversal: shared schema properties upgrade on the schema task
+        // with their own citations preserved.
+        let id_update = result
+            .updates
+            .iter()
+            .find(|update| update.pointer.ends_with("/properties/id"))
+            .expect("id update");
+        assert_eq!(id_update.task_id, "schema:RunSummary");
+        // Shared-schema properties are `requestField` (matching app.rs's
+        // KeptElementRecord for schema fragments), not `responseField`.
+        assert_eq!(id_update.element_kind, "requestField");
+        assert_eq!(id_update.evidence, "observed:1");
+        assert_eq!(
+            id_update.citation,
+            Some(t53_citation("sim/src/domain.rs", "pub id: String,"))
+        );
+        let seed_update = result
+            .updates
+            .iter()
+            .find(|update| update.pointer.ends_with("/properties/seed"))
+            .expect("seed update");
+        assert_eq!(seed_update.element_kind, "requestField");
+        assert_eq!(seed_update.evidence, "observed:1");
+    }
+
+    #[test]
+    fn reconcile_increments_existing_observed_counts() {
+        let schema = t53_schema();
+        let route = t53_route(None, Transport::Http);
+        let run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({ "id": "run", "seed": 7 })),
+        )]);
+        let mut existing = ExistingEvidence::new();
+        existing.insert(
+            "/components/schemas/RunSummary/properties/id".to_owned(),
+            Evidence::Observed(2),
+        );
+        let result = reconcile_run(&run, &[t53_target(&route, &schema)], &existing);
+        let id_update = result
+            .updates
+            .iter()
+            .find(|update| update.pointer.ends_with("/properties/id"))
+            .expect("id update");
+        assert_eq!(id_update.evidence, "observed:3");
+    }
+
+    #[test]
+    fn reconcile_type_mismatch_missing_required_and_undocumented_fields() {
+        let schema = t53_schema();
+        let route = t53_route(None, Transport::Http);
+        // `seed` has the wrong type; `id` (required) is missing; `extra` and
+        // `token` are undocumented.
+        let response = serde_json::json!({
+            "seed": "seven",
+            "extra": true,
+            "token": "super-secret",
+        });
+        let run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(response.clone()),
+        )]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+
+        assert_eq!(result.mismatched, 4, "{:?}", result.requeues);
+        assert_eq!(result.requeues.len(), 4);
+        // Every field-level requeue carries the live status and a sanitized
+        // response excerpt (blueprint section 9).
+        let sanitized = sanitize_response_json(&response);
+        for requeue in &result.requeues {
+            assert_eq!(requeue.http_status, Some(200), "{requeue:?}");
+            assert_eq!(
+                requeue.response_json.as_ref(),
+                Some(&sanitized),
+                "{requeue:?}"
+            );
+            assert_eq!(requeue.element_kind.as_deref(), Some("requestField"));
+            assert_eq!(requeue.task_id, "schema:RunSummary");
+            assert_eq!(requeue.target_key, "RunSummary");
+        }
+
+        let mismatch = result
+            .requeues
+            .iter()
+            .find(|requeue| {
+                requeue
+                    .pointer
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("/properties/seed")
+            })
+            .expect("seed mismatch");
+        assert_eq!(mismatch.verdict, "typeMismatch");
+        assert_eq!(mismatch.expected.as_deref(), Some("int"));
+        assert_eq!(mismatch.observed.as_deref(), Some("string"));
+
+        let missing = result
+            .requeues
+            .iter()
+            .find(|requeue| {
+                requeue
+                    .pointer
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("/properties/id")
+            })
+            .expect("id missing");
+        assert_eq!(missing.verdict, "missingRequired");
+        assert!(missing.observed.is_none());
+
+        let extra = result
+            .requeues
+            .iter()
+            .find(|requeue| {
+                requeue
+                    .pointer
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("/properties/extra")
+            })
+            .expect("extra undocumented");
+        assert_eq!(extra.verdict, "undocumentedField");
+        assert_eq!(extra.observed.as_deref(), Some("bool"));
+
+        let token = result
+            .requeues
+            .iter()
+            .find(|requeue| {
+                requeue
+                    .pointer
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("/properties/token")
+            })
+            .expect("token undocumented");
+        assert_eq!(token.verdict, "undocumentedField");
+        assert_eq!(
+            token.response_json.as_ref().unwrap()["token"],
+            serde_json::json!("[redacted]")
+        );
+
+        // Only the status element was confirmed; no field upgrades.
+        assert_eq!(result.confirmed, 1);
+        assert!(
+            result
+                .updates
+                .iter()
+                .all(|update| update.element_kind == "statusCode")
+        );
+    }
+
+    #[test]
+    fn reconcile_json_number_tags_do_not_coerce() {
+        let mut schema = t53_schema();
+        schema.properties.insert(
+            "ratio".to_owned(),
+            t53_property(
+                SchemaType::Number,
+                false,
+                "sim/src/domain.rs",
+                "pub ratio: f64,",
+            ),
+        );
+        let route = t53_route(None, Transport::Http);
+        // A JSON integer observed for a drafted `number` field is a mismatch:
+        // the probe model keeps `int` and `number` distinct.
+        let run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({ "id": "run", "seed": 7, "ratio": 3 })),
+        )]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        let ratio = result
+            .requeues
+            .iter()
+            .find(|requeue| {
+                requeue
+                    .pointer
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("/properties/ratio")
+            })
+            .expect("ratio mismatch");
+        assert_eq!(ratio.verdict, "typeMismatch");
+        assert_eq!(ratio.expected.as_deref(), Some("number"));
+        assert_eq!(ratio.observed.as_deref(), Some("int"));
+    }
+
+    #[test]
+    fn reconcile_unexpected_status_requeues_operation_only() {
+        let schema = t53_schema();
+        let route = t53_route(None, Transport::Http);
+        let run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            500,
+            false,
+            Some(serde_json::json!({ "error": "boom", "token": "super-secret" })),
+        )]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+
+        assert_eq!(result.mismatched, 1);
+        assert_eq!(result.confirmed, 0);
+        assert_eq!(result.requeues.len(), 1);
+        let requeue = &result.requeues[0];
+        assert_eq!(requeue.verdict, "unexpectedStatus");
+        assert_eq!(
+            requeue.pointer.as_deref(),
+            Some("/paths/GET ~1api~1runs~1{id}")
+        );
+        assert_eq!(requeue.element_kind.as_deref(), Some("operation"));
+        assert_eq!(requeue.http_status, Some(500));
+        // Response JSON is sanitized even on status mismatches.
+        let response = requeue.response_json.as_ref().expect("response");
+        assert_eq!(response["token"], serde_json::json!("[redacted]"));
+        assert_eq!(response["error"], serde_json::json!("boom"));
+    }
+
+    #[test]
+    fn reconcile_non_json_routes_confirm_status_and_content_type_only() {
+        let schema = t53_schema();
+        // SSE transport with drafted and observed event-stream media types:
+        // parameter differences are ignored and only the status is confirmed.
+        let mut sse_route = t53_route(None, Transport::Sse);
+        sse_route.responses.get_mut("200").unwrap().content_type =
+            Some("text/event-stream".to_owned());
+        let mut sse_step = t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}/replay/stream",
+            200,
+            true,
+            None,
+        );
+        sse_step.response_content_type = Some("Text/Event-Stream; charset=utf-8".to_owned());
+        let sse_run = t53_run(vec![sse_step]);
+        let result = reconcile_run(
+            &sse_run,
+            &[t53_target(&sse_route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.confirmed, 1);
+        assert_eq!(result.mismatched, 0);
+        assert!(
+            result
+                .updates
+                .iter()
+                .all(|update| update.element_kind == "statusCode")
+        );
+
+        // Binary media type on an HTTP route drafted as image/jpeg: compatible
+        // (parameters ignored), so only the status is confirmed.
+        let mut binary_route = t53_route(None, Transport::Http);
+        binary_route.responses.get_mut("200").unwrap().content_type = Some("image/jpeg".to_owned());
+        let mut binary_step = t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::Value::Null),
+        );
+        binary_step.response_content_type = Some("image/jpeg; charset=binary".to_owned());
+        binary_step.response_json = None;
+        let binary_run = t53_run(vec![binary_step]);
+        let result = reconcile_run(
+            &binary_run,
+            &[t53_target(&binary_route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.confirmed, 1);
+        assert_eq!(result.mismatched, 0);
+        assert_eq!(result.updates.len(), 1);
+    }
+
+    #[test]
+    fn reconcile_content_type_mismatch_requeues_status_without_update() {
+        let schema = t53_schema();
+        let route = t53_route(None, Transport::Http);
+
+        // Drafted application/json but observed non-JSON: must requeue, not
+        // silently confirm the status.
+        let mut html_step = t53_step("get-run", "/api/runs/{{run_id}}", 200, true, None);
+        html_step.response_content_type = Some("text/html; charset=utf-8".to_owned());
+        let result = reconcile_run(
+            &t53_run(vec![html_step]),
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.confirmed, 0);
+        assert_eq!(result.mismatched, 1);
+        assert!(result.updates.is_empty(), "{:?}", result.updates);
+        assert_eq!(result.requeues.len(), 1);
+        let requeue = &result.requeues[0];
+        assert_eq!(
+            requeue.pointer.as_deref(),
+            Some("/paths/GET ~1api~1runs~1{id}/responses/200")
+        );
+        assert_eq!(requeue.element_kind.as_deref(), Some("statusCode"));
+        assert_eq!(requeue.verdict, "typeMismatch");
+        assert_eq!(requeue.expected.as_deref(), Some("application/json"));
+        assert_eq!(
+            requeue.observed.as_deref(),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(requeue.http_status, Some(200));
+
+        // Non-JSON route whose drafted and observed media types disagree.
+        let mut sse_route = t53_route(None, Transport::Sse);
+        sse_route.responses.get_mut("200").unwrap().content_type =
+            Some("text/event-stream".to_owned());
+        let mut sse_step = t53_step("get-run", "/api/runs/{{run_id}}", 200, true, None);
+        sse_step.response_content_type = Some("text/plain".to_owned());
+        let result = reconcile_run(
+            &t53_run(vec![sse_step]),
+            &[t53_target(&sse_route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.confirmed, 0);
+        assert_eq!(result.mismatched, 1);
+        assert!(result.updates.is_empty());
+        assert_eq!(result.requeues[0].verdict, "typeMismatch");
+        assert_eq!(
+            result.requeues[0].expected.as_deref(),
+            Some("text/event-stream")
+        );
+        assert_eq!(result.requeues[0].observed.as_deref(), Some("text/plain"));
+
+        // Media types normalize (case, parameters) before comparison.
+        let mut combined = t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({ "id": "run", "seed": 7 })),
+        );
+        combined.response_content_type = Some("Application/JSON; charset=UTF-8".to_owned());
+        let result = reconcile_run(
+            &t53_run(vec![combined]),
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.mismatched, 0, "{:?}", result.requeues);
+        assert_eq!(result.confirmed, 3);
+    }
+
+    #[test]
+    fn reconcile_invalid_json_body_requeues_with_no_response_json() {
+        let schema = t53_schema();
+        let route = t53_route(None, Transport::Http);
+        let mut step = t53_step("get-run", "/api/runs/{{run_id}}", 200, true, None);
+        step.response_content_type = Some("application/json".to_owned());
+        let result = reconcile_run(
+            &t53_run(vec![step]),
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        // Status is confirmed; the unparseable/empty JSON body is requeued.
+        assert_eq!(result.confirmed, 1);
+        assert_eq!(result.mismatched, 1);
+        let requeue = result
+            .requeues
+            .iter()
+            .find(|requeue| requeue.observed.as_deref() == Some("invalid-json"))
+            .expect("invalid-json requeue");
+        assert_eq!(requeue.verdict, "typeMismatch");
+        assert_eq!(requeue.element_kind.as_deref(), Some("statusCode"));
+        assert!(requeue.response_json.is_none());
+        assert_eq!(requeue.http_status, Some(200));
+        assert_eq!(
+            requeue.pointer.as_deref(),
+            Some("/paths/GET ~1api~1runs~1{id}/responses/200")
+        );
+    }
+
+    #[test]
+    fn reconcile_body_level_status_pointer_requeues_use_status_code_kind() {
+        let schema = t53_schema();
+        let route = t53_route(None, Transport::Http);
+        let status_pointer = "/paths/GET ~1api~1runs~1{id}/responses/200";
+
+        // Non-object JSON body.
+        let non_object_run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!(["not", "an", "object"])),
+        )]);
+        let result = reconcile_run(
+            &non_object_run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.mismatched, 1);
+        let requeue = result
+            .requeues
+            .iter()
+            .find(|requeue| requeue.pointer.as_deref() == Some(status_pointer))
+            .expect("non-object requeue");
+        assert_eq!(requeue.verdict, "typeMismatch");
+        assert_eq!(requeue.element_kind.as_deref(), Some("statusCode"));
+        assert_eq!(requeue.observed.as_deref(), Some("array"));
+
+        // Dangling `$ref` at probe time.
+        let mut dangling_route = t53_route(None, Transport::Http);
+        dangling_route.responses.get_mut("200").unwrap().schema_ref = Some("Missing".to_owned());
+        let dangling_run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({ "id": "run" })),
+        )]);
+        let result = reconcile_run(
+            &dangling_run,
+            &[t53_target(&dangling_route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.mismatched, 1);
+        let requeue = result
+            .requeues
+            .iter()
+            .find(|requeue| requeue.pointer.as_deref() == Some(status_pointer))
+            .expect("dangling ref requeue");
+        assert_eq!(requeue.verdict, "undocumentedField");
+        assert_eq!(requeue.element_kind.as_deref(), Some("statusCode"));
+        assert_eq!(requeue.expected.as_deref(), Some("Missing"));
+    }
+
+    #[test]
+    fn reconcile_missing_draft_response_requeues_status_without_phantom_update() {
+        let schema = t53_schema();
+        let mut route = t53_route(None, Transport::Http);
+        route.responses.clear();
+        let response = serde_json::json!({ "id": "run", "seed": 7, "token": "super-secret" });
+        let run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(response),
+        )]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        // No phantom `/responses/200` EvidenceUpdate.
+        assert!(result.updates.is_empty(), "{:?}", result.updates);
+        assert_eq!(result.confirmed, 0);
+        assert_eq!(result.mismatched, 1);
+        assert_eq!(result.requeues.len(), 1);
+        let requeue = &result.requeues[0];
+        assert_eq!(
+            requeue.pointer.as_deref(),
+            Some("/paths/GET ~1api~1runs~1{id}/responses/200")
+        );
+        assert_eq!(requeue.element_kind.as_deref(), Some("statusCode"));
+        assert_eq!(requeue.verdict, "undocumentedField");
+        assert!(requeue.expected.is_none());
+        assert_eq!(requeue.observed.as_deref(), Some("200"));
+        assert_eq!(requeue.http_status, Some(200));
+        assert_eq!(
+            requeue.response_json.as_ref().unwrap()["token"],
+            serde_json::json!("[redacted]")
+        );
+    }
+
+    #[test]
+    fn reconcile_range_and_default_drafts_upgrade_the_matched_pointer() {
+        let schema = t53_schema();
+        let body = serde_json::json!({ "id": "run", "seed": 7 });
+
+        for (key, expected_pointer) in [
+            ("2XX", "/paths/GET ~1api~1runs~1{id}/responses/2XX"),
+            ("default", "/paths/GET ~1api~1runs~1{id}/responses/default"),
+        ] {
+            let mut route = t53_route(None, Transport::Http);
+            let draft = route.responses.remove("200").expect("draft");
+            route.responses.insert(key.to_owned(), draft);
+            let run = t53_run(vec![t53_step(
+                "get-run",
+                "/api/runs/{{run_id}}",
+                200,
+                true,
+                Some(body.clone()),
+            )]);
+            let result = reconcile_run(
+                &run,
+                &[t53_target(&route, &schema)],
+                &ExistingEvidence::new(),
+            );
+            assert_eq!(result.mismatched, 0, "{key}: {:?}", result.requeues);
+            let status_update = result
+                .updates
+                .iter()
+                .find(|update| update.element_kind == "statusCode")
+                .expect("status update");
+            assert_eq!(status_update.pointer, expected_pointer);
+            assert!(
+                !result
+                    .updates
+                    .iter()
+                    .any(|update| update.pointer.ends_with("/responses/200")),
+                "{key}: phantom concrete-status pointer"
+            );
+            assert!(
+                result
+                    .updates
+                    .iter()
+                    .any(|update| update.pointer.ends_with("/properties/id"))
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_duplicate_confirmations_accumulate_into_one_update() {
+        let schema = t53_schema();
+        let route = t53_route(None, Transport::Http);
+        let response = serde_json::json!({ "id": "run", "seed": 7 });
+        let run = t53_run(vec![
+            t53_step(
+                "get-run",
+                "/api/runs/{{run_id}}",
+                200,
+                true,
+                Some(response.clone()),
+            ),
+            t53_step(
+                "get-run",
+                "/api/runs/{{run_id}}",
+                200,
+                true,
+                Some(response.clone()),
+            ),
+        ]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.confirmed, 6);
+        assert_eq!(result.mismatched, 0);
+        assert_eq!(result.updates.len(), 3, "{:?}", result.updates);
+        for update in &result.updates {
+            assert_eq!(update.evidence, "observed:2", "{update:?}");
+        }
+
+        // Existing observed:1 plus two confirmations -> observed:3, with the
+        // same single update per pointer.
+        let mut existing = ExistingEvidence::new();
+        existing.insert(
+            "/components/schemas/RunSummary/properties/id".to_owned(),
+            Evidence::Observed(1),
+        );
+        let result = reconcile_run(&run, &[t53_target(&route, &schema)], &existing);
+        assert_eq!(result.updates.len(), 3, "{:?}", result.updates);
+        let id_update = result
+            .updates
+            .iter()
+            .find(|update| update.pointer.ends_with("/properties/id"))
+            .expect("id update");
+        assert_eq!(id_update.evidence, "observed:3");
+        let status_update = result
+            .updates
+            .iter()
+            .find(|update| update.element_kind == "statusCode")
+            .expect("status update");
+        assert_eq!(status_update.evidence, "observed:2");
+    }
+
+    #[test]
+    fn reconcile_array_items_confirm_and_type_mismatch() {
+        let mut schema = t53_schema();
+        let items_citation = t53_citation("sim/src/domain.rs", "// Vec<String> item");
+        let mut items = t53_property(
+            SchemaType::String,
+            true,
+            "sim/src/domain.rs",
+            "// Vec<String> item",
+        );
+        items.citation = items_citation.clone();
+        let mut tags = t53_property(
+            SchemaType::Array,
+            false,
+            "sim/src/domain.rs",
+            "pub tags: Vec<String>,",
+        );
+        tags.items = Some(Box::new(items));
+        schema.properties.insert("tags".to_owned(), tags);
+        let route = t53_route(None, Transport::Http);
+        let items_pointer = "/components/schemas/RunSummary/properties/tags/items";
+
+        // First element type matches: `/items` is confirmed with the items
+        // citation and a shared-schema requestField kind.
+        let ok_run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({
+                "id": "run",
+                "seed": 7,
+                "tags": ["alpha"],
+            })),
+        )]);
+        let result = reconcile_run(
+            &ok_run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.mismatched, 0, "{:?}", result.requeues);
+        let items_update = result
+            .updates
+            .iter()
+            .find(|update| update.pointer == items_pointer)
+            .expect("items update");
+        assert_eq!(items_update.element_kind, "requestField");
+        assert_eq!(items_update.task_id, "schema:RunSummary");
+        assert_eq!(items_update.evidence, "observed:1");
+        assert_eq!(items_update.citation, Some(items_citation.clone()));
+
+        // Vec<String> observed as [1]: the property is an array, but `/items`
+        // is an int where string was drafted -> typeMismatch requeue.
+        let response = serde_json::json!({
+            "id": "run",
+            "seed": 7,
+            "tags": [1],
+        });
+        let bad_run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(response.clone()),
+        )]);
+        let result = reconcile_run(
+            &bad_run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.mismatched, 1, "{:?}", result.requeues);
+        assert!(
+            !result
+                .updates
+                .iter()
+                .any(|update| update.pointer == items_pointer)
+        );
+        let requeue = result
+            .requeues
+            .iter()
+            .find(|requeue| requeue.pointer.as_deref() == Some(items_pointer))
+            .expect("items mismatch");
+        assert_eq!(requeue.verdict, "typeMismatch");
+        assert_eq!(requeue.expected.as_deref(), Some("string"));
+        assert_eq!(requeue.observed.as_deref(), Some("int"));
+        assert_eq!(requeue.element_kind.as_deref(), Some("requestField"));
+        assert_eq!(requeue.task_id, "schema:RunSummary");
+        assert_eq!(requeue.target_key, "RunSummary");
+        assert_eq!(requeue.http_status, Some(200));
+        assert_eq!(
+            requeue.response_json.as_ref(),
+            Some(&sanitize_response_json(&response))
+        );
+
+        // Empty array: no element was observed, so `/items` is skipped
+        // entirely (no confirm and no requeue). Previously this produced a
+        // false `missingRequired` requeue; the optional array property itself
+        // is still confirmed.
+        let empty_run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({
+                "id": "run",
+                "seed": 7,
+                "tags": [],
+            })),
+        )]);
+        let result = reconcile_run(
+            &empty_run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.mismatched, 0, "{:?}", result.requeues);
+        assert!(result.requeues.is_empty(), "{:?}", result.requeues);
+        assert_eq!(result.confirmed, 4, "{result:?}");
+        assert!(
+            !result
+                .updates
+                .iter()
+                .any(|update| update.pointer == items_pointer),
+            "{:?}",
+            result.updates
+        );
+        let tags_update = result
+            .updates
+            .iter()
+            .find(|update| update.pointer.ends_with("/properties/tags"))
+            .expect("tags update");
+        assert_eq!(tags_update.evidence, "observed:1");
+    }
+
+    #[test]
+    fn reconcile_absent_optional_array_confirms_property_and_skips_items() {
+        let mut schema = t53_schema();
+        let items = t53_property(
+            SchemaType::String,
+            true,
+            "sim/src/domain.rs",
+            "// Vec<String> item",
+        );
+        let mut tags = t53_property(
+            SchemaType::Array,
+            false,
+            "sim/src/domain.rs",
+            "pub tags: Vec<String>,",
+        );
+        tags.items = Some(Box::new(items));
+        schema.properties.insert("tags".to_owned(), tags);
+        let route = t53_route(None, Transport::Http);
+        let items_pointer = "/components/schemas/RunSummary/properties/tags/items";
+        let run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({ "id": "run", "seed": 7 })),
+        )]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.mismatched, 0, "{:?}", result.requeues);
+        assert!(result.requeues.is_empty(), "{:?}", result.requeues);
+        assert_eq!(result.confirmed, 4, "{result:?}");
+        let tags_update = result
+            .updates
+            .iter()
+            .find(|update| update.pointer.ends_with("/properties/tags"))
+            .expect("tags update");
+        assert_eq!(tags_update.evidence, "observed:1");
+        assert!(
+            !result
+                .updates
+                .iter()
+                .any(|update| update.pointer == items_pointer),
+            "{:?}",
+            result.updates
+        );
+    }
+
+    #[test]
+    fn reconcile_requeue_helpers_map_to_payload_fields() {
+        let sanitized = sanitize_response_json(&serde_json::json!({
+            "ok": true,
+            "token": "super-secret",
+        }));
+        let requeue = ProbeRequeue {
+            task_id: "route:GET /api/runs/{id}".to_owned(),
+            target_key: "GET /api/runs/{id}".to_owned(),
+            pointer: Some("/paths/GET ~1api~1runs~1{id}/responses/200".to_owned()),
+            element_kind: Some("statusCode".to_owned()),
+            verdict: "typeMismatch".to_owned(),
+            expected: Some("application/json".to_owned()),
+            observed: Some("text/plain".to_owned()),
+            http_status: Some(200),
+            response_json: Some(sanitized),
+        };
+        assert_eq!(requeue.requeue_task_id(), "requeue:GET /api/runs/{id}");
+        let raw = requeue
+            .response_json_string()
+            .expect("response json string");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(parsed["token"], serde_json::json!("[redacted]"));
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+
+        let no_body = ProbeRequeue {
+            response_json: None,
+            ..requeue
+        };
+        assert_eq!(no_body.response_json_string(), None);
+    }
+
+    #[test]
+    fn reconcile_unauthenticated_security_checks() {
+        let schema = t53_schema();
+        let security = crate::core::fragment::SecurityDraft {
+            scheme: "bearer".to_owned(),
+            name: "operatorPasscode".to_owned(),
+            header_name: None,
+            citation: t53_citation("sim/src/server.rs", "require_write_gate(&state, &headers)"),
+        };
+        let route = t53_route(Some(security), Transport::Http);
+
+        // 401 confirms the guard: security upgrades to observed(1) with its
+        // original citation preserved.
+        let mut step = t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({ "id": "run", "seed": 7 })),
+        );
+        step.unauthenticated_status = Some(401);
+        let run = t53_run(vec![step]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        let security_update = result
+            .updates
+            .iter()
+            .find(|update| update.element_kind == "security")
+            .expect("security update");
+        assert_eq!(
+            security_update.pointer,
+            "/paths/GET ~1api~1runs~1{id}/security"
+        );
+        assert_eq!(security_update.evidence, "observed:1");
+        assert_eq!(
+            security_update.citation,
+            Some(t53_citation(
+                "sim/src/server.rs",
+                "require_write_gate(&state, &headers)"
+            ))
+        );
+
+        // 200 without auth requeues the security element.
+        let mut open_step = t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({ "id": "run", "seed": 7 })),
+        );
+        open_step.unauthenticated_status = Some(200);
+        let run = t53_run(vec![open_step]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        let security_requeue = result
+            .requeues
+            .iter()
+            .find(|requeue| requeue.element_kind.as_deref() == Some("security"))
+            .expect("security requeue");
+        assert_eq!(security_requeue.verdict, "unexpectedStatus");
+        assert_eq!(security_requeue.expected.as_deref(), Some("401,403"));
+        assert_eq!(security_requeue.observed.as_deref(), Some("200"));
+    }
+
+    #[test]
+    fn reconcile_nested_objects_and_array_items() {
+        let mut schema = t53_schema();
+        let mut nested = BTreeMap::new();
+        nested.insert(
+            "lat".to_owned(),
+            t53_property(
+                SchemaType::Number,
+                true,
+                "sim/src/domain.rs",
+                "pub lat: f64,",
+            ),
+        );
+        let mut location = t53_property(
+            SchemaType::Object,
+            true,
+            "sim/src/domain.rs",
+            "pub location: Location,",
+        );
+        location.properties = nested;
+        let mut tag = t53_property(
+            SchemaType::Array,
+            false,
+            "sim/src/domain.rs",
+            "pub tags: Vec<Tag>,",
+        );
+        let mut tag_items = t53_property(
+            SchemaType::Object,
+            true,
+            "sim/src/domain.rs",
+            "pub name: String,",
+        );
+        let mut tag_fields = BTreeMap::new();
+        tag_fields.insert(
+            "name".to_owned(),
+            t53_property(
+                SchemaType::String,
+                true,
+                "sim/src/domain.rs",
+                "pub name: String,",
+            ),
+        );
+        tag_items.properties = tag_fields;
+        tag.items = Some(Box::new(tag_items));
+        schema.properties.insert("location".to_owned(), location);
+        schema.properties.insert("tags".to_owned(), tag);
+
+        let route = t53_route(None, Transport::Http);
+        let run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({
+                "id": "run",
+                "seed": 7,
+                "location": { "lat": 12.5 },
+                "tags": [ { "name": "alpha" } ],
+            })),
+        )]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.mismatched, 0, "{:?}", result.requeues);
+        let pointers: Vec<&str> = result
+            .updates
+            .iter()
+            .map(|update| update.pointer.as_str())
+            .collect();
+        assert!(
+            pointers.contains(&"/components/schemas/RunSummary/properties/location/properties/lat")
+        );
+        assert!(
+            pointers
+                .contains(&"/components/schemas/RunSummary/properties/tags/items/properties/name")
+        );
+        let items_update = result
+            .updates
+            .iter()
+            .find(|update| update.pointer.ends_with("/properties/tags/items"))
+            .expect("items update");
+        assert_eq!(items_update.element_kind, "requestField");
+        assert_eq!(items_update.evidence, "observed:1");
+    }
+
+    #[test]
+    fn reconcile_inline_properties_upgrade_route_fragments() {
+        let schema = t53_schema();
+        let mut route = t53_route(None, Transport::Http);
+        let response = route.responses.get_mut("200").expect("response");
+        response.schema_ref = None;
+        response.properties.insert(
+            "message".to_owned(),
+            t53_property(
+                SchemaType::String,
+                true,
+                "sim/src/server.rs",
+                "json!({\"message\":",
+            ),
+        );
+        let run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({ "message": "ok" })),
+        )]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        let inline = result
+            .updates
+            .iter()
+            .find(|update| {
+                update
+                    .pointer
+                    .ends_with("/responses/200/properties/message")
+            })
+            .expect("inline update");
+        assert_eq!(inline.task_id, "route:GET /api/runs/{id}");
+        assert_eq!(inline.element_kind, "responseField");
+        assert_eq!(inline.evidence, "observed:1");
+        assert_eq!(
+            inline.citation,
+            Some(t53_citation("sim/src/server.rs", "json!({\"message\":"))
+        );
+
+        // Inline field mismatches requeue against the route target key with
+        // the live status and sanitized response.
+        let mismatch_run = t53_run(vec![t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({ "message": 42 })),
+        )]);
+        let result = reconcile_run(
+            &mismatch_run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.mismatched, 1);
+        let requeue = &result.requeues[0];
+        assert_eq!(requeue.element_kind.as_deref(), Some("responseField"));
+        assert_eq!(requeue.task_id, "route:GET /api/runs/{id}");
+        assert_eq!(requeue.target_key, "GET /api/runs/{id}");
+        assert_eq!(requeue.http_status, Some(200));
+        assert_eq!(
+            requeue.response_json.as_ref(),
+            Some(&sanitize_response_json(
+                &serde_json::json!({ "message": 42 })
+            ))
+        );
+    }
+
+    #[test]
+    fn reconcile_skips_steps_without_targets_or_responses() {
+        let schema = t53_schema();
+        let route = t53_route(None, Transport::Http);
+        let mut errored = t53_step("get-run", "/api/runs/{{run_id}}", 200, true, None);
+        errored.status = None;
+        errored.error = Some(ProbeRunError::Timeout {
+            step: "get-run".to_owned(),
+        });
+        let run = t53_run(vec![
+            errored,
+            t53_step("unknown-step", "/other", 200, true, None),
+        ]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.skipped, 2);
+        assert_eq!(result.confirmed, 0);
+        assert_eq!(result.mismatched, 0);
+    }
+
+    #[test]
+    fn reconcile_updates_are_sorted_and_requeues_deduplicated() {
+        let schema = t53_schema();
+        let route = t53_route(None, Transport::Http);
+        let mismatch_response = serde_json::json!({ "seed": "seven", "extra": 1 });
+        let run = t53_run(vec![
+            t53_step(
+                "get-run",
+                "/api/runs/{{run_id}}",
+                200,
+                true,
+                Some(mismatch_response.clone()),
+            ),
+            t53_step(
+                "get-run",
+                "/api/runs/{{run_id}}",
+                200,
+                true,
+                Some(mismatch_response),
+            ),
+        ]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        // Two identical mismatch runs produce one deduplicated requeue per
+        // (task, pointer, verdict).
+        let mut sorted = result.updates.clone();
+        sorted.sort_by(|a, b| a.pointer.cmp(&b.pointer));
+        assert_eq!(result.updates, sorted);
+        let unique: std::collections::BTreeSet<(String, Option<String>, String)> = result
+            .requeues
+            .iter()
+            .map(|requeue| {
+                (
+                    requeue.task_id.clone(),
+                    requeue.pointer.clone(),
+                    requeue.verdict.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(unique.len(), result.requeues.len(), "{:?}", result.requeues);
+    }
+
+    #[test]
+    fn reconcile_requeue_dedupe_retains_first_witness_status_and_body() {
+        let schema = t53_schema();
+        let mut route = t53_route(None, Transport::Http);
+        route.responses.clear();
+        let draft = t53_route(None, Transport::Http)
+            .responses
+            .remove("200")
+            .expect("draft");
+        route.responses.insert("default".to_owned(), draft);
+        let first_body = serde_json::json!({ "seed": "seven", "extra": 1 });
+        let second_body = serde_json::json!({ "seed": "eight", "extra": 2 });
+        let mut second_step = t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            201,
+            true,
+            Some(second_body.clone()),
+        );
+        second_step.expected_status = vec![200, 201];
+        let run = t53_run(vec![
+            t53_step(
+                "get-run",
+                "/api/runs/{{run_id}}",
+                200,
+                true,
+                Some(first_body.clone()),
+            ),
+            second_step,
+        ]);
+        let result = reconcile_run(
+            &run,
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        // Deduplication keeps the first witness in place, including its
+        // `http_status` and `response_json`; the differing second witness is
+        // dropped.
+        assert_eq!(result.requeues.len(), 3, "{:?}", result.requeues);
+        let first_sanitized = sanitize_response_json(&first_body);
+        for requeue in &result.requeues {
+            assert_eq!(requeue.http_status, Some(200), "{requeue:?}");
+            assert_eq!(
+                requeue.response_json.as_ref(),
+                Some(&first_sanitized),
+                "{requeue:?}"
+            );
+            assert_ne!(
+                requeue.response_json.as_ref(),
+                Some(&sanitize_response_json(&second_body))
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_vendor_plus_json_media_type_is_treated_as_json() {
+        assert!(is_json_media_type("application/vnd.api+json"));
+        assert!(is_json_media_type(
+            "Application/VND.API+JSON; charset=utf-8"
+        ));
+        assert!(media_types_compatible(
+            "application/json",
+            "application/vnd.api+json"
+        ));
+        assert!(media_types_compatible(
+            "application/vnd.api+json",
+            "application/json"
+        ));
+        assert!(!is_json_media_type("text/jsonp"));
+
+        let schema = t53_schema();
+        let mut route = t53_route(None, Transport::Http);
+        route.responses.get_mut("200").unwrap().content_type =
+            Some("application/vnd.api+json".to_owned());
+        let mut step = t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({ "id": "run", "seed": 7 })),
+        );
+        step.response_content_type = Some("application/vnd.api+json; charset=utf-8".to_owned());
+        let result = reconcile_run(
+            &t53_run(vec![step]),
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.mismatched, 0, "{:?}", result.requeues);
+        assert_eq!(result.confirmed, 3, "{result:?}");
+        assert!(
+            result
+                .updates
+                .iter()
+                .any(|update| update.pointer.ends_with("/properties/id"))
+        );
+        assert!(
+            result
+                .updates
+                .iter()
+                .any(|update| update.pointer.ends_with("/properties/seed"))
+        );
+    }
+
+    #[test]
+    fn reconcile_missing_draft_content_type_with_non_json_observed_confirms_status_only() {
+        let schema = t53_schema();
+        let mut route = t53_route(None, Transport::Http);
+        route.responses.get_mut("200").unwrap().content_type = None;
+        let mut step = t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            Some(serde_json::json!({ "id": "run", "seed": 7 })),
+        );
+        step.response_content_type = Some("text/html; charset=utf-8".to_owned());
+        let result = reconcile_run(
+            &t53_run(vec![step]),
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        // Observed non-JSON makes the route non-JSON; with the drafted media
+        // type absent there is nothing to compare, so only the status is
+        // confirmed and parsed JSON is ignored.
+        assert_eq!(result.mismatched, 0, "{:?}", result.requeues);
+        assert!(result.requeues.is_empty(), "{:?}", result.requeues);
+        assert_eq!(result.confirmed, 1, "{result:?}");
+        assert_eq!(result.updates.len(), 1, "{:?}", result.updates);
+        let update = &result.updates[0];
+        assert_eq!(update.pointer, "/paths/GET ~1api~1runs~1{id}/responses/200");
+        assert_eq!(update.element_kind, "statusCode");
+        assert_eq!(update.evidence, "observed:1");
+    }
+
+    #[test]
+    fn probe_targets_match_steps_by_canonical_path() {
+        let schema = t53_schema();
+        let route = t53_route(None, Transport::Http);
+        let target = t53_target(&route, &schema);
+        assert!(target.matches_step(&t53_step(
+            "get-run",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            None
+        )));
+        // Alternate placeholder spellings canonicalize to the same route.
+        let mut colon_route = t53_route(None, Transport::Http);
+        colon_route.path = "/api/runs/:id".to_owned();
+        let colon_target = ProbeTarget {
+            step_name: "other",
+            route_task_id: "route:GET /api/runs/:id",
+            route: &colon_route,
+            schemas: BTreeMap::new(),
+        };
+        assert!(colon_target.matches_step(&t53_step(
+            "any-name",
+            "/api/runs/{{run_id}}",
+            200,
+            true,
+            None
+        )));
+        // Different path does not match (name also differs).
+        assert!(!target.matches_step(&t53_step(
+            "list-users",
+            "/api/users/{{user_id}}",
+            200,
+            true,
+            None
+        )));
+        // A trailing query on the step path template is stripped before
+        // canonicalization.
+        assert!(target.matches_step(&t53_step(
+            "other-name",
+            "/api/runs/{{run_id}}?verbose=true",
+            200,
+            true,
+            None
+        )));
+        // Name match takes precedence over method/path mismatch.
+        assert!(target.matches_step(&t53_step("get-run", "/somewhere/else", 200, true, None)));
+    }
+
+    #[test]
+    fn sanitize_response_json_redacts_and_truncates() {
+        let value = serde_json::json!({
+            "ok": true,
+            "token": "abc",
+            "access_token": "abc",
+            "X-Api-Key": "abc",
+            "password": "abc",
+            "cookie": "abc",
+            "set-cookie": "abc",
+            "jwt": "abc",
+            "passphrase": "abc",
+            "session": "abc",
+            "bearer": "abc",
+            "user": { "Authorization": "Bearer x", "name": "ann" },
+            "long": "x".repeat(300),
+            "items": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        });
+        let sanitized = sanitize_response_json(&value);
+        assert_eq!(sanitized["ok"], serde_json::json!(true));
+        assert_eq!(sanitized["token"], serde_json::json!("[redacted]"));
+        assert_eq!(sanitized["access_token"], serde_json::json!("[redacted]"));
+        assert_eq!(sanitized["X-Api-Key"], serde_json::json!("[redacted]"));
+        assert_eq!(sanitized["password"], serde_json::json!("[redacted]"));
+        assert_eq!(sanitized["cookie"], serde_json::json!("[redacted]"));
+        assert_eq!(sanitized["set-cookie"], serde_json::json!("[redacted]"));
+        assert_eq!(sanitized["jwt"], serde_json::json!("[redacted]"));
+        assert_eq!(sanitized["passphrase"], serde_json::json!("[redacted]"));
+        assert_eq!(sanitized["session"], serde_json::json!("[redacted]"));
+        assert_eq!(sanitized["bearer"], serde_json::json!("[redacted]"));
+        assert_eq!(
+            sanitized["user"]["Authorization"],
+            serde_json::json!("[redacted]")
+        );
+        assert_eq!(sanitized["user"]["name"], serde_json::json!("ann"));
+        let long = sanitized["long"].as_str().expect("long");
+        assert!(long.contains("[truncated]"));
+        assert_eq!(sanitized["items"].as_array().expect("items").len(), 8);
     }
 }
