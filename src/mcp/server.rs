@@ -22,8 +22,18 @@
 //! Tool calls parse their JSON arguments into typed schemars-derived parameter
 //! structs. Malformed arguments become structured `invalid_arguments` tool
 //! errors (`isError: true`), while unknown tool names remain protocol-level
-//! `invalidParams` errors. The `nasca_spec_repo` prompt is not wired in this
-//! task (see later prompt tasks in §7).
+//! `invalidParams` errors.
+//!
+//! # Prompts
+//!
+//! The server advertises the MCP `prompts` capability and serves the built-in
+//! `nasca_spec_repo` prompt (blueprint §7 / issue #59). Its optional string
+//! arguments are `include` (comma- or whitespace-separated include globs for
+//! `nasca_discover`) and `max_tasks` (positive integer cap on submitted task
+//! fragments). `prompts/get` for any other name is a protocol-level
+//! `invalidParams` error. The prompt only returns guidance text: it carries no
+//! hidden workflow state and every step delegates to the same MCP tools and
+//! `App` payloads documented in §7.
 
 use std::error::Error;
 use std::fmt;
@@ -33,8 +43,10 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, JsonObject,
-    ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, Implementation, JsonObject, ListPromptsResult,
+    PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, Role, ServerCapabilities,
+    ServerConfig,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
@@ -78,6 +90,20 @@ impl Error for ServerError {
         }
     }
 }
+
+/// Stable name of the built-in MCP prompt guiding an agent through the full
+/// Nasca workflow (blueprint §7).
+pub const PROMPT_SPEC_REPO: &str = "nasca_spec_repo";
+
+/// Optional `include` prompt argument: comma- or whitespace-separated include
+/// globs forwarded to `nasca_discover`.
+pub const PROMPT_ARG_INCLUDE: &str = "include";
+
+/// Optional `max_tasks` prompt argument: positive integer cap on the number of
+/// task fragments submitted in one guided run.
+pub const PROMPT_ARG_MAX_TASKS: &str = "max_tasks";
+
+const PROMPT_SPEC_REPO_DESCRIPTION: &str = "Guide an agent through the full Nasca workflow: initialize and discover the repository, claim tasks, read self-contained source spans, draft citation-gated DraftFragment JSON, handle dropped elements, assemble OpenAPI 3.1.0 + evidence.json, and report coverage.";
 
 /// Nasca stdio MCP server bound to one repository root.
 #[derive(Debug, Clone)]
@@ -236,12 +262,45 @@ impl NascaServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for NascaServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("nasca", env!("CARGO_PKG_VERSION")))
-            .with_instructions(
-                "Nasca citation-backed OpenAPI 3.1.0 tools. Call nasca_init before other tools; \
-             tool results carry the same JSON payloads as `nasca --json`.",
-            )
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(Implementation::new("nasca", env!("CARGO_PKG_VERSION")))
+        .with_instructions(
+            "Nasca citation-backed OpenAPI 3.1.0 tools. Call nasca_init before other tools; \
+             tool results carry the same JSON payloads as `nasca --json`. Use the \
+             nasca_spec_repo prompt for the end-to-end guided workflow.",
+        )
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        Ok(ListPromptsResult::with_all_items(vec![spec_repo_prompt()]))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        if request.name != PROMPT_SPEC_REPO {
+            return Err(ErrorData::invalid_params(
+                format!("prompt not found: {}", request.name),
+                None,
+            ));
+        }
+        let arguments = request.arguments.unwrap_or_default();
+        let parsed = parse_spec_repo_arguments(&arguments)?;
+        let text = render_spec_repo_prompt(&parsed);
+        let result = GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+            .with_description(PROMPT_SPEC_REPO_DESCRIPTION);
+        Ok(result.into())
     }
 
     async fn call_tool(
@@ -280,6 +339,169 @@ impl ServerHandler for NascaServer {
     }
 }
 
+/// Prompt descriptor advertised by `prompts/list`.
+fn spec_repo_prompt() -> Prompt {
+    Prompt::new(
+        PROMPT_SPEC_REPO,
+        Some(PROMPT_SPEC_REPO_DESCRIPTION),
+        Some(vec![
+            PromptArgument::new(PROMPT_ARG_INCLUDE)
+                .with_description(
+                    "Optional comma- or whitespace-separated include glob patterns passed to \
+                     nasca_discover (for example \"src/api/**,src/routes/**\"). Omit to scan \
+                     the whole repository.",
+                )
+                .with_required(false),
+            PromptArgument::new(PROMPT_ARG_MAX_TASKS)
+                .with_description(
+                    "Optional positive integer cap on the number of task fragments drafted and \
+                     submitted in this run. Omit to process pending tasks until none remain.",
+                )
+                .with_required(false),
+        ]),
+    )
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SpecRepoPromptArgs {
+    include: Vec<String>,
+    max_tasks: Option<usize>,
+}
+
+fn parse_spec_repo_arguments(arguments: &JsonObject) -> Result<SpecRepoPromptArgs, ErrorData> {
+    let mut parsed = SpecRepoPromptArgs::default();
+    for (key, value) in arguments {
+        let Some(text) = value.as_str() else {
+            return Err(ErrorData::invalid_params(
+                format!("prompt argument {key:?} must be a string"),
+                None,
+            ));
+        };
+        match key.as_str() {
+            PROMPT_ARG_INCLUDE => {
+                let globs = split_include_globs(text);
+                if globs.is_empty() {
+                    return Err(ErrorData::invalid_params(
+                        "prompt argument \"include\" must contain at least one glob pattern",
+                        None,
+                    ));
+                }
+                parsed.include = globs;
+            }
+            PROMPT_ARG_MAX_TASKS => {
+                let parsed_value = text
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| *count >= 1);
+                let Some(max_tasks) = parsed_value else {
+                    return Err(ErrorData::invalid_params(
+                        "prompt argument \"max_tasks\" must be a positive integer",
+                        None,
+                    ));
+                };
+                parsed.max_tasks = Some(max_tasks);
+            }
+            _ => {
+                return Err(ErrorData::invalid_params(
+                    format!("unknown prompt argument: {key}"),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Split `include` on whitespace and on commas outside `{...}` brace groups,
+/// so brace-expanded globs like `homeassistant/components/{api,history}/**`
+/// stay intact.
+fn split_include_globs(text: &str) -> Vec<String> {
+    let mut globs = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '{' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                if !current.is_empty() {
+                    globs.push(std::mem::take(&mut current));
+                }
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !current.is_empty() {
+                    globs.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        globs.push(current);
+    }
+    globs
+}
+
+/// Render the `nasca_spec_repo` prompt message for the parsed arguments.
+///
+/// The text is intentionally self-contained and delegates every action to the
+/// real MCP tools and their documented CLI `--json` payload shapes.
+fn render_spec_repo_prompt(args: &SpecRepoPromptArgs) -> String {
+    let include_argument = if args.include.is_empty() {
+        "- include globs: (none supplied). Call nasca_discover with {\"include\": []} to scan the whole repository, or pass explicit include globs if you deliberately want a subset.".to_owned()
+    } else {
+        let discover_args = serde_json::json!({ PROMPT_ARG_INCLUDE: args.include }).to_string();
+        format!(
+            "- include globs: {}. Call nasca_discover with {} (use exactly these globs).",
+            args.include.join(", "),
+            discover_args
+        )
+    };
+    let max_tasks_argument = match args.max_tasks {
+        Some(max_tasks) => format!(
+            "- max_tasks: {max_tasks}. Draft and submit at most {max_tasks} task fragment(s) in this run, then stop and assemble."
+        ),
+        None => "- max_tasks: (none supplied). Process pending tasks until none remain.".to_owned(),
+    };
+    TEMPLATE
+        .replace("__INCLUDE_ARGUMENT__", &include_argument)
+        .replace("__MAX_TASKS_ARGUMENT__", &max_tasks_argument)
+}
+
+const TEMPLATE: &str = r#"You are generating a citation-backed OpenAPI 3.1.0 specification for the repository configured for this Nasca MCP server. Work through the MCP tools below in order. Never write raw OpenAPI YAML yourself: Rust emits openapi.yaml and evidence.json only from verified DraftFragment submissions.
+
+Caller arguments for this prompt:
+__INCLUDE_ARGUMENT__
+__MAX_TASKS_ARGUMENT__
+
+Workflow:
+1. Initialize if needed. If any tool reports workspace_not_initialized, call nasca_init with {} to initialize the server's configured repository root. Then call nasca_discover with the include argument above (or your own scoped globs).
+2. Loop on nasca_next. Call nasca_next with {} or optional {"kind":"schema"|"route"|"requeue","batch":1}. Nasca claims schema tasks before route tasks, so finish shared component schemas before route fragments that reference them. Each task carries task_id, kind, target_key, claim_id, source_kind (schema tasks only), self-contained source_spans (file/start_line/end_line/snippet for declaration, route, handler, property, and nearby schema spans), and schema_index (verified component schema names available for schema_ref). Stop when the returned tasks list is empty / remaining_counts.total is 0, or when you reach max_tasks if supplied.
+3. Read the source and draft a typed DraftFragment JSON object. Use the source_spans excerpts and read the real source files when needed; do not guess behavior.
+   - Schema task (Phase 1.5 shared component): {"kind":"schema","task_id":"schema:<Name>","name":"<Name>","source_kind":"deterministic_static|llm_draft (copy the task payload value exactly)","citation":{"file":"...","start_line":N,"end_line":N,"snippet":"..."},"description":"optional inferred text","properties":{"<field>":{"schema_type":"string|integer|number|boolean|array|object|null","required":true,"citation":{"file":"...","start_line":N,"end_line":N,"snippet":"..."},"description":"optional","properties":{},"items":null}}}. source_kind MUST match the task payload exactly (a mismatch fails with source_kind_mismatch); never claim deterministic_static for an LLM draft.
+   - Route task (Phase 2 operation): {"kind":"route","task_id":"route:<METHOD> <path>","method":"GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS","path":"/...","transport":"http|sse|websocket|static_fallback","operation_citation":{...route span...},"handler_citation":{...handler span...},"summary":"optional","description":"optional","security":{"scheme":"bearer|api_key|basic|digest|oauth2|openIdConnect","name":"...","header_name":"optional","citation":{...auth guard...}},"parameters":[{"name":"...","in":"query|path|header|cookie","required":true,"schema_type":"string","citation":{...}}],"request_body":{"content_type":"application/json","schema_ref":"<name from schema_index> (OR inline properties, never both)","citation":{...}},"responses":{"200":{"content_type":"application/json","schema_ref":"<name from schema_index> (OR inline properties, never both)","headers":{},"citation":{...}}}}. security, request_body, summary, and description are optional; responses must not be empty. Use exactly one of schema_ref or inline properties per body/response, never both.
+4. Citation rules (the deterministic gate verifies every cited element and drops failures):
+   - Cite repo-relative file:line as {"file":"...","start_line":N,"end_line":N,"snippet":"..."}.
+   - 1 <= start_line <= end_line <= file line count, and end_line - start_line <= 15 (maximum 15-line span).
+   - snippet must be the exact verbatim source text on [start_line..=end_line] (trailing whitespace per line is trimmed for comparison; keep indentation and every other character exact).
+   - Comments (// and #) are stripped before anchor checks, so a symbol that appears only in a comment does not count. Every field, parameter, header, or $ref identifier must appear on an identifier boundary in cited code (or via an explicit serialization rename such as #[serde(rename = "...")] or a Python dict key string); operation citations must anchor the router declaration or canonical route path/method.
+   - Status codes: 200 may cite an explicit 200/status symbol OR an adapter implicit-OK marker (for example Json(, IntoResponse, (StatusCode::OK, self.json(, self.json_message(, web.Response(). Non-200 statuses (201, 204, 400, 401, 404, 422, ...) MUST cite the numeric literal or the framework status symbol (for example StatusCode::CREATED or HTTPStatus.NOT_FOUND); implicit-OK markers never justify non-200 codes.
+   - security must cite the actual auth guard, middleware call, or requires_auth declaration.
+   - summary and description are optional inferred free text with no citation; they are kept as inferred only when attached to a parent element that passed verification.
+5. Submit and handle drops. Call nasca_submit with {"claim_id":"<claim_id from nasca_next>","fragment":<DraftFragment object>}. The result reports proposed/kept/dropped counts, kept_elements, and drops[] with pointer, element_kind, drop_reason (fileMissing, rangeInvalid, spanTooWide, snippetMismatch, anchorMismatch), and citation. If dropped > 0, inspect every drop reason, fix the citation against the real source, and resubmit the corrected fragment for the same claimed task (if the lease expired, claim it again with nasca_next). Never fabricate citations or smuggle symbols to make a drop pass; omit an element only when the code truly does not support it.
+6. Missing or dynamic routes. If adapters missed a route or the framework is unsupported, call nasca_register_route with {"method":"...","path":"/...","file":"...","start_line":N,"end_line":N,"snippet":"..."} plus optional handler_file/handler_start_line/handler_end_line/handler_snippet and transport (http, sse, websocket, static_fallback). Its operation citation goes through the same citation gate, and it refuses duplicates or routes already found deterministically. Then claim the new route task with nasca_next and draft it normally.
+7. Repeat the claim -> read spans -> draft -> submit cycle until no pending schema, route, or requeue tasks remain (respecting max_tasks if supplied).
+8. Assemble and report. Call nasca_assemble with {} to write openapi.yaml plus the evidence.json sidecar, or with {"inline_evidence":true} to attach x-evidence extensions inside openapi.yaml. Then call nasca_report for route coverage, drop rate, evidence mix, hygiene, and probe stats. nasca_check and nasca_probe may return a structured not_implemented tool error; report that and do not invent their results.
+
+Evidence grades: static (adapter-derived schema verified with source_kind deterministic_static), cited (verified citation-bearing element), inferred (summary/description kept only under a verified parent), observed(N) (upgraded only by a live probe)."#;
+
 fn parse_args<T: DeserializeOwned>(tool: &str, arguments: JsonObject) -> Result<T, ToolError> {
     serde_json::from_value(serde_json::Value::Object(arguments)).map_err(|err| {
         ToolError::new(
@@ -317,7 +539,7 @@ mod tests {
         assert_eq!(info.server_info.name, "nasca");
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
         assert!(info.capabilities.tools.is_some());
-        assert!(info.capabilities.prompts.is_none());
+        assert!(info.capabilities.prompts.is_some());
 
         let mut advertised: Vec<String> = server
             .tool_router
@@ -329,6 +551,150 @@ mod tests {
         let mut expected: Vec<String> = TOOL_NAMES.iter().map(|name| (*name).to_owned()).collect();
         expected.sort();
         assert_eq!(advertised, expected);
+    }
+
+    #[test]
+    fn spec_repo_prompt_advertises_descriptor_with_optional_arguments() {
+        let prompt = spec_repo_prompt();
+        assert_eq!(prompt.name, PROMPT_SPEC_REPO);
+        assert_eq!(prompt.name, "nasca_spec_repo");
+        assert!(
+            prompt
+                .description
+                .as_deref()
+                .is_some_and(|description| !description.is_empty())
+        );
+        let arguments = prompt.arguments.expect("prompt arguments");
+        let names: Vec<&str> = arguments
+            .iter()
+            .map(|argument| argument.name.as_str())
+            .collect();
+        assert_eq!(names, vec![PROMPT_ARG_INCLUDE, PROMPT_ARG_MAX_TASKS]);
+        assert!(
+            arguments
+                .iter()
+                .all(|argument| argument.required == Some(false))
+        );
+    }
+
+    #[test]
+    fn spec_repo_prompt_renders_workflow_and_reflects_arguments() {
+        let default_text =
+            render_spec_repo_prompt(&parse_spec_repo_arguments(&JsonObject::new()).unwrap());
+        for token in [
+            "nasca_init",
+            "nasca_discover",
+            "nasca_next",
+            "DraftFragment",
+            "nasca_submit",
+            "nasca_register_route",
+            "nasca_assemble",
+            "nasca_report",
+            "citation",
+            "15-line",
+            "verbatim",
+            "Comments (// and #) are stripped",
+            "implicit-OK",
+            "Non-200 statuses",
+            "inferred",
+            "parent element",
+            "source_kind",
+            "workspace_not_initialized",
+            "OpenAPI YAML",
+        ] {
+            assert!(
+                default_text.contains(token),
+                "prompt text missing {token:?}:\n{default_text}"
+            );
+        }
+        assert!(default_text.contains("(none supplied)"));
+
+        let mut arguments = JsonObject::new();
+        arguments.insert(
+            PROMPT_ARG_INCLUDE.to_owned(),
+            serde_json::json!("src/api/**, src/routes/**"),
+        );
+        arguments.insert(PROMPT_ARG_MAX_TASKS.to_owned(), serde_json::json!("3"));
+        let parsed = parse_spec_repo_arguments(&arguments).expect("valid prompt arguments");
+        assert_eq!(parsed.include, vec!["src/api/**", "src/routes/**"]);
+        assert_eq!(parsed.max_tasks, Some(3));
+        let text = render_spec_repo_prompt(&parsed);
+        assert!(
+            text.contains("{\"include\":[\"src/api/**\",\"src/routes/**\"]}"),
+            "include argument not reflected: {text}"
+        );
+        assert!(
+            text.contains("max_tasks: 3"),
+            "max_tasks not reflected: {text}"
+        );
+        assert!(text.contains("src/api/**"), "include globs missing: {text}");
+    }
+
+    #[test]
+    fn spec_repo_prompt_rejects_invalid_arguments_with_invalid_params() {
+        use rmcp::model::ErrorCode;
+
+        let mut non_string = JsonObject::new();
+        non_string.insert(PROMPT_ARG_INCLUDE.to_owned(), serde_json::json!(["src/**"]));
+        let err = parse_spec_repo_arguments(&non_string).expect_err("non-string include");
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+
+        let mut empty_include = JsonObject::new();
+        empty_include.insert(PROMPT_ARG_INCLUDE.to_owned(), serde_json::json!(" , "));
+        let err = parse_spec_repo_arguments(&empty_include).expect_err("empty include");
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+
+        let mut zero_tasks = JsonObject::new();
+        zero_tasks.insert(PROMPT_ARG_MAX_TASKS.to_owned(), serde_json::json!("0"));
+        let err = parse_spec_repo_arguments(&zero_tasks).expect_err("zero max_tasks");
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+
+        let mut unknown = JsonObject::new();
+        unknown.insert("scope".to_owned(), serde_json::json!("src"));
+        let err = parse_spec_repo_arguments(&unknown).expect_err("unknown argument");
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn skill_wrapper_delegates_to_mcp_prompt_and_tools() {
+        let skill = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/skills/nasca/SKILL.md"
+        ));
+        assert!(
+            skill.starts_with("---\n"),
+            "SKILL.md lacks YAML frontmatter"
+        );
+        let frontmatter_end = skill[4..]
+            .find("\n---")
+            .map(|index| index + 4)
+            .expect("frontmatter closing delimiter");
+        let frontmatter = &skill[..frontmatter_end];
+        assert!(
+            frontmatter.lines().any(|line| line.trim() == "name: nasca"),
+            "frontmatter missing name: nasca: {frontmatter}"
+        );
+        assert!(
+            frontmatter
+                .lines()
+                .any(|line| line.trim_start().starts_with("description:")),
+            "frontmatter missing description: {frontmatter}"
+        );
+        for token in [
+            "nasca_spec_repo",
+            "nasca_init",
+            "nasca_discover",
+            "nasca_next",
+            "DraftFragment",
+            "nasca_submit",
+            "nasca_register_route",
+            "nasca_assemble",
+            "nasca_report",
+            "nasca mcp --repo",
+            "docs/implementation.md",
+        ] {
+            assert!(skill.contains(token), "SKILL.md missing {token:?}");
+        }
     }
 
     #[test]
@@ -360,5 +726,32 @@ mod tests {
             result.structured_content.as_ref().expect("structured")["error"]["code"],
             "workspace_not_initialized"
         );
+    }
+    #[test]
+    fn spec_repo_prompt_include_keeps_brace_commas_and_rejects_bad_values() {
+        let mut args = JsonObject::new();
+        args.insert(
+            PROMPT_ARG_INCLUDE.to_owned(),
+            serde_json::json!("homeassistant/components/{api,history}/** src/**"),
+        );
+        let parsed = parse_spec_repo_arguments(&args).expect("brace glob");
+        assert_eq!(
+            parsed.include,
+            vec![
+                "homeassistant/components/{api,history}/**".to_owned(),
+                "src/**".to_owned()
+            ]
+        );
+
+        for bad in ["-1", "abc", "18446744073709551616", "0"] {
+            let mut args = JsonObject::new();
+            args.insert(PROMPT_ARG_MAX_TASKS.to_owned(), serde_json::json!(bad));
+            let err = parse_spec_repo_arguments(&args).expect_err(bad);
+            assert_eq!(
+                err.code,
+                rmcp::model::ErrorCode::INVALID_PARAMS,
+                "max_tasks {bad}"
+            );
+        }
     }
 }

@@ -14,7 +14,7 @@
 //! - `nasca assemble [--inline-evidence]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
 //! - `nasca report`
-//! - `nasca mcp [--repo PATH]` (serves the stdio MCP server from T4.6)
+//! - `nasca mcp [--repo PATH]` (serves the stdio MCP tools + `nasca_spec_repo` prompt)
 //!
 //! Later tasks add `check` and `probe`. They are intentionally not registered
 //! here as placeholders so `nasca --help` never advertises an unimplemented
@@ -95,7 +95,7 @@ pub enum Command {
     RegisterRoute(RegisterRouteArgs),
     /// Print route coverage, drop rate, evidence mix, hygiene, and probe stats.
     Report(ReportArgs),
-    /// Serve the Nasca MCP tools over stdio (newline-delimited JSON-RPC 2.0).
+    /// Serve the Nasca MCP tools and nasca_spec_repo prompt over stdio (newline-delimited JSON-RPC 2.0).
     Mcp(McpArgs),
 }
 

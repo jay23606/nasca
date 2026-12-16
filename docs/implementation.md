@@ -406,7 +406,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Hygiene check | `nasca check` | `nasca_check` | Run `vimanam 2.7.0`, ingest Contract v2 JSON, enqueue `requeue` tasks |
 | Live probe | `nasca probe --config nasca.probe.toml [--allow-remote]` | `nasca_probe` | Execute probe plan, upgrade `cited` → `observed`, enqueue mismatches |
 | Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene & probe stats |
-| MCP server | `nasca mcp [--repo PATH]` | *(server entrypoint)* | Serve tools over `rmcp` stdio; the **`nasca_spec_repo` MCP prompt** arrives in T4.7 |
+| MCP server | `nasca mcp [--repo PATH]` | *(server entrypoint)* | Serve tools and the `nasca_spec_repo` MCP prompt over `rmcp` stdio |
 
 ### MCP tool behavior (T4.6)
 
@@ -436,6 +436,37 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   `nasca_check` (T5.6) and `nasca_probe` (T5.4) are registered placeholders
   that return a structured `not_implemented` tool error until their tasks wire
   the underlying `App` methods.
+
+### MCP prompt `nasca_spec_repo` (T4.7)
+
+- **Capability:** `initialize` advertises the `prompts` capability alongside
+  `tools` (rmcp 3.15.0 `server` feature; no extra Cargo feature). `prompts/list`
+  returns the `nasca_spec_repo` descriptor.
+- **Arguments:** two optional string arguments, both `required: false`:
+  - `include` — comma- or whitespace-separated `nasca_discover` include globs
+    (for example `src/api/**,src/routes/**`); when supplied, the prompt renders
+    the exact `{"include":[...]}` call for the agent.
+  - `max_tasks` — positive integer cap on task fragments drafted and submitted
+    in one run; omit to process pending tasks until none remain.
+  Malformed arguments (non-string values, empty `include`, non-positive
+  `max_tasks`, unknown keys) return a protocol `invalidParams` error.
+- **Messages:** `prompts/get` returns one `user` `PromptMessage` walking the
+  agent from `nasca_init` (when `workspace_not_initialized`) and
+  `nasca_discover` through the `nasca_next` -> read `source_spans`/`schema_index`
+  -> draft typed `DraftFragment` JSON (schema then route) -> `nasca_submit` with
+  `claim_id` -> fix `drops[]` loop, with `nasca_register_route` for missed or
+  dynamic routes, `nasca_assemble` (optionally `inline_evidence: true`), and
+  `nasca_report`. It restates the §5 citation rules (repo-relative `file:line`,
+  15-line span cap, verbatim snippet, comment stripping, identifier anchors,
+  implicit-OK markers only for 200 vs explicit symbols for non-200, inferred
+  description parent rule, schema `source_kind` matching the task payload) and
+  forbids writing raw OpenAPI YAML. Unknown prompt names return a protocol
+  `invalidParams` error.
+- **Thin skill wrapper:** `skills/nasca/SKILL.md` carries YAML frontmatter
+  (`name: nasca`, trigger description), a generic `nasca mcp --repo .` stdio
+  MCP config snippet, the same workflow outline, citation rules, evidence
+  grades (`static` / `cited` / `observed` / `inferred`), and pointers to
+  `docs/implementation.md` and `docs/*.mdx`.
 
 ### `register-route` and `report` semantics
 
@@ -566,6 +597,7 @@ Documentation lives inside `noemaforge/nasca` and is written alongside each buil
 
 - **`README.md`:** Problem statement, 30-second quickstart (CLI + `nasca mcp` config for `nexus claude` / `codex` / `opencode`), evidence grades (`static` / `cited` / `observed` / `inferred`), and live Kindread + Home Assistant scorecards.
 - **`formal/README.md`:** Vimanam-style specification: theorem table, model boundaries (what Lean proves vs. what Rust/HTTP handles), and reproducible check commands.
+- **`skills/nasca/SKILL.md`:** thin skill wrapper delegating to the `nasca_spec_repo` MCP prompt and tools (setup snippet, workflow outline, citation rules, evidence grades, docs pointers).
 - **`docs/*.mdx`:**
   - `quickstart.mdx`
   - `evidence-and-citations.mdx`

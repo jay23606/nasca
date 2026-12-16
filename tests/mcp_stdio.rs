@@ -332,6 +332,7 @@ fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
         env!("CARGO_PKG_VERSION")
     );
     assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert!(init["result"]["capabilities"]["prompts"].is_object());
 
     server.notify("notifications/initialized", json!({}));
 
@@ -530,6 +531,205 @@ fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
         json!({ "name": "nasca_unknown", "arguments": {} }),
     );
     assert_eq!(unknown["error"]["code"], json!(-32602), "{unknown}");
+
+    server.finish();
+}
+
+#[test]
+fn stdio_server_advertises_and_serves_spec_repo_prompt() {
+    let (_dir, repo) = axum_repo();
+    let mut server = McpChild::spawn(&repo);
+
+    let init = server.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "nasca-stdio-prompt-test", "version": "0.1.0" },
+        }),
+    );
+    assert!(init.get("error").is_none(), "initialize failed: {init}");
+    assert!(
+        init["result"]["capabilities"]["prompts"].is_object(),
+        "prompts capability missing: {init}"
+    );
+
+    server.notify("notifications/initialized", json!({}));
+
+    let listed = server.request(2, "prompts/list", json!({}));
+    assert!(
+        listed.get("error").is_none(),
+        "prompts/list failed: {listed}"
+    );
+    let prompts = listed["result"]["prompts"]
+        .as_array()
+        .expect("prompts array");
+    let prompt = prompts
+        .iter()
+        .find(|prompt| prompt["name"] == "nasca_spec_repo")
+        .unwrap_or_else(|| panic!("nasca_spec_repo missing from prompts/list: {listed}"));
+    assert!(
+        prompt["description"]
+            .as_str()
+            .is_some_and(|description| !description.is_empty()),
+        "prompt description missing: {prompt}"
+    );
+    let argument_names: Vec<&str> = prompt["arguments"]
+        .as_array()
+        .expect("prompt arguments")
+        .iter()
+        .map(|argument| argument["name"].as_str().expect("argument name"))
+        .collect();
+    assert!(
+        argument_names.contains(&"include") && argument_names.contains(&"max_tasks"),
+        "unexpected prompt arguments: {argument_names:?}"
+    );
+    for argument in prompt["arguments"].as_array().expect("prompt arguments") {
+        assert_eq!(argument["required"], json!(false), "{argument}");
+    }
+
+    let got = server.request(
+        3,
+        "prompts/get",
+        json!({ "name": "nasca_spec_repo", "arguments": {} }),
+    );
+    assert!(got.get("error").is_none(), "prompts/get failed: {got}");
+    let messages = got["result"]["messages"]
+        .as_array()
+        .expect("prompt messages");
+    assert!(!messages.is_empty(), "prompt returned no messages: {got}");
+    assert_eq!(messages[0]["role"], json!("user"), "{got}");
+    let text = messages[0]["content"]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("prompt message lacks text content: {got}"));
+    for token in [
+        "nasca_init",
+        "nasca_discover",
+        "nasca_next",
+        "DraftFragment",
+        "nasca_submit",
+        "nasca_assemble",
+        "nasca_register_route",
+        "nasca_report",
+        "Citation rules",
+        "file:line",
+        "15-line",
+        "verbatim",
+        "Comments (// and #) are stripped",
+        "Non-200 statuses",
+        "implicit-OK marker",
+        "inferred",
+        "parent element",
+        "source_kind",
+        "OpenAPI YAML",
+    ] {
+        assert!(
+            text.contains(token),
+            "prompt text missing {token:?}: {text}"
+        );
+    }
+
+    let with_args = server.request(
+        4,
+        "prompts/get",
+        json!({
+            "name": "nasca_spec_repo",
+            "arguments": {
+                "include": "src/api/**, src/routes/**",
+                "max_tasks": "3",
+            },
+        }),
+    );
+    assert!(
+        with_args.get("error").is_none(),
+        "prompts/get with arguments failed: {with_args}"
+    );
+    let with_args_text = with_args["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .expect("argument prompt text");
+    assert!(
+        with_args_text.contains("src/api/**"),
+        "include glob not reflected: {with_args_text}"
+    );
+    assert!(
+        with_args_text.contains("src/routes/**"),
+        "include glob not reflected: {with_args_text}"
+    );
+    assert!(
+        with_args_text.contains("max_tasks: 3"),
+        "max_tasks not reflected: {with_args_text}"
+    );
+
+    // Unknown prompt names and invalid arguments are protocol invalidParams errors.
+    let unknown = server.request(5, "prompts/get", json!({ "name": "nasca_does_not_exist" }));
+    assert_eq!(unknown["error"]["code"], json!(-32602), "{unknown}");
+    assert!(
+        unknown["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("prompt not found: nasca_does_not_exist")),
+        "{unknown}"
+    );
+
+    let invalid_max = server.request(
+        6,
+        "prompts/get",
+        json!({
+            "name": "nasca_spec_repo",
+            "arguments": { "max_tasks": "0" },
+        }),
+    );
+    assert_eq!(invalid_max["error"]["code"], json!(-32602), "{invalid_max}");
+
+    let non_string = server.request(
+        7,
+        "prompts/get",
+        json!({
+            "name": "nasca_spec_repo",
+            "arguments": { "include": ["src/**"] },
+        }),
+    );
+    assert_eq!(non_string["error"]["code"], json!(-32602), "{non_string}");
+
+    // Brace-comma globs survive prompt argument forwarding intact.
+    let brace = server.request(
+        8,
+        "prompts/get",
+        json!({
+            "name": "nasca_spec_repo",
+            "arguments": { "include": "homeassistant/components/{api,history}/**" },
+        }),
+    );
+    assert!(
+        brace.get("error").is_none(),
+        "brace glob prompt failed: {brace}"
+    );
+    let brace_text = brace["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .expect("brace prompt text");
+    assert!(
+        brace_text.contains("homeassistant/components/{api,history}/**"),
+        "{brace_text}"
+    );
+
+    for (id, arguments) in [
+        (9, json!({ "max_tasks": "-1" })),
+        (10, json!({ "max_tasks": "abc" })),
+        (11, json!({ "max_tasks": "18446744073709551616" })),
+        (12, json!({ "include": " , " })),
+        (13, json!({ "scope": "src" })),
+    ] {
+        let rejected = server.request(
+            id,
+            "prompts/get",
+            json!({ "name": "nasca_spec_repo", "arguments": arguments }),
+        );
+        assert_eq!(
+            rejected["error"]["code"],
+            json!(-32602),
+            "arguments {arguments} should fail: {rejected}"
+        );
+    }
 
     server.finish();
 }
