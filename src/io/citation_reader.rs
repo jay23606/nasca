@@ -780,7 +780,33 @@ fn block_route_paths(block: &str, language: AnchorLanguage) -> Vec<&str> {
     paths
 }
 
-/// Find the string literal value assigned to `ident = "..."` outside strings.
+/// Position of the `=` following an identifier, skipping an optional Python
+/// annotation (`url: str = ...`, `url: dict[str, str] = ...`) and whitespace.
+fn assignment_eq_position(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = from;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b':') && bytes.get(i + 1) != Some(&b':') {
+        i += 1;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b'=' if depth == 0 && bytes.get(i + 1) != Some(&b'=') => return Some(i),
+                _ => {}
+            }
+            i += 1;
+        }
+        return None;
+    }
+    (bytes.get(i) == Some(&b'=') && bytes.get(i + 1) != Some(&b'=')).then_some(i)
+}
+
+/// Find the string literal value assigned to `ident = "..."` (or
+/// `ident: annotation = "..."`) outside strings.
 fn assignment_string_value<'a>(
     text: &'a str,
     ident: &str,
@@ -795,19 +821,14 @@ fn assignment_string_value<'a>(
         if left_ident_boundary(text, idx)
             && right_ident_boundary(text, end)
             && !occurrence_in_string(spans, idx, end)
+            && let Some(eq) = assignment_eq_position(text, end)
         {
-            let mut i = end;
+            let mut i = eq + 1;
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            if bytes.get(i) == Some(&b'=') && bytes.get(i + 1) != Some(&b'=') {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if let Some((value, _)) = string_literal_at(text, i, language) {
-                    return Some(value);
-                }
+            if let Some((value, _)) = string_literal_at(text, i, language) {
+                return Some(value);
             }
         }
         start = next_char_boundary(text, idx);
@@ -835,34 +856,29 @@ fn assignment_string_list_values<'a>(
         if left_ident_boundary(text, idx)
             && right_ident_boundary(text, end)
             && !occurrence_in_string(spans, idx, end)
+            && let Some(eq) = assignment_eq_position(text, end)
         {
-            let mut i = end;
+            let mut i = eq + 1;
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            if bytes.get(i) == Some(&b'=') && bytes.get(i + 1) != Some(&b'=') {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                let close_delim = match bytes.get(i) {
-                    Some(b'[') => Some(b']'),
-                    Some(b'(') => Some(b')'),
-                    _ => None,
-                };
-                if let Some(close_delim) = close_delim {
-                    let mut j = i + 1;
-                    while j < bytes.len() {
-                        if bytes[j] == close_delim {
-                            break;
-                        }
-                        if let Some((value, after)) = string_literal_at(text, j, language) {
-                            values.push(value);
-                            j = after;
-                            continue;
-                        }
-                        j = next_char_boundary(text, j);
+            let close_delim = match bytes.get(i) {
+                Some(b'[') => Some(b']'),
+                Some(b'(') => Some(b')'),
+                _ => None,
+            };
+            if let Some(close_delim) = close_delim {
+                let mut j = i + 1;
+                while j < bytes.len() {
+                    if bytes[j] == close_delim {
+                        break;
                     }
+                    if let Some((value, after)) = string_literal_at(text, j, language) {
+                        values.push(value);
+                        j = after;
+                        continue;
+                    }
+                    j = next_char_boundary(text, j);
                 }
             }
         }
@@ -901,7 +917,6 @@ fn fallback_operation_matches(
 /// Count `url = ...` assignments outside string literals.
 fn count_url_assignments(text: &str, language: AnchorLanguage) -> usize {
     let spans = find_string_spans(text, language);
-    let bytes = text.as_bytes();
     let mut count = 0;
     let mut start = 0;
     while let Some(rel) = text[start..].find("url") {
@@ -910,14 +925,9 @@ fn count_url_assignments(text: &str, language: AnchorLanguage) -> usize {
         if left_ident_boundary(text, idx)
             && right_ident_boundary(text, end)
             && !occurrence_in_string(&spans, idx, end)
+            && assignment_eq_position(text, end).is_some()
         {
-            let mut i = end;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if bytes.get(i) == Some(&b'=') {
-                count += 1;
-            }
+            count += 1;
         }
         start = next_char_boundary(text, idx);
         if start >= text.len() {
