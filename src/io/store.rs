@@ -698,6 +698,21 @@ impl Store {
         finish_task_on(&self.conn, task_id, TaskStatus::Excluded, claim_id)
     }
 
+    /// Release every task currently claimed under `claim_id` back to
+    /// `pending`, clearing its lease fields.
+    ///
+    /// Returns the number of tasks released. Tasks already finished under
+    /// another status, or claimed under a different `claim_id`, are untouched.
+    pub fn release_claim(&mut self, claim_id: &str) -> StoreResult<usize> {
+        let changed = self.conn.execute(
+            "UPDATE tasks
+             SET status = 'pending', claim_id = NULL, claimed_at = NULL
+             WHERE claim_id = ?1 AND status = 'claimed'",
+            params![claim_id],
+        )?;
+        Ok(changed)
+    }
+
     /// Insert or replace the verified fragment for a task.
     pub fn upsert_verified_fragment(&mut self, fragment: &VerifiedFragment) -> StoreResult<()> {
         upsert_fragment_on(&self.conn, fragment)
