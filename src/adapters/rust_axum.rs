@@ -311,7 +311,7 @@ fn walk_repo(
         })?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') || name == "target" {
+        if name.starts_with('.') || name == "target" || name == "vendor" || name == "node_modules" {
             continue;
         }
         let file_type = entry.file_type().map_err(|err| {
@@ -2272,6 +2272,8 @@ async fn fallback() {}
             ("src/api/routes.rs", source),
             ("src/web/routes.rs", source),
             ("target/generated/routes.rs", source),
+            ("vendor/dep/src/routes.rs", source),
+            ("node_modules/pkg/routes.rs", source),
             (".hidden/routes.rs", source),
             ("src/.hidden/routes.rs", source),
         ]);
@@ -2284,8 +2286,9 @@ async fn fallback() {}
                 (Method::Get, "/x".to_owned()),
             ]
         );
-        // Only the two non-hidden, non-target source files were scanned: their
-        // duplicate routes collapse by canonical route key.
+        // Only the two non-hidden source files outside target/vendor/
+        // node_modules were scanned: their duplicate routes collapse by
+        // canonical route key.
         assert_eq!(all.routes.len(), 2);
 
         let only_api = discover(&repo, &[GlobPattern::new("src/api/**")]);
