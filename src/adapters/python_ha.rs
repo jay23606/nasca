@@ -24,7 +24,9 @@ impl FrameworkAdapter for PythonHaAdapter {
         _repo: &Path,
         _includes: &[GlobPattern],
     ) -> Result<AdapterDiscovery, AdapterError> {
-        Ok(AdapterDiscovery)
+        // T3.7 owns the `HomeAssistantView` scanner; this stub reports an
+        // empty discovery.
+        Ok(AdapterDiscovery::empty())
     }
 
     fn status_symbols(&self, _code: u16) -> &'static [&'static str] {
