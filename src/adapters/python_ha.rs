@@ -77,22 +77,49 @@
 //! abort registry discovery), and an exclusion whose canonical key is also
 //! discovered as a route is dropped: a route always wins.
 //!
-//! Phase 1.5 shared schemas (`TypedDict`, `@dataclass`, `vol.Schema`) and the
-//! status/OK anchor tables are owned by T3.9 and are intentionally empty here.
+//! # Shared schema discovery (Phase 1.5)
+//!
+//! Included `.py` files are scanned deterministically for:
+//!
+//! - `TypedDict` class definitions (`typing.TypedDict`,
+//!   `typing_extensions.TypedDict`, `total=True/False`, generic bases such as
+//!   `Generic[T]`, and inheritance from another discovered `TypedDict`);
+//! - `@dataclass` / `@dataclass(...)` classes (annotated fields with plain
+//!   defaults or `field(default=...)` / `field(default_factory=...)`); and
+//! - `vol.Schema({...})` helper definitions assigned to a variable or returned
+//!   from a named function, with literal/`vol.Required`/`vol.Optional` keys and
+//!   voluptuous validator type mapping.
+//!
+//! Schemas are deduplicated by name (first in deterministic file/line order
+//! wins) and sorted by name. Each schema carries an exact declaration citation
+//! and one exact property citation per field/key (clamped to the 16-line
+//! citation cap while keeping the field name/key inside the span). The current
+//! `AdapterSchema` contract carries only spans, so the parsed Python type
+//! metadata ([`PyTypeInfo`] / [`PyPropertyInfo`]) is internal and unit-tested;
+//! property spans cover the annotation/key line so an agent can read the type
+//! from the cited source.
+//!
+//! # Status & OK markers
+//!
+//! `HTTPStatus.X` spellings are returned for the blueprint status codes
+//! (`HTTPStatus.OK`, `HTTPStatus.NOT_FOUND`, ...). `http.HTTPStatus.X` and
+//! Django-style `status.HTTP_404_NOT_FOUND` spellings are intentionally not
+//! emitted; numeric literals still anchor those statuses. Implicit 200 markers
+//! are `self.json(`, `self.json_message(`, and `web.Response(`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::core::discovery::{Method, RouteKey, Transport};
-use crate::core::fragment::{Citation, is_valid_route_path};
+use crate::core::fragment::{Citation, SchemaType, SourceKind, is_valid_route_path};
 use crate::io::citation_reader::{
     AnchorLanguage, MAX_SPAN_LINE_DIFF, operation_anchor_matches_in, strip_comments,
 };
 
 use super::{
-    AdapterDiscovery, AdapterError, AdapterExclusion, AdapterRoute, FrameworkAdapter, GlobPattern,
-    SecurityHint, route_key,
+    AdapterDiscovery, AdapterError, AdapterExclusion, AdapterRoute, AdapterSchema,
+    FrameworkAdapter, GlobPattern, SecurityHint, route_key,
 };
 
 const REASON_MISSING_URL: &str = "missing_url";
@@ -172,14 +199,12 @@ impl FrameworkAdapter for PythonHaAdapter {
         discover_views(repo, includes)
     }
 
-    fn status_symbols(&self, _code: u16) -> &'static [&'static str] {
-        // T3.9 owns the Python status-symbol table.
-        &[]
+    fn status_symbols(&self, code: u16) -> &'static [&'static str] {
+        status_symbols_for(code)
     }
 
     fn implicit_ok_markers(&self) -> &'static [&'static str] {
-        // T3.9 owns the Python implicit-200 markers.
-        &[]
+        IMPLICIT_OK_MARKERS
     }
 }
 
@@ -893,6 +918,7 @@ struct ClassDecl {
 struct ParsedFile {
     rel: String,
     lines: Vec<String>,
+    masked: Vec<MaskedLine>,
     classes: Vec<ClassDecl>,
 }
 
@@ -987,6 +1013,7 @@ fn parse_file(rel: &str, source: &str) -> ParsedFile {
     ParsedFile {
         rel: rel.to_owned(),
         lines,
+        masked,
         classes,
     }
 }
@@ -1516,9 +1543,11 @@ fn discover_views(repo: &Path, includes: &[GlobPattern]) -> Result<AdapterDiscov
     exclusions
         .retain(|exclusion| !seen_routes.contains(&route_key(exclusion.method, &exclusion.path)));
 
+    let schemas = discover_schemas(&parsed);
+
     Ok(AdapterDiscovery {
         routes,
-        schemas: Vec::new(),
+        schemas,
         exclusions,
     })
 }
@@ -1824,6 +1853,1583 @@ fn operation_exclusion_reason(method: &MethodDecl, path_line: usize) -> &'static
     } else {
         REASON_OPERATION_ANCHOR
     }
+}
+
+// ---------------------------------------------------------------------------
+// Status and implicit-OK anchor tables
+// ---------------------------------------------------------------------------
+
+/// Implicit-200 return-expression markers for Home Assistant views (blueprint
+/// §4).
+const IMPLICIT_OK_MARKERS: &[&str] = &["self.json(", "self.json_message(", "web.Response("];
+
+/// Python `HTTPStatus` symbol spellings accepted for `code`.
+///
+/// Only the blueprint's `HTTPStatus.X` spelling is emitted. `http.HTTPStatus.X`
+/// and Django-style `status.HTTP_404_NOT_FOUND` spellings are intentionally not
+/// included; numeric literals still anchor those status codes.
+fn status_symbols_for(code: u16) -> &'static [&'static str] {
+    match code {
+        200 => &["HTTPStatus.OK"],
+        201 => &["HTTPStatus.CREATED"],
+        202 => &["HTTPStatus.ACCEPTED"],
+        204 => &["HTTPStatus.NO_CONTENT"],
+        400 => &["HTTPStatus.BAD_REQUEST"],
+        401 => &["HTTPStatus.UNAUTHORIZED"],
+        403 => &["HTTPStatus.FORBIDDEN"],
+        404 => &["HTTPStatus.NOT_FOUND"],
+        405 => &["HTTPStatus.METHOD_NOT_ALLOWED"],
+        409 => &["HTTPStatus.CONFLICT"],
+        422 => &["HTTPStatus.UNPROCESSABLE_ENTITY"],
+        429 => &["HTTPStatus.TOO_MANY_REQUESTS"],
+        500 => &["HTTPStatus.INTERNAL_SERVER_ERROR"],
+        502 => &["HTTPStatus.BAD_GATEWAY"],
+        503 => &["HTTPStatus.SERVICE_UNAVAILABLE"],
+        504 => &["HTTPStatus.GATEWAY_TIMEOUT"],
+        _ => &[],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1.5 shared schema discovery
+// ---------------------------------------------------------------------------
+
+/// Mapped shape of one Python annotation or voluptuous validator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PyTypeInfo {
+    schema_type: SchemaType,
+    optional: bool,
+    items: Vec<PyTypeInfo>,
+    type_name: Option<String>,
+}
+
+impl PyTypeInfo {
+    fn new(schema_type: SchemaType) -> Self {
+        Self {
+            schema_type,
+            optional: false,
+            items: Vec::new(),
+            type_name: None,
+        }
+    }
+
+    fn optional(mut self) -> Self {
+        self.optional = true;
+        self
+    }
+
+    fn with_item(mut self, item: PyTypeInfo) -> Self {
+        self.items.push(item);
+        self
+    }
+
+    fn named(mut self, name: impl Into<String>) -> Self {
+        self.type_name = Some(name.into());
+        self
+    }
+
+    fn first_item(&self) -> Option<&PyTypeInfo> {
+        self.items.first()
+    }
+}
+
+/// Result of parsing one Python annotation, including a `Required` /
+/// `NotRequired` override when present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedAnnotation {
+    ty: PyTypeInfo,
+    required_override: Option<bool>,
+}
+
+impl ParsedAnnotation {
+    fn new(ty: PyTypeInfo) -> Self {
+        Self {
+            ty,
+            required_override: None,
+        }
+    }
+}
+
+/// One raw annotated class field before TypedDict total / dataclass default
+/// requiredness is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawSchemaField {
+    name: String,
+    ty: PyTypeInfo,
+    required_override: Option<bool>,
+    has_default: bool,
+    citation: Citation,
+}
+
+/// Which Python construct produced a schema draft.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaOrigin {
+    TypedDict,
+    Dataclass,
+    Voluptuous,
+}
+
+/// One discovered schema property with internal typed metadata.
+///
+/// The Phase 1.5 `AdapterSchema` contract carries only spans, so the typed
+/// metadata is used by the adapter's own mapping logic and tests until a later
+/// contract extension can surface it.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PyPropertyInfo {
+    name: String,
+    schema_type: SchemaType,
+    required: bool,
+    optional: bool,
+    citation: Citation,
+    item_type: Option<SchemaType>,
+    type_name: Option<String>,
+}
+
+impl PyPropertyInfo {
+    fn from_field(field: &RawSchemaField, required: bool) -> Self {
+        Self {
+            name: field.name.clone(),
+            schema_type: field.ty.schema_type,
+            required,
+            optional: field.ty.optional,
+            citation: field.citation.clone(),
+            item_type: field.ty.first_item().map(|item| item.schema_type),
+            type_name: field.ty.type_name.clone(),
+        }
+    }
+}
+
+/// One discovered Phase 1.5 schema before conversion to [`AdapterSchema`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PySchemaDraft {
+    name: String,
+    origin: SchemaOrigin,
+    source_line: usize,
+    citation: Citation,
+    properties: Vec<PyPropertyInfo>,
+}
+
+impl PySchemaDraft {
+    fn into_adapter_schema(self) -> AdapterSchema {
+        let mut schema =
+            AdapterSchema::new(self.name, SourceKind::DeterministicStatic, self.citation);
+        for property in self.properties {
+            schema
+                .property_spans
+                .entry(property.name)
+                .or_insert(property.citation);
+        }
+        schema
+    }
+}
+
+/// Parsed class header for a potential TypedDict/dataclass schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SchemaClassHeader {
+    name: String,
+    header_end: usize,
+    bases: Vec<String>,
+    direct_typed_dict: bool,
+    total: bool,
+}
+
+/// One scanned class declaration that may become a schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SchemaClassDecl {
+    name: String,
+    header_line: usize,
+    decorator_line: Option<usize>,
+    citation: Citation,
+    bases: Vec<String>,
+    direct_typed_dict: bool,
+    is_dataclass: bool,
+    total: bool,
+    fields: Vec<RawSchemaField>,
+}
+
+/// Stable identity of one scanned schema class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SchemaClassId {
+    file: usize,
+    class: usize,
+}
+
+type SchemaClassIndex = HashMap<String, Vec<SchemaClassId>>;
+
+/// One enclosing function range used to name a `return vol.Schema(...)`
+/// helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FunctionRange {
+    name: String,
+    def_line: usize,
+    body_start: usize,
+    body_end: usize,
+}
+
+/// Build a citation for the 0-based inclusive line range `start..=end`,
+/// clamping to the file and to the anti-gaming span cap while keeping the
+/// anchor line inside the span.
+fn clamped_citation(
+    lines: &[String],
+    rel: &str,
+    start: usize,
+    end: usize,
+    anchor: usize,
+) -> Citation {
+    if lines.is_empty() {
+        return build_citation(lines, rel, 0, 0);
+    }
+    let cap = MAX_SPAN_LINE_DIFF as usize;
+    let last = lines.len() - 1;
+    let anchor = anchor.min(last);
+    let mut start = start.min(anchor);
+    let mut end = end.max(anchor).min(last);
+    if anchor.saturating_sub(start) > cap {
+        start = anchor;
+    }
+    if end.saturating_sub(start) > cap {
+        end = start + cap;
+    }
+    build_citation(lines, rel, start, end)
+}
+
+/// Remove `#` comments while preserving every byte length (comments become
+/// spaces), so offsets still index the original line text.
+fn strip_py_comments_preserve_len(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut state = PyStringState::Code;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match state {
+            PyStringState::Triple(quote) => {
+                if bytes[i] == quote
+                    && bytes.get(i + 1) == Some(&quote)
+                    && bytes.get(i + 2) == Some(&quote)
+                {
+                    state = PyStringState::Code;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            PyStringState::Single(quote) => {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < bytes.len() {
+                        i = (i + utf8_width(bytes[i])).min(bytes.len());
+                    }
+                } else if bytes[i] == quote || bytes[i] == b'\n' {
+                    state = PyStringState::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            PyStringState::Code => match bytes[i] {
+                b'#' => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        out[i] = b' ';
+                        i += 1;
+                    }
+                }
+                quote @ (b'\'' | b'"') => {
+                    let triple =
+                        bytes.get(i + 1) == Some(&quote) && bytes.get(i + 2) == Some(&quote);
+                    if triple {
+                        state = PyStringState::Triple(quote);
+                        i += 3;
+                    } else {
+                        state = PyStringState::Single(quote);
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    String::from_utf8(out).expect("comment stripping preserves UTF-8")
+}
+
+/// Advance past a Python string literal starting at `start` (the opening quote).
+fn advance_py_string(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    if start >= bytes.len() {
+        return start;
+    }
+    let quote = bytes[start];
+    let triple = bytes.get(start + 1) == Some(&quote) && bytes.get(start + 2) == Some(&quote);
+    let delim = if triple { 3 } else { 1 };
+    let mut i = start + delim;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                i = (i + utf8_width(bytes[i])).min(bytes.len());
+            }
+            continue;
+        }
+        if bytes[i] == quote {
+            if triple {
+                if bytes.get(i + 1) == Some(&quote) && bytes.get(i + 2) == Some(&quote) {
+                    return i + 3;
+                }
+                i += 1;
+            } else {
+                return i + 1;
+            }
+        } else if !triple && bytes[i] == b'\n' {
+            return i;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+/// Find the matching delimiter for `open_idx` in a string expression, ignoring
+/// delimiters inside string literals.
+fn matching_py_delim(text: &str, open_idx: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_idx) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'\'' || byte == b'"' {
+            i = advance_py_string(text, i);
+            continue;
+        }
+        if byte == open {
+            depth += 1;
+        } else if byte == close {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find the first `target` byte at bracket depth 0 outside string literals.
+fn find_top_level_byte(text: &str, target: u8) -> Option<usize> {
+    find_top_level_byte_from(text, 0, target)
+}
+
+fn find_top_level_byte_from(text: &str, from: usize, target: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0isize;
+    let mut i = from.min(bytes.len());
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'\'' || byte == b'"' {
+            i = advance_py_string(text, i);
+            continue;
+        }
+        if byte == target && depth == 0 {
+            return Some(i);
+        }
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split `text` on `separator` at bracket depth 0 outside string literals.
+fn split_top_level_py(text: &str, separator: u8) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0isize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'\'' || byte == b'"' {
+            i = advance_py_string(text, i);
+            continue;
+        }
+        if byte == separator && depth == 0 {
+            parts.push(&text[start..i]);
+            start = i + 1;
+        } else {
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// Strip balanced outer parentheses around a type/validator expression.
+fn strip_outer_parens(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim();
+        if !trimmed.starts_with('(') {
+            return trimmed;
+        }
+        if matching_py_delim(trimmed, 0, b'(', b')') == Some(trimmed.len() - 1) {
+            text = &trimmed[1..trimmed.len() - 1];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn is_simple_py_identifier(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    is_ident_start(first) && bytes.iter().skip(1).all(|byte| is_ident_byte(*byte))
+}
+
+fn is_dotted_identifier(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed
+        .split('.')
+        .all(|part| is_simple_py_identifier(part.trim()))
+}
+
+fn last_dotted_component(text: &str) -> &str {
+    text.rsplit('.').next().unwrap_or(text).trim()
+}
+
+/// Parse a simple `callee(args)` expression, returning the dotted callee and
+/// the raw argument text when the matching `)` closes the whole expression.
+fn parse_python_call(expr: &str) -> Option<(&str, &str)> {
+    let trimmed = expr.trim();
+    let open = find_top_level_byte(trimmed, b'(')?;
+    let close = matching_py_delim(trimmed, open, b'(', b')')?;
+    if close != trimmed.len() - 1 {
+        return None;
+    }
+    let callee = trimmed[..open].trim();
+    if !is_dotted_identifier(callee) {
+        return None;
+    }
+    Some((callee, &trimmed[open + 1..close]))
+}
+
+fn find_py_generic(text: &str) -> Option<(&str, &str)> {
+    let open = find_top_level_byte(text, b'[')?;
+    let close = matching_py_delim(text, open, b'[', b']')?;
+    if close != text.len() - 1 {
+        return None;
+    }
+    let base = text[..open].trim();
+    if base.is_empty() {
+        return None;
+    }
+    Some((base, text[open + 1..close].trim()))
+}
+
+fn is_none_type(text: &str) -> bool {
+    matches!(last_dotted_component(text.trim()), "None" | "NoneType")
+}
+
+fn parse_union_parts(parts: &[&str]) -> ParsedAnnotation {
+    let mut has_none = false;
+    let mut chosen: Option<ParsedAnnotation> = None;
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if is_none_type(part) {
+            has_none = true;
+            continue;
+        }
+        if chosen.is_none() {
+            chosen = Some(parse_annotation(part));
+        }
+    }
+    let mut result =
+        chosen.unwrap_or_else(|| ParsedAnnotation::new(PyTypeInfo::new(SchemaType::Null)));
+    if has_none {
+        result.ty = result.ty.optional();
+    }
+    result
+}
+
+/// Parse a Python type annotation into internal schema metadata.
+fn parse_annotation(text: &str) -> ParsedAnnotation {
+    let trimmed = strip_outer_parens(text.trim());
+    if trimmed.is_empty() {
+        return ParsedAnnotation::new(PyTypeInfo::new(SchemaType::Object));
+    }
+    // A string forward reference (`"ChildDict"`): parse the quoted expression.
+    if let Some((literal, _)) = element_static_value(trimmed) {
+        if literal.is_empty() {
+            return ParsedAnnotation::new(PyTypeInfo::new(SchemaType::Object));
+        }
+        return parse_annotation(&literal);
+    }
+    let pipe_parts = split_top_level_py(trimmed, b'|');
+    if pipe_parts.len() > 1 {
+        return parse_union_parts(&pipe_parts);
+    }
+    if let Some((base, args)) = find_py_generic(trimmed) {
+        let last = last_dotted_component(base);
+        let first_arg = || {
+            split_top_level_py(args, b',')
+                .into_iter()
+                .next()
+                .unwrap_or("")
+                .trim()
+        };
+        match last {
+            "Optional" => {
+                let mut parsed = parse_annotation(first_arg());
+                parsed.ty = parsed.ty.optional();
+                return parsed;
+            }
+            "Required" => {
+                let mut parsed = parse_annotation(first_arg());
+                parsed.required_override = Some(true);
+                return parsed;
+            }
+            "NotRequired" => {
+                let mut parsed = parse_annotation(first_arg());
+                parsed.required_override = Some(false);
+                return parsed;
+            }
+            "Union" => {
+                let parts = split_top_level_py(args, b',');
+                return parse_union_parts(&parts);
+            }
+            "Annotated" | "Final" => {
+                return parse_annotation(first_arg());
+            }
+            "List" | "Sequence" | "MutableSequence" | "Iterable" | "Iterator" | "Collection"
+            | "list" | "tuple" | "Tuple" | "set" | "Set" | "FrozenSet" | "frozenset" | "deque"
+            | "Deque" | "AbstractSet" | "Reversible" => {
+                let mut ty = PyTypeInfo::new(SchemaType::Array);
+                let arg = first_arg();
+                if !arg.is_empty() && arg != "..." {
+                    ty = ty.with_item(parse_annotation(arg).ty);
+                }
+                return ParsedAnnotation::new(ty);
+            }
+            "Dict" | "dict" | "Mapping" | "MutableMapping" | "DefaultDict" | "OrderedDict"
+            | "ChainMap" | "Counter" => {
+                return ParsedAnnotation::new(PyTypeInfo::new(SchemaType::Object));
+            }
+            "Any" => {
+                return ParsedAnnotation::new(PyTypeInfo::new(SchemaType::Object));
+            }
+            "ClassVar" | "InitVar" => {
+                return parse_annotation(first_arg());
+            }
+            _ => {
+                return ParsedAnnotation::new(
+                    PyTypeInfo::new(SchemaType::Object).named(last.to_owned()),
+                );
+            }
+        }
+    }
+    let last = last_dotted_component(trimmed);
+    let ty = match last {
+        "bool" => PyTypeInfo::new(SchemaType::Boolean),
+        "int" => PyTypeInfo::new(SchemaType::Integer),
+        "float" => PyTypeInfo::new(SchemaType::Number),
+        "str" => PyTypeInfo::new(SchemaType::String),
+        "None" | "NoneType" => PyTypeInfo::new(SchemaType::Null),
+        "Any" => PyTypeInfo::new(SchemaType::Object),
+        "list" | "List" => PyTypeInfo::new(SchemaType::Array),
+        "dict" | "Dict" | "object" => PyTypeInfo::new(SchemaType::Object),
+        _ => PyTypeInfo::new(SchemaType::Object).named(last.to_owned()),
+    };
+    ParsedAnnotation::new(ty)
+}
+
+fn annotation_wrapper_name(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let head = trimmed.split('[').next()?.trim();
+    Some(last_dotted_component(head))
+}
+
+fn find_top_level_assign(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0isize;
+    let mut i = from.min(bytes.len());
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'\'' || byte == b'"' {
+            i = advance_py_string(text, i);
+            continue;
+        }
+        if byte == b'=' && depth == 0 {
+            let prev = if i > 0 { bytes[i - 1] } else { 0 };
+            let next = bytes.get(i + 1).copied().unwrap_or(0);
+            if !matches!(prev, b'=' | b'!' | b'<' | b'>' | b':') && next != b'=' {
+                return Some(i);
+            }
+        }
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Position of the first `:` at bracket depth 0 at or after `(start_line,
+/// start_col)`, returning both line and column.
+fn find_statement_colon_pos(
+    masked: &[MaskedLine],
+    start_line: usize,
+    start_col: usize,
+) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    for (line_idx, line) in masked.iter().enumerate().skip(start_line) {
+        let bytes = line.text.as_bytes();
+        let from = if line_idx == start_line { start_col } else { 0 };
+        for (col, &byte) in bytes.iter().enumerate().skip(from) {
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b':' if depth == 0 => return Some((line_idx, col)),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn masked_joined_offset(
+    masked: &[MaskedLine],
+    base_line: usize,
+    line_idx: usize,
+    col: usize,
+) -> usize {
+    let mut offset = 0usize;
+    for line in masked.iter().take(line_idx).skip(base_line) {
+        offset += line.text.len() + 1;
+    }
+    offset + col
+}
+
+fn line_for_joined_offset(base_line: usize, joined: &str, offset: usize) -> usize {
+    base_line + joined[..offset.min(joined.len())].matches('\n').count()
+}
+
+fn logical_statement_end(masked: &[MaskedLine], start: usize) -> usize {
+    let mut depth = 0usize;
+    for (idx, line) in masked.iter().enumerate().skip(start) {
+        for &byte in line.text.as_bytes() {
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        let continued = line.text.trim_end().ends_with('\\');
+        if depth == 0 && !continued {
+            return idx;
+        }
+    }
+    masked.len().saturating_sub(1)
+}
+
+fn base_last_component(part: &str) -> String {
+    let head = part.split('[').next().unwrap_or(part).trim();
+    last_dotted_component(head).to_owned()
+}
+
+fn parse_schema_class_header(masked: &[MaskedLine], line_idx: usize) -> Option<SchemaClassHeader> {
+    let text = &masked[line_idx].text;
+    let trimmed = text.trim_start();
+    let rest = keyword_rest(trimmed, "class")?;
+    let leading = text.len() - trimmed.len();
+    let class_end = trimmed.len() - rest.len();
+    let ws = rest.len() - rest.trim_start().len();
+    let name_start = class_end + ws;
+    let name = leading_ident(&trimmed[name_start..]);
+    if name.is_empty() {
+        return None;
+    }
+    let name_start_col = leading + name_start;
+    let name_end_col = name_start_col + name.len();
+    let (header_end, colon_col) = find_statement_colon_pos(masked, line_idx, name_end_col)?;
+    let joined_masked = masked[line_idx..=header_end]
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let start_off = masked_joined_offset(masked, line_idx, line_idx, name_end_col);
+    let end_off = masked_joined_offset(masked, line_idx, header_end, colon_col);
+    let region = &joined_masked[start_off.min(end_off)..end_off];
+    let mut bases = Vec::new();
+    let mut total = true;
+    if let Some(open_rel) = find_top_level_byte(region, b'(')
+        && let Some(close_rel) = matching_py_delim(region, open_rel, b'(', b')')
+    {
+        let args = &region[open_rel + 1..close_rel];
+        for part in split_top_level_py(args, b',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some(eq) = find_top_level_byte(part, b'=') {
+                let key = part[..eq].trim();
+                let value = part[eq + 1..].trim();
+                if key == "total" {
+                    total = !value.eq_ignore_ascii_case("false");
+                }
+            } else {
+                let base = base_last_component(part);
+                if !base.is_empty() {
+                    bases.push(base);
+                }
+            }
+        }
+    }
+    let direct_typed_dict = bases.iter().any(|base| base == "TypedDict");
+    Some(SchemaClassHeader {
+        name: name.to_owned(),
+        header_end,
+        bases,
+        direct_typed_dict,
+        total,
+    })
+}
+
+fn dataclass_default_counts(default_text: &str) -> bool {
+    let trimmed = default_text.trim();
+    if let Some((callee, args)) = parse_python_call(trimmed)
+        && last_dotted_component(callee) == "field"
+    {
+        return split_top_level_py(args, b',').iter().any(|arg| {
+            let arg = arg.trim();
+            find_top_level_byte(arg, b'=').is_some_and(|eq| {
+                let key = arg[..eq].trim();
+                key == "default" || key == "default_factory"
+            })
+        });
+    }
+    true
+}
+
+fn parse_schema_fields(
+    lines: &[String],
+    masked: &[MaskedLine],
+    rel: &str,
+    body_start: usize,
+    body_end: usize,
+    body_indent: usize,
+) -> Vec<RawSchemaField> {
+    let mut fields = Vec::new();
+    let mut line_idx = body_start;
+    while line_idx < body_end {
+        let line = &masked[line_idx];
+        if !line.statement || line.indent != body_indent {
+            line_idx += 1;
+            continue;
+        }
+        let text = &line.text;
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('@')
+            || keyword_rest(trimmed, "def").is_some()
+            || keyword_rest(trimmed, "async").is_some()
+            || keyword_rest(trimmed, "class").is_some()
+        {
+            line_idx += 1;
+            continue;
+        }
+        let leading = text.len() - trimmed.len();
+        let name = leading_ident(trimmed);
+        if name.is_empty() {
+            line_idx += 1;
+            continue;
+        }
+        let end = logical_statement_end(masked, line_idx).min(body_end.saturating_sub(1));
+        let joined_masked = masked[line_idx..=end]
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let name_end = leading + name.len();
+        let Some(colon) = find_top_level_byte_from(&joined_masked, name_end, b':') else {
+            line_idx = end + 1;
+            continue;
+        };
+        if !joined_masked[name_end..colon].trim().is_empty() {
+            line_idx = end + 1;
+            continue;
+        }
+        let joined_orig = lines[line_idx..=end].join("\n");
+        let clean_orig = strip_py_comments_preserve_len(&joined_orig);
+        let eq = find_top_level_assign(&joined_masked, colon + 1);
+        let ann_end = eq.unwrap_or(joined_masked.len());
+        let annotation = clean_orig[colon + 1..ann_end].trim();
+        if annotation.is_empty() {
+            line_idx = end + 1;
+            continue;
+        }
+        if matches!(
+            annotation_wrapper_name(annotation),
+            Some("ClassVar" | "InitVar")
+        ) {
+            line_idx = end + 1;
+            continue;
+        }
+        let has_default = eq.is_some_and(|eq| {
+            let default_text = clean_orig[eq + 1..].trim();
+            dataclass_default_counts(default_text)
+        });
+        let parsed = parse_annotation(annotation);
+        let citation = clamped_citation(lines, rel, line_idx, end, line_idx);
+        fields.push(RawSchemaField {
+            name: name.to_owned(),
+            ty: parsed.ty,
+            required_override: parsed.required_override,
+            has_default,
+            citation,
+        });
+        line_idx = end + 1;
+    }
+    fields
+}
+
+fn decorator_is_dataclass(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(rest) = trimmed.strip_prefix('@') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|ch: char| {
+            !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch.is_whitespace())
+        })
+        .unwrap_or(rest.len());
+    let path = rest[..end].trim();
+    last_dotted_component(path) == "dataclass"
+}
+
+fn scan_schema_classes(lines: &[String], masked: &[MaskedLine], rel: &str) -> Vec<SchemaClassDecl> {
+    let mut out = Vec::new();
+    let mut pending_decorator_line: Option<usize> = None;
+    let mut pending_is_dataclass = false;
+    let mut line_idx = 0usize;
+    while line_idx < masked.len() {
+        if !masked[line_idx].statement {
+            line_idx += 1;
+            continue;
+        }
+        let trimmed = masked[line_idx].text.trim_start();
+        if trimmed.starts_with('@') {
+            let end = logical_statement_end(masked, line_idx);
+            if pending_decorator_line.is_none() {
+                pending_decorator_line = Some(line_idx);
+            }
+            if decorator_is_dataclass(&masked[line_idx].text) {
+                pending_is_dataclass = true;
+            }
+            line_idx = end + 1;
+            continue;
+        }
+        if keyword_rest(trimmed, "class").is_some() {
+            let Some(header) = parse_schema_class_header(masked, line_idx) else {
+                pending_decorator_line = None;
+                pending_is_dataclass = false;
+                line_idx += 1;
+                continue;
+            };
+            let class_indent = masked[line_idx].indent;
+            let body_start = header.header_end + 1;
+            let body_end = masked[body_start..]
+                .iter()
+                .position(|line| line.statement && line.indent <= class_indent)
+                .map_or(masked.len(), |offset| body_start + offset);
+            let body_indent = masked[body_start..body_end]
+                .iter()
+                .find(|line| line.statement && line.indent > class_indent)
+                .map(|line| line.indent);
+            let fields = body_indent.map_or_else(Vec::new, |body_indent| {
+                parse_schema_fields(lines, masked, rel, body_start, body_end, body_indent)
+            });
+            let citation = clamped_citation(
+                lines,
+                rel,
+                pending_decorator_line.unwrap_or(line_idx),
+                header.header_end,
+                line_idx,
+            );
+            out.push(SchemaClassDecl {
+                name: header.name,
+                header_line: line_idx,
+                decorator_line: pending_decorator_line,
+                citation,
+                bases: header.bases,
+                direct_typed_dict: header.direct_typed_dict,
+                is_dataclass: pending_is_dataclass,
+                total: header.total,
+                fields,
+            });
+            pending_decorator_line = None;
+            pending_is_dataclass = false;
+            line_idx = header.header_end + 1;
+            continue;
+        }
+        pending_decorator_line = None;
+        pending_is_dataclass = false;
+        line_idx += 1;
+    }
+    out
+}
+
+fn collect_function_ranges(masked: &[MaskedLine]) -> Vec<FunctionRange> {
+    let mut out = Vec::new();
+    for (line_idx, line) in masked.iter().enumerate() {
+        if !line.statement {
+            continue;
+        }
+        let text = &line.text;
+        let trimmed = text.trim_start();
+        let leading = text.len() - trimmed.len();
+        let (def_rel, rest_after_def) = if let Some(async_rest) = keyword_rest(trimmed, "async") {
+            let async_ws = async_rest.len() - async_rest.trim_start().len();
+            let async_end = trimmed.len() - async_rest.len();
+            let candidate = &trimmed[async_end + async_ws..];
+            let Some(def_rest) = keyword_rest(candidate, "def") else {
+                continue;
+            };
+            (async_end + async_ws, def_rest)
+        } else if let Some(def_rest) = keyword_rest(trimmed, "def") {
+            (0, def_rest)
+        } else {
+            continue;
+        };
+        let ws = rest_after_def.len() - rest_after_def.trim_start().len();
+        let name_start = def_rel + "def".len() + ws;
+        let name = leading_ident(&trimmed[name_start..]);
+        if name.is_empty() {
+            continue;
+        }
+        let name_end_col = leading + name_start + name.len();
+        let Some((sig_end, _)) = find_statement_colon_pos(masked, line_idx, name_end_col) else {
+            continue;
+        };
+        let def_indent = line.indent;
+        let body_start = sig_end;
+        let body_end = masked[sig_end + 1..]
+            .iter()
+            .position(|line| line.statement && line.indent <= def_indent)
+            .map_or(masked.len(), |offset| sig_end + 1 + offset);
+        out.push(FunctionRange {
+            name: name.to_owned(),
+            def_line: line_idx,
+            body_start,
+            body_end,
+        });
+    }
+    out
+}
+
+struct VolKey {
+    name: String,
+    required: bool,
+    name_offset: usize,
+}
+
+fn parse_vol_key(key_text: &str) -> Option<VolKey> {
+    let trimmed = key_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((value, first)) = element_static_value(trimmed)
+        && !value.is_empty()
+    {
+        return Some(VolKey {
+            name: value,
+            required: true,
+            name_offset: first,
+        });
+    }
+    let (callee, args) = parse_python_call(trimmed)?;
+    let required = match last_dotted_component(callee) {
+        "Required" => true,
+        "Optional" => false,
+        _ => return None,
+    };
+    let first_arg = split_top_level_py(args, b',')
+        .into_iter()
+        .next()
+        .unwrap_or("")
+        .trim();
+    let (value, _) = element_static_value(first_arg)?;
+    if value.is_empty() {
+        return None;
+    }
+    let name_offset = scan_py_literals(trimmed)
+        .first()
+        .map_or(0, |literal| literal.start);
+    Some(VolKey {
+        name: value,
+        required,
+        name_offset,
+    })
+}
+
+fn vol_name_type(name: &str) -> Option<PyTypeInfo> {
+    let schema_type = match name {
+        "str" | "string" | "string_with_no_html" | "slug" | "url" | "email" | "entity_id" => {
+            SchemaType::String
+        }
+        "entity_ids" => {
+            return Some(
+                PyTypeInfo::new(SchemaType::Array).with_item(PyTypeInfo::new(SchemaType::String)),
+            );
+        }
+        "int" | "positive_int" | "negative_int" | "port" | "small_positive_int" | "byte"
+        | "small_int" => SchemaType::Integer,
+        "float" | "positive_float" | "negative_float" | "small_float" => SchemaType::Number,
+        "bool" | "boolean" => SchemaType::Boolean,
+        "list" | "List" | "ensure_list" => SchemaType::Array,
+        "dict" | "Dict" | "ensure_dict" => SchemaType::Object,
+        "Any" => SchemaType::Object,
+        "None" | "NoneType" => SchemaType::Null,
+        _ => return None,
+    };
+    Some(PyTypeInfo::new(schema_type))
+}
+
+fn parse_vol_type_expression(expr: &str) -> Option<PyTypeInfo> {
+    let trimmed = strip_outer_parens(expr.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last = last_dotted_component(trimmed);
+    if let Some(ty) = vol_name_type(last) {
+        return Some(ty);
+    }
+    if trimmed.contains('[') || trimmed.contains('|') || trimmed.contains('(') {
+        let parsed = parse_annotation(trimmed);
+        return Some(parsed.ty);
+    }
+    None
+}
+
+fn infer_vol_in_type(args: &str) -> PyTypeInfo {
+    let trimmed = args.trim();
+    let candidate = trimmed
+        .trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '[' | '{' | '('))
+        .trim_start();
+    if candidate.starts_with('"') || candidate.starts_with('\'') {
+        PyTypeInfo::new(SchemaType::String)
+    } else if candidate.starts_with("True") || candidate.starts_with("False") {
+        PyTypeInfo::new(SchemaType::Boolean)
+    } else if candidate
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_digit() || ch == '-' || ch == '+')
+    {
+        if candidate.contains('.') {
+            PyTypeInfo::new(SchemaType::Number)
+        } else {
+            PyTypeInfo::new(SchemaType::Integer)
+        }
+    } else {
+        PyTypeInfo::new(SchemaType::String)
+    }
+}
+
+fn parse_vol_validator_opt(expr: &str) -> Option<PyTypeInfo> {
+    let trimmed = strip_outer_parens(expr.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((callee, args)) = parse_python_call(trimmed) {
+        let last = last_dotted_component(callee);
+        return match last {
+            "Required" | "Optional" => {
+                let first = split_top_level_py(args, b',')
+                    .into_iter()
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                parse_vol_validator_opt(first)
+            }
+            "All" | "Any" => {
+                for part in split_top_level_py(args, b',') {
+                    if let Some(ty) = parse_vol_validator_opt(part) {
+                        return Some(ty);
+                    }
+                }
+                None
+            }
+            "Coerce" => {
+                let first = split_top_level_py(args, b',')
+                    .into_iter()
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                parse_vol_validator_opt(first).or_else(|| parse_vol_type_expression(first))
+            }
+            "In" => Some(infer_vol_in_type(args)),
+            "Schema" => Some(PyTypeInfo::new(SchemaType::Object)),
+            "Url" | "Email" | "Fqdn" | "Hostname" | "IpAddress" | "IPv4Address" | "IPv6Address"
+            | "Match" | "Lower" | "Upper" => Some(PyTypeInfo::new(SchemaType::String)),
+            "Range" | "Clamp" => Some(PyTypeInfo::new(SchemaType::Number)),
+            _ => vol_name_type(last),
+        };
+    }
+    if trimmed.starts_with('[')
+        && let Some(close) = matching_py_delim(trimmed, 0, b'[', b']')
+        && close == trimmed.len() - 1
+    {
+        let inner = &trimmed[1..close];
+        let first = split_top_level_py(inner, b',')
+            .into_iter()
+            .next()
+            .unwrap_or("")
+            .trim();
+        let mut ty = PyTypeInfo::new(SchemaType::Array);
+        if !first.is_empty()
+            && let Some(item) =
+                parse_vol_validator_opt(first).or_else(|| parse_vol_type_expression(first))
+        {
+            ty = ty.with_item(item);
+        }
+        return Some(ty);
+    }
+    parse_vol_type_expression(trimmed)
+}
+
+fn parse_vol_validator(expr: &str) -> PyTypeInfo {
+    parse_vol_validator_opt(expr).unwrap_or_else(|| PyTypeInfo::new(SchemaType::Object))
+}
+
+fn find_vol_schema_call(text: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = from.min(bytes.len());
+    while i < bytes.len() {
+        if !is_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let end = scan_ident_end(text, i);
+        let ident = &text[i..end];
+        if ident == "vol" || ident == "voluptuous" {
+            let mut j = skip_ws(text, end);
+            if bytes.get(j) == Some(&b'.') {
+                j += 1;
+                j = skip_ws(text, j);
+                if j < bytes.len() && is_ident_start(bytes[j]) {
+                    let schema_end = scan_ident_end(text, j);
+                    if &text[j..schema_end] == "Schema" {
+                        let open = skip_ws(text, schema_end);
+                        if bytes.get(open) == Some(&b'(') {
+                            return Some((i, open));
+                        }
+                    }
+                    i = schema_end;
+                    continue;
+                }
+            }
+        }
+        i = end;
+    }
+    None
+}
+
+fn next_non_ws_pos(
+    masked: &[MaskedLine],
+    start_line: usize,
+    start_col: usize,
+    end_line: usize,
+    end_col: usize,
+) -> Option<(usize, usize)> {
+    let mut line_idx = start_line;
+    let mut col = start_col;
+    while line_idx <= end_line {
+        let text = &masked[line_idx].text;
+        let limit = if line_idx == end_line {
+            end_col
+        } else {
+            text.len()
+        };
+        while col < limit && text.as_bytes()[col].is_ascii_whitespace() {
+            col += 1;
+        }
+        if col < limit {
+            return Some((line_idx, col));
+        }
+        line_idx += 1;
+        col = 0;
+    }
+    None
+}
+
+fn enclosing_function(functions: &[FunctionRange], line_idx: usize) -> Option<&FunctionRange> {
+    functions
+        .iter()
+        .filter(|range| line_idx >= range.body_start && line_idx < range.body_end)
+        .max_by_key(|range| range.body_start)
+}
+
+fn push_unique_property(properties: &mut Vec<PyPropertyInfo>, property: PyPropertyInfo) {
+    if properties
+        .iter()
+        .any(|existing| existing.name == property.name)
+    {
+        return;
+    }
+    properties.push(property);
+}
+
+fn replace_or_push_property(properties: &mut Vec<PyPropertyInfo>, property: PyPropertyInfo) {
+    if let Some(existing) = properties
+        .iter_mut()
+        .find(|existing| existing.name == property.name)
+    {
+        *existing = property;
+    } else {
+        properties.push(property);
+    }
+}
+
+fn parse_vol_schema_call(
+    file: &ParsedFile,
+    call_line: usize,
+    call_col: usize,
+    open_col: usize,
+    close_line: usize,
+    close_col: usize,
+    functions: &[FunctionRange],
+) -> Option<PySchemaDraft> {
+    let line_text = &file.masked[call_line].text;
+    let prefix = &line_text[..call_col.min(line_text.len())];
+    let assignment = find_assignment_eq(prefix, 0).and_then(|eq| {
+        let left = prefix[..eq].trim();
+        let left = match find_top_level_byte(left, b':') {
+            Some(colon) => left[..colon].trim(),
+            None => left,
+        };
+        let name = last_dotted_component(left);
+        is_simple_py_identifier(name).then(|| name.to_owned())
+    });
+    let (name, name_line) = if let Some(name) = assignment {
+        (name, call_line)
+    } else {
+        let function = enclosing_function(functions, call_line)?;
+        (function.name.clone(), function.def_line)
+    };
+
+    let (brace_line, brace_col) =
+        next_non_ws_pos(&file.masked, call_line, open_col + 1, close_line, close_col)?;
+    if file.masked[brace_line].text.as_bytes().get(brace_col) != Some(&b'{') {
+        return None;
+    }
+    let (dict_close_line, dict_close_col) =
+        find_matching_bracket(&file.masked, brace_line, brace_col, b'{', b'}')?;
+    let joined_orig = file.lines[call_line..=close_line].join("\n");
+    let joined_masked = file.masked[call_line..=close_line]
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let clean_orig = strip_py_comments_preserve_len(&joined_orig);
+    let brace_open_off = masked_joined_offset(&file.masked, call_line, brace_line, brace_col);
+    let brace_close_off =
+        masked_joined_offset(&file.masked, call_line, dict_close_line, dict_close_col);
+
+    let mut properties = Vec::new();
+    for (start, end) in
+        split_top_level_elements(&joined_masked, brace_open_off + 1, brace_close_off)
+    {
+        let entry_orig = &clean_orig[start..end];
+        if entry_orig.trim().is_empty() {
+            continue;
+        }
+        let entry_masked = &joined_masked[start..end];
+        let Some(colon) = find_top_level_byte(entry_masked, b':') else {
+            continue;
+        };
+        let key_slice = &entry_orig[..colon];
+        let key_text = key_slice.trim();
+        let value_text = entry_orig[colon + 1..].trim();
+        let Some(key) = parse_vol_key(key_text) else {
+            continue;
+        };
+        let ty = parse_vol_validator(value_text);
+        let entry_trim_start = entry_orig.len() - entry_orig.trim_start().len();
+        let entry_trim_end = entry_orig.trim_end().len();
+        let key_trim_start = key_slice.len() - key_slice.trim_start().len();
+        let start_line = line_for_joined_offset(call_line, &joined_orig, start + entry_trim_start);
+        let end_line = line_for_joined_offset(
+            call_line,
+            &joined_orig,
+            start + entry_trim_end.saturating_sub(1).max(entry_trim_start),
+        );
+        let anchor_line = line_for_joined_offset(
+            call_line,
+            &joined_orig,
+            start + key_trim_start + key.name_offset,
+        );
+        let citation = clamped_citation(&file.lines, &file.rel, start_line, end_line, anchor_line);
+        push_unique_property(
+            &mut properties,
+            PyPropertyInfo {
+                name: key.name,
+                schema_type: ty.schema_type,
+                required: key.required,
+                optional: ty.optional,
+                citation,
+                item_type: ty.first_item().map(|item| item.schema_type),
+                type_name: ty.type_name,
+            },
+        );
+    }
+
+    let citation = clamped_citation(&file.lines, &file.rel, name_line, close_line, name_line);
+    Some(PySchemaDraft {
+        name,
+        origin: SchemaOrigin::Voluptuous,
+        source_line: call_line,
+        citation,
+        properties,
+    })
+}
+
+fn scan_vol_schemas(file: &ParsedFile) -> Vec<PySchemaDraft> {
+    let functions = collect_function_ranges(&file.masked);
+    let mut out = Vec::new();
+    let mut line_idx = 0usize;
+    while line_idx < file.masked.len() {
+        let mut search_col = 0usize;
+        let mut jump_line = None;
+        while let Some((call_col, open_col)) =
+            find_vol_schema_call(&file.masked[line_idx].text, search_col)
+        {
+            let Some((close_line, close_col)) =
+                find_matching_bracket(&file.masked, line_idx, open_col, b'(', b')')
+            else {
+                search_col = open_col + 1;
+                continue;
+            };
+            if let Some(draft) = parse_vol_schema_call(
+                file, line_idx, call_col, open_col, close_line, close_col, &functions,
+            ) {
+                out.push(draft);
+            }
+            if close_line > line_idx {
+                jump_line = Some(close_line);
+                break;
+            }
+            search_col = close_col + 1;
+        }
+        line_idx = jump_line.unwrap_or(line_idx + 1);
+    }
+    out
+}
+
+fn schema_class_index(files: &[Vec<SchemaClassDecl>]) -> SchemaClassIndex {
+    let mut index: SchemaClassIndex = HashMap::new();
+    for (file_idx, classes) in files.iter().enumerate() {
+        for (class_idx, class) in classes.iter().enumerate() {
+            index
+                .entry(class.name.clone())
+                .or_default()
+                .push(SchemaClassId {
+                    file: file_idx,
+                    class: class_idx,
+                });
+        }
+    }
+    index
+}
+
+fn lookup_schema_class(
+    index: &SchemaClassIndex,
+    from_file: usize,
+    name: &str,
+) -> Option<SchemaClassId> {
+    let candidates = index.get(name)?;
+    candidates
+        .iter()
+        .find(|id| id.file == from_file)
+        .copied()
+        .or_else(|| candidates.first().copied())
+}
+
+fn resolve_schema_origin(
+    id: SchemaClassId,
+    files: &[Vec<SchemaClassDecl>],
+    index: &SchemaClassIndex,
+    memo: &mut [Vec<Option<Option<SchemaOrigin>>>],
+    visiting: &mut HashSet<SchemaClassId>,
+) -> Option<SchemaOrigin> {
+    if let Some(cached) = memo[id.file][id.class] {
+        return cached;
+    }
+    if !visiting.insert(id) {
+        return None;
+    }
+    let decl = &files[id.file][id.class];
+    let origin = if decl.is_dataclass {
+        Some(SchemaOrigin::Dataclass)
+    } else if decl.direct_typed_dict {
+        Some(SchemaOrigin::TypedDict)
+    } else {
+        let mut found = None;
+        for base in &decl.bases {
+            if let Some(base_id) = lookup_schema_class(index, id.file, base)
+                && resolve_schema_origin(base_id, files, index, memo, visiting)
+                    == Some(SchemaOrigin::TypedDict)
+            {
+                found = Some(SchemaOrigin::TypedDict);
+                break;
+            }
+        }
+        found
+    };
+    visiting.remove(&id);
+    memo[id.file][id.class] = Some(origin);
+    origin
+}
+
+fn collect_schema_properties(
+    id: SchemaClassId,
+    files: &[Vec<SchemaClassDecl>],
+    index: &SchemaClassIndex,
+    origins: &[Vec<Option<SchemaOrigin>>],
+    memo: &mut [Vec<Option<Vec<PyPropertyInfo>>>],
+    visiting: &mut HashSet<SchemaClassId>,
+) -> Vec<PyPropertyInfo> {
+    if let Some(cached) = &memo[id.file][id.class] {
+        return cached.clone();
+    }
+    if !visiting.insert(id) {
+        return Vec::new();
+    }
+    let decl = &files[id.file][id.class];
+    let origin = origins[id.file][id.class];
+    let mut properties = Vec::new();
+    for base in &decl.bases {
+        let Some(base_id) = lookup_schema_class(index, id.file, base) else {
+            continue;
+        };
+        if origins[base_id.file][base_id.class] != origin {
+            continue;
+        }
+        for property in collect_schema_properties(base_id, files, index, origins, memo, visiting) {
+            push_unique_property(&mut properties, property);
+        }
+    }
+    for field in &decl.fields {
+        let required = match origin {
+            Some(SchemaOrigin::TypedDict) => field.required_override.unwrap_or(decl.total),
+            Some(SchemaOrigin::Dataclass) => !field.has_default,
+            Some(SchemaOrigin::Voluptuous) | None => field.required_override.unwrap_or(true),
+        };
+        replace_or_push_property(&mut properties, PyPropertyInfo::from_field(field, required));
+    }
+    visiting.remove(&id);
+    memo[id.file][id.class] = Some(properties.clone());
+    properties
+}
+
+fn collect_schema_drafts(files: &[ParsedFile]) -> Vec<PySchemaDraft> {
+    let class_decls: Vec<Vec<SchemaClassDecl>> = files
+        .iter()
+        .map(|file| scan_schema_classes(&file.lines, &file.masked, &file.rel))
+        .collect();
+    let index = schema_class_index(&class_decls);
+    let mut origin_memo: Vec<Vec<Option<Option<SchemaOrigin>>>> = class_decls
+        .iter()
+        .map(|classes| vec![None; classes.len()])
+        .collect();
+    let mut origins: Vec<Vec<Option<SchemaOrigin>>> = class_decls
+        .iter()
+        .map(|classes| vec![None; classes.len()])
+        .collect();
+    for (file_idx, _) in class_decls.iter().enumerate() {
+        for (class_idx, origin_slot) in origins[file_idx].iter_mut().enumerate() {
+            let id = SchemaClassId {
+                file: file_idx,
+                class: class_idx,
+            };
+            let origin = resolve_schema_origin(
+                id,
+                &class_decls,
+                &index,
+                &mut origin_memo,
+                &mut HashSet::new(),
+            );
+            *origin_slot = origin;
+        }
+    }
+    let mut property_memo: Vec<Vec<Option<Vec<PyPropertyInfo>>>> = class_decls
+        .iter()
+        .map(|classes| vec![None; classes.len()])
+        .collect();
+    let mut seen_names = HashSet::new();
+    let mut drafts_out = Vec::new();
+    for (file_idx, file) in files.iter().enumerate() {
+        let mut drafts: Vec<PySchemaDraft> = Vec::new();
+        for (class_idx, decl) in class_decls[file_idx].iter().enumerate() {
+            let Some(origin) = origins[file_idx][class_idx] else {
+                continue;
+            };
+            let id = SchemaClassId {
+                file: file_idx,
+                class: class_idx,
+            };
+            let properties = collect_schema_properties(
+                id,
+                &class_decls,
+                &index,
+                &origins,
+                &mut property_memo,
+                &mut HashSet::new(),
+            );
+            drafts.push(PySchemaDraft {
+                name: decl.name.clone(),
+                origin,
+                source_line: decl.header_line,
+                citation: decl.citation.clone(),
+                properties,
+            });
+        }
+        drafts.extend(scan_vol_schemas(file));
+        drafts.sort_by_key(|draft| draft.source_line);
+        for draft in drafts {
+            if seen_names.insert(draft.name.clone()) {
+                drafts_out.push(draft);
+            }
+        }
+    }
+    drafts_out
+}
+
+fn discover_schemas(files: &[ParsedFile]) -> Vec<AdapterSchema> {
+    let mut schemas: Vec<AdapterSchema> = collect_schema_drafts(files)
+        .into_iter()
+        .map(PySchemaDraft::into_adapter_schema)
+        .collect();
+    schemas.sort_by(|left, right| left.name.cmp(&right.name));
+    schemas
 }
 
 #[cfg(test)]
@@ -3026,5 +4632,751 @@ class WithMethodsView(HomeAssistantView):
         // An early entry is itself far from the handler: span cap.
         let early = find_exclusion(&discovery, Method::Get, "/api/e0");
         assert_eq!(early.reason, REASON_OPERATION_SPAN_CAP);
+    }
+
+    // -----------------------------------------------------------------------
+    // T3.9: schema discovery and status markers
+    // -----------------------------------------------------------------------
+
+    fn find_schema<'a>(discovery: &'a AdapterDiscovery, name: &str) -> &'a AdapterSchema {
+        discovery
+            .schemas
+            .iter()
+            .find(|schema| schema.name == name)
+            .unwrap_or_else(|| {
+                let found: Vec<&str> = discovery
+                    .schemas
+                    .iter()
+                    .map(|schema| schema.name.as_str())
+                    .collect();
+                panic!("missing schema {name}; found {found:?}")
+            })
+    }
+
+    fn schema_names(discovery: &AdapterDiscovery) -> Vec<&str> {
+        discovery
+            .schemas
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .collect()
+    }
+
+    fn drafts_from_source(source: &str) -> Vec<PySchemaDraft> {
+        let parsed = parse_file("fixture.py", source);
+        collect_schema_drafts(&[parsed])
+    }
+
+    fn find_draft<'a>(drafts: &'a [PySchemaDraft], name: &str) -> &'a PySchemaDraft {
+        drafts
+            .iter()
+            .find(|draft| draft.name == name)
+            .unwrap_or_else(|| panic!("missing draft {name}"))
+    }
+
+    fn find_property<'a>(draft: &'a PySchemaDraft, name: &str) -> &'a PyPropertyInfo {
+        draft
+            .properties
+            .iter()
+            .find(|property| property.name == name)
+            .unwrap_or_else(|| {
+                let found: Vec<&str> = draft
+                    .properties
+                    .iter()
+                    .map(|property| property.name.as_str())
+                    .collect();
+                panic!("missing property {name} on {}; found {found:?}", draft.name)
+            })
+    }
+
+    fn assert_schema_citations(repo: &Path, discovery: &AdapterDiscovery) {
+        for schema in &discovery.schemas {
+            assert_eq!(schema.discovery_source, DiscoverySource::AdapterStatic);
+            assert_eq!(schema.source_kind, SourceKind::DeterministicStatic);
+            assert_citation_matches(repo, &schema.declaration_span);
+            assert!(
+                schema.declaration_span.snippet.contains(&schema.name),
+                "declaration citation must contain schema name {}: {:?}",
+                schema.name,
+                schema.declaration_span
+            );
+            for (name, citation) in &schema.property_spans {
+                assert_citation_matches(repo, citation);
+                assert!(
+                    citation.snippet.contains(name),
+                    "property citation must contain property {name:?}: {citation:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typed_dict_total_inheritance_and_annotation_types() {
+        let source = r#"from typing import Any, Dict, Generic, List, NotRequired, Optional, Required, TypeVar, TypedDict
+
+T = TypeVar("T")
+
+
+class BaseDict(TypedDict):
+    id: str
+    count: int
+
+
+class ChildDict(BaseDict, total=False):
+    name: str
+    tags: List[str]
+    aliases: list[str]
+    sequence: Sequence[int]
+    metadata: Dict[str, Any]
+    mapping: dict[str, int]
+    parent: Optional[BaseDict]
+    pep604: str | None
+
+
+class StrictChild(ChildDict):
+    required_name: str
+
+
+class ExplicitTotal(TypedDict, total=True):
+    enabled: bool
+    ratio: float
+    payload: Any
+
+
+class GenericDict(TypedDict, Generic[T], total=False):
+    value: T
+
+
+class PatchDict(TypedDict, total=False):
+    id: Required[int]
+    label: NotRequired[str]
+"#;
+        let drafts = drafts_from_source(source);
+        let base = find_draft(&drafts, "BaseDict");
+        assert_eq!(base.origin, SchemaOrigin::TypedDict);
+        assert!(find_property(base, "id").required);
+        assert_eq!(find_property(base, "id").schema_type, SchemaType::String);
+        assert!(find_property(base, "count").required);
+        assert_eq!(
+            find_property(base, "count").schema_type,
+            SchemaType::Integer
+        );
+
+        let child = find_draft(&drafts, "ChildDict");
+        // Inherited fields retain the base class's requiredness.
+        assert!(find_property(child, "id").required);
+        assert!(find_property(child, "count").required);
+        // Own total=False fields are optional keys.
+        let name = find_property(child, "name");
+        assert_eq!(name.schema_type, SchemaType::String);
+        assert!(!name.required);
+        let tags = find_property(child, "tags");
+        assert_eq!(tags.schema_type, SchemaType::Array);
+        assert_eq!(tags.item_type, Some(SchemaType::String));
+        assert!(!tags.required);
+        let aliases = find_property(child, "aliases");
+        assert_eq!(aliases.schema_type, SchemaType::Array);
+        assert_eq!(aliases.item_type, Some(SchemaType::String));
+        let sequence = find_property(child, "sequence");
+        assert_eq!(sequence.schema_type, SchemaType::Array);
+        assert_eq!(sequence.item_type, Some(SchemaType::Integer));
+        let metadata = find_property(child, "metadata");
+        assert_eq!(metadata.schema_type, SchemaType::Object);
+        assert_eq!(metadata.type_name, None);
+        let mapping = find_property(child, "mapping");
+        assert_eq!(mapping.schema_type, SchemaType::Object);
+        let parent = find_property(child, "parent");
+        assert_eq!(parent.schema_type, SchemaType::Object);
+        assert_eq!(parent.type_name.as_deref(), Some("BaseDict"));
+        assert!(parent.optional);
+        assert!(!parent.required, "Optional does not override total=False");
+        let pep604 = find_property(child, "pep604");
+        assert_eq!(pep604.schema_type, SchemaType::String);
+        assert!(pep604.optional);
+
+        let strict = find_draft(&drafts, "StrictChild");
+        assert!(find_property(strict, "required_name").required);
+        assert!(
+            !find_property(strict, "name").required,
+            "inherited total=False field stays optional"
+        );
+        assert!(find_property(strict, "id").required);
+
+        let explicit = find_draft(&drafts, "ExplicitTotal");
+        assert_eq!(
+            find_property(explicit, "enabled").schema_type,
+            SchemaType::Boolean
+        );
+        assert_eq!(
+            find_property(explicit, "ratio").schema_type,
+            SchemaType::Number
+        );
+        let payload = find_property(explicit, "payload");
+        assert_eq!(payload.schema_type, SchemaType::Object);
+        assert_eq!(payload.type_name, None);
+        assert!(payload.required);
+
+        let generic = find_draft(&drafts, "GenericDict");
+        let value = find_property(generic, "value");
+        assert_eq!(value.schema_type, SchemaType::Object);
+        assert_eq!(value.type_name.as_deref(), Some("T"));
+        assert!(!value.required);
+
+        let patch = find_draft(&drafts, "PatchDict");
+        assert!(find_property(patch, "id").required);
+        assert_eq!(find_property(patch, "id").schema_type, SchemaType::Integer);
+        assert!(!find_property(patch, "label").required);
+        assert_eq!(
+            find_property(patch, "label").schema_type,
+            SchemaType::String
+        );
+
+        let (_dir, repo) = write_repo(&[("components/schemas.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(
+            schema_names(&discovery),
+            [
+                "BaseDict",
+                "ChildDict",
+                "ExplicitTotal",
+                "GenericDict",
+                "PatchDict",
+                "StrictChild",
+            ]
+        );
+        let child_schema = find_schema(&discovery, "ChildDict");
+        assert!(
+            child_schema.property_spans["tags"]
+                .snippet
+                .contains("List[str]")
+        );
+        assert_schema_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn typed_dict_inheritance_across_files() {
+        let base = r#"from typing import TypedDict
+
+
+class BaseSchema(TypedDict):
+    id: str
+"#;
+        let child = r#"from typing import TypedDict
+
+from .base import BaseSchema
+
+
+class ChildSchema(BaseSchema):
+    extra: int
+"#;
+        let (_dir, repo) =
+            write_repo(&[("components/base.py", base), ("components/child.py", child)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(schema_names(&discovery), ["BaseSchema", "ChildSchema"]);
+        let schema = find_schema(&discovery, "ChildSchema");
+        assert_eq!(schema.property_spans.len(), 2);
+        assert_eq!(
+            schema.property_spans["id"].file, "components/base.py",
+            "inherited property cites the declaring file"
+        );
+        assert_eq!(schema.property_spans["extra"].file, "components/child.py");
+        assert_schema_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn dataclass_defaults_default_factory_and_decorator_spellings() {
+        let source = r#"from dataclasses import dataclass, field
+import dataclasses
+from typing import ClassVar, Optional
+
+
+@dataclass
+class Config:
+    """Docstring mentioning @dataclass and class Fake:"""
+
+    host: str
+    port: int = 8123
+    timeout: Optional[float] = None
+    tags: list[str] = field(default_factory=list)
+    extra: dict[str, int] = field(default_factory=dict)
+    required_field: int = field()
+    explicit_default: str = field(default="x")
+    class_var: ClassVar[str] = "not-a-field"
+
+
+@dataclasses.dataclass(frozen=True)
+class FrozenConfig:
+    value: int
+"#;
+        let drafts = drafts_from_source(source);
+        let config = find_draft(&drafts, "Config");
+        assert_eq!(config.origin, SchemaOrigin::Dataclass);
+        let host = find_property(config, "host");
+        assert_eq!(host.schema_type, SchemaType::String);
+        assert!(host.required);
+        let port = find_property(config, "port");
+        assert_eq!(port.schema_type, SchemaType::Integer);
+        assert!(!port.required);
+        let timeout = find_property(config, "timeout");
+        assert_eq!(timeout.schema_type, SchemaType::Number);
+        assert!(timeout.optional);
+        assert!(!timeout.required);
+        let tags = find_property(config, "tags");
+        assert_eq!(tags.schema_type, SchemaType::Array);
+        assert_eq!(tags.item_type, Some(SchemaType::String));
+        assert!(!tags.required);
+        let extra = find_property(config, "extra");
+        assert_eq!(extra.schema_type, SchemaType::Object);
+        assert!(!extra.required);
+        assert!(find_property(config, "required_field").required);
+        assert!(!find_property(config, "explicit_default").required);
+        assert!(
+            config
+                .properties
+                .iter()
+                .all(|property| property.name != "class_var"),
+            "ClassVar is not a dataclass field"
+        );
+
+        let frozen = find_draft(&drafts, "FrozenConfig");
+        assert!(find_property(frozen, "value").required);
+        assert_eq!(
+            find_property(frozen, "value").schema_type,
+            SchemaType::Integer
+        );
+
+        let (_dir, repo) = write_repo(&[("components/config.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(schema_names(&discovery), ["Config", "FrozenConfig"]);
+        let schema = find_schema(&discovery, "Config");
+        assert!(schema.declaration_span.snippet.contains("@dataclass"));
+        assert!(
+            schema.property_spans["port"]
+                .snippet
+                .contains("port: int = 8123")
+        );
+        assert_schema_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn vol_schema_assignment_and_function_helpers_map_validators() {
+        let source = r#"import voluptuous as vol
+from homeassistant.helpers import config_validation as cv
+
+BASE_SCHEMA = vol.Schema({
+    vol.Required("entity_id"): cv.entity_id,
+    vol.Optional("name", default="x"): str,
+    "count": int,
+    vol.Required("ratio"): vol.All(vol.Coerce(float), vol.Range(min=0)),
+    vol.Optional("enabled"): bool,
+    vol.Optional("items"): [str],
+    vol.Optional("nested"): vol.Schema({"inner": int}),
+    vol.Optional("mode"): vol.In(["a", "b"]),
+})
+
+
+def make_schema(value):
+    return vol.Schema({
+        vol.Required("value"): vol.Coerce(float),
+        vol.Optional("label"): str,
+    })
+"#;
+        let drafts = drafts_from_source(source);
+        let base = find_draft(&drafts, "BASE_SCHEMA");
+        assert_eq!(base.origin, SchemaOrigin::Voluptuous);
+        let entity = find_property(base, "entity_id");
+        assert_eq!(entity.schema_type, SchemaType::String);
+        assert!(entity.required);
+        let name = find_property(base, "name");
+        assert_eq!(name.schema_type, SchemaType::String);
+        assert!(!name.required);
+        let count = find_property(base, "count");
+        assert_eq!(count.schema_type, SchemaType::Integer);
+        assert!(count.required);
+        let ratio = find_property(base, "ratio");
+        assert_eq!(ratio.schema_type, SchemaType::Number);
+        assert!(ratio.required);
+        let enabled = find_property(base, "enabled");
+        assert_eq!(enabled.schema_type, SchemaType::Boolean);
+        assert!(!enabled.required);
+        let items = find_property(base, "items");
+        assert_eq!(items.schema_type, SchemaType::Array);
+        assert_eq!(items.item_type, Some(SchemaType::String));
+        let nested = find_property(base, "nested");
+        assert_eq!(nested.schema_type, SchemaType::Object);
+        let mode = find_property(base, "mode");
+        assert_eq!(mode.schema_type, SchemaType::String);
+
+        let helper = find_draft(&drafts, "make_schema");
+        assert_eq!(helper.origin, SchemaOrigin::Voluptuous);
+        let value = find_property(helper, "value");
+        assert_eq!(value.schema_type, SchemaType::Number);
+        assert!(value.required);
+        let label = find_property(helper, "label");
+        assert_eq!(label.schema_type, SchemaType::String);
+        assert!(!label.required);
+
+        let (_dir, repo) = write_repo(&[("components/schema.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(schema_names(&discovery), ["BASE_SCHEMA", "make_schema"]);
+        let schema = find_schema(&discovery, "BASE_SCHEMA");
+        assert!(schema.declaration_span.snippet.contains("BASE_SCHEMA"));
+        assert!(
+            schema.property_spans["ratio"]
+                .snippet
+                .contains("vol.Coerce(float)")
+        );
+        let helper_schema = find_schema(&discovery, "make_schema");
+        assert!(
+            helper_schema
+                .declaration_span
+                .snippet
+                .contains("make_schema")
+        );
+        assert_schema_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn multiline_schema_classes_fields_and_ignored_docstrings() {
+        let source = r#"from typing import (
+    List,
+    Optional,
+    TypedDict,
+)
+
+"""
+class FakeTypedDict(TypedDict):
+    ghost: str
+
+@dataclass
+class FakeData:
+    ghost: int
+
+FAKE_SCHEMA = vol.Schema({"ghost": str})
+"""
+
+# class Commented(TypedDict):
+#     nope: int
+
+
+class MultiDict(
+    TypedDict,
+    total=False,
+):
+    """Docstring with fake field: int."""
+
+    field_one: Optional[
+        List[
+            str
+        ]
+    ]
+    field_two: dict[
+        str,
+        int,
+    ]
+"#;
+        let drafts = drafts_from_source(source);
+        assert_eq!(drafts.len(), 1, "{drafts:?}");
+        let multi = find_draft(&drafts, "MultiDict");
+        assert_eq!(multi.properties.len(), 2);
+        let field_one = find_property(multi, "field_one");
+        assert_eq!(field_one.schema_type, SchemaType::Array);
+        assert_eq!(field_one.item_type, Some(SchemaType::String));
+        assert!(field_one.optional);
+        assert!(!field_one.required);
+        let field_two = find_property(multi, "field_two");
+        assert_eq!(field_two.schema_type, SchemaType::Object);
+        assert!(!field_two.required);
+
+        let (_dir, repo) = write_repo(&[("components/multiline.py", source)]);
+        let discovery = discover(&repo, &[]);
+        let schema = find_schema(&discovery, "MultiDict");
+        assert!(schema.declaration_span.snippet.contains("MultiDict"));
+        assert!(
+            schema.property_spans["field_one"]
+                .snippet
+                .contains("field_one")
+        );
+        assert!(
+            schema.property_spans["field_one"]
+                .snippet
+                .contains("Optional[")
+        );
+        assert!(schema.property_spans["field_two"].snippet.contains("dict["));
+        assert_schema_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn schema_discovery_respects_includes_skips_dirs_dedupes_and_sorts() {
+        let api_source = r#"from typing import TypedDict
+import voluptuous as vol
+
+
+class Shared(TypedDict):
+    id: str
+
+
+API_SCHEMA = vol.Schema({"query": str})
+"#;
+        let history_source = r#"from dataclasses import dataclass
+
+
+@dataclass
+class HistoryEntry:
+    timestamp: str
+"#;
+        let light_source = r#"from typing import TypedDict
+import voluptuous as vol
+
+
+class Shared(TypedDict):
+    light_id: int
+
+
+class LightOnly(TypedDict):
+    brightness: int
+
+
+LIGHT_SCHEMA = vol.Schema({"color": str})
+"#;
+        let skipped = r#"from typing import TypedDict
+
+
+class Skipped(TypedDict):
+    value: str
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("homeassistant/components/api/schema.py", api_source),
+            ("homeassistant/components/history/schema.py", history_source),
+            ("homeassistant/components/light/schema.py", light_source),
+            ("homeassistant/components/api/.hidden/schema.py", skipped),
+            (
+                "homeassistant/components/api/__pycache__/schema.py",
+                skipped,
+            ),
+            (
+                "homeassistant/components/api/node_modules/schema.py",
+                skipped,
+            ),
+            ("homeassistant/components/api/vendor/schema.py", skipped),
+            ("homeassistant/components/api/target/schema.py", skipped),
+            (".venv/lib/schema.py", skipped),
+        ]);
+
+        let includes = [GlobPattern::new(
+            "homeassistant/components/{api,history}/**",
+        )];
+        let scoped = discover(&repo, &includes);
+        assert_eq!(
+            schema_names(&scoped),
+            ["API_SCHEMA", "HistoryEntry", "Shared"]
+        );
+        assert_eq!(
+            find_schema(&scoped, "Shared").declaration_span.file,
+            "homeassistant/components/api/schema.py"
+        );
+        assert_schema_citations(&repo, &scoped);
+
+        let all = discover(&repo, &[]);
+        assert_eq!(
+            schema_names(&all),
+            [
+                "API_SCHEMA",
+                "HistoryEntry",
+                "LIGHT_SCHEMA",
+                "LightOnly",
+                "Shared"
+            ]
+        );
+        assert!(
+            all.schemas.iter().all(|schema| schema.name != "Skipped"),
+            "hidden/vendor/cache/venv dirs are skipped"
+        );
+        // Duplicate names keep the first deterministic file's claim.
+        assert_eq!(
+            find_schema(&all, "Shared").declaration_span.file,
+            "homeassistant/components/api/schema.py"
+        );
+        assert!(
+            find_schema(&all, "Shared")
+                .property_spans
+                .contains_key("id")
+        );
+        assert!(
+            !find_schema(&all, "Shared")
+                .property_spans
+                .contains_key("light_id")
+        );
+        assert_schema_citations(&repo, &all);
+    }
+
+    #[test]
+    fn schema_citations_clamp_long_fields_entries_and_decorators() {
+        let mut source = String::from("from dataclasses import dataclass, field\n\n");
+        for n in 0..20 {
+            source.push_str(&format!("# filler decorator line {n}\n"));
+        }
+        for n in 0..20 {
+            source.push_str(&format!("@decorator_{n}\n"));
+        }
+        source.push_str("@dataclass\nclass LongSchema:\n    short: int\n    long_field: dict[\n");
+        for n in 0..20 {
+            source.push_str(&format!("        # annotation filler {n}\n"));
+        }
+        source.push_str(
+            "        str,\n        int,\n    ] = field(\n        default_factory=dict,\n    )\n\n",
+        );
+        source.push_str("LONG_SCHEMA = vol.Schema({\n    vol.Required(\"long_key\"): vol.All(\n");
+        for n in 0..20 {
+            source.push_str(&format!("        # validator filler {n}\n"));
+        }
+        source.push_str("        vol.Coerce(float),\n        vol.Range(min=0),\n    ),\n})\n");
+        let (_dir, repo) = write_repo(&[("components/long.py", &source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(schema_names(&discovery), ["LONG_SCHEMA", "LongSchema"]);
+
+        let long_schema = find_schema(&discovery, "LongSchema");
+        assert_citation_matches(&repo, &long_schema.declaration_span);
+        assert!(long_schema.declaration_span.snippet.contains("LongSchema"));
+        let long_field = &long_schema.property_spans["long_field"];
+        assert_citation_matches(&repo, long_field);
+        assert!(long_field.snippet.contains("long_field"));
+        assert!(
+            long_field.end_line - long_field.start_line <= MAX_SPAN_LINE_DIFF,
+            "property span clamped to cap: {long_field:?}"
+        );
+
+        let long_vol = find_schema(&discovery, "LONG_SCHEMA");
+        assert_citation_matches(&repo, &long_vol.declaration_span);
+        assert!(long_vol.declaration_span.snippet.contains("LONG_SCHEMA"));
+        let long_key = &long_vol.property_spans["long_key"];
+        assert_citation_matches(&repo, long_key);
+        assert!(long_key.snippet.contains("long_key"));
+        assert!(
+            long_key.end_line - long_key.start_line <= MAX_SPAN_LINE_DIFF,
+            "vol property span clamped to cap: {long_key:?}"
+        );
+        assert_schema_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn tab_and_crlf_schema_sources_produce_matching_citations() {
+        let source = "from typing import TypedDict\r\nfrom dataclasses import dataclass\r\n\r\n\r\nclass TabDict(TypedDict):\r\n\tfield_one: str\r\n\tfield_two: int\r\n\r\n\r\n@dataclass\r\nclass CrlfData:\r\n\tvalue: float = 1.0\r\n";
+        let (_dir, repo) = write_repo(&[("components/tabs.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(schema_names(&discovery), ["CrlfData", "TabDict"]);
+        let tab = find_schema(&discovery, "TabDict");
+        assert!(tab.property_spans.contains_key("field_one"));
+        assert!(tab.property_spans.contains_key("field_two"));
+        let crlf = find_schema(&discovery, "CrlfData");
+        assert!(crlf.property_spans.contains_key("value"));
+        assert_schema_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn status_symbols_and_implicit_ok_markers_match_the_python_ha_blueprint() {
+        let adapter = PythonHaAdapter;
+        for (code, symbol) in [
+            (200, "HTTPStatus.OK"),
+            (201, "HTTPStatus.CREATED"),
+            (202, "HTTPStatus.ACCEPTED"),
+            (204, "HTTPStatus.NO_CONTENT"),
+            (400, "HTTPStatus.BAD_REQUEST"),
+            (401, "HTTPStatus.UNAUTHORIZED"),
+            (403, "HTTPStatus.FORBIDDEN"),
+            (404, "HTTPStatus.NOT_FOUND"),
+            (405, "HTTPStatus.METHOD_NOT_ALLOWED"),
+            (409, "HTTPStatus.CONFLICT"),
+            (422, "HTTPStatus.UNPROCESSABLE_ENTITY"),
+            (429, "HTTPStatus.TOO_MANY_REQUESTS"),
+            (500, "HTTPStatus.INTERNAL_SERVER_ERROR"),
+            (502, "HTTPStatus.BAD_GATEWAY"),
+            (503, "HTTPStatus.SERVICE_UNAVAILABLE"),
+            (504, "HTTPStatus.GATEWAY_TIMEOUT"),
+        ] {
+            assert_eq!(adapter.status_symbols(code), [symbol], "code {code}");
+        }
+        for code in [100u16, 203, 205, 301, 418, 599] {
+            assert!(adapter.status_symbols(code).is_empty(), "code {code}");
+        }
+        assert_eq!(
+            adapter.implicit_ok_markers(),
+            ["self.json(", "self.json_message(", "web.Response("]
+        );
+    }
+
+    #[test]
+    fn python_anchor_rules_accept_httpstatus_and_implicit_ok_markers() {
+        let dir = tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("views.py"),
+            "async def missing():\n    return web.json_response({}, status=HTTPStatus.NOT_FOUND)\n\ndef ok():\n    return self.json({'ok': True})\n\ndef created():\n    return web.Response(status=HTTPStatus.CREATED)\n",
+        )
+        .expect("write views");
+        let reader = CitationReader::new(dir.path()).expect("reader");
+        let adapter = PythonHaAdapter;
+        let bound = crate::adapters::AdapterAnchorRules::new(&adapter);
+
+        let status_request = |line: u32, snippet: &str, code: u16| {
+            ElementRequest::new(
+                format!("route:GET /status/{code}"),
+                ElementKind::StatusCode,
+                format!("/responses/{code}"),
+                SourceKind::LlmDraft,
+                crate::io::citation_reader::Citation {
+                    file: "views.py".to_owned(),
+                    start_line: line,
+                    end_line: line,
+                    snippet: snippet.to_owned(),
+                },
+                AnchorTarget::status_code(code),
+            )
+        };
+        let ok = status_request(5, "    return self.json({'ok': True})", 200);
+        assert!(
+            reader
+                .verify_element_citation(&ok, &bound.rules())
+                .is_kept()
+        );
+        assert!(
+            !reader
+                .verify_element_citation(&ok, &AnchorRules::empty())
+                .is_kept()
+        );
+        let created = status_request(8, "    return web.Response(status=HTTPStatus.CREATED)", 201);
+        assert!(
+            reader
+                .verify_element_citation(&created, &bound.rules())
+                .is_kept()
+        );
+        let not_found = status_request(
+            2,
+            "    return web.json_response({}, status=HTTPStatus.NOT_FOUND)",
+            404,
+        );
+        assert!(
+            reader
+                .verify_element_citation(&not_found, &bound.rules())
+                .is_kept()
+        );
+    }
+    #[test]
+    fn plain_classes_and_plain_dicts_are_not_schemas() {
+        let source = r#"class NotATypedDict:
+    x: str
+    y: int
+
+class SomethingTypedDictLike:
+    value: str
+
+DATA = {"a": 1}
+CONFIG = {"name": "x"}
+"#;
+        let (_dir, repo) = write_repo(&[("homeassistant/components/demo/schema.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(
+            discovery.schemas.is_empty(),
+            "{:?}",
+            schema_names(&discovery)
+        );
     }
 }

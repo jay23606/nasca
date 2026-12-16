@@ -1417,14 +1417,27 @@ mod tests {
         assert!(empty.implicit_ok_markers().is_empty());
         assert!(empty.rules().status_symbols(404).is_empty());
 
-        // The built-in registry unions rust-axum's tables (python-ha's
-        // status/OK tables are still empty until T3.9).
+        // The built-in registry unions rust-axum and python-ha tables in
+        // registration order.
         let builtins = AdapterRegistry::with_builtin_adapters().anchor_rules();
-        assert_eq!(builtins.status_symbols(404), ["StatusCode::NOT_FOUND"]);
-        assert_eq!(builtins.status_symbols(200), ["StatusCode::OK"]);
+        assert_eq!(
+            builtins.status_symbols(404),
+            ["StatusCode::NOT_FOUND", "HTTPStatus.NOT_FOUND"]
+        );
+        assert_eq!(
+            builtins.status_symbols(200),
+            ["StatusCode::OK", "HTTPStatus.OK"]
+        );
         assert_eq!(
             builtins.implicit_ok_markers(),
-            ["Json(", "IntoResponse", "(StatusCode::OK"]
+            [
+                "Json(",
+                "IntoResponse",
+                "(StatusCode::OK",
+                "self.json(",
+                "self.json_message(",
+                "web.Response("
+            ]
         );
     }
 
