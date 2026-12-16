@@ -11,11 +11,16 @@
 //! `src/core/citation.rs` stay 100% pure and replayable against the formal
 //! oracle.
 //!
-//! Rule 5 (element-aware anchor checks) is owned by the anchor layer (T3.3).
-//! [`CitationReader::verify_citation`] is its extension point: it accepts an
-//! [`AnchorPredicate`] evaluated over the comment-stripped text of the cited
-//! span, so identifiers mentioned only in `//` or `#` comments never pass as
-//! code evidence.
+//! Rule 5 (element-aware anchor checks) lives in this module's anchor layer:
+//! [`AnchorRules`] carries framework-supplied status symbols and implicit-200
+//! markers, [`AnchorTarget`] describes what one element kind must prove, and
+//! [`AnchorRules::matches`] evaluates that target over the comment-stripped
+//! text of the cited span. [`CitationReader::verify_citation`] accepts an
+//! [`AnchorPredicate`] evaluated over that text, so identifiers mentioned only
+//! in `//` or `#` comments never pass as code evidence, and
+//! [`CitationReader::verify_element_citation`] / [`CitationReader::verify_element_batch`]
+//! bind the predicate to [`ElementKind`] and produce drop records with the
+//! exact [`DropReason`] from `core::citation`.
 //!
 //! # Snippet normalization contract (rule 3)
 //!
@@ -47,6 +52,44 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::core::citation::{CitationFacts, DropReason, SourceKind, VerifyResult, verify_element};
+use crate::core::evidence::{ElementKind, Evidence};
+use crate::io::store::DropRecord;
+
+// T3.3 owns only this module (plus one doc line in `adapters/mod.rs`), so the
+// logging string conversions live here as inherent methods on the core enums.
+impl DropReason {
+    /// Stable snake-free model spelling for the `drops.drop_reason` column,
+    /// matching `formal/oracle/Citation.json` (`fileMissing`, `anchorMismatch`,
+    /// ...).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FileMissing => "fileMissing",
+            Self::RangeInvalid => "rangeInvalid",
+            Self::SpanTooWide => "spanTooWide",
+            Self::SnippetMismatch => "snippetMismatch",
+            Self::AnchorMismatch => "anchorMismatch",
+        }
+    }
+}
+
+impl ElementKind {
+    /// Stable model spelling for the `drops.element_kind` column, matching
+    /// `formal/oracle/Evidence.json` (`operation`, `requestField`, ...).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Operation => "operation",
+            Self::Param => "param",
+            Self::RequestField => "requestField",
+            Self::ResponseField => "responseField",
+            Self::StatusCode => "statusCode",
+            Self::Header => "header",
+            Self::Security => "security",
+            Self::Description => "description",
+        }
+    }
+}
 
 /// Anti-gaming span cap (blueprint §5 rule 2): `end_line - start_line` must
 /// not exceed this value. A citation may therefore cover at most
@@ -72,6 +115,2033 @@ pub struct Citation {
 /// Receives the comment-stripped text of the cited span (normalized lines
 /// joined with `\n`) and reports whether the expected element anchor matches.
 pub type AnchorPredicate<'a> = &'a dyn Fn(&str) -> bool;
+
+/// Source-language context for rule-5 string-literal scanning.
+///
+/// [`CitationReader`] selects this from the cited file extension
+/// (`is_rust_path`): `.rs` files use Rust lexical rules, everything else uses
+/// Python-style single/double-quoted strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AnchorLanguage {
+    /// Rust: double-quoted and raw strings (`r"..."`, `r#"..."#`) and char
+    /// literals (`'x'`, `'\n'`, `'\u{..}'`) are string spans; lifetimes
+    /// (`'a`, `&'a str`, `<'a>`) are never string spans.
+    #[default]
+    Rust,
+    /// Python and other non-Rust languages: same-line single- and
+    /// double-quoted strings with backslash escapes are string spans,
+    /// including content containing `;` or `"`.
+    Python,
+}
+
+/// Internal language-aware anchor predicate used by `CitationReader::check`.
+type LanguageAnchorPredicate<'a> = &'a dyn Fn(&str, AnchorLanguage) -> bool;
+
+/// Framework-supplied rule-5 anchor tables.
+///
+/// Adapters own the framework spellings; this module stays pure std and
+/// framework-agnostic. T3.5 plugs a [`crate::adapters::FrameworkAdapter`] in
+/// by passing its two methods as a local closure/static table:
+///
+/// ```ignore
+/// let rules = AnchorRules::new(
+///     &|code| adapter.status_symbols(code),
+///     adapter.implicit_ok_markers(),
+/// );
+/// ```
+///
+/// - `status_symbols(code)` returns the framework symbol spellings accepted
+///   for HTTP status `code` (e.g. `StatusCode::NOT_FOUND`,
+///   `HTTPStatus.NOT_FOUND`). Only consulted for the cited code.
+/// - `implicit_ok_markers` returns return-expression markers that justify an
+///   implicit `200 OK` citation (e.g. `Json(`, `self.json(`,
+///   `IntoResponse`). Never consulted for non-200 status codes.
+pub struct AnchorRules<'a> {
+    status_symbols: &'a dyn Fn(u16) -> &'static [&'static str],
+    implicit_ok_markers: &'a [&'static str],
+}
+
+impl<'a> AnchorRules<'a> {
+    /// Build rules from framework-supplied status symbols and implicit-200
+    /// markers.
+    pub fn new(
+        status_symbols: &'a dyn Fn(u16) -> &'static [&'static str],
+        implicit_ok_markers: &'a [&'static str],
+    ) -> Self {
+        Self {
+            status_symbols,
+            implicit_ok_markers,
+        }
+    }
+
+    /// Rules with no status symbols and no implicit-200 markers.
+    #[must_use]
+    pub fn empty() -> AnchorRules<'static> {
+        fn no_symbols(_: u16) -> &'static [&'static str] {
+            &[]
+        }
+        static NO_SYMBOLS: fn(u16) -> &'static [&'static str] = no_symbols;
+        AnchorRules::new(&NO_SYMBOLS, &[])
+    }
+
+    /// The status symbol spellings declared for `code`.
+    #[must_use]
+    pub fn status_symbols(&self, code: u16) -> &'static [&'static str] {
+        (self.status_symbols)(code)
+    }
+
+    /// The adapter-declared implicit-200 return-expression markers.
+    #[must_use]
+    pub fn implicit_ok_markers(&self) -> &[&str] {
+        self.implicit_ok_markers
+    }
+
+    /// Whether `text` (already comment-stripped by rule 4) satisfies the
+    /// element anchor for `kind` and `target`, scanning strings as Rust.
+    ///
+    /// A `kind`/`target` pair that does not agree fails closed (`false`).
+    /// Prefer [`Self::matches_in`] when the cited file language is known.
+    #[must_use]
+    pub fn matches(&self, kind: ElementKind, target: &AnchorTarget, text: &str) -> bool {
+        self.matches_in(kind, target, text, AnchorLanguage::Rust)
+    }
+
+    /// Whether `text` (already comment-stripped by rule 4) satisfies the
+    /// element anchor for `kind` and `target` under `language` string-scanning
+    /// rules.
+    ///
+    /// A `kind`/`target` pair that does not agree fails closed (`false`).
+    #[must_use]
+    pub fn matches_in(
+        &self,
+        kind: ElementKind,
+        target: &AnchorTarget,
+        text: &str,
+        language: AnchorLanguage,
+    ) -> bool {
+        match (kind, target) {
+            (ElementKind::Operation, AnchorTarget::Operation { method, path }) => {
+                operation_anchor_matches_in(text, method, path, language)
+            }
+            (
+                ElementKind::Param
+                | ElementKind::RequestField
+                | ElementKind::ResponseField
+                | ElementKind::Header,
+                AnchorTarget::Identifier(name),
+            ) => identifier_anchor_matches_in(text, name, language),
+            (ElementKind::StatusCode, AnchorTarget::StatusCode(code)) => {
+                status_code_anchor_matches_in(text, *code, self, language)
+            }
+            (ElementKind::Security, AnchorTarget::Security) => {
+                security_anchor_matches_in(text, language)
+            }
+            (ElementKind::Description, AnchorTarget::Description { parent_verified }) => {
+                description_anchor_allowed(*parent_verified)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Debug for AnchorRules<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnchorRules")
+            .field("implicit_ok_markers", &self.implicit_ok_markers)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The element-specific anchor target checked by rule 5.
+///
+/// Each structural [`ElementKind`] maps to one target shape; a mismatched
+/// kind/target pair fails closed in [`AnchorRules::matches`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorTarget {
+    /// Router declaration or canonical route: path string plus method token.
+    Operation {
+        /// HTTP method (matched case-insensitively as a token).
+        method: String,
+        /// Canonical route path (matched as a path token, not a prefix).
+        path: String,
+    },
+    /// Field / parameter / header / `$ref` identifier, also accepting
+    /// serialization renames and quoted dict keys.
+    ///
+    /// `$ref` targets (e.g. `request_body.schema_ref` or
+    /// `responses.*.schema_ref`) use this variant under
+    /// [`ElementKind::RequestField`] or [`ElementKind::ResponseField`] with the
+    /// referenced schema name (for example `RunSummary`), anchored by the same
+    /// identifier-boundary and serialization-rename rules.
+    Identifier(String),
+    /// HTTP status code: explicit literal, adapter symbol, or (for 200 only)
+    /// an adapter implicit-OK marker.
+    StatusCode(u16),
+    /// Auth guard, middleware call, or `requires_auth` declaration.
+    Security,
+    /// Description annotation, permitted only under a verified parent.
+    Description {
+        /// Whether the parent element passed verification.
+        parent_verified: bool,
+    },
+}
+
+impl AnchorTarget {
+    /// Construct an [`AnchorTarget::Operation`].
+    #[must_use]
+    pub fn operation(method: impl Into<String>, path: impl Into<String>) -> Self {
+        Self::Operation {
+            method: method.into(),
+            path: path.into(),
+        }
+    }
+
+    /// Construct an [`AnchorTarget::Identifier`].
+    #[must_use]
+    pub fn identifier(name: impl Into<String>) -> Self {
+        Self::Identifier(name.into())
+    }
+
+    /// Construct an [`AnchorTarget::StatusCode`].
+    #[must_use]
+    pub const fn status_code(code: u16) -> Self {
+        Self::StatusCode(code)
+    }
+
+    /// Construct an [`AnchorTarget::Security`].
+    #[must_use]
+    pub const fn security() -> Self {
+        Self::Security
+    }
+
+    /// Construct an [`AnchorTarget::Description`] gated on parent verification.
+    #[must_use]
+    pub const fn description(parent_verified: bool) -> Self {
+        Self::Description { parent_verified }
+    }
+
+    /// Build a target from an [`ElementKind`] and its string form.
+    ///
+    /// - `Operation`: `"METHOD /path"` where `METHOD` is alphabetic (matched
+    ///   case-insensitively) and the path starts with `/`.
+    /// - `Param` / `RequestField` / `ResponseField` / `Header`: an identifier
+    ///   made of alphanumeric characters plus `_`/`-` (hyphens allowed for
+    ///   header names), with at least one alphanumeric character.
+    /// - `StatusCode`: a decimal HTTP status code.
+    /// - `Security`: any string (the anchor is token-based).
+    /// - `Description`: any string; `parent_verified` carries the gate.
+    ///
+    /// Returns `None` when the string is empty or malformed for the kind.
+    #[must_use]
+    pub fn parse_for_kind(kind: ElementKind, target: &str, parent_verified: bool) -> Option<Self> {
+        match kind {
+            ElementKind::Operation => {
+                if target.chars().any(char::is_control) {
+                    return None;
+                }
+                let mut parts = target.split_whitespace();
+                let method = parts.next()?;
+                let path = parts.next()?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                if !is_valid_http_method(method) || !is_valid_route_path(path) {
+                    return None;
+                }
+                Some(Self::operation(method, path))
+            }
+            ElementKind::Param
+            | ElementKind::RequestField
+            | ElementKind::ResponseField
+            | ElementKind::Header => {
+                if is_valid_identifier_target(target) {
+                    Some(Self::identifier(target))
+                } else {
+                    None
+                }
+            }
+            ElementKind::StatusCode => {
+                if target.is_empty() || !target.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                target.parse::<u16>().ok().map(Self::status_code)
+            }
+            ElementKind::Security => Some(Self::security()),
+            ElementKind::Description => Some(Self::description(parent_verified)),
+        }
+    }
+}
+
+/// A valid HTTP method token for [`AnchorTarget::parse_for_kind`]: non-empty
+/// ASCII alphabetic (e.g. `GET`, `POST`, `DELETE`; matched case-insensitively).
+fn is_valid_http_method(method: &str) -> bool {
+    !method.is_empty() && method.bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
+/// A valid route path for [`AnchorTarget::parse_for_kind`]: starts with `/`
+/// and contains no whitespace or control characters.
+fn is_valid_route_path(path: &str) -> bool {
+    path.starts_with('/') && !path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+/// A valid identifier target: at least one alphanumeric character, with only
+/// alphanumeric, `_`, or `-` (header hyphens) characters. Whitespace, control
+/// characters and punctuation-only strings are rejected.
+fn is_valid_identifier_target(target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    let mut has_alphanumeric = false;
+    for ch in target.chars() {
+        if ch.is_alphanumeric() {
+            has_alphanumeric = true;
+        } else if ch != '_' && ch != '-' {
+            return false;
+        }
+    }
+    has_alphanumeric
+}
+
+/// One element submitted to the citation gate for anchor verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementRequest {
+    /// Owning task id, carried into drop records.
+    pub task_id: String,
+    /// Element kind (operation, field, status code, security, ...).
+    pub kind: ElementKind,
+    /// JSON Pointer / logical pointer of the element in the draft.
+    pub pointer: String,
+    /// Draft provenance (deterministic static vs LLM draft).
+    pub source_kind: SourceKind,
+    /// The cited source span, or `None` for an uncited description
+    /// annotation (the only element kind that may be uncited, and only under
+    /// a verified parent).
+    pub citation: Option<Citation>,
+    /// What the span must anchor for this element kind.
+    pub target: AnchorTarget,
+}
+
+impl ElementRequest {
+    /// Construct a cited element verification request.
+    pub fn new(
+        task_id: impl Into<String>,
+        kind: ElementKind,
+        pointer: impl Into<String>,
+        source_kind: SourceKind,
+        citation: Citation,
+        target: AnchorTarget,
+    ) -> Self {
+        Self {
+            task_id: task_id.into(),
+            kind,
+            pointer: pointer.into(),
+            source_kind,
+            citation: Some(citation),
+            target,
+        }
+    }
+
+    /// Construct an uncited element verification request.
+    ///
+    /// Only `Description` elements may be uncited; any other kind with
+    /// `citation == None` fails closed with [`DropReason::FileMissing`].
+    pub fn new_uncited(
+        task_id: impl Into<String>,
+        kind: ElementKind,
+        pointer: impl Into<String>,
+        source_kind: SourceKind,
+        target: AnchorTarget,
+    ) -> Self {
+        Self {
+            task_id: task_id.into(),
+            kind,
+            pointer: pointer.into(),
+            source_kind,
+            citation: None,
+            target,
+        }
+    }
+
+    /// Construct an uncited `Description` request gated on its parent element.
+    pub fn description(
+        task_id: impl Into<String>,
+        pointer: impl Into<String>,
+        parent_verified: bool,
+    ) -> Self {
+        Self::new_uncited(
+            task_id,
+            ElementKind::Description,
+            pointer,
+            SourceKind::LlmDraft,
+            AnchorTarget::description(parent_verified),
+        )
+    }
+}
+
+/// An element that passed the citation gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedElement {
+    /// Owning task id.
+    pub task_id: String,
+    /// Element kind.
+    pub element_kind: ElementKind,
+    /// JSON Pointer / logical pointer of the element.
+    pub pointer: String,
+    /// The verified citation, if the element was cited.
+    pub citation: Option<Citation>,
+    /// Evidence grade assigned by the core gate.
+    pub evidence: Evidence,
+    /// Full check details (all facts true for an LLM draft).
+    pub check: CitationCheck,
+}
+
+/// A dropped element with everything App/T4.3 needs to append a `drops` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedElement {
+    /// Owning task id.
+    pub task_id: String,
+    /// Element kind.
+    pub element_kind: ElementKind,
+    /// JSON Pointer / logical pointer of the element.
+    pub pointer: String,
+    /// Exact core [`DropReason`] from `core::citation::verify_element`.
+    pub drop_reason: DropReason,
+    /// The rejected citation, if the element was cited.
+    pub citation: Option<Citation>,
+    /// Full check details including the concrete [`CitationFailure`].
+    pub check: CitationCheck,
+}
+
+impl DroppedElement {
+    /// Convert into an append-only [`DropRecord`] for `io::store`'s `drops`
+    /// table, encoding the citation (or `null` when uncited) as JSON and the
+    /// kind/reason with their stable model spellings.
+    #[must_use]
+    pub fn into_drop_record(self, created_at: impl Into<String>) -> DropRecord {
+        let citation_json = match &self.citation {
+            Some(citation) => citation_to_json_string(citation),
+            None => "null".to_owned(),
+        };
+        DropRecord::new(
+            self.task_id,
+            self.element_kind.as_str(),
+            self.pointer,
+            self.drop_reason.as_str(),
+            citation_json,
+            created_at,
+        )
+    }
+}
+
+/// Serialize one [`Citation`] to a compact JSON object using only `std`.
+///
+/// The output matches the blueprint's `citation` shape:
+/// `{"file":"...","start_line":N,"end_line":N,"snippet":"..."}` with `"`,
+/// `\`, and control characters escaped.
+#[must_use]
+pub fn citation_to_json_string(citation: &Citation) -> String {
+    let mut out = String::new();
+    out.push_str("{\"file\":");
+    push_json_string(&mut out, &citation.file);
+    out.push_str(",\"start_line\":");
+    out.push_str(&citation.start_line.to_string());
+    out.push_str(",\"end_line\":");
+    out.push_str(&citation.end_line.to_string());
+    out.push_str(",\"snippet\":");
+    push_json_string(&mut out, &citation.snippet);
+    out.push('}');
+    out
+}
+
+fn push_json_string(out: &mut String, value: &str) {
+    use std::fmt::Write as _;
+
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            ch if u32::from(ch) < 0x20 => {
+                write!(out, "\\u{:04x}", u32::from(ch)).expect("writing to String cannot fail");
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+/// Outcome of verifying one element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElementResult {
+    /// The element passed and is kept with its evidence grade.
+    Kept(VerifiedElement),
+    /// The element failed and must be logged to `drops`.
+    Dropped(DroppedElement),
+}
+
+impl ElementResult {
+    /// Whether the element was kept.
+    #[must_use]
+    pub const fn is_kept(&self) -> bool {
+        matches!(self, Self::Kept(_))
+    }
+
+    /// The drop record when the element was dropped.
+    #[must_use]
+    pub const fn drop_record(&self) -> Option<&DroppedElement> {
+        match self {
+            Self::Kept(_) => None,
+            Self::Dropped(dropped) => Some(dropped),
+        }
+    }
+}
+
+/// Kept and dropped elements of a verified batch.
+///
+/// Invariant: `kept.len() + dropped.len() == batch.len()` (accounting
+/// conservation from the core gate).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ElementBatchResult {
+    /// Elements that passed the gate.
+    pub kept: Vec<VerifiedElement>,
+    /// Elements dropped with their exact reason and citation.
+    pub dropped: Vec<DroppedElement>,
+}
+
+/// Whether a `Description` anchor is allowed: only when its parent element
+/// passed verification (blueprint §5 rule 5).
+#[must_use]
+pub const fn description_anchor_allowed(parent_verified: bool) -> bool {
+    parent_verified
+}
+
+/// Evidence grade for an uncited description annotation: `Inferred` is
+/// permitted only when its parent element passed verification; otherwise the
+/// description must be dropped.
+#[must_use]
+pub const fn description_evidence(parent_verified: bool) -> Option<Evidence> {
+    if parent_verified {
+        Some(Evidence::Inferred)
+    } else {
+        None
+    }
+}
+
+/// Rule-5 anchor for [`ElementKind::Operation`]: the span must contain the
+/// canonical route path (as the declaration's route-path argument, not an
+/// arbitrary string in a handler body) and the HTTP method call syntax
+/// (case-insensitive) **within the same route declaration or class block**.
+///
+/// Scoping rules:
+///
+/// - When the span contains `.route(...)` declarations, each balanced
+///   declaration is checked independently so a path from one route can never
+///   combine with a method from another route or from unrelated code. The path
+///   is the declaration's first string-literal argument (including Rust raw
+///   strings). Method calls must be top-level method expressions (paren depth
+///   1 inside `.route(...)`, including chained `.post(`), never calls inside
+///   handler closures/bodies. `.route` inside string literals is ignored and
+///   malformed declarations with an unterminated `(` are discarded (fail
+///   closed).
+/// - Otherwise, when the span contains Python `class ...:` blocks, each
+///   indentation-scoped class block is checked independently so a path from
+///   one `HomeAssistantView` class cannot combine with a method from another.
+///   The path is the string assigned to `url =` (plus `extra_urls` entries),
+///   never a string in a handler body, and the method must be a handler
+///   definition (`def get(` / `async def post(`), not an arbitrary call.
+/// - Otherwise the span is split into contiguous indentation blocks and the
+///   path and handler definition must share one block. If the span still
+///   contains multiple route-path assignments (multiple `url =` declarations
+///   or multiple assigned slash-prefixed path literals) without a class
+///   header, the fallback fails closed (no anchor).
+///
+/// Example: `.route("/api/runs", get(get_runs).post(post_run))` anchors on
+/// path `/api/runs` plus method call syntax `get(` or `.post(`.
+#[must_use]
+pub fn operation_anchor_matches(text: &str, method: &str, path: &str) -> bool {
+    operation_anchor_matches_in(text, method, path, AnchorLanguage::Rust)
+}
+
+/// Language-aware [`operation_anchor_matches`] using `language` string-scanning
+/// rules.
+#[must_use]
+pub fn operation_anchor_matches_in(
+    text: &str,
+    method: &str,
+    path: &str,
+    language: AnchorLanguage,
+) -> bool {
+    let declarations = route_declaration_slices(text, language);
+    if !declarations.is_empty() {
+        return declarations.iter().any(|declaration| {
+            route_declaration_path(declaration, language) == Some(path)
+                && route_declaration_method_matches(declaration, method, language)
+        });
+    }
+    let classes = class_block_slices(text);
+    if !classes.is_empty() {
+        return classes.iter().any(|block| {
+            block_route_paths(block, language).contains(&path)
+                && handler_definition_matches(block, method, language)
+        });
+    }
+    fallback_operation_matches(text, method, path, language)
+}
+
+/// Extract the first string-literal argument of a `.route(...)` declaration
+/// slice (the route path argument, including Rust raw strings).
+fn route_declaration_path(declaration: &str, language: AnchorLanguage) -> Option<&str> {
+    let bytes = declaration.as_bytes();
+    let open = declaration.find('(')?;
+    let mut i = open + 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    string_literal_at(declaration, i, language).map(|(content, _)| content)
+}
+
+/// Extract route-path string values assigned in a class or fallback block:
+/// the string assigned to `url =` plus any string entries in an
+/// `extra_urls = [...]` list or tuple. Handler-body strings are never
+/// considered.
+fn block_route_paths(block: &str, language: AnchorLanguage) -> Vec<&str> {
+    let spans = find_string_spans(block, language);
+    let mut paths = Vec::new();
+    if let Some(value) = assignment_string_value(block, "url", &spans, language) {
+        paths.push(value);
+    }
+    paths.extend(assignment_string_list_values(
+        block,
+        "extra_urls",
+        &spans,
+        language,
+    ));
+    paths
+}
+
+/// Find the string literal value assigned to `ident = "..."` outside strings.
+fn assignment_string_value<'a>(
+    text: &'a str,
+    ident: &str,
+    spans: &[StringSpan],
+    language: AnchorLanguage,
+) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(ident) {
+        let idx = start + rel;
+        let end = idx + ident.len();
+        if left_ident_boundary(text, idx)
+            && right_ident_boundary(text, end)
+            && !occurrence_in_string(spans, idx, end)
+        {
+            let mut i = end;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'=') && bytes.get(i + 1) != Some(&b'=') {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if let Some((value, _)) = string_literal_at(text, i, language) {
+                    return Some(value);
+                }
+            }
+        }
+        start = next_char_boundary(text, idx);
+        if start >= text.len() {
+            break;
+        }
+    }
+    None
+}
+
+/// Find string literal entries in an `ident = [ "..." , ... ]` list or
+/// `ident = ( "...", )` tuple outside strings.
+fn assignment_string_list_values<'a>(
+    text: &'a str,
+    ident: &str,
+    spans: &[StringSpan],
+    language: AnchorLanguage,
+) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(ident) {
+        let idx = start + rel;
+        let end = idx + ident.len();
+        if left_ident_boundary(text, idx)
+            && right_ident_boundary(text, end)
+            && !occurrence_in_string(spans, idx, end)
+        {
+            let mut i = end;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'=') && bytes.get(i + 1) != Some(&b'=') {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let close_delim = match bytes.get(i) {
+                    Some(b'[') => Some(b']'),
+                    Some(b'(') => Some(b')'),
+                    _ => None,
+                };
+                if let Some(close_delim) = close_delim {
+                    let mut j = i + 1;
+                    while j < bytes.len() {
+                        if bytes[j] == close_delim {
+                            break;
+                        }
+                        if let Some((value, after)) = string_literal_at(text, j, language) {
+                            values.push(value);
+                            j = after;
+                            continue;
+                        }
+                        j = next_char_boundary(text, j);
+                    }
+                }
+            }
+        }
+        start = next_char_boundary(text, idx);
+        if start >= text.len() {
+            break;
+        }
+    }
+    values
+}
+
+/// Fallback for spans with no `.route(...)` declarations and no `class ...:`
+/// headers: require path and handler definition in the same contiguous
+/// indentation block, and fail closed when the span carries multiple
+/// route-path assignments (ambiguous multi-view content).
+fn fallback_operation_matches(
+    text: &str,
+    method: &str,
+    path: &str,
+    language: AnchorLanguage,
+) -> bool {
+    if count_url_assignments(text, language) > 1 || count_assigned_path_literals(text, language) > 1
+    {
+        return false;
+    }
+    let blocks = indentation_block_slices(text);
+    if blocks.is_empty() {
+        return false;
+    }
+    blocks.iter().any(|block| {
+        block_route_paths(block, language).contains(&path)
+            && handler_definition_matches(block, method, language)
+    })
+}
+
+/// Count `url = ...` assignments outside string literals.
+fn count_url_assignments(text: &str, language: AnchorLanguage) -> usize {
+    let spans = find_string_spans(text, language);
+    let bytes = text.as_bytes();
+    let mut count = 0;
+    let mut start = 0;
+    while let Some(rel) = text[start..].find("url") {
+        let idx = start + rel;
+        let end = idx + "url".len();
+        if left_ident_boundary(text, idx)
+            && right_ident_boundary(text, end)
+            && !occurrence_in_string(&spans, idx, end)
+        {
+            let mut i = end;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'=') {
+                count += 1;
+            }
+        }
+        start = next_char_boundary(text, idx);
+        if start >= text.len() {
+            break;
+        }
+    }
+    count
+}
+
+/// Count string literals starting with `/` that are directly assigned with `=`.
+fn count_assigned_path_literals(text: &str, language: AnchorLanguage) -> usize {
+    let spans = find_string_spans(text, language);
+    let bytes = text.as_bytes();
+    let mut count = 0;
+    for span in &spans {
+        if !text[span.content_start..span.content_end].starts_with('/') {
+            continue;
+        }
+        let Some(quote_idx) = span.content_start.checked_sub(1) else {
+            continue;
+        };
+        let mut i = quote_idx;
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i > 0 {
+            let eq = i - 1;
+            if bytes[eq] == b'=' && (eq == 0 || !matches!(bytes[eq - 1], b'=' | b'!' | b'<' | b'>'))
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Split comment-stripped text into contiguous indentation blocks: blank lines
+/// stay inside the open block, nested lines extend the block, and a dedent to
+/// a shallower indentation starts a new block.
+fn indentation_block_slices(text: &str) -> Vec<&str> {
+    let lines = line_ranges(text);
+    let mut blocks = Vec::new();
+    let mut block_start: Option<usize> = None;
+    let mut block_end = 0usize;
+    let mut prev_indent: Option<usize> = None;
+    for &(start, end) in &lines {
+        let line = &text[start..end];
+        if line.trim().is_empty() {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if let Some(prev) = prev_indent
+            && indent < prev
+            && let Some(bs) = block_start
+        {
+            blocks.push(&text[bs..block_end]);
+            block_start = Some(start);
+        } else if block_start.is_none() {
+            block_start = Some(start);
+        }
+        block_end = end;
+        prev_indent = Some(indent);
+    }
+    if let Some(bs) = block_start {
+        blocks.push(&text[bs..block_end]);
+    }
+    blocks
+}
+
+/// Extract balanced `.route(...)` declaration slices from comment-stripped
+/// text. `.route` tokens inside quoted string literals are ignored,
+/// parentheses inside quoted strings are ignored, and malformed declarations
+/// whose `(` never closes are discarded (fail closed) rather than extended to
+/// the end of the span.
+fn route_declaration_slices(text: &str, language: AnchorLanguage) -> Vec<&str> {
+    let mut slices = Vec::new();
+    let bytes = text.as_bytes();
+    let strings = find_string_spans(text, language);
+    let mut search = 0;
+    while search < text.len() {
+        let Some(rel) = text[search..].find(".route") else {
+            break;
+        };
+        let start = search + rel;
+        let token_end = start + ".route".len();
+        if occurrence_in_string(&strings, start, token_end) {
+            search = next_char_boundary(text, start);
+            continue;
+        }
+        let mut open = token_end;
+        while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+            open += 1;
+        }
+        if bytes.get(open) == Some(&b'(') {
+            let Some(close) = matching_paren(text, open, language) else {
+                // Malformed declaration: discard it and keep scanning.
+                search = open + 1;
+                continue;
+            };
+            let end = close + 1;
+            slices.push(&text[start..end]);
+            search = end;
+        } else {
+            search = token_end;
+        }
+    }
+    slices
+}
+
+/// Byte index of the `)` matching the `(` at `open_idx`.
+///
+/// Quoted literals are skipped using the language-aware scanner: Rust raw
+/// strings/char literals and double-quoted strings are skipped, lifetimes are
+/// ordinary characters; Python single-quoted strings are skipped whole.
+/// Unterminated double/raw strings fail closed (`None`).
+fn matching_paren(text: &str, open_idx: usize, language: AnchorLanguage) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        if language == AnchorLanguage::Rust
+            && let Some((content_start, hashes)) = rust_raw_string_prefix(text, i)
+        {
+            let (_, after_end) = find_raw_string_close(text, content_start, hashes)?;
+            i = after_end;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => {
+                let close = closing_double_quote(text, i + 1)?;
+                i = close + 1;
+                continue;
+            }
+            b'\'' => {
+                if let Some(close) = closing_single_quote_on_line(text, i + 1, language) {
+                    i = close + 1;
+                    continue;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether a `.route(...)` declaration contains a top-level method expression
+/// for `method`: the method token must be outside strings and at paren depth 1
+/// inside the declaration (so chained `.post(` after `get(...)` counts, while
+/// calls inside handler closures/bodies at deeper depth do not).
+fn route_declaration_method_matches(
+    declaration: &str,
+    method: &str,
+    language: AnchorLanguage,
+) -> bool {
+    if method.is_empty() {
+        return false;
+    }
+    let Some(open) = declaration.find('(') else {
+        return false;
+    };
+    let bytes = declaration.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        if let Some(after) = skip_string_literal_at(declaration, i, language) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 1 && method_token_at(declaration, i, method) {
+            return true;
+        }
+        i = next_char_boundary(declaration, i);
+    }
+    false
+}
+
+/// Whether a Python class/fallback block defines a handler for `method`:
+/// `def get(`, `async def post(`, etc. Arbitrary calls in handler bodies
+/// (`post(event)`) do not count.
+fn handler_definition_matches(block: &str, method: &str, language: AnchorLanguage) -> bool {
+    if method.is_empty() {
+        return false;
+    }
+    let spans = find_string_spans(block, language);
+    let lower_text = block.to_ascii_lowercase();
+    let lower_method = method.to_ascii_lowercase();
+    let mut start = 0;
+    while let Some(rel) = lower_text[start..].find(&lower_method) {
+        let idx = start + rel;
+        let end = idx + lower_method.len();
+        if !occurrence_in_string(&spans, idx, end)
+            && method_token_at(block, idx, method)
+            && preceded_by_def_keyword(block, idx)
+        {
+            return true;
+        }
+        start = next_char_boundary(&lower_text, idx);
+        if start >= lower_text.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Whether the method token at `idx` has token boundaries and call/turbofish
+/// syntax (`(` or `::<` after optional whitespace).
+fn method_token_at(text: &str, idx: usize, method: &str) -> bool {
+    let end = idx + method.len();
+    let Some(slice) = text.get(idx..end) else {
+        return false;
+    };
+    if !slice.eq_ignore_ascii_case(method) {
+        return false;
+    }
+    let is_boundary = |ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '/');
+    let left_ok = text[..idx].chars().next_back().is_none_or(is_boundary);
+    let right_ok = text[end..].chars().next().is_none_or(is_boundary);
+    left_ok && right_ok && has_method_call_syntax(text, end)
+}
+
+/// Whether the identifier ending at `idx` is immediately preceded (ignoring
+/// ASCII whitespace) by the `def` keyword.
+fn preceded_by_def_keyword(text: &str, idx: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = idx;
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    let end = i;
+    while i > 0 && is_ident_byte(bytes[i - 1]) {
+        i -= 1;
+    }
+    i < end && &text[i..end] == "def" && left_ident_boundary(text, i)
+}
+
+/// Extract Python `class ...:` indentation-scoped blocks from comment-stripped
+/// text. A block runs from the `class` line through the last non-blank line
+/// indented deeper than the `class` line.
+fn class_block_slices(text: &str) -> Vec<&str> {
+    let lines = line_ranges(text);
+    let mut slices = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let (start, end) = lines[i];
+        let line = &text[start..end];
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if trimmed.starts_with("class ") || trimmed.starts_with("class\t") {
+            let mut j = i + 1;
+            let mut last_content = i;
+            while j < lines.len() {
+                let (line_start, line_end) = lines[j];
+                let body_line = &text[line_start..line_end];
+                if body_line.trim().is_empty() {
+                    j += 1;
+                    continue;
+                }
+                let body_trimmed = body_line.trim_start();
+                let body_indent = body_line.len() - body_trimmed.len();
+                if body_indent <= indent {
+                    break;
+                }
+                last_content = j;
+                j += 1;
+            }
+            slices.push(&text[start..lines[last_content].1]);
+            i = last_content + 1;
+        } else {
+            i += 1;
+        }
+    }
+    slices
+}
+
+fn line_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for (idx, ch) in text.char_indices() {
+        if ch == '\n' {
+            ranges.push((start, idx));
+            start = idx + 1;
+        }
+    }
+    if start <= text.len() {
+        ranges.push((start, text.len()));
+    }
+    ranges
+}
+
+/// Rule-5 anchor for fields, parameters, headers and `$ref` targets.
+///
+/// Identifier-boundary matching (`\b<name>\b` semantics over Unicode
+/// alphanumeric characters and `_`, without a regex crate) is applied to code
+/// occurrences outside string literals, so identifiers mentioned only inside
+/// ordinary strings (`error!("id")`, log messages) never anchor a field.
+/// Inside string literals, a name matches only in explicit serialization
+/// positions:
+///
+/// - dict/JSON key position: `"<name>"` / `'<name>'` followed by `:`; or
+/// - Rust `serde` rename attribute context: `#[serde(rename = "<name>")]`
+///   (preserved by rule 4's comment stripping).
+#[must_use]
+pub fn identifier_anchor_matches(text: &str, name: &str) -> bool {
+    identifier_anchor_matches_in(text, name, AnchorLanguage::Rust)
+}
+
+/// Language-aware [`identifier_anchor_matches`].
+#[must_use]
+pub fn identifier_anchor_matches_in(text: &str, name: &str, language: AnchorLanguage) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let strings = find_string_spans(text, language);
+    contains_identifier_outside_strings(text, name, &strings)
+        || contains_serde_rename(text, name)
+        || contains_quoted_key(text, name, &strings)
+}
+
+/// Rule-5 anchor for [`ElementKind::StatusCode`].
+///
+/// Numeric literals, adapter status symbols and implicit-OK markers are only
+/// matched outside string literals, so status text inside ordinary strings
+/// (`"404 not found"`, `"StatusCode::NOT_FOUND"`, `"Json("`) never anchors.
+///
+/// - `200`: explicit numeric literal `200`, an adapter status symbol for 200
+///   (e.g. `StatusCode::OK`), or any adapter implicit-OK marker (`Json(`,
+///   `self.json(`, `IntoResponse`, ...).
+/// - Any other code: explicit numeric literal or an adapter-declared status
+///   symbol for that exact code. Implicit-OK markers are never accepted for
+///   non-200 codes.
+#[must_use]
+pub fn status_code_anchor_matches(text: &str, code: u16, rules: &AnchorRules<'_>) -> bool {
+    status_code_anchor_matches_in(text, code, rules, AnchorLanguage::Rust)
+}
+
+/// Language-aware [`status_code_anchor_matches`].
+#[must_use]
+pub fn status_code_anchor_matches_in(
+    text: &str,
+    code: u16,
+    rules: &AnchorRules<'_>,
+    language: AnchorLanguage,
+) -> bool {
+    if contains_number_literal(text, code, language) {
+        return true;
+    }
+    for symbol in rules.status_symbols(code) {
+        if contains_bounded_token(text, symbol, language) {
+            return true;
+        }
+    }
+    if code == 200 {
+        for marker in rules.implicit_ok_markers() {
+            if contains_bounded_token(text, marker, language) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Rule-5 anchor for [`ElementKind::Security`]: token presence of an auth
+/// guard (`require_*`, `authenticate`, `auth_guard`, `check_auth`,
+/// `verify_auth`), a `middleware` call, or a `requires_auth` declaration.
+///
+/// Occurrences inside ordinary string literals are ignored, so log/error
+/// messages mentioning `requires_auth` or `authenticate` never anchor.
+#[must_use]
+pub fn security_anchor_matches(text: &str) -> bool {
+    security_anchor_matches_in(text, AnchorLanguage::Rust)
+}
+
+/// Language-aware [`security_anchor_matches`].
+#[must_use]
+pub fn security_anchor_matches_in(text: &str, language: AnchorLanguage) -> bool {
+    if contains_bounded_token(text, "requires_auth", language)
+        || contains_bounded_token(text, "middleware", language)
+        || contains_bounded_token(text, "authenticate", language)
+        || contains_bounded_token(text, "auth_guard", language)
+        || contains_bounded_token(text, "check_auth", language)
+        || contains_bounded_token(text, "verify_auth", language)
+    {
+        return true;
+    }
+    let spans = find_string_spans(text, language);
+    // Any identifier token starting with `require_` (e.g. `require_write_gate`).
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if text[start..i].starts_with("require_") && !occurrence_in_string(&spans, start, i) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Identifier character predicate for Unicode boundary checks. Non-ASCII
+/// non-whitespace characters (combining marks, zero-width joiners, etc.) are
+/// treated as identifier characters fail-closed so `cafe\u{0301}id` cannot
+/// expose `id` as a boundary match.
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || (!ch.is_ascii() && !ch.is_whitespace())
+}
+
+fn left_ident_boundary(text: &str, idx: usize) -> bool {
+    text[..idx]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !is_ident_char(ch))
+}
+
+fn right_ident_boundary(text: &str, end: usize) -> bool {
+    text[end..]
+        .chars()
+        .next()
+        .is_none_or(|ch| !is_ident_char(ch))
+}
+
+/// Find the next char-boundary index after `idx` in `text`.
+fn next_char_boundary(text: &str, idx: usize) -> usize {
+    idx + text[idx..].chars().next().map_or(1, char::len_utf8)
+}
+
+/// One quoted string literal found by [`find_string_spans`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StringSpan {
+    content_start: usize,
+    /// Byte offset of the closing quote, or `text.len()` if unterminated.
+    content_end: usize,
+    quote: u8,
+}
+
+/// Byte index of the `"` closing the double-quoted string whose content starts
+/// at `content_start`, or `None` if unterminated. Backslash escapes are
+/// honored.
+fn closing_double_quote(text: &str, content_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut j = content_start;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'"' {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Byte index of the `'` closing a single-quoted literal on the **same line**
+/// as `content_start`, or `None`.
+///
+/// Language-aware:
+///
+/// - Python/other: ordinary single-quoted strings with backslash escapes,
+///   closed on the same line, are accepted regardless of content (including
+///   `;` or `"`).
+/// - Rust: only char literals (`'x'`, `'\n'`, `'\u{..}'`, `'\x7f'`) are
+///   accepted. Lifetimes (`'a`, `&'a str`, `<'a>`) and unpaired apostrophes
+///   never open a span and never pair with later apostrophes.
+fn closing_single_quote_on_line(
+    text: &str,
+    content_start: usize,
+    language: AnchorLanguage,
+) -> Option<usize> {
+    match language {
+        AnchorLanguage::Rust => closing_rust_char_literal(text, content_start),
+        AnchorLanguage::Python => closing_python_single_quote_on_line(text, content_start),
+    }
+}
+
+fn closing_python_single_quote_on_line(text: &str, content_start: usize) -> Option<usize> {
+    closing_python_quote_on_line(text, content_start, b'\'')
+}
+
+fn closing_python_quote_on_line(text: &str, content_start: usize, quote: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut j = content_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => {
+                if j + 1 >= bytes.len() || bytes[j + 1] == b'\n' {
+                    return None;
+                }
+                j += 2;
+            }
+            b'\n' => return None,
+            byte if byte == quote => return Some(j),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Parse a Rust char literal whose content starts at `content_start`,
+/// returning the closing `'` index. Lifetimes and multi-character content are
+/// rejected (fail closed).
+fn closing_rust_char_literal(text: &str, content_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = content_start;
+    match *bytes.get(i)? {
+        b'\'' | b'\n' => return None,
+        b'\\' => {
+            i += 1;
+            match *bytes.get(i)? {
+                b'u' => {
+                    i += 1;
+                    if bytes.get(i) != Some(&b'{') {
+                        return None;
+                    }
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'}' {
+                        if bytes[i] == b'\n' || bytes[i] == b'\'' {
+                            return None;
+                        }
+                        i += 1;
+                    }
+                    if bytes.get(i) != Some(&b'}') {
+                        return None;
+                    }
+                    i += 1;
+                }
+                b'x' => {
+                    i += 1;
+                    for _ in 0..2 {
+                        if !bytes.get(i).is_some_and(u8::is_ascii_hexdigit) {
+                            return None;
+                        }
+                        i += 1;
+                    }
+                }
+                b'\n' => return None,
+                _ => {
+                    let ch = text[i..].chars().next()?;
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        _ => {
+            let ch = text[i..].chars().next()?;
+            if ch == '\n' || ch == '\'' {
+                return None;
+            }
+            i += ch.len_utf8();
+        }
+    }
+    (bytes.get(i) == Some(&b'\'')).then_some(i)
+}
+
+/// Closing quote index for the quote at `quote_idx` (`"` or `'`), using the
+/// language-aware scanner. For Python, triple-quoted and f-string literals are
+/// recognized and the closing delimiter start index is returned.
+fn closing_quote_index(text: &str, quote_idx: usize, language: AnchorLanguage) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let quote = *bytes.get(quote_idx)?;
+    if language == AnchorLanguage::Python && (quote == b'"' || quote == b'\'') {
+        let start = PythonStringStart {
+            quote_idx,
+            quote,
+            triple: bytes.get(quote_idx + 1) == Some(&quote)
+                && bytes.get(quote_idx + 2) == Some(&quote),
+            is_f: false,
+        };
+        let (_, content_end, after_end) = scan_python_string_literal(text, start);
+        return (content_end < bytes.len() && after_end > quote_idx).then_some(content_end);
+    }
+    match quote {
+        b'"' => closing_double_quote(text, quote_idx + 1),
+        b'\'' => closing_single_quote_on_line(text, quote_idx + 1, language),
+        _ => None,
+    }
+}
+
+/// Detected Python string literal start (optional prefix + opening quote).
+#[derive(Debug, Clone, Copy)]
+struct PythonStringStart {
+    quote_idx: usize,
+    quote: u8,
+    triple: bool,
+    is_f: bool,
+}
+
+/// Detect a Python string literal starting at `idx` (at an optional prefix or
+/// at the opening quote). Prefixes: `r`/`u`/`b`/`f`/`br`/`rb`/`fr`/`rf`
+/// (case-insensitive) at an identifier token boundary.
+fn python_string_start_at(text: &str, idx: usize) -> Option<PythonStringStart> {
+    let bytes = text.as_bytes();
+    let first = *bytes.get(idx)?;
+    let (prefix_len, is_f) = if first == b'"' || first == b'\'' {
+        (0, false)
+    } else {
+        if !left_ident_boundary(text, idx) {
+            return None;
+        }
+        let lower1 = first.to_ascii_lowercase();
+        let lower2 = bytes.get(idx + 1).map(|b| b.to_ascii_lowercase());
+        let mut found = None;
+        if let Some(second) = lower2
+            && matches!(
+                (lower1, second),
+                (b'b', b'r') | (b'r', b'b') | (b'f', b'r') | (b'r', b'f')
+            )
+            && matches!(bytes.get(idx + 2), Some(b'"' | b'\''))
+        {
+            found = Some((2, lower1 == b'f' || second == b'f'));
+        }
+        if found.is_none()
+            && matches!(lower1, b'r' | b'u' | b'b' | b'f')
+            && matches!(bytes.get(idx + 1), Some(b'"' | b'\''))
+        {
+            found = Some((1, lower1 == b'f'));
+        }
+        found?
+    };
+    let quote_idx = idx + prefix_len;
+    let quote = *bytes.get(quote_idx)?;
+    let triple =
+        bytes.get(quote_idx + 1) == Some(&quote) && bytes.get(quote_idx + 2) == Some(&quote);
+    Some(PythonStringStart {
+        quote_idx,
+        quote,
+        triple,
+        is_f,
+    })
+}
+
+/// Scan a Python string literal, returning `(content_start, content_end,
+/// after_end)`. Unterminated literals fail closed by extending to text end.
+fn scan_python_string_literal(text: &str, start: PythonStringStart) -> (usize, usize, usize) {
+    let bytes = text.as_bytes();
+    if start.triple {
+        let content_start = start.quote_idx + 3;
+        let close = if start.is_f {
+            find_python_triple_fstring_close(text, content_start, start.quote)
+        } else {
+            find_python_triple_close_in_text(text, content_start, start.quote)
+        };
+        match close {
+            Some((content_end, after_end)) => (content_start, content_end, after_end),
+            None => (content_start, bytes.len(), bytes.len()),
+        }
+    } else {
+        let content_start = start.quote_idx + 1;
+        let close = if start.is_f {
+            find_python_fstring_close(text, content_start, start.quote)
+        } else {
+            find_python_quote_close_in_text(text, content_start, start.quote)
+        };
+        match close {
+            Some((content_end, after_end)) => (content_start, content_end, after_end),
+            None => (content_start, bytes.len(), bytes.len()),
+        }
+    }
+}
+
+/// Closing quote of a non-triple Python string, honoring backslash escapes
+/// (including backslash-newline continuations).
+fn find_python_quote_close_in_text(
+    text: &str,
+    content_start: usize,
+    quote: u8,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut j = content_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => {
+                if j + 1 >= bytes.len() {
+                    return None;
+                }
+                j += 2;
+            }
+            b'\n' => return None,
+            byte if byte == quote => return Some((j, j + 1)),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Closing triple quote of a Python triple-quoted string (which may span
+/// lines), honoring backslash escapes.
+fn find_python_triple_close_in_text(
+    text: &str,
+    content_start: usize,
+    quote: u8,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut j = content_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => {
+                if j + 1 >= bytes.len() {
+                    return None;
+                }
+                j += 2;
+            }
+            byte if byte == quote => {
+                if bytes.get(j + 1) == Some(&quote) && bytes.get(j + 2) == Some(&quote) {
+                    return Some((j, j + 3));
+                }
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Closing quote of a Python f-string, skipping `{...}` expression regions
+/// (including nested quotes and balanced braces) before pairing the outer
+/// quote. Handles PEP 701 nested same-quote strings such as
+/// `f"{d["field_x"]}"`.
+fn find_python_fstring_close(
+    text: &str,
+    content_start: usize,
+    quote: u8,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut j = content_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => {
+                if j + 1 >= bytes.len() {
+                    return None;
+                }
+                j += 2;
+            }
+            b'\n' => return None,
+            b'{' => {
+                if bytes.get(j + 1) == Some(&b'{') {
+                    j += 2;
+                    continue;
+                }
+                j = scan_python_fstring_expr(text, j + 1, false)?;
+            }
+            b'}' => {
+                if bytes.get(j + 1) == Some(&b'}') {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            byte if byte == quote => return Some((j, j + 1)),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Closing triple quote of a triple-quoted Python f-string, skipping `{...}`
+/// expression regions (which may contain nested triple-quoted strings and
+/// newlines) until the matching outer triple close.
+fn find_python_triple_fstring_close(
+    text: &str,
+    content_start: usize,
+    quote: u8,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut j = content_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => {
+                if j + 1 >= bytes.len() {
+                    return None;
+                }
+                j += 2;
+            }
+            b'{' => {
+                if bytes.get(j + 1) == Some(&b'{') {
+                    j += 2;
+                    continue;
+                }
+                j = scan_python_fstring_expr(text, j + 1, true)?;
+            }
+            b'}' => {
+                if bytes.get(j + 1) == Some(&b'}') {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            byte if byte == quote => {
+                if bytes.get(j + 1) == Some(&quote) && bytes.get(j + 2) == Some(&quote) {
+                    return Some((j, j + 3));
+                }
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Scan a Python f-string expression region starting just after `{`; returns
+/// the index just after the matching `}`.
+fn scan_python_fstring_expr(text: &str, start: usize, allow_newlines: bool) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 1usize;
+    let mut j = start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'{' => {
+                depth += 1;
+                j += 1;
+            }
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                j += 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            b'\\' => {
+                if j + 1 >= bytes.len() {
+                    return None;
+                }
+                j += 2;
+            }
+            b'\n' => {
+                if !allow_newlines {
+                    return None;
+                }
+                j += 1;
+            }
+            quote @ (b'"' | b'\'') => {
+                let nested = PythonStringStart {
+                    quote_idx: j,
+                    quote,
+                    triple: bytes.get(j + 1) == Some(&quote) && bytes.get(j + 2) == Some(&quote),
+                    is_f: false,
+                };
+                let (_, _, after_end) = scan_python_string_literal(text, nested);
+                if after_end <= j {
+                    return None;
+                }
+                j = after_end;
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Detect a Rust raw string prefix (`r"..."`, `r#"..."#`, `br"..."`) starting
+/// at `idx`, returning `(content_start, hash_count)`.
+fn rust_raw_string_prefix(text: &str, idx: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = idx;
+    if matches!(bytes.get(i), Some(b'b' | b'c')) {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'r') {
+        return None;
+    }
+    i += 1;
+    let mut hashes = 0;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'"') {
+        Some((i + 1, hashes))
+    } else {
+        None
+    }
+}
+
+/// Find the closing delimiter of a Rust raw string, returning
+/// `(content_end, after_end)`.
+fn find_raw_string_close(
+    text: &str,
+    content_start: usize,
+    hashes: usize,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut j = content_start;
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            let mut k = 0;
+            while k < hashes && bytes.get(j + 1 + k) == Some(&b'#') {
+                k += 1;
+            }
+            if k == hashes {
+                return Some((j, j + 1 + hashes));
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Parse a string literal starting at `idx` (including Rust raw strings and
+/// Python prefixes/triple/f-strings), returning `(content, after_end)`.
+fn string_literal_at(text: &str, idx: usize, language: AnchorLanguage) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    if language == AnchorLanguage::Python {
+        let start = python_string_start_at(text, idx)?;
+        let (content_start, content_end, after_end) = scan_python_string_literal(text, start);
+        if content_end >= bytes.len() {
+            return None;
+        }
+        return Some((&text[content_start..content_end], after_end));
+    }
+    if let Some((content_start, hashes)) = rust_raw_string_prefix(text, idx) {
+        let (content_end, after_end) = find_raw_string_close(text, content_start, hashes)?;
+        return Some((&text[content_start..content_end], after_end));
+    }
+    match bytes.get(idx)? {
+        b'"' => {
+            let close = closing_double_quote(text, idx + 1)?;
+            Some((&text[idx + 1..close], close + 1))
+        }
+        b'\'' => {
+            let close = closing_single_quote_on_line(text, idx + 1, language)?;
+            Some((&text[idx + 1..close], close + 1))
+        }
+        _ => None,
+    }
+}
+
+/// If a string literal starts at `idx`, return the byte index just after it
+/// (unterminated strings mask the rest of the text).
+fn skip_string_literal_at(text: &str, idx: usize, language: AnchorLanguage) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if language == AnchorLanguage::Python {
+        let start = python_string_start_at(text, idx)?;
+        let (_, _, after_end) = scan_python_string_literal(text, start);
+        return Some(after_end);
+    }
+    if let Some((content_start, hashes)) = rust_raw_string_prefix(text, idx) {
+        return Some(
+            find_raw_string_close(text, content_start, hashes)
+                .map_or(text.len(), |(_, after_end)| after_end),
+        );
+    }
+    match bytes.get(idx)? {
+        b'"' => Some(closing_double_quote(text, idx + 1).map_or(text.len(), |close| close + 1)),
+        b'\'' => closing_single_quote_on_line(text, idx + 1, language).map(|close| close + 1),
+        _ => None,
+    }
+}
+
+/// Language-aware string scanner: finds double-quoted strings (and Rust raw
+/// strings) plus language-specific single-quoted literals. For Python,
+/// prefixed, triple-quoted, and f-string literals (with nested expression
+/// quotes) are masked as one span. Unterminated strings extend to the end of
+/// the span (fail closed). Rust lifetimes are never string spans.
+fn find_string_spans(text: &str, language: AnchorLanguage) -> Vec<StringSpan> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if language == AnchorLanguage::Python {
+            if let Some(start) = python_string_start_at(text, i) {
+                let (content_start, content_end, after_end) =
+                    scan_python_string_literal(text, start);
+                spans.push(StringSpan {
+                    content_start,
+                    content_end,
+                    quote: start.quote,
+                });
+                if after_end >= bytes.len() {
+                    break;
+                }
+                i = after_end;
+                continue;
+            }
+            i = next_char_boundary(text, i);
+            continue;
+        }
+        if let Some((content_start, hashes)) = rust_raw_string_prefix(text, i) {
+            match find_raw_string_close(text, content_start, hashes) {
+                Some((content_end, after_end)) => {
+                    spans.push(StringSpan {
+                        content_start,
+                        content_end,
+                        quote: b'"',
+                    });
+                    i = after_end;
+                }
+                None => {
+                    spans.push(StringSpan {
+                        content_start,
+                        content_end: bytes.len(),
+                        quote: b'"',
+                    });
+                    break;
+                }
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'"' => {
+                let content_start = i + 1;
+                match closing_double_quote(text, content_start) {
+                    Some(content_end) => {
+                        spans.push(StringSpan {
+                            content_start,
+                            content_end,
+                            quote: b'"',
+                        });
+                        i = content_end + 1;
+                    }
+                    None => {
+                        spans.push(StringSpan {
+                            content_start,
+                            content_end: bytes.len(),
+                            quote: b'"',
+                        });
+                        break;
+                    }
+                }
+            }
+            b'\'' => {
+                let content_start = i + 1;
+                if let Some(content_end) =
+                    closing_single_quote_on_line(text, content_start, language)
+                {
+                    spans.push(StringSpan {
+                        content_start,
+                        content_end,
+                        quote: b'\'',
+                    });
+                    i = content_end + 1;
+                } else {
+                    // Unpaired apostrophe or Rust lifetime: ordinary char.
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    spans
+}
+
+fn occurrence_in_string(spans: &[StringSpan], idx: usize, end: usize) -> bool {
+    spans
+        .iter()
+        .any(|span| idx < span.content_end && end > span.content_start)
+}
+
+/// `\b<ident>\b`-style match over Unicode identifier characters outside string
+/// literals.
+fn contains_identifier_outside_strings(text: &str, ident: &str, spans: &[StringSpan]) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(ident) {
+        let idx = start + rel;
+        let end = idx + ident.len();
+        if !occurrence_in_string(spans, idx, end)
+            && left_ident_boundary(text, idx)
+            && right_ident_boundary(text, end)
+        {
+            return true;
+        }
+        start = next_char_boundary(text, idx);
+        if start >= text.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Explicit quoted key string: `"<name>"` or `'<name>'` in key position
+/// (closing quote followed by optional whitespace then `:`).
+fn contains_quoted_key(text: &str, name: &str, spans: &[StringSpan]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    spans.iter().any(|span| {
+        if bytes.get(span.content_end).copied() != Some(span.quote) {
+            return false;
+        }
+        if &text[span.content_start..span.content_end] != name {
+            return false;
+        }
+        let mut i = span.content_end + 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        bytes.get(i) == Some(&b':')
+    })
+}
+
+/// Byte ranges of preserved `#[serde(...)]` / `#![serde(...)]` attributes.
+fn serde_attribute_regions(text: &str) -> Vec<(usize, usize)> {
+    let mut regions = Vec::new();
+    let mut search = 0;
+    while search < text.len() {
+        let next = [
+            text[search..].find("#[serde(").map(|r| search + r),
+            text[search..].find("#![serde(").map(|r| search + r),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let Some(start) = next else {
+            break;
+        };
+        let open = start + text[start..].find('(').expect("serde prefix has '('");
+        if let Some(close) = matching_paren(text, open, AnchorLanguage::Rust) {
+            let mut end = close + 1;
+            if text.as_bytes().get(end) == Some(&b']') {
+                end += 1;
+            }
+            regions.push((start, end));
+            search = end;
+        } else {
+            search = open + 1;
+        }
+    }
+    regions
+}
+
+/// Explicit serialization rename inside a preserved `serde` attribute:
+/// `rename = "<name>"` within `#[serde(...)]` / `#![serde(...)]`.
+fn contains_serde_rename(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    serde_attribute_regions(text)
+        .into_iter()
+        .any(|(start, end)| serde_region_has_rename(&text[start..end], name))
+}
+
+fn serde_region_has_rename(region: &str, name: &str) -> bool {
+    let bytes = region.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        // Skip string literals wholesale so text inside `alias = "rename = ..."`
+        // can never be tokenized as a rename key.
+        if byte == b'"' || byte == b'\'' {
+            let Some(close) = closing_quote_index(region, i, AnchorLanguage::Rust) else {
+                i += 1;
+                continue;
+            };
+            i = close + 1;
+            continue;
+        }
+        if is_ident_byte(byte) {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if &region[start..i] == "rename" {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'=') {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if let Some(close) = closing_quote_index(region, j, AnchorLanguage::Rust)
+                        && &region[j + 1..close] == name
+                    {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Bounded token presence outside string literals: if the token starts (ends)
+/// with an identifier char, the adjacent character must not be a Unicode
+/// identifier char. Markers/symbols that begin or end with punctuation are
+/// matched on their literal bytes. Occurrences inside string literals are
+/// ignored.
+fn contains_bounded_token(text: &str, token: &str, language: AnchorLanguage) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let spans = find_string_spans(text, language);
+    let token_bytes = token.as_bytes();
+    let check_left = token.chars().next().is_some_and(is_ident_char);
+    let check_right = token.chars().next_back().is_some_and(is_ident_char);
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token_bytes.len();
+        let left_ok = !check_left || left_ident_boundary(text, idx);
+        let right_ok = !check_right || right_ident_boundary(text, end);
+        if left_ok && right_ok && !occurrence_in_string(&spans, idx, end) {
+            return true;
+        }
+        start = next_char_boundary(text, idx);
+        if start >= text.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// True when `text[end..]` continues a method token with call/turbofish syntax:
+/// optional whitespace then `(` or `::<`.
+fn has_method_call_syntax(text: &str, end: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = end;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    bytes.get(i) == Some(&b'(') || text[i..].starts_with("::<")
+}
+
+/// Explicit numeric literal match outside string literals, with identifier
+/// boundaries and optional Rust integer suffix (e.g. `200u16`).
+fn contains_number_literal(text: &str, number: u16, language: AnchorLanguage) -> bool {
+    let spans = find_string_spans(text, language);
+    let needle = number.to_string();
+    let needle_bytes = needle.as_bytes();
+    let suffixes = ["u8", "u16", "u32", "u64", "usize", "i32", "i64"];
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(&needle) {
+        let idx = start + rel;
+        let end = idx + needle_bytes.len();
+        let left_ok = left_ident_boundary(text, idx);
+        let right_ok = if right_ident_boundary(text, end) {
+            true
+        } else {
+            let rest = &text[end..];
+            suffixes.iter().any(|suffix| {
+                rest.starts_with(suffix) && right_ident_boundary(text, end + suffix.len())
+            })
+        };
+        if left_ok && right_ok && !occurrence_in_string(&spans, idx, end) {
+            return true;
+        }
+        start = next_char_boundary(text, idx);
+        if start >= text.len() {
+            break;
+        }
+    }
+    false
+}
 
 /// Errors returned while constructing a [`CitationReader`].
 #[derive(Debug)]
@@ -328,10 +2398,181 @@ impl CitationReader {
         citation: &Citation,
         anchor: AnchorPredicate<'_>,
     ) -> CitationCheck {
-        self.check(citation, Some(anchor))
+        let language_anchor = |text: &str, _language: AnchorLanguage| anchor(text);
+        self.check(citation, Some(&language_anchor))
     }
 
-    fn check(&self, citation: &Citation, anchor: Option<AnchorPredicate<'_>>) -> CitationCheck {
+    /// Verify one element against the full citation gate (rules 1–5).
+    ///
+    /// The rule-5 anchor predicate is built from the element's
+    /// [`ElementKind`], [`AnchorTarget`] and framework-supplied
+    /// [`AnchorRules`], then evaluated over the comment-stripped span text by
+    /// [`Self::verify_citation`]. The resulting facts go through the pure core
+    /// gate (`core::citation::verify_element`), so every dropped element
+    /// carries the exact [`DropReason`] plus the logging fields App/T4.3 needs
+    /// (`task_id`, `element_kind`, `pointer`, `drop_reason`, `citation`).
+    ///
+    /// # Source-kind policy
+    ///
+    /// - `DeterministicStatic` keeps the core exemption for **structural**
+    ///   kinds (blueprint: adapter-discovered static schemas are trusted, so a
+    ///   failing anchor keeps `Static` evidence). This is deliberate and
+    ///   tested.
+    /// - `Description` is **never** exempt: the verified-parent gate applies
+    ///   to every source kind, before the core gate. A description whose
+    ///   parent failed verification — cited or not, static or drafted — is
+    ///   dropped with [`DropReason::AnchorMismatch`] (an earlier rule failure
+    ///   such as `FileMissing` keeps its priority).
+    /// - An uncited description (the only permitted uncited kind) is kept with
+    ///   [`Evidence::Inferred`] under a verified parent and dropped otherwise;
+    ///   rules 1–4 are vacuous because there is no citation to check. Any
+    ///   other uncited element fails closed with [`DropReason::FileMissing`].
+    #[must_use]
+    pub fn verify_element_citation(
+        &self,
+        element: &ElementRequest,
+        rules: &AnchorRules<'_>,
+    ) -> ElementResult {
+        let is_description = element.kind == ElementKind::Description;
+        let description_gate_ok = match &element.target {
+            AnchorTarget::Description { parent_verified } => {
+                description_anchor_allowed(*parent_verified)
+            }
+            // Wrong target shape for a Description fails closed.
+            _ => false,
+        };
+
+        // Uncited elements: only a gated description may pass without a
+        // citation.
+        let Some(citation) = element.citation.as_ref() else {
+            if is_description {
+                let check = CitationCheck {
+                    // No citation to verify: rules 1–4 are vacuously true and
+                    // only the parent gate decides.
+                    facts: CitationFacts {
+                        file_exists: true,
+                        range_valid: true,
+                        span_within_cap: true,
+                        snippet_matches: true,
+                        anchor_matches: description_gate_ok,
+                    },
+                    failure: if description_gate_ok {
+                        None
+                    } else {
+                        Some(CitationFailure::AnchorMismatch)
+                    },
+                };
+                return if description_gate_ok {
+                    ElementResult::Kept(VerifiedElement {
+                        task_id: element.task_id.clone(),
+                        element_kind: element.kind,
+                        pointer: element.pointer.clone(),
+                        citation: None,
+                        evidence: Evidence::Inferred,
+                        check,
+                    })
+                } else {
+                    ElementResult::Dropped(DroppedElement {
+                        task_id: element.task_id.clone(),
+                        element_kind: element.kind,
+                        pointer: element.pointer.clone(),
+                        drop_reason: DropReason::AnchorMismatch,
+                        citation: None,
+                        check,
+                    })
+                };
+            }
+            // Non-description uncited element: fail closed.
+            return ElementResult::Dropped(DroppedElement {
+                task_id: element.task_id.clone(),
+                element_kind: element.kind,
+                pointer: element.pointer.clone(),
+                drop_reason: DropReason::FileMissing,
+                citation: None,
+                check: CitationCheck {
+                    facts: CitationFacts::default(),
+                    failure: Some(CitationFailure::FileMissing {
+                        cited: "<uncited>".to_owned(),
+                    }),
+                },
+            });
+        };
+
+        let anchor = |text: &str, language: AnchorLanguage| {
+            rules.matches_in(element.kind, &element.target, text, language)
+        };
+        let check = self.check(citation, Some(&anchor));
+        let outcome = if is_description && !description_gate_ok {
+            // The Description parent gate is enforced for every source kind,
+            // overriding the DeterministicStatic exemption. An earlier rule
+            // failure keeps its core priority.
+            VerifyResult::Dropped(check.drop_reason().unwrap_or(DropReason::AnchorMismatch))
+        } else {
+            verify_element(element.source_kind, check.facts)
+        };
+        match outcome {
+            VerifyResult::Kept(evidence) => ElementResult::Kept(VerifiedElement {
+                task_id: element.task_id.clone(),
+                element_kind: element.kind,
+                pointer: element.pointer.clone(),
+                citation: Some(citation.clone()),
+                evidence,
+                check,
+            }),
+            VerifyResult::Dropped(drop_reason) => ElementResult::Dropped(DroppedElement {
+                task_id: element.task_id.clone(),
+                element_kind: element.kind,
+                pointer: element.pointer.clone(),
+                drop_reason,
+                citation: Some(citation.clone()),
+                check,
+            }),
+        }
+    }
+
+    /// Verify an uncited `Description` annotation gated on its parent element.
+    ///
+    /// Returns [`ElementResult::Kept`] with [`Evidence::Inferred`] when the
+    /// parent element passed verification, and
+    /// [`ElementResult::Dropped`] with [`DropReason::AnchorMismatch`] (fully
+    /// loggable via [`DroppedElement::into_drop_record`]) otherwise.
+    #[must_use]
+    pub fn verify_description(
+        &self,
+        task_id: impl Into<String>,
+        pointer: impl Into<String>,
+        parent_verified: bool,
+    ) -> ElementResult {
+        let request = ElementRequest::description(task_id, pointer, parent_verified);
+        self.verify_element_citation(&request, &AnchorRules::empty())
+    }
+
+    /// Verify a batch of elements, partitioning kept elements and drop records
+    /// while preserving input order.
+    ///
+    /// Accounting conservation holds: `kept.len() + dropped.len() ==
+    /// elements.len()`.
+    #[must_use]
+    pub fn verify_element_batch(
+        &self,
+        elements: &[ElementRequest],
+        rules: &AnchorRules<'_>,
+    ) -> ElementBatchResult {
+        let mut result = ElementBatchResult::default();
+        for element in elements {
+            match self.verify_element_citation(element, rules) {
+                ElementResult::Kept(kept) => result.kept.push(kept),
+                ElementResult::Dropped(dropped) => result.dropped.push(dropped),
+            }
+        }
+        result
+    }
+
+    fn check(
+        &self,
+        citation: &Citation,
+        anchor: Option<LanguageAnchorPredicate<'_>>,
+    ) -> CitationCheck {
         // Rule 1: repo confinement (absolute paths, `..` traversal,
         // escaping symlinks, existence and regular-file check).
         let resolved = match self.confine(&citation.file) {
@@ -442,7 +2683,21 @@ impl CitationReader {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let is_rust = is_rust_path(&resolved);
-                predicate(&strip_comments(&span_text, is_rust))
+                let language = if is_rust {
+                    AnchorLanguage::Rust
+                } else {
+                    AnchorLanguage::Python
+                };
+                let stripped = strip_comments(&span_text, is_rust);
+                let full_text = String::from_utf8_lossy(&content);
+                let anchor_text = if is_rust {
+                    let initial_state = string_line_state_before(&full_text, start);
+                    mask_multiline_raw_strings(&stripped, &span_text, initial_state)
+                } else {
+                    let initial_state = python_line_state_before(&full_text, start);
+                    mask_multiline_python_strings(&stripped, &span_text, initial_state)
+                };
+                predicate(&anchor_text, language)
             }
         };
         CitationCheck {
@@ -561,6 +2816,300 @@ pub fn strip_comments(source: &str, is_rust: bool) -> String {
         .join("\n")
 }
 
+/// String-literal line state used by the multiline raw-string mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineStringState {
+    /// Outside any string literal.
+    Code,
+    /// Inside a multiline normal (double-quoted) string.
+    DoubleQuoted,
+    /// Inside a multiline raw string with this many `#` delimiters.
+    Raw(usize),
+}
+
+/// Mask lines that are inside or continue a multiline Rust raw (or normal
+/// double-quoted) string on top of the fail-closed [`strip_comments`] output.
+///
+/// The reviewed line stripper cuts at `#` (so `r#"..."#` is already truncated
+/// fail-closed), but continuation lines of a multiline string could otherwise
+/// survive as apparent code. This line-state scanner runs over the original
+/// span lines — seeded with the state computed from the full file lines before
+/// the span — and blanks every continuation line until the matching closer (or
+/// the end of the span). Over-masking is deliberate and fail-closed.
+fn mask_multiline_raw_strings(
+    stripped: &str,
+    original: &str,
+    initial_state: LineStringState,
+) -> String {
+    let original_lines: Vec<&str> = original.lines().collect();
+    let stripped_lines: Vec<&str> = stripped.lines().collect();
+    let mut state = initial_state;
+    let mut out = Vec::with_capacity(stripped_lines.len());
+    for (idx, line) in stripped_lines.iter().enumerate() {
+        let original_line = original_lines.get(idx).copied().unwrap_or("");
+        let (new_state, masked) = scan_string_line_state(original_line, state);
+        state = new_state;
+        if masked {
+            out.push(String::new());
+        } else {
+            out.push((*line).to_owned());
+        }
+    }
+    out.join("\n")
+}
+
+/// Compute the string-literal state entering 1-based `start_line` of
+/// `full_text` by scanning every full-file line before the cited span, so a
+/// citation that starts inside a multiline raw or double-quoted string is
+/// still masked.
+fn string_line_state_before(full_text: &str, start_line: u32) -> LineStringState {
+    let mut state = LineStringState::Code;
+    let lines_before = start_line.saturating_sub(1) as usize;
+    for line in full_text.lines().take(lines_before) {
+        state = scan_string_line_state(line, state).0;
+    }
+    state
+}
+
+/// Advance the string-literal state across one original (unstripped) line and
+/// report whether the line is string content that must be masked.
+///
+/// Normal double-quoted strings and Rust char literals are skipped (honoring
+/// escapes) before raw-string prefixes are considered, and raw prefixes are
+/// only accepted at identifier token boundaries, so a `r"` inside `"foo r"`
+/// cannot hide a real `r#"` opener on the same line. `//` comments outside
+/// strings end the scan.
+fn scan_string_line_state(line: &str, entering: LineStringState) -> (LineStringState, bool) {
+    let mut masked = false;
+    let mut start = 0;
+    match entering {
+        LineStringState::Code => {}
+        LineStringState::DoubleQuoted => {
+            masked = true;
+            match closing_double_quote(line, 0) {
+                Some(close) => start = close + 1,
+                None => return (LineStringState::DoubleQuoted, true),
+            }
+        }
+        LineStringState::Raw(hashes) => {
+            masked = true;
+            match find_raw_string_close(line, 0, hashes) {
+                Some((_, after_end)) => start = after_end,
+                None => return (LineStringState::Raw(hashes), true),
+            }
+        }
+    }
+    (scan_code_segment(&line[start..]), masked)
+}
+
+/// Scan a code segment (not starting inside a string literal) for string
+/// literals and `//` comments, returning the string state at the segment end.
+fn scan_code_segment(segment: &str) -> LineStringState {
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => return LineStringState::Code,
+            b'"' => match closing_double_quote(segment, i + 1) {
+                Some(close) => i = close + 1,
+                None => return LineStringState::DoubleQuoted,
+            },
+            b'\'' => match closing_single_quote_on_line(segment, i + 1, AnchorLanguage::Rust) {
+                Some(close) => i = close + 1,
+                None => i = next_char_boundary(segment, i),
+            },
+            _ => {
+                if let Some((content_start, hashes)) = rust_raw_string_prefix(segment, i)
+                    && left_ident_boundary(segment, i)
+                {
+                    match find_raw_string_close(segment, content_start, hashes) {
+                        Some((_, after_end)) => i = after_end,
+                        None => return LineStringState::Raw(hashes),
+                    }
+                } else {
+                    i = next_char_boundary(segment, i);
+                }
+            }
+        }
+    }
+    LineStringState::Code
+}
+
+/// Python string-literal line state used by the multiline string mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PythonStringState {
+    /// Outside any string literal.
+    Code,
+    /// Inside a triple-quoted string with this quote byte (`"` or `'`).
+    Triple(u8),
+    /// Inside a same-line quoted string continued by a trailing backslash
+    /// (or otherwise unterminated) with this quote byte.
+    Single(u8),
+}
+
+/// Mask lines that are inside or continue a multiline Python string on top of
+/// the fail-closed [`strip_comments`] output. Tracks triple-quoted strings
+/// (`"""..."""`, `'''...'''`, including docstrings) and backslash-continued
+/// single/double-quoted strings, seeded with state computed from the full file
+/// lines before the span. Continuation/content/closing lines (and opener lines
+/// of unclosed multiline strings) are blanked fail-closed.
+fn mask_multiline_python_strings(
+    stripped: &str,
+    original: &str,
+    initial_state: PythonStringState,
+) -> String {
+    let original_lines: Vec<&str> = original.lines().collect();
+    let stripped_lines: Vec<&str> = stripped.lines().collect();
+    let mut state = initial_state;
+    let mut out = Vec::with_capacity(stripped_lines.len());
+    for (idx, line) in stripped_lines.iter().enumerate() {
+        let original_line = original_lines.get(idx).copied().unwrap_or("");
+        let (new_state, masked) = scan_python_string_line_state(original_line, state);
+        state = new_state;
+        if masked {
+            out.push(String::new());
+        } else {
+            out.push((*line).to_owned());
+        }
+    }
+    out.join("\n")
+}
+
+/// Compute the Python string-literal state entering 1-based `start_line` of
+/// `full_text` by scanning every full-file line before the cited span.
+fn python_line_state_before(full_text: &str, start_line: u32) -> PythonStringState {
+    let mut state = PythonStringState::Code;
+    let lines_before = start_line.saturating_sub(1) as usize;
+    for line in full_text.lines().take(lines_before) {
+        state = scan_python_string_line_state(line, state).0;
+    }
+    state
+}
+
+/// Advance the Python string-literal state across one original (unstripped)
+/// line and report whether the line must be masked.
+fn scan_python_string_line_state(
+    line: &str,
+    entering: PythonStringState,
+) -> (PythonStringState, bool) {
+    match entering {
+        PythonStringState::Code => {
+            let state = scan_python_code_segment(line);
+            let masked = state != PythonStringState::Code;
+            (state, masked)
+        }
+        PythonStringState::Triple(quote) => match find_python_triple_close(line, quote) {
+            Some(after) => (scan_python_code_segment(&line[after..]), true),
+            None => (PythonStringState::Triple(quote), true),
+        },
+        PythonStringState::Single(quote) => match find_python_quote_close(line, quote) {
+            Some(after) => (scan_python_code_segment(&line[after..]), true),
+            None => (PythonStringState::Single(quote), true),
+        },
+    }
+}
+
+/// Scan a Python code segment (not starting inside a string literal) for
+/// string literals and `#` comments, returning the string state at the end.
+fn scan_python_code_segment(segment: &str) -> PythonStringState {
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => return PythonStringState::Code,
+            quote @ (b'"' | b'\'') => {
+                if bytes.get(i + 1) == Some(&quote) && bytes.get(i + 2) == Some(&quote) {
+                    match closing_python_triple_quote_on_line(segment, i + 3, quote) {
+                        Some(close) => i = close + 3,
+                        None => return PythonStringState::Triple(quote),
+                    }
+                } else {
+                    match closing_python_quote_on_line(segment, i + 1, quote) {
+                        Some(close) => i = close + 1,
+                        None => return PythonStringState::Single(quote),
+                    }
+                }
+            }
+            _ => i = next_char_boundary(segment, i),
+        }
+    }
+    PythonStringState::Code
+}
+
+/// Closing triple-quote index on the same line as `content_start`, honoring
+/// backslash escapes; `None` if the triple string continues past this line.
+fn closing_python_triple_quote_on_line(
+    text: &str,
+    content_start: usize,
+    quote: u8,
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut j = content_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => {
+                if j + 1 >= bytes.len() || bytes[j + 1] == b'\n' {
+                    return None;
+                }
+                j += 2;
+            }
+            b'\n' => return None,
+            byte if byte == quote => {
+                if bytes.get(j + 1) == Some(&quote) && bytes.get(j + 2) == Some(&quote) {
+                    return Some(j);
+                }
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Index just after the closing triple quote on a continuation line, or `None`.
+fn find_python_triple_close(line: &str, quote: u8) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut j = 0;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => {
+                if j + 1 >= bytes.len() {
+                    return None;
+                }
+                j += 2;
+            }
+            byte if byte == quote => {
+                if bytes.get(j + 1) == Some(&quote) && bytes.get(j + 2) == Some(&quote) {
+                    return Some(j + 3);
+                }
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Index just after the closing quote on a continued single/double-quoted
+/// string line, or `None` if it continues.
+fn find_python_quote_close(line: &str, quote: u8) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut j = 0;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => {
+                if j + 1 >= bytes.len() {
+                    return None;
+                }
+                j += 2;
+            }
+            byte if byte == quote => return Some(j + 1),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 /// Strip the first comment marker from a single line; see [`strip_comments`].
 fn strip_line(line: &str, is_rust: bool) -> &str {
     if is_rust {
@@ -673,6 +3222,7 @@ mod tests {
 
     use super::*;
     use crate::core::citation::{SourceKind, VerifyResult, verify_element};
+    use crate::core::evidence::{ElementKind, Evidence};
 
     /// Four-line sample used by most range and snippet tests.
     const SAMPLE: &str = "fn handler() {\n    let mode = \"fast\";\n    Json(mode)\n}\n";
@@ -1745,5 +4295,2985 @@ mod tests {
         let err = CitationReader::new(dir.path().join("nope")).expect_err("repo root is missing");
         assert!(err.to_string().contains("missing or unreadable"));
         assert!(err.source().is_some());
+    }
+
+    // ------------------------------------------------------------------
+    // Rule 5: element-aware anchor checks.
+    // ------------------------------------------------------------------
+
+    fn axum_status_symbols(code: u16) -> &'static [&'static str] {
+        match code {
+            200 => &["StatusCode::OK"],
+            201 => &["StatusCode::CREATED"],
+            204 => &["StatusCode::NO_CONTENT"],
+            400 => &["StatusCode::BAD_REQUEST"],
+            401 => &["StatusCode::UNAUTHORIZED"],
+            404 => &["StatusCode::NOT_FOUND"],
+            422 => &["StatusCode::UNPROCESSABLE_ENTITY"],
+            _ => &[],
+        }
+    }
+
+    fn ha_status_symbols(code: u16) -> &'static [&'static str] {
+        match code {
+            200 => &["HTTPStatus.OK"],
+            404 => &["HTTPStatus.NOT_FOUND"],
+            422 => &["HTTPStatus.UNPROCESSABLE_ENTITY"],
+            _ => &[],
+        }
+    }
+
+    fn teapot_status_symbols(code: u16) -> &'static [&'static str] {
+        match code {
+            418 => &["StatusCode::IM_A_TEAPOT"],
+            _ => &[],
+        }
+    }
+
+    const AXUM_IMPLICIT_OK: &[&str] = &["Json(", "IntoResponse", "(StatusCode::OK"];
+    const HA_IMPLICIT_OK: &[&str] = &["self.json(", "self.json_message(", "web.Response("];
+
+    fn axum_rules() -> AnchorRules<'static> {
+        static SYMBOLS: fn(u16) -> &'static [&'static str] = axum_status_symbols;
+        AnchorRules::new(&SYMBOLS, AXUM_IMPLICIT_OK)
+    }
+
+    fn ha_rules() -> AnchorRules<'static> {
+        static SYMBOLS: fn(u16) -> &'static [&'static str] = ha_status_symbols;
+        AnchorRules::new(&SYMBOLS, HA_IMPLICIT_OK)
+    }
+
+    fn request(
+        task_id: &str,
+        kind: ElementKind,
+        pointer: &str,
+        citation: Citation,
+        target: AnchorTarget,
+    ) -> ElementRequest {
+        request_with_source(
+            task_id,
+            kind,
+            pointer,
+            SourceKind::LlmDraft,
+            citation,
+            target,
+        )
+    }
+
+    fn request_with_source(
+        task_id: &str,
+        kind: ElementKind,
+        pointer: &str,
+        source_kind: SourceKind,
+        citation: Citation,
+        target: AnchorTarget,
+    ) -> ElementRequest {
+        ElementRequest::new(task_id, kind, pointer, source_kind, citation, target)
+    }
+
+    #[test]
+    fn operation_anchor_matches_axum_route_and_chained_methods() {
+        let server = "\
+let app = Router::new()
+    .route(\"/api/runs\", get(get_runs).post(post_run))
+    .route(
+        \"/api/operators\",
+        get(list_operators).delete(delete_operator),
+    );
+";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        let rules = AnchorRules::empty();
+
+        let line2 = cite(
+            "server.rs",
+            2,
+            2,
+            "    .route(\"/api/runs\", get(get_runs).post(post_run))",
+        );
+        for method in ["GET", "get", "POST", "post"] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "route:/api/runs",
+                    ElementKind::Operation,
+                    "/paths/~1api~1runs/get",
+                    line2.clone(),
+                    AnchorTarget::operation(method, "/api/runs"),
+                ),
+                &rules,
+            );
+            assert!(
+                result.is_kept(),
+                "method {method} should anchor: {result:?}"
+            );
+        }
+        for (method, path) in [
+            ("DELETE", "/api/runs"),
+            ("GET", "/api/operators"),
+            ("GET", "/api/runs/{id}"),
+            ("GET", "/api"),
+        ] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "route:/api/runs",
+                    ElementKind::Operation,
+                    "/paths",
+                    line2.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            );
+            let dropped = result.drop_record().expect("should drop");
+            assert_eq!(dropped.drop_reason, DropReason::AnchorMismatch);
+            assert_eq!(dropped.element_kind, ElementKind::Operation);
+        }
+
+        // Multiline `.route(` registration with chained get().delete().
+        let multiline_snippet = "    .route(\n        \"/api/operators\",\n        get(list_operators).delete(delete_operator),\n    );";
+        let multiline = cite("server.rs", 3, 6, multiline_snippet);
+        for method in ["GET", "DELETE"] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "route:/api/operators",
+                    ElementKind::Operation,
+                    "/paths/~1api~1operators",
+                    multiline.clone(),
+                    AnchorTarget::operation(method, "/api/operators"),
+                ),
+                &rules,
+            );
+            assert!(result.is_kept(), "method {method}: {result:?}");
+        }
+        let result = reader.verify_element_citation(
+            &request(
+                "route:/api/operators",
+                ElementKind::Operation,
+                "/paths/~1api~1operators",
+                multiline,
+                AnchorTarget::operation("POST", "/api/operators"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Path parameter routes are not anchored by their prefix, and a path
+        // containing `get` cannot satisfy method GET by itself.
+        let other = "let app = Router::new()\n    .route(\"/api/runs/{id}\", get(get_run))\n    .route(\"/api/get\", post(post_get));\n";
+        let (_dir, reader) = repo_with_file("routes.rs", other);
+        let result = reader.verify_element_citation(
+            &request(
+                "route:/api/runs",
+                ElementKind::Operation,
+                "/paths",
+                cite(
+                    "routes.rs",
+                    2,
+                    2,
+                    "    .route(\"/api/runs/{id}\", get(get_run))",
+                ),
+                AnchorTarget::operation("GET", "/api/runs"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        let result = reader.verify_element_citation(
+            &request(
+                "route:/api/get",
+                ElementKind::Operation,
+                "/paths",
+                cite(
+                    "routes.rs",
+                    3,
+                    3,
+                    "    .route(\"/api/get\", post(post_get));",
+                ),
+                AnchorTarget::operation("GET", "/api/get"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn identifier_anchor_boundaries_and_serde_renames() {
+        let rust = "\
+pub struct RunSummary {
+    #[serde(rename = \"runSummary\")] // run_summary
+    pub run_summary: String,
+    pub id: String,
+}
+";
+        let (_dir, reader) = repo_with_file("domain.rs", rust);
+        let rules = AnchorRules::empty();
+
+        let rename_line = cite(
+            "domain.rs",
+            2,
+            2,
+            "    #[serde(rename = \"runSummary\")] // run_summary",
+        );
+        // The preserved serde rename anchors the serialized name.
+        let result = reader.verify_element_citation(
+            &request(
+                "schema:RunSummary",
+                ElementKind::RequestField,
+                "/properties/runSummary",
+                rename_line.clone(),
+                AnchorTarget::identifier("runSummary"),
+            ),
+            &rules,
+        );
+        assert!(result.is_kept(), "{result:?}");
+        // The trailing comment mentioning the Rust field name was stripped.
+        let result = reader.verify_element_citation(
+            &request(
+                "schema:RunSummary",
+                ElementKind::RequestField,
+                "/properties/run_summary",
+                rename_line,
+                AnchorTarget::identifier("run_summary"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        let field_line = cite("domain.rs", 3, 3, "    pub run_summary: String,");
+        let result = reader.verify_element_citation(
+            &request(
+                "schema:RunSummary",
+                ElementKind::RequestField,
+                "/properties/run_summary",
+                field_line.clone(),
+                AnchorTarget::identifier("run_summary"),
+            ),
+            &rules,
+        );
+        assert!(result.is_kept());
+        for partial in ["run", "summary", "run_summar", "run_summary_extra"] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "schema:RunSummary",
+                    ElementKind::RequestField,
+                    "/properties",
+                    field_line.clone(),
+                    AnchorTarget::identifier(partial),
+                ),
+                &rules,
+            );
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "partial identifier {partial} must not match"
+            );
+        }
+
+        let id_line = cite("domain.rs", 4, 4, "    pub id: String,");
+        for kind in [
+            ElementKind::Param,
+            ElementKind::RequestField,
+            ElementKind::ResponseField,
+            ElementKind::Header,
+        ] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "task",
+                    kind,
+                    "/properties/id",
+                    id_line.clone(),
+                    AnchorTarget::identifier("id"),
+                ),
+                &rules,
+            );
+            assert!(result.is_kept(), "kind {kind:?}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn identifier_anchor_accepts_python_dict_keys_and_rejects_comments() {
+        let python = "\
+data = {\"field_a\": 1, 'field_b': 2, \"field_ab\": 3}
+# {\"field_c\": 1}
+";
+        let (_dir, reader) = repo_with_file("view.py", python);
+        let rules = AnchorRules::empty();
+        let line1 = cite(
+            "view.py",
+            1,
+            1,
+            "data = {\"field_a\": 1, 'field_b': 2, \"field_ab\": 3}",
+        );
+
+        for name in ["field_a", "field_b", "field_ab"] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "schema:data",
+                    ElementKind::ResponseField,
+                    &format!("/properties/{name}"),
+                    line1.clone(),
+                    AnchorTarget::identifier(name),
+                ),
+                &rules,
+            );
+            assert!(result.is_kept(), "name {name}: {result:?}");
+        }
+        for name in ["field", "field_c", "field_"] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "schema:data",
+                    ElementKind::ResponseField,
+                    "/properties",
+                    line1.clone(),
+                    AnchorTarget::identifier(name),
+                ),
+                &rules,
+            );
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "name {name} must not match"
+            );
+        }
+
+        // A dict key that exists only inside a Python comment never anchors.
+        let result = reader.verify_element_citation(
+            &request(
+                "schema:data",
+                ElementKind::ResponseField,
+                "/properties/field_c",
+                cite("view.py", 2, 2, "# {\"field_c\": 1}"),
+                AnchorTarget::identifier("field_c"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn identifier_anchor_handles_header_names() {
+        let rules = AnchorRules::empty();
+
+        // Header name in key position (e.g. a JSON response header map).
+        let keyed = "let headers = json!({\"X-Request-ID\": run_id});\n";
+        let (_dir, reader) = repo_with_file("server.rs", keyed);
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Header,
+                "/headers/X-Request-ID",
+                cite("server.rs", 1, 1, keyed.trim_end()),
+                AnchorTarget::identifier("X-Request-ID"),
+            ),
+            &rules,
+        );
+        assert!(result.is_kept(), "{result:?}");
+
+        // A plain argument-position string literal never anchors (fail
+        // closed): identifiers inside ordinary strings are not evidence.
+        let plain = "headers.insert(\"X-Request-ID\", value);\n";
+        let (_dir, reader) = repo_with_file("server.rs", plain);
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Header,
+                "/headers/X-Request-ID",
+                cite("server.rs", 1, 1, plain.trim_end()),
+                AnchorTarget::identifier("X-Request-ID"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn status_code_literals_symbols_and_implicit_ok_markers() {
+        let rust = "\
+async fn post_run() -> impl IntoResponse {
+    (StatusCode::CREATED, Json(summary))
+}
+async fn not_found() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+async fn explicit_ok() -> (u16, &'static str) {
+    (200, \"ok\")
+}
+async fn implicit_ok() -> Json<RunSummary> {
+    Json(summary)
+}
+async fn numeric_404() -> (u16, &'static str) {
+    (404, \"missing\")
+}
+async fn not_200_substring() -> (u16, &'static str) {
+    (1200, \"nope\")
+}
+async fn status_ok() -> StatusCode {
+    StatusCode::OK
+}
+";
+        let (_dir, reader) = repo_with_file("server.rs", rust);
+        let rules = axum_rules();
+        let empty = AnchorRules::empty();
+
+        let verify_status = |line: u32, snippet: &str, code: u16, rules: &AnchorRules<'_>| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::StatusCode,
+                    &format!("/responses/{code}"),
+                    cite("server.rs", line, line, snippet),
+                    AnchorTarget::status_code(code),
+                ),
+                rules,
+            )
+        };
+
+        // 201 anchors on the adapter-declared symbol.
+        let created = "    (StatusCode::CREATED, Json(summary))";
+        assert!(verify_status(2, created, 201, &rules).is_kept());
+        // Non-200 never matches implicit-OK markers, even when `Json(` is present.
+        let created_without_symbols = verify_status(2, created, 201, &empty);
+        assert_eq!(
+            created_without_symbols.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // 200 accepts explicit literal, status symbol, or implicit-OK marker.
+        let explicit_ok = "    (200, \"ok\")";
+        assert!(verify_status(8, explicit_ok, 200, &empty).is_kept());
+        let status_ok = "    StatusCode::OK";
+        assert!(verify_status(20, status_ok, 200, &rules).is_kept());
+        assert!(!verify_status(20, status_ok, 200, &empty).is_kept());
+        let implicit_ok = "    Json(summary)";
+        assert!(verify_status(11, implicit_ok, 200, &rules).is_kept());
+        assert!(!verify_status(11, implicit_ok, 200, &empty).is_kept());
+        // Non-200 must not match implicit OK markers.
+        assert!(!verify_status(11, implicit_ok, 201, &rules).is_kept());
+
+        // 404 accepts explicit literal or adapter symbol.
+        let symbol_404 = "    StatusCode::NOT_FOUND";
+        assert!(verify_status(5, symbol_404, 404, &rules).is_kept());
+        assert!(!verify_status(5, symbol_404, 404, &empty).is_kept());
+        let literal_404 = "    (404, \"missing\")";
+        assert!(verify_status(14, literal_404, 404, &empty).is_kept());
+        assert!(!verify_status(14, literal_404, 201, &empty).is_kept());
+
+        // Numeric literal matching uses identifier boundaries (`1200` != `200`).
+        let wide_number = "    (1200, \"nope\")";
+        assert!(!verify_status(17, wide_number, 200, &empty).is_kept());
+
+        // Symbols and implicit-OK markers are supplied by the adapter/rules.
+        let python = "\
+return self.json({\"status\": \"ok\"})
+raise HTTPStatus.UNPROCESSABLE_ENTITY
+";
+        let (_dir, reader) = repo_with_file("view.py", python);
+        let ha = ha_rules();
+        let line1 = "return self.json({\"status\": \"ok\"})";
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::StatusCode,
+                "/responses/200",
+                cite("view.py", 1, 1, line1),
+                AnchorTarget::status_code(200),
+            ),
+            &ha,
+        );
+        assert!(result.is_kept(), "{result:?}");
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::StatusCode,
+                "/responses/201",
+                cite("view.py", 1, 1, line1),
+                AnchorTarget::status_code(201),
+            ),
+            &ha,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::StatusCode,
+                "/responses/422",
+                cite("view.py", 2, 2, "raise HTTPStatus.UNPROCESSABLE_ENTITY"),
+                AnchorTarget::status_code(422),
+            ),
+            &ha,
+        );
+        assert!(result.is_kept(), "{result:?}");
+
+        // Custom adapter rules for a non-built-in code.
+        let custom_rules = {
+            static SYMBOLS: fn(u16) -> &'static [&'static str] = teapot_status_symbols;
+            AnchorRules::new(&SYMBOLS, &["teapot("])
+        };
+        let teapot = "    return teapot(StatusCode::IM_A_TEAPOT);";
+        let (_dir, reader) = repo_with_file("tea.rs", &format!("{teapot}\n"));
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::StatusCode,
+                "/responses/418",
+                cite("tea.rs", 1, 1, teapot),
+                AnchorTarget::status_code(418),
+            ),
+            &custom_rules,
+        );
+        assert!(result.is_kept(), "{result:?}");
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::StatusCode,
+                "/responses/418",
+                cite("tea.rs", 1, 1, teapot),
+                AnchorTarget::status_code(418),
+            ),
+            &empty,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn security_anchor_matches_guards_middleware_and_requires_auth() {
+        let rust = "\
+if let Err(resp) = require_write_gate(&state, &headers, addr) {
+    return resp;
+}
+let app = Router::new().layer(middleware::from_fn(auth));
+let unrelated = compute();
+let commented = 1; // requires_auth
+";
+        let (_dir, reader) = repo_with_file("server.rs", rust);
+        let rules = AnchorRules::empty();
+        let verify = |line: u32, snippet: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Security,
+                    "/security",
+                    cite("server.rs", line, line, snippet),
+                    AnchorTarget::security(),
+                ),
+                &rules,
+            )
+        };
+        assert!(
+            verify(
+                1,
+                "if let Err(resp) = require_write_gate(&state, &headers, addr) {"
+            )
+            .is_kept()
+        );
+        assert!(
+            verify(
+                4,
+                "let app = Router::new().layer(middleware::from_fn(auth));"
+            )
+            .is_kept()
+        );
+        assert!(!verify(5, "let unrelated = compute();").is_kept());
+        // Token only in a comment is stripped before the anchor check.
+        assert!(!verify(6, "let commented = 1; // requires_auth").is_kept());
+
+        let python = "\
+class MyView(HomeAssistantView):
+    requires_auth = False
+    @requires_auth
+";
+        let (_dir, reader) = repo_with_file("view.py", python);
+        for (line, snippet) in [(2, "    requires_auth = False"), (3, "    @requires_auth")] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Security,
+                    "/security",
+                    cite("view.py", line, line, snippet),
+                    AnchorTarget::security(),
+                ),
+                &rules,
+            );
+            assert!(result.is_kept(), "line {line}: {result:?}");
+        }
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Security,
+                "/security",
+                cite("view.py", 1, 1, "class MyView(HomeAssistantView):"),
+                AnchorTarget::security(),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn description_is_gated_on_verified_parent() {
+        assert!(!description_anchor_allowed(false));
+        assert!(description_anchor_allowed(true));
+        assert_eq!(description_evidence(false), None);
+        assert_eq!(description_evidence(true), Some(Evidence::Inferred));
+
+        let (_dir, reader) = repo_with_file("main.rs", SAMPLE);
+        let rules = AnchorRules::empty();
+        let citation = cite("main.rs", 1, 1, "fn handler() {");
+
+        // Cited description: denied parent -> AnchorMismatch; allowed -> Cited.
+        let denied = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Description,
+                "/description",
+                citation.clone(),
+                AnchorTarget::description(false),
+            ),
+            &rules,
+        );
+        let dropped = denied
+            .drop_record()
+            .expect("description without parent must drop");
+        assert_eq!(dropped.drop_reason, DropReason::AnchorMismatch);
+        assert_eq!(dropped.element_kind, ElementKind::Description);
+        assert_eq!(dropped.citation, Some(citation.clone()));
+
+        let allowed = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Description,
+                "/description",
+                citation,
+                AnchorTarget::description(true),
+            ),
+            &rules,
+        );
+        match allowed {
+            ElementResult::Kept(kept) => {
+                assert_eq!(kept.element_kind, ElementKind::Description);
+                assert_eq!(kept.evidence, Evidence::Cited);
+            }
+            other => panic!("description under verified parent should pass: {other:?}"),
+        }
+
+        // Uncited description via the dedicated entry point: verified parent
+        // keeps Inferred evidence, denied parent drops with AnchorMismatch.
+        let uncited_allowed = reader.verify_description("route", "/description", true);
+        match uncited_allowed {
+            ElementResult::Kept(kept) => {
+                assert_eq!(kept.element_kind, ElementKind::Description);
+                assert_eq!(kept.evidence, Evidence::Inferred);
+                assert_eq!(kept.citation, None);
+                assert!(kept.check.passed());
+            }
+            other => panic!("uncited description under verified parent: {other:?}"),
+        }
+        let uncited_denied = reader.verify_description("route", "/description", false);
+        let dropped = uncited_denied
+            .drop_record()
+            .expect("uncited description without parent must drop");
+        assert_eq!(dropped.drop_reason, DropReason::AnchorMismatch);
+        assert_eq!(dropped.citation, None);
+        assert_eq!(dropped.check.failure, Some(CitationFailure::AnchorMismatch));
+
+        // Same via the generic API with an explicit source kind.
+        let via_request = reader.verify_element_citation(
+            &ElementRequest::new_uncited(
+                "route",
+                ElementKind::Description,
+                "/description",
+                SourceKind::LlmDraft,
+                AnchorTarget::description(true),
+            ),
+            &rules,
+        );
+        match via_request {
+            ElementResult::Kept(kept) => {
+                assert_eq!(kept.evidence, Evidence::Inferred);
+                assert_eq!(kept.citation, None);
+            }
+            other => panic!("uncited description request should pass: {other:?}"),
+        }
+
+        // Any other uncited element kind fails closed.
+        let uncited_field = reader.verify_element_citation(
+            &ElementRequest::new_uncited(
+                "route",
+                ElementKind::RequestField,
+                "/properties/id",
+                SourceKind::LlmDraft,
+                AnchorTarget::identifier("id"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            uncited_field.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::FileMissing)
+        );
+    }
+
+    #[test]
+    fn deterministic_static_description_gate_is_enforced_for_every_source_kind() {
+        let (_dir, reader) = repo_with_file("main.rs", SAMPLE);
+        let rules = AnchorRules::empty();
+        let citation = cite("main.rs", 1, 1, "fn handler() {");
+
+        // Cited DeterministicStatic description without a verified parent is
+        // dropped: the Description gate overrides the static exemption.
+        let denied = reader.verify_element_citation(
+            &request_with_source(
+                "route",
+                ElementKind::Description,
+                "/description",
+                SourceKind::DeterministicStatic,
+                citation.clone(),
+                AnchorTarget::description(false),
+            ),
+            &rules,
+        );
+        let dropped = denied
+            .drop_record()
+            .expect("static description without parent must drop");
+        assert_eq!(dropped.drop_reason, DropReason::AnchorMismatch);
+
+        // Uncited DeterministicStatic description is also gated.
+        let denied_uncited = reader.verify_element_citation(
+            &ElementRequest::new_uncited(
+                "route",
+                ElementKind::Description,
+                "/description",
+                SourceKind::DeterministicStatic,
+                AnchorTarget::description(false),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            denied_uncited.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Verified parent keeps the uncited description as Inferred.
+        let allowed_uncited = reader.verify_element_citation(
+            &ElementRequest::new_uncited(
+                "route",
+                ElementKind::Description,
+                "/description",
+                SourceKind::DeterministicStatic,
+                AnchorTarget::description(true),
+            ),
+            &rules,
+        );
+        match allowed_uncited {
+            ElementResult::Kept(kept) => assert_eq!(kept.evidence, Evidence::Inferred),
+            other => panic!("verified-parent static description should pass: {other:?}"),
+        }
+
+        // Structural DeterministicStatic elements keep the documented core
+        // exemption: an anchor mismatch still yields Kept(Static).
+        let (_model_dir, model_reader) =
+            repo_with_file("model.rs", "pub struct Run {\n    pub id: String,\n}\n");
+        let kept_static = model_reader.verify_element_citation(
+            &request_with_source(
+                "schema:Run",
+                ElementKind::RequestField,
+                "/properties/missing",
+                SourceKind::DeterministicStatic,
+                cite("model.rs", 2, 2, "    pub id: String,"),
+                AnchorTarget::identifier("missing"),
+            ),
+            &rules,
+        );
+        match kept_static {
+            ElementResult::Kept(kept) => {
+                assert_eq!(kept.evidence, Evidence::Static);
+                assert!(!kept.check.facts.anchor_matches);
+            }
+            other => panic!("structural static element should stay kept: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn comment_only_anchors_fail_for_every_element_kind() {
+        let rust = "\
+// .route(\"/api/x\", get(handler))
+// 404
+// requires_auth
+// field_x
+let y = 2;
+";
+        let (_dir, reader) = repo_with_file("server.rs", rust);
+        let rules = axum_rules();
+        let cases = [
+            (
+                ElementKind::Operation,
+                AnchorTarget::operation("GET", "/api/x"),
+                cite("server.rs", 1, 1, "// .route(\"/api/x\", get(handler))"),
+            ),
+            (
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404),
+                cite("server.rs", 2, 2, "// 404"),
+            ),
+            (
+                ElementKind::Security,
+                AnchorTarget::security(),
+                cite("server.rs", 3, 3, "// requires_auth"),
+            ),
+            (
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field_x"),
+                cite("server.rs", 4, 4, "// field_x"),
+            ),
+        ];
+        for (kind, target, citation) in cases {
+            let result = reader.verify_element_citation(
+                &request("task", kind, "/pointer", citation.clone(), target),
+                &rules,
+            );
+            let dropped = result.drop_record().expect("comment-only anchor must drop");
+            assert_eq!(dropped.drop_reason, DropReason::AnchorMismatch, "{kind:?}");
+            assert_eq!(dropped.element_kind, kind);
+            assert_eq!(dropped.citation, Some(citation));
+        }
+    }
+
+    #[test]
+    fn element_drop_records_and_batch_conservation() {
+        let (_dir, reader) = repo_with_file(
+            "server.rs",
+            "let app = Router::new()\n    .route(\"/api/runs\", get(get_runs).post(post_run))\n",
+        );
+        fs::write(
+            _dir.path().join("model.rs"),
+            "pub struct Run {\n    pub id: String,\n}\n",
+        )
+        .expect("write model.rs");
+        let rules = axum_rules();
+
+        let route = cite(
+            "server.rs",
+            2,
+            2,
+            "    .route(\"/api/runs\", get(get_runs).post(post_run))",
+        );
+        let field = cite("model.rs", 2, 2, "    pub id: String,");
+        let mut wide_snippet = String::new();
+        for i in 1..=17 {
+            if i > 1 {
+                wide_snippet.push('\n');
+            }
+            wide_snippet.push_str(&format!("line {i}"));
+        }
+        let mut wide_file = String::new();
+        for i in 1..=17 {
+            wide_file.push_str(&format!("line {i}\n"));
+        }
+        fs::write(_dir.path().join("wide.rs"), wide_file).expect("write wide.rs");
+
+        let batch = vec![
+            request(
+                "route:GET /api/runs",
+                ElementKind::Operation,
+                "/paths/~1api~1runs/get",
+                route.clone(),
+                AnchorTarget::operation("GET", "/api/runs"),
+            ),
+            request(
+                "route:GET /api/runs",
+                ElementKind::ResponseField,
+                "/components/schemas/Run/properties/missing",
+                field.clone(),
+                AnchorTarget::identifier("missing"),
+            ),
+            request(
+                "route:GET /api/runs",
+                ElementKind::RequestField,
+                "/properties/id",
+                cite("../secret.rs", 1, 1, "secret"),
+                AnchorTarget::identifier("id"),
+            ),
+            request(
+                "route:GET /api/runs",
+                ElementKind::StatusCode,
+                "/responses/404",
+                route.clone(),
+                AnchorTarget::status_code(404),
+            ),
+            request(
+                "route:GET /api/runs",
+                ElementKind::ResponseField,
+                "/properties/id",
+                cite("model.rs", 2, 2, "    pub nope: String,"),
+                AnchorTarget::identifier("id"),
+            ),
+            request(
+                "route:GET /api/runs",
+                ElementKind::ResponseField,
+                "/properties/id",
+                cite("model.rs", 99, 99, "anything"),
+                AnchorTarget::identifier("id"),
+            ),
+            request(
+                "route:GET /api/runs",
+                ElementKind::ResponseField,
+                "/properties/wide",
+                cite("wide.rs", 1, 17, &wide_snippet),
+                AnchorTarget::identifier("line 1"),
+            ),
+        ];
+
+        let result = reader.verify_element_batch(&batch, &rules);
+        assert_eq!(result.kept.len(), 1);
+        assert_eq!(result.dropped.len(), 6);
+        assert_eq!(result.kept.len() + result.dropped.len(), batch.len());
+        assert_eq!(result.kept[0].task_id, "route:GET /api/runs");
+        assert_eq!(result.kept[0].evidence, Evidence::Cited);
+
+        let expected = [
+            (1, DropReason::AnchorMismatch),
+            (2, DropReason::FileMissing),
+            (3, DropReason::AnchorMismatch),
+            (4, DropReason::SnippetMismatch),
+            (5, DropReason::RangeInvalid),
+            (6, DropReason::SpanTooWide),
+        ];
+        for (dropped, (index, reason)) in result.dropped.iter().zip(expected) {
+            let input = &batch[index];
+            assert_eq!(dropped.task_id, input.task_id);
+            assert_eq!(dropped.element_kind, input.kind);
+            assert_eq!(dropped.pointer, input.pointer);
+            assert_eq!(dropped.citation, input.citation);
+            assert_eq!(dropped.drop_reason, reason, "batch index {index}");
+            assert_eq!(
+                dropped
+                    .check
+                    .failure
+                    .as_ref()
+                    .map(CitationFailure::drop_reason),
+                Some(reason),
+                "failure detail agrees with core drop reason at index {index}"
+            );
+            assert_eq!(dropped.check.drop_reason(), Some(reason));
+        }
+    }
+
+    #[test]
+    fn path_traversal_and_confinement_still_enforced_through_element_api() {
+        let (_dir, reader) = repo_with_file("main.rs", SAMPLE);
+        let rules = AnchorRules::empty();
+        for (cited, expected_failure) in [
+            ("../secret.rs", "escapes the repo root via '..'"),
+            ("/etc/passwd", "absolute"),
+        ] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "task",
+                    ElementKind::RequestField,
+                    "/properties/id",
+                    cite(cited, 1, 1, "anything"),
+                    AnchorTarget::identifier("id"),
+                ),
+                &rules,
+            );
+            let dropped = result.drop_record().expect("traversal must be dropped");
+            assert_eq!(dropped.drop_reason, DropReason::FileMissing);
+            let failure = dropped.check.failure.as_ref().expect("failure detail");
+            assert!(
+                failure.to_string().contains(expected_failure),
+                "cited {cited}: {failure}"
+            );
+        }
+    }
+
+    #[test]
+    fn operation_anchor_requires_path_and_method_in_same_route_declaration() {
+        let server = "\
+let app = Router::new()
+    .route(\"/api/runs\", post(create_run))
+    .route(\"/api/users\", get(list_users));
+";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        let rules = AnchorRules::empty();
+        let span = cite(
+            "server.rs",
+            2,
+            3,
+            "    .route(\"/api/runs\", post(create_run))\n    .route(\"/api/users\", get(list_users));",
+        );
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+
+        // Same-declaration path+method pairs pass.
+        assert!(verify("POST", "/api/runs").is_kept());
+        assert!(verify("GET", "/api/users").is_kept());
+
+        // Cross-route pairs must not combine path from one route with method
+        // from another.
+        for (method, path) in [("GET", "/api/runs"), ("POST", "/api/users")] {
+            let result = verify(method, path);
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "cross-route {method} {path} must fail"
+            );
+        }
+
+        // A standalone method token outside any route declaration cannot
+        // combine with a matching path inside one.
+        let mixed = "\
+let app = Router::new()
+    .route(\"/api/runs\", post(create_run));
+async fn get() {}
+";
+        let (_dir, reader) = repo_with_file("mixed.rs", mixed);
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Operation,
+                "/paths",
+                cite(
+                    "mixed.rs",
+                    2,
+                    3,
+                    "    .route(\"/api/runs\", post(create_run));\nasync fn get() {}",
+                ),
+                AnchorTarget::operation("GET", "/api/runs"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn identifier_anchor_unicode_boundaries() {
+        let (_dir, reader) =
+            repo_with_file("main.rs", "let caféid = 1;\nlet id = 2;\nlet café = 3;\n");
+        let rules = AnchorRules::empty();
+        let verify = |line: u32, snippet: &str, name: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "schema",
+                    ElementKind::RequestField,
+                    "/properties",
+                    cite("main.rs", line, line, snippet),
+                    AnchorTarget::identifier(name),
+                ),
+                &rules,
+            )
+        };
+
+        // `id` inside `caféid` has no left boundary because `é` is
+        // alphanumeric.
+        let result = verify(1, "let caféid = 1;", "id");
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        // Standalone `id` still anchors.
+        assert!(verify(2, "let id = 2;", "id").is_kept());
+        // Unicode identifiers themselves anchor on their own boundaries.
+        assert!(verify(3, "let café = 3;", "café").is_kept());
+        let result = verify(3, "let café = 3;", "caf");
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Numeric status literals also use Unicode identifier boundaries.
+        let (_dir, reader) = repo_with_file("status.rs", "let x = 1_200;\nlet y = 200;\n");
+        let verify_status = |line: u32, snippet: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::StatusCode,
+                    "/responses/200",
+                    cite("status.rs", line, line, snippet),
+                    AnchorTarget::status_code(200),
+                ),
+                &rules,
+            )
+        };
+        let result = verify_status(1, "let x = 1_200;");
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        assert!(verify_status(2, "let y = 200;").is_kept());
+    }
+
+    #[test]
+    fn ordinary_string_literals_and_bare_renames_do_not_anchor() {
+        let server = "\
+error!(\"id\");
+log::info!(\"processing id and more\");
+error!(\"id: missing\");
+let id = 1;
+";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        let rules = AnchorRules::empty();
+        let verify = |line: u32, snippet: &str, name: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "schema",
+                    ElementKind::RequestField,
+                    "/properties",
+                    cite("server.rs", line, line, snippet),
+                    AnchorTarget::identifier(name),
+                ),
+                &rules,
+            )
+        };
+
+        for (line, snippet) in [
+            (1, "error!(\"id\");"),
+            (2, "log::info!(\"processing id and more\");"),
+            (3, "error!(\"id: missing\");"),
+        ] {
+            let result = verify(line, snippet, "id");
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "ordinary string literal on line {line} must not anchor"
+            );
+        }
+        // Real code identifier still anchors.
+        assert!(verify(4, "let id = 1;", "id").is_kept());
+
+        // Bare `rename = "x"` outside a serde attribute is not serialization
+        // evidence; a preserved `#[serde(rename = "x")]` still is.
+        let bare = "let rename = \"x\";\n";
+        let (_dir, reader) = repo_with_file("model.rs", bare);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/x",
+                cite("model.rs", 1, 1, bare.trim_end()),
+                AnchorTarget::identifier("x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        let serde = "#[serde(rename = \"x\")]\nstruct S;\n";
+        let (_dir, reader) = repo_with_file("model.rs", serde);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/x",
+                cite("model.rs", 1, 1, "#[serde(rename = \"x\")]"),
+                AnchorTarget::identifier("x"),
+            ),
+            &rules,
+        );
+        assert!(result.is_kept(), "{result:?}");
+
+        // Non-serde attribute text is stripped by rule 4 and never anchors.
+        let non_serde = "#[allow(rename = \"x\")]\nstruct S;\n";
+        let (_dir, reader) = repo_with_file("model.rs", non_serde);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/x",
+                cite("model.rs", 1, 1, "#[allow(rename = \"x\")]"),
+                AnchorTarget::identifier("x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn ref_targets_anchor_through_identifier_rules() {
+        let rust = "async fn post_run(Json(req): Json<CreateRunRequest>) -> Json<RunSummary> {\n";
+        let (_dir, reader) = repo_with_file("server.rs", rust);
+        let rules = AnchorRules::empty();
+        let citation = cite("server.rs", 1, 1, rust.trim_end());
+
+        let verify = |kind: ElementKind, name: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    kind,
+                    "/schema_ref",
+                    citation.clone(),
+                    AnchorTarget::identifier(name),
+                ),
+                &rules,
+            )
+        };
+
+        // `request_body.schema_ref` -> RequestField identifier.
+        assert!(verify(ElementKind::RequestField, "CreateRunRequest").is_kept());
+        // `responses.*.schema_ref` -> ResponseField identifier.
+        assert!(verify(ElementKind::ResponseField, "RunSummary").is_kept());
+        // Unknown target schema fails closed.
+        let result = verify(ElementKind::ResponseField, "MissingSchema");
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn drop_reason_and_element_kind_as_str_match_model_spellings() {
+        assert_eq!(DropReason::FileMissing.as_str(), "fileMissing");
+        assert_eq!(DropReason::RangeInvalid.as_str(), "rangeInvalid");
+        assert_eq!(DropReason::SpanTooWide.as_str(), "spanTooWide");
+        assert_eq!(DropReason::SnippetMismatch.as_str(), "snippetMismatch");
+        assert_eq!(DropReason::AnchorMismatch.as_str(), "anchorMismatch");
+
+        assert_eq!(ElementKind::Operation.as_str(), "operation");
+        assert_eq!(ElementKind::Param.as_str(), "param");
+        assert_eq!(ElementKind::RequestField.as_str(), "requestField");
+        assert_eq!(ElementKind::ResponseField.as_str(), "responseField");
+        assert_eq!(ElementKind::StatusCode.as_str(), "statusCode");
+        assert_eq!(ElementKind::Header.as_str(), "header");
+        assert_eq!(ElementKind::Security.as_str(), "security");
+        assert_eq!(ElementKind::Description.as_str(), "description");
+    }
+
+    #[test]
+    fn citation_to_json_string_escapes_and_round_trips() {
+        let citation = Citation {
+            file: "sim/src/ma\"in.rs".to_owned(),
+            start_line: 3,
+            end_line: 5,
+            snippet: "line\tone\nline \"two\" \\ end\u{0001}".to_owned(),
+        };
+        let json = citation_to_json_string(&citation);
+        assert_eq!(
+            json,
+            "{\"file\":\"sim/src/ma\\\"in.rs\",\"start_line\":3,\"end_line\":5,\"snippet\":\"line\\tone\\nline \\\"two\\\" \\\\ end\\u0001\"}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(value["file"], "sim/src/ma\"in.rs");
+        assert_eq!(value["start_line"], 3);
+        assert_eq!(value["end_line"], 5);
+        assert_eq!(value["snippet"], "line\tone\nline \"two\" \\ end\u{0001}");
+    }
+
+    #[test]
+    fn dropped_element_converts_to_store_drop_record() {
+        let (_dir, reader) = repo_with_file("main.rs", SAMPLE);
+        let rules = AnchorRules::empty();
+        let citation = cite("main.rs", 1, 1, "fn handler() {");
+        let result = reader.verify_element_citation(
+            &request(
+                "route:GET /api/runs",
+                ElementKind::ResponseField,
+                "/components/schemas/Run/properties/missing",
+                citation.clone(),
+                AnchorTarget::identifier("missing"),
+            ),
+            &rules,
+        );
+        let dropped = match result {
+            ElementResult::Dropped(dropped) => dropped,
+            other => panic!("expected drop: {other:?}"),
+        };
+        let record = dropped.into_drop_record("2026-12-16T00:00:00Z");
+        assert_eq!(
+            record,
+            DropRecord::new(
+                "route:GET /api/runs",
+                "responseField",
+                "/components/schemas/Run/properties/missing",
+                "anchorMismatch",
+                citation_to_json_string(&citation),
+                "2026-12-16T00:00:00Z",
+            )
+        );
+
+        // Uncited description drops are loggable with a null citation.
+        let denied = reader.verify_description("route:GET /api/runs", "/description", false);
+        let dropped = match denied {
+            ElementResult::Dropped(dropped) => dropped,
+            other => panic!("expected description drop: {other:?}"),
+        };
+        let record = dropped.into_drop_record("2026-12-16T00:00:00Z");
+        assert_eq!(record.task_id, "route:GET /api/runs");
+        assert_eq!(record.element_kind, "description");
+        assert_eq!(record.pointer, "/description");
+        assert_eq!(record.drop_reason, "anchorMismatch");
+        assert_eq!(record.citation_json, "null");
+        assert_eq!(record.created_at, "2026-12-16T00:00:00Z");
+        assert_eq!(record.id, None);
+    }
+
+    #[test]
+    fn anchor_target_parse_and_kind_mismatch_fail_closed() {
+        assert_eq!(
+            AnchorTarget::parse_for_kind(ElementKind::Operation, "POST /api/runs", false),
+            Some(AnchorTarget::operation("POST", "/api/runs"))
+        );
+        assert_eq!(
+            AnchorTarget::parse_for_kind(ElementKind::Operation, "get /api/runs", false),
+            Some(AnchorTarget::operation("get", "/api/runs"))
+        );
+        assert_eq!(
+            AnchorTarget::parse_for_kind(ElementKind::Operation, "GET", false),
+            None
+        );
+        assert_eq!(
+            AnchorTarget::parse_for_kind(ElementKind::Operation, "GET /x extra", false),
+            None
+        );
+        // Malformed methods and paths are rejected.
+        for malformed in [
+            "G3T /api/runs",
+            "POST api/runs",
+            "POST relative",
+            "/api/runs",
+            "POST\n/api/runs",
+        ] {
+            assert_eq!(
+                AnchorTarget::parse_for_kind(ElementKind::Operation, malformed, false),
+                None,
+                "operation target {malformed:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            AnchorTarget::parse_for_kind(ElementKind::RequestField, "runSummary", false),
+            Some(AnchorTarget::identifier("runSummary"))
+        );
+        assert_eq!(
+            AnchorTarget::parse_for_kind(ElementKind::Header, "X-Request-ID", false),
+            Some(AnchorTarget::identifier("X-Request-ID"))
+        );
+        assert_eq!(
+            AnchorTarget::parse_for_kind(ElementKind::RequestField, "字段", false),
+            Some(AnchorTarget::identifier("字段"))
+        );
+        for malformed in ["", "field name", "$ref", "---", "field\nname", "a.b"] {
+            assert_eq!(
+                AnchorTarget::parse_for_kind(ElementKind::RequestField, malformed, false),
+                None,
+                "identifier target {malformed:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            AnchorTarget::parse_for_kind(ElementKind::StatusCode, "404", false),
+            Some(AnchorTarget::status_code(404))
+        );
+        for malformed in ["nope", "+404", "-1", " 404", ""] {
+            assert_eq!(
+                AnchorTarget::parse_for_kind(ElementKind::StatusCode, malformed, false),
+                None,
+                "status target {malformed:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            AnchorTarget::parse_for_kind(ElementKind::Security, "bearer", false),
+            Some(AnchorTarget::security())
+        );
+        assert_eq!(
+            AnchorTarget::parse_for_kind(ElementKind::Description, "summary", true),
+            Some(AnchorTarget::description(true))
+        );
+
+        let rules = AnchorRules::empty();
+        assert!(!rules.matches(
+            ElementKind::StatusCode,
+            &AnchorTarget::identifier("404"),
+            "404"
+        ));
+        assert!(!rules.matches(
+            ElementKind::RequestField,
+            &AnchorTarget::status_code(404),
+            "404"
+        ));
+        assert!(!identifier_anchor_matches("field_x", ""));
+        assert!(!operation_anchor_matches("get()", "", "/x"));
+    }
+
+    #[test]
+    fn operation_anchor_scopes_python_ha_classes() {
+        let python = "\
+class RunsView(HomeAssistantView):
+    url = \"/api/runs\"
+    requires_auth = True
+
+    async def post(self, request):
+        return self.json({})
+
+class UsersView(HomeAssistantView):
+    url = \"/api/users\"
+    requires_auth = True
+
+    async def get(self, request):
+        return self.json([])
+";
+        let (_dir, reader) = repo_with_file("view.py", python);
+        let rules = AnchorRules::empty();
+        let span = cite("view.py", 1, 13, python.trim_end());
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+
+        // Same-class path + method pairs pass.
+        assert!(verify("POST", "/api/runs").is_kept());
+        assert!(verify("GET", "/api/users").is_kept());
+
+        // Path and method from different classes must never combine.
+        for (method, path) in [("GET", "/api/runs"), ("POST", "/api/users")] {
+            let result = verify(method, path);
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "cross-class {method} {path} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_lifetime_does_not_swallow_following_json_key() {
+        let rust = "\
+async fn handler(s: &'static str) -> Json<Run> {
+    Json(json!({\"field\": 1}))
+}
+";
+        let (_dir, reader) = repo_with_file("server.rs", rust);
+        let rules = AnchorRules::empty();
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field",
+                cite("server.rs", 1, 3, rust.trim_end()),
+                AnchorTarget::identifier("field"),
+            ),
+            &rules,
+        );
+        assert!(result.is_kept(), "{result:?}");
+
+        // A closed char literal on the same line still parses as a string and
+        // does not swallow the following key either.
+        let with_char = "\
+let c = 'x';
+let data = json!({\"field\": 1});
+";
+        let (_dir, reader) = repo_with_file("server.rs", with_char);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field",
+                cite("server.rs", 1, 2, with_char.trim_end()),
+                AnchorTarget::identifier("field"),
+            ),
+            &rules,
+        );
+        assert!(result.is_kept(), "{result:?}");
+    }
+
+    #[test]
+    fn route_inside_string_literal_does_not_anchor_operation() {
+        let python = "doc = '.route(\"/api/runs\", get(handler))'\n";
+        let (_dir, reader) = repo_with_file("view.py", python);
+        let rules = AnchorRules::empty();
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Operation,
+                "/paths",
+                cite("view.py", 1, 1, python.trim_end()),
+                AnchorTarget::operation("GET", "/api/runs"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Double-quoted string variant fails closed as well.
+        let rust = "let doc = \".route(\\\"/api/runs\\\", get(handler))\";\n";
+        let (_dir, reader) = repo_with_file("doc.rs", rust);
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Operation,
+                "/paths",
+                cite("doc.rs", 1, 1, rust.trim_end()),
+                AnchorTarget::operation("GET", "/api/runs"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn handler_identifier_does_not_satisfy_method_token() {
+        let server = "let app = Router::new().route(\"/api/runs\", get(post));\n";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        let rules = AnchorRules::empty();
+        let citation = cite("server.rs", 1, 1, server.trim_end());
+
+        // `post` here is a handler argument, not method call syntax.
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Operation,
+                "/paths",
+                citation.clone(),
+                AnchorTarget::operation("POST", "/api/runs"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // The actual `get(` call still anchors GET.
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Operation,
+                "/paths",
+                citation,
+                AnchorTarget::operation("GET", "/api/runs"),
+            ),
+            &rules,
+        );
+        assert!(result.is_kept(), "{result:?}");
+    }
+
+    #[test]
+    fn route_lifetime_and_unterminated_declarations_stay_scoped() {
+        let rules = AnchorRules::empty();
+
+        // A lifetime inside the first `.route(...)` must not make its paren
+        // scan fail and swallow the second route into one slice.
+        let server = "\
+let app = Router::new()
+    .route(\"/api/runs\", post(handler::<State<'a>>))
+    .route(\"/api/users\", get(list_users));
+";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        let span = cite(
+            "server.rs",
+            2,
+            3,
+            "    .route(\"/api/runs\", post(handler::<State<'a>>))\n    .route(\"/api/users\", get(list_users));",
+        );
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert!(verify("POST", "/api/runs").is_kept());
+        assert!(verify("GET", "/api/users").is_kept());
+        assert_eq!(
+            verify("GET", "/api/runs")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // An unterminated `.route(` declaration is discarded rather than
+        // extending to the end of the span and re-enabling cross-route combos.
+        let broken = "\
+let app = Router::new()
+    .route(\"/api/runs\", post(create_run)
+    .route(\"/api/users\", get(list_users));
+";
+        let (_dir, reader) = repo_with_file("broken.rs", broken);
+        let span = cite(
+            "broken.rs",
+            2,
+            3,
+            "    .route(\"/api/runs\", post(create_run)\n    .route(\"/api/users\", get(list_users));",
+        );
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert_eq!(
+            verify("GET", "/api/runs")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        assert!(verify("GET", "/api/users").is_kept());
+        assert_eq!(
+            verify("POST", "/api/users")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn serde_rename_ignores_text_inside_attribute_strings() {
+        let rules = AnchorRules::empty();
+        let attr = "#[serde(alias = \"rename = 'field'\")]\nstruct S;\n";
+        let (_dir, reader) = repo_with_file("model.rs", attr);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field",
+                cite("model.rs", 1, 1, "#[serde(alias = \"rename = 'field'\")]"),
+                AnchorTarget::identifier("field"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // A real `rename = "..."` value still anchors.
+        let real = "#[serde(rename = \"field\")]\nstruct S;\n";
+        let (_dir, reader) = repo_with_file("model.rs", real);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field",
+                cite("model.rs", 1, 1, "#[serde(rename = \"field\")]"),
+                AnchorTarget::identifier("field"),
+            ),
+            &rules,
+        );
+        assert!(result.is_kept(), "{result:?}");
+    }
+
+    #[test]
+    fn operation_fallback_without_class_header_is_block_scoped_and_fail_closed() {
+        let rules = AnchorRules::empty();
+
+        // Class headers omitted: two `url =` assignments in one span are
+        // ambiguous multi-view content, so the fallback fails closed.
+        let omitted = "\
+    url = \"/api/runs\"
+    async def post(self, request):
+        return self.json({})
+
+    url = \"/api/users\"
+    async def get(self, request):
+        return self.json([])
+";
+        let (_dir, reader) = repo_with_file("view.py", omitted);
+        let span = cite("view.py", 1, 7, omitted.trim_end());
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert_eq!(
+            verify("GET", "/api/runs")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        // Fail closed for every combination when multiple url assignments
+        // appear without a class header.
+        for (method, path) in [
+            ("POST", "/api/runs"),
+            ("GET", "/api/users"),
+            ("POST", "/api/users"),
+        ] {
+            assert_eq!(
+                verify(method, path).drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "{method} {path} should fail closed"
+            );
+        }
+
+        // Single indentation block without a class header: path + method in
+        // the same block anchor normally.
+        let single = "\
+    url = \"/api/runs\"
+    requires_auth = True
+
+    async def post(self, request):
+        return self.json({})
+";
+        let (_dir, reader) = repo_with_file("view.py", single);
+        let span = cite("view.py", 1, 5, single.trim_end());
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert!(verify("POST", "/api/runs").is_kept());
+        assert_eq!(
+            verify("GET", "/api/runs")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn lifetime_single_quote_pairing_stays_fail_closed() {
+        let rules = AnchorRules::empty();
+
+        // Cross-route repro: lifetime in route 1 must not pair with the
+        // apostrophe in `g('x')` and make route 2's method leak.
+        let server = "let app = Router::new(); .route(\"/api/runs\", get(h::<'a>)); .route(\"/api/users\", post(p)); g('x')\n";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Operation,
+                "/paths",
+                cite("server.rs", 1, 1, server.trim_end()),
+                AnchorTarget::operation("GET", "/api/users"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // False-negative repro: a lifetime before a json key must not swallow
+        // the key.
+        let lifetime = "let m: &'a str = json!({\"field\": 1}); let q = 'x';\n";
+        let (_dir, reader) = repo_with_file("model.rs", lifetime);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field",
+                cite("model.rs", 1, 1, lifetime.trim_end()),
+                AnchorTarget::identifier("field"),
+            ),
+            &rules,
+        );
+        assert!(result.is_kept(), "{result:?}");
+
+        // False-negative repro: an apostrophe inside a double-quoted string
+        // after a lifetime must not break the following json key.
+        let apostrophe = "let m: &'a str = \"it's\"; let data = json!({\"field\": 1});\n";
+        let (_dir, reader) = repo_with_file("model.rs", apostrophe);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field",
+                cite("model.rs", 1, 1, apostrophe.trim_end()),
+                AnchorTarget::identifier("field"),
+            ),
+            &rules,
+        );
+        assert!(result.is_kept(), "{result:?}");
+
+        // Plausible single-quoted literals still work (Python dict keys).
+        let python = "data = {'field_name': 1, 'hello world': 2}\n";
+        let (_dir, reader) = repo_with_file("view.py", python);
+        for name in ["field_name", "hello world"] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "schema",
+                    ElementKind::ResponseField,
+                    "/properties",
+                    cite("view.py", 1, 1, python.trim_end()),
+                    AnchorTarget::identifier(name),
+                ),
+                &rules,
+            );
+            assert!(result.is_kept(), "literal {name}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn security_tokens_inside_string_literals_do_not_anchor() {
+        let server = "\
+let msg = \"requires_auth\";
+log::warn!(\"authenticate failed\");
+let guard = \"require_write_gate\";
+let mw = \"middleware\";
+let ok = check_auth(&req);
+";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        let rules = AnchorRules::empty();
+        let verify = |line: u32, snippet: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Security,
+                    "/security",
+                    cite("server.rs", line, line, snippet),
+                    AnchorTarget::security(),
+                ),
+                &rules,
+            )
+        };
+        for (line, snippet) in [
+            (1, "let msg = \"requires_auth\";"),
+            (2, "log::warn!(\"authenticate failed\");"),
+            (3, "let guard = \"require_write_gate\";"),
+            (4, "let mw = \"middleware\";"),
+        ] {
+            let result = verify(line, snippet);
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "string literal on line {line} must not anchor security"
+            );
+        }
+        // Real code guard still anchors.
+        assert!(verify(5, "let ok = check_auth(&req);").is_kept());
+    }
+
+    #[test]
+    fn status_code_tokens_inside_string_literals_do_not_anchor() {
+        let server = "\
+let msg = \"404 not found\";
+let sym = \"StatusCode::NOT_FOUND\";
+let ok = \"Json(\";
+let num = \"200\";
+return (StatusCode::NOT_FOUND, \"not found\");
+";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        let rules = axum_rules();
+        let verify = |line: u32, snippet: &str, code: u16| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::StatusCode,
+                    &format!("/responses/{code}"),
+                    cite("server.rs", line, line, snippet),
+                    AnchorTarget::status_code(code),
+                ),
+                &rules,
+            )
+        };
+        for (line, snippet, code) in [
+            (1, "let msg = \"404 not found\";", 404),
+            (2, "let sym = \"StatusCode::NOT_FOUND\";", 404),
+            (3, "let ok = \"Json(\";", 200),
+            (4, "let num = \"200\";", 200),
+        ] {
+            let result = verify(line, snippet, code);
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "string literal on line {line} must not anchor status {code}"
+            );
+        }
+        // Real code status symbol still anchors.
+        assert!(verify(5, "return (StatusCode::NOT_FOUND, \"not found\");", 404).is_kept());
+    }
+
+    #[test]
+    fn operation_path_ignores_strings_in_handler_bodies() {
+        let rules = AnchorRules::empty();
+
+        // `.route(...)` declaration with a closure body containing another
+        // path string literal.
+        let closure = "\
+let app = Router::new().route(
+    \"/api/runs\",
+    get(move || json!({\"next\": \"/api/users\"})),
+);
+";
+        let (_dir, reader) = repo_with_file("server.rs", closure);
+        let span = cite("server.rs", 1, 4, closure.trim_end());
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert_eq!(
+            verify("GET", "/api/users")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        assert!(verify("GET", "/api/runs").is_kept());
+
+        // Python class block whose handler body mentions another path string.
+        let python_class = "\
+class RunsView(HomeAssistantView):
+    url = \"/api/runs\"
+
+    async def get(self, request):
+        return self.json({\"next\": \"/api/users\"})
+";
+        let (_dir, reader) = repo_with_file("view.py", python_class);
+        let span = cite("view.py", 1, 5, python_class.trim_end());
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert_eq!(
+            verify("GET", "/api/users")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        assert!(verify("GET", "/api/runs").is_kept());
+
+        // Python fallback block without a class header, same body string.
+        let python_fallback = "\
+    url = \"/api/runs\"
+
+    async def get(self, request):
+        return self.json({\"next\": \"/api/users\"})
+";
+        let (_dir, reader) = repo_with_file("view.py", python_fallback);
+        let span = cite("view.py", 1, 4, python_fallback.trim_end());
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert_eq!(
+            verify("GET", "/api/users")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        assert!(verify("GET", "/api/runs").is_kept());
+
+        // `extra_urls` entries in a class block still anchor.
+        let extra = "\
+class RunsView(HomeAssistantView):
+    url = \"/api/runs\"
+    extra_urls = [\"/api/runs/{id}\"]
+
+    async def get(self, request):
+        return self.json({})
+";
+        let (_dir, reader) = repo_with_file("view.py", extra);
+        let span = cite("view.py", 1, 6, extra.trim_end());
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Operation,
+                "/paths",
+                span,
+                AnchorTarget::operation("GET", "/api/runs/{id}"),
+            ),
+            &rules,
+        );
+        assert!(result.is_kept(), "{result:?}");
+    }
+
+    #[test]
+    fn unicode_combining_marks_are_identifier_chars() {
+        let combining = "let cafe\u{0301}id = 1;\nlet id = 2;\nlet cafe\u{0301} = 3;\n";
+        let (_dir, reader) = repo_with_file("main.rs", combining);
+        let rules = AnchorRules::empty();
+        let verify = |line: u32, snippet: &str, name: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "schema",
+                    ElementKind::RequestField,
+                    "/properties",
+                    cite("main.rs", line, line, snippet),
+                    AnchorTarget::identifier(name),
+                ),
+                &rules,
+            )
+        };
+
+        // Combining acute (U+0301) is an identifier character, so `id` inside
+        // `cafe\u{0301}id` has no left boundary.
+        let result = verify(1, "let cafe\u{0301}id = 1;", "id");
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        // Standalone identifier and the combining-mark identifier still match.
+        assert!(verify(2, "let id = 2;", "id").is_kept());
+        assert!(verify(3, "let cafe\u{0301} = 3;", "cafe\u{0301}").is_kept());
+    }
+
+    #[test]
+    fn operation_methods_must_be_top_level_route_or_handler_definitions() {
+        let rules = AnchorRules::empty();
+
+        // Rust `.route(...)` closure body calling `post(event)` must not
+        // anchor POST; the top-level `get(` still anchors GET.
+        let closure =
+            "let app = Router::new().route(\"/api/runs\", get(|| async { post(event); }));\n";
+        let (_dir, reader) = repo_with_file("server.rs", closure);
+        let span = cite("server.rs", 1, 1, closure.trim_end());
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert_eq!(
+            verify("POST", "/api/runs")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        assert!(verify("GET", "/api/runs").is_kept());
+
+        // Python class block: a `post(event)` call in a handler body must not
+        // anchor POST; `async def get(` anchors GET.
+        let class_py = "\
+class RunsView(HomeAssistantView):
+    url = \"/api/runs\"
+
+    async def get(self, request):
+        post(event)
+        return self.json({})
+";
+        let (_dir, reader) = repo_with_file("view.py", class_py);
+        let span = cite("view.py", 1, 6, class_py.trim_end());
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert_eq!(
+            verify("POST", "/api/runs")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        assert!(verify("GET", "/api/runs").is_kept());
+
+        // Python fallback block without class header, same body call.
+        let fallback_py = "\
+    url = \"/api/runs\"
+
+    async def get(self, request):
+        post(event)
+        return self.json({})
+";
+        let (_dir, reader) = repo_with_file("view.py", fallback_py);
+        let span = cite("view.py", 1, 5, fallback_py.trim_end());
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert_eq!(
+            verify("POST", "/api/runs")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        assert!(verify("GET", "/api/runs").is_kept());
+    }
+
+    #[test]
+    fn python_single_quoted_strings_with_semicolons_or_quotes_are_masked() {
+        let python = "\
+msg = 'field; nope'
+msg = 'x; requires_auth'
+msg = '404; nope'
+msg = 'StatusCode::NOT_FOUND; nope'
+msg = 'field\"nope'
+msg = 'requires_auth\"nope'
+";
+        let (_dir, reader) = repo_with_file("view.py", python);
+        let rules = axum_rules();
+        let verify = |line: u32, snippet: &str, kind: ElementKind, target: AnchorTarget| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    kind,
+                    "/pointer",
+                    cite("view.py", line, line, snippet),
+                    target,
+                ),
+                &rules,
+            )
+        };
+        for (line, snippet, kind, target) in [
+            (
+                1,
+                "msg = 'field; nope'",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field"),
+            ),
+            (
+                2,
+                "msg = 'x; requires_auth'",
+                ElementKind::Security,
+                AnchorTarget::security(),
+            ),
+            (
+                3,
+                "msg = '404; nope'",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404),
+            ),
+            (
+                4,
+                "msg = 'StatusCode::NOT_FOUND; nope'",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404),
+            ),
+            (
+                5,
+                "msg = 'field\"nope'",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field"),
+            ),
+            (
+                6,
+                "msg = 'requires_auth\"nope'",
+                ElementKind::Security,
+                AnchorTarget::security(),
+            ),
+        ] {
+            let result = verify(line, snippet, kind, target);
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "python string literal on line {line} must not anchor {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_string_route_paths_and_tuple_extra_urls_anchor() {
+        let rules = AnchorRules::empty();
+
+        // Rust raw-string route paths without `#` survive public comment
+        // stripping: r"..." and br"...". Raw strings with `#` delimiters are
+        // cut at `#` by the fail-closed T3.2 stripper and therefore fail closed.
+        let server = "\
+let app = Router::new()
+    .route(r\"/api/runs\", get(get_runs))
+    .route(br\"/api/health\", get(health))
+    .route(r#\"/api/users/{id}\"#, get(get_user));
+";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        let span = cite(
+            "server.rs",
+            2,
+            4,
+            "    .route(r\"/api/runs\", get(get_runs))\n    .route(br\"/api/health\", get(health))\n    .route(r#\"/api/users/{id}\"#, get(get_user));",
+        );
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert!(verify("GET", "/api/runs").is_kept());
+        assert!(verify("GET", "/api/health").is_kept());
+        // r#"..."# fails closed because strip_comments cuts at `#`.
+        assert_eq!(
+            verify("GET", "/api/users/{id}")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        assert_eq!(
+            verify("GET", "/api/users")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        assert_eq!(
+            verify("POST", "/api/runs")
+                .drop_record()
+                .map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Python tuple `extra_urls` with single-quoted entries.
+        let python = "\
+class RunsView(HomeAssistantView):
+    url = \"/api/runs\"
+    extra_urls = ('/api/runs/{id}', '/api/runs/{id}/config')
+
+    async def get(self, request):
+        return self.json({})
+";
+        let (_dir, reader) = repo_with_file("view.py", python);
+        let span = cite("view.py", 1, 6, python.trim_end());
+        for path in ["/api/runs", "/api/runs/{id}", "/api/runs/{id}/config"] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation("GET", path),
+                ),
+                &rules,
+            );
+            assert!(result.is_kept(), "path {path}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn rust_raw_strings_are_masked_for_security_and_status() {
+        let server = "\
+let msg = r#\"requires_auth\"#;
+let sym = r#\"StatusCode::NOT_FOUND\"#;
+let ok = r#\"Json(\"#;
+return (StatusCode::NOT_FOUND, Json(body));
+";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        let rules = axum_rules();
+        let verify = |line: u32, snippet: &str, kind: ElementKind, target: AnchorTarget| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    kind,
+                    "/pointer",
+                    cite("server.rs", line, line, snippet),
+                    target,
+                ),
+                &rules,
+            )
+        };
+        for (line, snippet, kind, target) in [
+            (
+                1,
+                "let msg = r#\"requires_auth\"#;",
+                ElementKind::Security,
+                AnchorTarget::security(),
+            ),
+            (
+                2,
+                "let sym = r#\"StatusCode::NOT_FOUND\"#;",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404),
+            ),
+            (
+                3,
+                "let ok = r#\"Json(\"#;",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(200),
+            ),
+        ] {
+            let result = verify(line, snippet, kind, target);
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "raw string on line {line} must not anchor {kind:?}"
+            );
+        }
+        // Real code on line 4 still anchors both status and implicit marker.
+        assert!(
+            verify(
+                4,
+                "return (StatusCode::NOT_FOUND, Json(body));",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404),
+            )
+            .is_kept()
+        );
+    }
+
+    #[test]
+    fn comments_after_quoted_raw_like_strings_and_multiline_raw_strings_do_not_anchor() {
+        let rules = axum_rules();
+
+        // Comment text after ordinary quoted strings that contain raw-string
+        // lookalikes must never reach anchor checks.
+        let server = "\
+let mode = \"bar\"; // secret_field \"x\"
+let mode2 = \"foo r\"; // secret_field \"
+let mode3 = \"foo r#\"; // secret_field \"#
+";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        for (line, snippet) in [
+            (1, "let mode = \"bar\"; // secret_field \"x\""),
+            (2, "let mode2 = \"foo r\"; // secret_field \""),
+            (3, "let mode3 = \"foo r#\"; // secret_field \"#"),
+        ] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "schema",
+                    ElementKind::RequestField,
+                    "/properties/secret_field",
+                    cite("server.rs", line, line, snippet),
+                    AnchorTarget::identifier("secret_field"),
+                ),
+                &rules,
+            );
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "comment after string on line {line} must not anchor"
+            );
+        }
+
+        // Lines inside a multiline raw string are masked on top of the
+        // fail-closed stripped text, so fields/security/status inside cannot
+        // anchor.
+        let multiline = "\
+let s = r#\"line1
+field_x
+requires_auth
+404
+\"#;
+";
+        let (_dir, reader) = repo_with_file("server.rs", multiline);
+        let span = cite("server.rs", 1, 5, multiline.trim_end());
+        let verify = |kind: ElementKind, target: AnchorTarget| {
+            reader.verify_element_citation(
+                &request("schema", kind, "/pointer", span.clone(), target),
+                &rules,
+            )
+        };
+        for (kind, target) in [
+            (
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field_x"),
+            ),
+            (ElementKind::Security, AnchorTarget::security()),
+            (ElementKind::StatusCode, AnchorTarget::status_code(404)),
+        ] {
+            let result = verify(kind, target);
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "multiline raw string content must not anchor {kind:?}"
+            );
+        }
+
+        // Unterminated multiline raw string blanks the remainder of the span.
+        let unclosed = "\
+let s = r#\"line1
+field_x
+";
+        let (_dir, reader) = repo_with_file("server.rs", unclosed);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_x",
+                cite("server.rs", 1, 2, unclosed.trim_end()),
+                AnchorTarget::identifier("field_x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn continuation_line_citations_inside_multiline_strings_are_masked() {
+        let rules = axum_rules();
+
+        // Citing only line 2 inside an r#"..."# multiline raw string.
+        let raw_hash = "let s = r#\"line1\nfield_x\n\"#;\n";
+        let (_dir, reader) = repo_with_file("server.rs", raw_hash);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_x",
+                cite("server.rs", 2, 2, "field_x"),
+                AnchorTarget::identifier("field_x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Citing only line 2 inside an r"..." multiline raw string.
+        let raw_plain = "let s = r\"line1\nfield_x\n\";\n";
+        let (_dir, reader) = repo_with_file("server.rs", raw_plain);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_x",
+                cite("server.rs", 2, 2, "field_x"),
+                AnchorTarget::identifier("field_x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Security and status continuation lines inside a multiline raw string.
+        let multiline = "let s = r#\"line1\nrequires_auth\n404\n\"#;\n";
+        let (_dir, reader) = repo_with_file("server.rs", multiline);
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Security,
+                "/security",
+                cite("server.rs", 2, 2, "requires_auth"),
+                AnchorTarget::security(),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::StatusCode,
+                "/responses/404",
+                cite("server.rs", 3, 3, "404"),
+                AnchorTarget::status_code(404),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Nested-hash raw strings are masked too.
+        let nested = "let s = r##\"line1\nfield_x\n\"##;\n";
+        let (_dir, reader) = repo_with_file("server.rs", nested);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_x",
+                cite("server.rs", 2, 2, "field_x"),
+                AnchorTarget::identifier("field_x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn raw_opener_after_string_with_raw_lookalike_is_detected() {
+        let rules = AnchorRules::empty();
+        let server = "let a = \"foo r\"; let b = r#\"line1\nfield_x\n\"#;\n";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_x",
+                cite("server.rs", 1, 3, server.trim_end()),
+                AnchorTarget::identifier("field_x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // A char literal containing a quote must also be skipped rather than
+        // opening a false string state before the real raw opener.
+        let char_lit = "let a = '\"'; let b = r#\"line1\nfield_x\n\"#;\n";
+        let (_dir, reader) = repo_with_file("server.rs", char_lit);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_x",
+                cite("server.rs", 1, 3, char_lit.trim_end()),
+                AnchorTarget::identifier("field_x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn python_multiline_string_continuation_lines_are_masked() {
+        let rules = axum_rules();
+
+        // Triple-double-quoted docstring: citing only a continuation line.
+        let doc = "DOC = \"\"\"\nfield_x\n\"\"\"\n";
+        let (_dir, reader) = repo_with_file("view.py", doc);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_x",
+                cite("view.py", 2, 2, "field_x"),
+                AnchorTarget::identifier("field_x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Triple-single-quoted docstring.
+        let triple_single = "DOC = '''\nfield_x\n'''\n";
+        let (_dir, reader) = repo_with_file("view.py", triple_single);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_x",
+                cite("view.py", 2, 2, "field_x"),
+                AnchorTarget::identifier("field_x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Security and status text on triple-string continuation lines.
+        let sensitive = "DOC = \"\"\"\nrequires_auth\n404\n\"\"\"\n";
+        let (_dir, reader) = repo_with_file("view.py", sensitive);
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Security,
+                "/security",
+                cite("view.py", 2, 2, "requires_auth"),
+                AnchorTarget::security(),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::StatusCode,
+                "/responses/404",
+                cite("view.py", 3, 3, "404"),
+                AnchorTarget::status_code(404),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Backslash-continued single-quoted string: citing line 2 only.
+        let continued = "msg = 'line1 \\\nfield_x'\n";
+        let (_dir, reader) = repo_with_file("view.py", continued);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_x",
+                cite("view.py", 2, 2, "field_x'"),
+                AnchorTarget::identifier("field_x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Function docstring: citing only line 3.
+        let function_doc = "def f():\n    \"\"\"docs\n    field_y\n    \"\"\"\n";
+        let (_dir, reader) = repo_with_file("view.py", function_doc);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_y",
+                cite("view.py", 3, 3, "    field_y"),
+                AnchorTarget::identifier("field_y"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Same-line Python strings and same-line triple strings remain masked.
+        let single_line = "\
+msg = 'field_x'
+auth = \"requires_auth\"
+triple = \"\"\"field_y\"\"\"
+";
+        let (_dir, reader) = repo_with_file("view.py", single_line);
+        for (line, snippet, kind, target) in [
+            (
+                1,
+                "msg = 'field_x'",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field_x"),
+            ),
+            (
+                2,
+                "auth = \"requires_auth\"",
+                ElementKind::Security,
+                AnchorTarget::security(),
+            ),
+            (
+                3,
+                "triple = \"\"\"field_y\"\"\"",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field_y"),
+            ),
+        ] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "schema",
+                    kind,
+                    "/pointer",
+                    cite("view.py", line, line, snippet),
+                    target,
+                ),
+                &rules,
+            );
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "single-line python string on line {line} must not anchor"
+            );
+        }
+    }
+
+    #[test]
+    fn python_same_line_triple_quoted_strings_with_internal_quotes_are_masked() {
+        let rules = axum_rules();
+        let verify =
+            |file: &str, line: u32, snippet: &str, kind: ElementKind, target: AnchorTarget| {
+                let (_dir, reader) = repo_with_file("view.py", file);
+                reader.verify_element_citation(
+                    &request(
+                        "schema",
+                        kind,
+                        "/pointer",
+                        cite("view.py", line, line, snippet),
+                        target,
+                    ),
+                    &rules,
+                )
+            };
+
+        for (line_text, kind, target) in [
+            (
+                "DOC = \"\"\"hello \" field_x \"\"\"\n",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field_x"),
+            ),
+            (
+                "DOC = \"\"\"hello \" requires_auth \"\"\"\n",
+                ElementKind::Security,
+                AnchorTarget::security(),
+            ),
+            (
+                "DOC = \"\"\"hello \" 404 \"\"\"\n",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404),
+            ),
+            (
+                "DOC = '''hello ' field_x '''\n",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field_x"),
+            ),
+            (
+                "DOC = f\"\"\"hello \" field_x \"\"\"\n",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field_x"),
+            ),
+            (
+                "DOC = r\"\"\"hello \" field_x \"\"\"\n",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field_x"),
+            ),
+            (
+                "DOC = b\"\"\"hello \" field_x \"\"\"\n",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field_x"),
+            ),
+            (
+                "DOC = rb\"\"\"hello \" field_x \"\"\"\n",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field_x"),
+            ),
+            (
+                "DOC = fr\"\"\"hello \" field_x \"\"\"\n",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field_x"),
+            ),
+        ] {
+            let snippet = line_text.trim_end();
+            let result = verify(line_text, 1, snippet, kind, target);
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "same-line triple string {line_text:?} must not anchor {kind:?}"
+            );
+        }
+
+        // Multiline triple strings remain masked.
+        let multiline = "DOC = \"\"\"\nfield_x\n\"\"\"\n";
+        let result = verify(
+            multiline,
+            2,
+            "field_x",
+            ElementKind::RequestField,
+            AnchorTarget::identifier("field_x"),
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn python_fstring_nested_quotes_are_masked() {
+        let rules = axum_rules();
+        let file = "x = f\"{d[\"field_x\"]}\"\n";
+        let (_dir, reader) = repo_with_file("view.py", file);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_x",
+                cite("view.py", 1, 1, file.trim_end()),
+                AnchorTarget::identifier("field_x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Nested quotes carrying security/status text are masked too.
+        let sensitive = "\
+auth = f\"{d[\"requires_auth\"]}\"
+status = f\"{d[\"404\"]}\"
+";
+        let (_dir, reader) = repo_with_file("view.py", sensitive);
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Security,
+                "/security",
+                cite("view.py", 1, 1, "auth = f\"{d[\"requires_auth\"]}\""),
+                AnchorTarget::security(),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::StatusCode,
+                "/responses/404",
+                cite("view.py", 2, 2, "status = f\"{d[\"404\"]}\""),
+                AnchorTarget::status_code(404),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn python_triple_fstring_with_nested_same_quote_triple_string_is_masked() {
+        let rules = axum_rules();
+
+        // Triple-double-quoted f-string with a nested same-quote triple string.
+        let double = "x = f\"\"\"{d[\"\"\"field_x\"\"\"]}\"\"\"\n";
+        let (_dir, reader) = repo_with_file("view.py", double);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_x",
+                cite("view.py", 1, 1, double.trim_end()),
+                AnchorTarget::identifier("field_x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Triple-single-quoted f-string variant.
+        let single = "x = f'''{d['''field_x''']}'''\n";
+        let (_dir, reader) = repo_with_file("view.py", single);
+        let result = reader.verify_element_citation(
+            &request(
+                "schema",
+                ElementKind::RequestField,
+                "/properties/field_x",
+                cite("view.py", 1, 1, single.trim_end()),
+                AnchorTarget::identifier("field_x"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+
+        // Security text inside the nested triple string is masked too.
+        let auth = "x = f\"\"\"{d[\"\"\"requires_auth\"\"\"]}\"\"\"\n";
+        let (_dir, reader) = repo_with_file("view.py", auth);
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Security,
+                "/security",
+                cite("view.py", 1, 1, auth.trim_end()),
+                AnchorTarget::security(),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|d| d.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
     }
 }

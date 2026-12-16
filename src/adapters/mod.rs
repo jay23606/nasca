@@ -34,7 +34,10 @@ pub trait FrameworkAdapter: Send + Sync {
         includes: &[GlobPattern],
     ) -> Result<AdapterDiscovery, AdapterError>;
 
-    /// Framework symbol spellings accepted for a non-200 HTTP status code.
+    /// Framework symbol spellings accepted for HTTP status `code` — including
+    /// `200` (e.g. `StatusCode::OK`, `HTTPStatus.OK`), since the rule-5 anchor
+    /// check consults these symbols for every status code while
+    /// `implicit_ok_markers` is only consulted for `200`.
     fn status_symbols(&self, code: u16) -> &'static [&'static str];
 
     /// Return-expression markers that justify an implicit 200 OK citation.
