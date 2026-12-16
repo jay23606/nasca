@@ -397,7 +397,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 
 | Operation | CLI Subcommand (`--json` supported on all) | MCP Tool (`nasca mcp`) | Purpose |
 |---|---|---|---|
-| Init workspace | `nasca init [REPO]` | `nasca_init` (optional auto-init) | Initialize `.nasca/state.db` and pin repo root + git SHA |
+| Init workspace | `nasca init [REPO]` | `nasca_init` | Initialize `.nasca/state.db` and pin repo root + git SHA |
 | Discover | `nasca discover [REPO] [--include GLOB...]` | `nasca_discover` | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + exclusions |
 | Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N]` | `nasca_next` | Lease next batch with source spans + verified `$ref` schema index |
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
@@ -406,7 +406,36 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Hygiene check | `nasca check` | `nasca_check` | Run `vimanam 2.7.0`, ingest Contract v2 JSON, enqueue `requeue` tasks |
 | Live probe | `nasca probe --config nasca.probe.toml [--allow-remote]` | `nasca_probe` | Execute probe plan, upgrade `cited` → `observed`, enqueue mismatches |
 | Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene & probe stats |
-| MCP server | `nasca mcp` | *(server entrypoint)* | Serve tools + **`nasca_spec_repo` MCP prompt** over `rmcp` stdio |
+| MCP server | `nasca mcp [--repo PATH]` | *(server entrypoint)* | Serve tools over `rmcp` stdio; the **`nasca_spec_repo` MCP prompt** arrives in T4.7 |
+
+### MCP tool behavior (T4.6)
+
+- **Transport:** `nasca mcp [--repo PATH]` serves `rmcp` over stdio using
+  newline-delimited JSON-RPC 2.0 (one JSON object per line, no
+  `Content-Length` headers). The repository root configured at startup
+  (`--repo`, default `.`) is used by every tool. Stdout carries only protocol
+  frames; logs and startup errors go to stderr.
+- **Workspace lifecycle:** `nasca_init` is the explicit initialization
+  entrypoint and calls `App::init` on the configured root or on an optional
+  `repo` path argument. `repo` must be a relative path that stays inside the
+  configured repository root (absolute paths, `..` traversal, and escaping
+  symlinks are rejected with `invalid_arguments`; the initialized workspace
+  must be the configured root, since every other tool opens the root). Every other tool calls `App::open` against
+  the existing `.nasca/state.db` and does not auto-init; when the workspace is
+  missing it returns a structured `workspace_not_initialized` tool error
+  telling the caller to run `nasca_init`. Connections are opened per call
+  (SQLite WAL + busy timeout), so concurrent tool calls are safe.
+- **Tool results:** Success results place the exact CLI `--json` payload in
+  `structuredContent` and its JSON text in `content[0].text`. Malformed tool
+  arguments, `App` failures, and missing workspaces return tool-level MCP
+  errors (`isError: true`) with the shared
+  `{"error":{"code":"<kind>","message":"<message>"}}` JSON envelope; they never
+  crash or tear down the server. Unknown tool names return a protocol
+  `invalidParams` error.
+- **Reserved tools:** All nine tools from issue #58 are advertised.
+  `nasca_check` (T5.6) and `nasca_probe` (T5.4) are registered placeholders
+  that return a structured `not_implemented` tool error until their tasks wire
+  the underlying `App` methods.
 
 ### `register-route` and `report` semantics
 

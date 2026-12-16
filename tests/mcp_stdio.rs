@@ -1,0 +1,606 @@
+//! End-to-end stdio protocol test for `nasca mcp --repo PATH`.
+//!
+//! Spawns the real binary with `CARGO_BIN_EXE_nasca` and speaks rmcp's stdio
+//! framing: newline-delimited JSON-RPC 2.0, one JSON object per line, no
+//! `Content-Length` headers. Every read is time-bounded and the child is
+//! killed on failure so the test cannot hang.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_nasca");
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+const AXUM_CARGO: &str = r#"[package]
+name = "fixture"
+
+[dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+"#;
+
+const AXUM_SOURCE: &str = r#"use axum::{Router, routing::get, Json};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct RunSummary {
+    pub id: String,
+    pub seed: u64,
+}
+
+pub fn build() -> Router {
+    Router::new()
+        .route("/api/runs", get(get_runs))
+}
+
+async fn get_runs() -> Json<RunSummary> {
+    let summary = RunSummary { id: "run".to_owned(), seed: 7 };
+    Json(summary)
+}
+"#;
+
+fn write_repo(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempdir().expect("tempdir");
+    for (rel, content) in files {
+        let path = dir.path().join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(&path, content).expect("write fixture");
+    }
+    let root = dir.path().to_path_buf();
+    (dir, root)
+}
+
+fn axum_repo() -> (tempfile::TempDir, PathBuf) {
+    write_repo(&[("Cargo.toml", AXUM_CARGO), ("src/server.rs", AXUM_SOURCE)])
+}
+
+struct McpChild {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rx: Receiver<String>,
+    stdout_reader: Option<JoinHandle<()>>,
+    stderr_reader: Option<JoinHandle<()>>,
+    stderr: Arc<Mutex<String>>,
+    finished: bool,
+}
+
+impl McpChild {
+    fn spawn(repo: &Path) -> Self {
+        let mut child = Command::new(BIN)
+            .arg("mcp")
+            .arg("--repo")
+            .arg(repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn nasca mcp");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let stdout_reader = thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                match line {
+                    Ok(line) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_for_reader = Arc::clone(&stderr_buf);
+        let stderr_reader = thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut collected = String::new();
+            let _ = reader.read_to_string(&mut collected);
+            if let Ok(mut guard) = stderr_for_reader.lock() {
+                guard.push_str(&collected);
+            }
+        });
+
+        Self {
+            child,
+            stdin: Some(stdin),
+            rx,
+            stdout_reader: Some(stdout_reader),
+            stderr_reader: Some(stderr_reader),
+            stderr: stderr_buf,
+            finished: false,
+        }
+    }
+
+    fn stderr_text(&self) -> String {
+        self.stderr
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    fn send(&mut self, message: &Value) {
+        let stdin = self.stdin.as_mut().expect("stdin still open");
+        let line = serde_json::to_string(message).expect("serialize request");
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "failed to write {line:?} to server stdin: {err}; stderr: {}",
+                    self.stderr_text()
+                )
+            });
+    }
+
+    fn recv_frame(&mut self) -> Value {
+        let line = self
+            .rx
+            .recv_timeout(RESPONSE_TIMEOUT)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "timed out or stdout closed waiting for protocol frame: {err}; stderr: {}",
+                    self.stderr_text()
+                )
+            });
+        let frame: Value = serde_json::from_str(&line).unwrap_or_else(|err| {
+            panic!("stdout line is not a JSON protocol frame ({err}): {line:?}")
+        });
+        assert_eq!(
+            frame["jsonrpc"], "2.0",
+            "protocol frame must be JSON-RPC 2.0: {frame}"
+        );
+        assert!(
+            frame.get("id").is_some()
+                || frame.get("result").is_some()
+                || frame.get("error").is_some()
+                || frame.get("method").is_some(),
+            "unexpected JSON-RPC frame shape: {frame}"
+        );
+        frame
+    }
+
+    fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        for _ in 0..8 {
+            let frame = self.recv_frame();
+            if frame.get("id") == Some(&json!(id)) {
+                return frame;
+            }
+            assert!(
+                frame.get("method").is_some(),
+                "unexpected response frame while waiting for id {id}: {frame}"
+            );
+        }
+        panic!("too many protocol frames before response id {id}");
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        }));
+    }
+
+    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
+        let frame = self.request(
+            id,
+            "tools/call",
+            json!({
+                "name": name,
+                "arguments": arguments,
+            }),
+        );
+        assert!(
+            frame.get("error").is_none(),
+            "tools/call {name} returned protocol error: {frame}"
+        );
+        frame["result"].clone()
+    }
+
+    fn finish(mut self) {
+        // Close stdin: the server must see EOF, flush any pending responses,
+        // and exit cleanly.
+        drop(self.stdin.take());
+        let deadline = Instant::now() + EXIT_TIMEOUT;
+        loop {
+            match self.child.try_wait().expect("poll child") {
+                Some(status) => {
+                    self.finished = true;
+                    assert!(
+                        status.success(),
+                        "nasca mcp exited with {status}; stderr: {}",
+                        self.stderr_text()
+                    );
+                    break;
+                }
+                None if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    self.finished = true;
+                    panic!(
+                        "nasca mcp did not exit within {EXIT_TIMEOUT:?} after stdin close; stderr: {}",
+                        self.stderr_text()
+                    );
+                }
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        if let Some(handle) = self.stdout_reader.take() {
+            handle.join().expect("join stdout reader");
+        }
+        if let Some(handle) = self.stderr_reader.take() {
+            handle.join().expect("join stderr reader");
+        }
+        let leftover: Vec<String> = self.rx.try_iter().collect();
+        assert!(
+            leftover.is_empty(),
+            "unexpected extra stdout frames after shutdown: {leftover:?}"
+        );
+    }
+}
+
+impl Drop for McpChild {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn assert_success_tool_result(result: &Value) -> Value {
+    assert_eq!(result["isError"], json!(false), "tool result: {result}");
+    let structured = result
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or_else(|| panic!("missing structuredContent in tool result: {result}"));
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing text content in tool result: {result}"));
+    let parsed: Value = serde_json::from_str(text)
+        .unwrap_or_else(|err| panic!("tool text is not JSON ({err}): {text:?}"));
+    assert_eq!(parsed, structured);
+    structured
+}
+
+fn assert_error_tool_result(result: &Value, expected_code: &str) -> Value {
+    assert_eq!(result["isError"], json!(true), "tool result: {result}");
+    let structured = result
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or_else(|| panic!("missing structuredContent in error result: {result}"));
+    assert_eq!(
+        structured["error"]["code"], expected_code,
+        "error result: {structured}"
+    );
+    assert!(
+        structured["error"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "error message missing: {structured}"
+    );
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing error text content: {result}"));
+    let parsed: Value = serde_json::from_str(text).expect("error text is JSON");
+    assert_eq!(parsed, structured);
+    structured
+}
+
+#[test]
+fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
+    let (_dir, repo) = axum_repo();
+    let mut server = McpChild::spawn(&repo);
+
+    let init = server.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "nasca-stdio-test", "version": "0.1.0" },
+        }),
+    );
+    assert!(init.get("error").is_none(), "initialize failed: {init}");
+    assert_eq!(init["result"]["serverInfo"]["name"], "nasca");
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+
+    server.notify("notifications/initialized", json!({}));
+
+    let listed = server.request(2, "tools/list", json!({}));
+    assert!(listed.get("error").is_none(), "tools/list failed: {listed}");
+    let mut names: Vec<String> = listed["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name").to_owned())
+        .collect();
+    names.sort();
+    let mut expected = vec![
+        "nasca_assemble",
+        "nasca_check",
+        "nasca_discover",
+        "nasca_init",
+        "nasca_next",
+        "nasca_probe",
+        "nasca_register_route",
+        "nasca_report",
+        "nasca_submit",
+    ];
+    expected.sort_unstable();
+    assert_eq!(names, expected);
+
+    // Every tool exposes an object input schema.
+    for tool in listed["result"]["tools"].as_array().expect("tools") {
+        assert_eq!(
+            tool["inputSchema"]["type"], "object",
+            "tool schema not object: {tool}"
+        );
+    }
+
+    // Before init, workspace tools return a structured tool error, not a crash.
+    let before_init = server.call_tool(3, "nasca_report", json!({}));
+    let before_error = assert_error_tool_result(&before_init, "workspace_not_initialized");
+    assert!(
+        before_error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("nasca_init"))
+    );
+
+    let init_result = server.call_tool(4, "nasca_init", json!({}));
+    let init_payload = assert_success_tool_result(&init_result);
+    assert_eq!(
+        init_payload["repo_root"],
+        json!(fs::canonicalize(&repo).expect("canonicalize"))
+    );
+    assert!(
+        init_payload["adapters"]
+            .as_array()
+            .expect("adapters array")
+            .iter()
+            .any(|adapter| adapter == "rust-axum"),
+        "unexpected adapters: {init_payload}"
+    );
+    assert!(repo.join(".nasca/state.db").is_file());
+
+    let discover_result = server.call_tool(5, "nasca_discover", json!({}));
+    let discover_payload = assert_success_tool_result(&discover_result);
+    assert_eq!(discover_payload["schemas_enqueued"], 1);
+    assert_eq!(discover_payload["routes_enqueued"], 1);
+
+    let next_result = server.call_tool(6, "nasca_next", json!({}));
+    let next_payload = assert_success_tool_result(&next_result);
+    assert_eq!(next_payload["tasks"][0]["task_id"], "schema:RunSummary");
+    assert!(
+        next_payload["claim_id"]
+            .as_str()
+            .is_some_and(|claim_id| !claim_id.is_empty())
+    );
+
+    let report_result = server.call_tool(7, "nasca_report", json!({}));
+    let report_payload = assert_success_tool_result(&report_result);
+    assert_eq!(report_payload["route_coverage"]["pending"], 1);
+    assert!(report_payload["evidence_mix"].is_object());
+
+    // Malformed arguments become a structured tool error and the server stays up.
+    let malformed = server.call_tool(8, "nasca_submit", json!({}));
+    assert_error_tool_result(&malformed, "invalid_arguments");
+
+    let wrong_type = server.call_tool(9, "nasca_next", json!({ "batch": "many" }));
+    assert_error_tool_result(&wrong_type, "invalid_arguments");
+
+    // Reserved tools return explicit not_implemented errors rather than crashing.
+    let check = server.call_tool(10, "nasca_check", json!({}));
+    assert_error_tool_result(&check, "not_implemented");
+    let probe = server.call_tool(11, "nasca_probe", json!({}));
+    assert_error_tool_result(&probe, "not_implemented");
+
+    // The server is still healthy after error calls.
+    let report_again = server.call_tool(12, "nasca_report", json!({}));
+    let report_again_payload = assert_success_tool_result(&report_again);
+    assert_eq!(report_again_payload["route_coverage"]["pending"], 1);
+
+    // Successful submit of the claimed schema over JSON-RPC dispatch.
+    let schema_claim = next_payload["claim_id"]
+        .as_str()
+        .expect("schema claim id")
+        .to_owned();
+    let schema_fragment = json!({
+        "kind": "schema",
+        "task_id": "schema:RunSummary",
+        "name": "RunSummary",
+        "source_kind": "deterministic_static",
+        "citation": {
+            "file": "src/server.rs",
+            "start_line": 5,
+            "end_line": 5,
+            "snippet": "pub struct RunSummary {"
+        },
+        "properties": {}
+    });
+    let submit_schema = server.call_tool(
+        13,
+        "nasca_submit",
+        json!({ "claim_id": schema_claim, "fragment": schema_fragment }),
+    );
+    let schema_result = assert_success_tool_result(&submit_schema);
+    assert_eq!(schema_result["task_id"], "schema:RunSummary");
+    assert_eq!(schema_result["kept"], 1);
+    assert_eq!(schema_result["dropped"], 0);
+
+    // Claim and submit the route task over JSON-RPC.
+    let route_next = server.call_tool(14, "nasca_next", json!({}));
+    let route_next_payload = assert_success_tool_result(&route_next);
+    assert_eq!(
+        route_next_payload["tasks"][0]["task_id"],
+        "route:GET /api/runs"
+    );
+    let route_claim = route_next_payload["claim_id"]
+        .as_str()
+        .expect("route claim id")
+        .to_owned();
+    let route_fragment = json!({
+        "kind": "route",
+        "task_id": "route:GET /api/runs",
+        "method": "GET",
+        "path": "/api/runs",
+        "transport": "http",
+        "operation_citation": {
+            "file": "src/server.rs",
+            "start_line": 12,
+            "end_line": 12,
+            "snippet": "        .route(\"/api/runs\", get(get_runs))"
+        },
+        "handler_citation": {
+            "file": "src/server.rs",
+            "start_line": 15,
+            "end_line": 15,
+            "snippet": "async fn get_runs() -> Json<RunSummary> {"
+        },
+        "parameters": [],
+        "responses": {
+            "200": {
+                "content_type": "application/json",
+                "schema_ref": "RunSummary",
+                "headers": {},
+                "citation": {
+                    "file": "src/server.rs",
+                    "start_line": 17,
+                    "end_line": 17,
+                    "snippet": "    Json(summary)"
+                }
+            }
+        }
+    });
+    let submit_route = server.call_tool(
+        15,
+        "nasca_submit",
+        json!({ "claim_id": route_claim, "fragment": route_fragment }),
+    );
+    let route_result = assert_success_tool_result(&submit_route);
+    assert_eq!(route_result["task_id"], "route:GET /api/runs");
+    assert_eq!(route_result["dropped"], 0);
+
+    // Assemble with the default sidecar and with inline evidence.
+    let assemble = server.call_tool(16, "nasca_assemble", json!({}));
+    let assembled = assert_success_tool_result(&assemble);
+    assert_eq!(assembled["routes"], 1);
+    assert_eq!(assembled["schemas"], 1);
+    assert!(assembled["yaml"].as_str().expect("yaml").contains("3.1.0"));
+    assert!(repo.join("openapi.yaml").is_file());
+    assert!(repo.join("evidence.json").is_file());
+
+    let inline = server.call_tool(17, "nasca_assemble", json!({ "inline_evidence": true }));
+    let inline_payload = assert_success_tool_result(&inline);
+    let inline_yaml = inline_payload["yaml"].as_str().expect("inline yaml");
+    assert!(inline_yaml.contains("x-evidence"), "{inline_yaml}");
+
+    // Unknown tool names are protocol invalidParams, not tool errors.
+    let unknown = server.request(
+        18,
+        "tools/call",
+        json!({ "name": "nasca_unknown", "arguments": {} }),
+    );
+    assert_eq!(unknown["error"]["code"], json!(-32602), "{unknown}");
+
+    server.finish();
+}
+
+#[test]
+fn stdio_server_registers_fallback_route_and_serves_tool_schemas() {
+    let route_source = "pub struct Note {\n    pub id: String,\n}\n\npub fn register() {\n    let router = make();\n    router.route(\"/api/notes\", get(list_notes));\n}\n\nasync fn list_notes() -> Json<Vec<Note>> {\n    todo!()\n}\n";
+    let (_dir, repo) = write_repo(&[("src/routes.rs", route_source)]);
+    let mut server = McpChild::spawn(&repo);
+    let init = server.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "nasca-stdio-test", "version": "0.1.0" },
+        }),
+    );
+    assert!(init.get("error").is_none(), "initialize failed: {init}");
+    server.notify("notifications/initialized", json!({}));
+
+    // Advertised schemas reflect runtime defaults and shapes.
+    let listed = server.request(2, "tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().expect("tools");
+    let next_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "nasca_next")
+        .expect("nasca_next")["inputSchema"];
+    assert_eq!(
+        next_schema["properties"]["batch"]["default"],
+        json!(1),
+        "{next_schema}"
+    );
+    assert_eq!(
+        next_schema["properties"]["batch"]["minimum"],
+        json!(1),
+        "{next_schema}"
+    );
+    let submit_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "nasca_submit")
+        .expect("nasca_submit")["inputSchema"];
+    let one_of = submit_schema["properties"]["fragment"]["oneOf"]
+        .as_array()
+        .unwrap_or_else(|| panic!("fragment schema lacks oneOf: {submit_schema}"));
+    assert!(one_of.iter().any(|entry| entry["type"] == "object"));
+    assert!(one_of.iter().any(|entry| entry["type"] == "string"));
+
+    let init_result = server.call_tool(3, "nasca_init", json!({}));
+    let init_payload = assert_success_tool_result(&init_result);
+    assert_eq!(init_payload["adapters"], json!([]));
+
+    let register = server.call_tool(
+        4,
+        "nasca_register_route",
+        json!({
+            "method": "GET",
+            "path": "/api/notes",
+            "file": "src/routes.rs",
+            "start_line": 7,
+            "end_line": 7,
+            "snippet": "    router.route(\"/api/notes\", get(list_notes));"
+        }),
+    );
+    let registered = assert_success_tool_result(&register);
+    assert_eq!(registered["task_id"], "route:GET /api/notes");
+    assert_eq!(registered["discovery_source"], "agent_registered");
+
+    // Escaping the configured root through nasca_init is rejected.
+    let escape = server.call_tool(5, "nasca_init", json!({ "repo": "../escape" }));
+    assert_error_tool_result(&escape, "invalid_arguments");
+
+    server.finish();
+}

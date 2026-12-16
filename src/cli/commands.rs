@@ -14,10 +14,11 @@
 //! - `nasca assemble [--inline-evidence]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
 //! - `nasca report`
+//! - `nasca mcp [--repo PATH]` (serves the stdio MCP server from T4.6)
 //!
-//! Later tasks add `check`, `probe`, and `mcp`. They are intentionally not
-//! registered here as placeholders so `nasca --help` never advertises an
-//! unimplemented command.
+//! Later tasks add `check` and `probe`. They are intentionally not registered
+//! here as placeholders so `nasca --help` never advertises an unimplemented
+//! command.
 //!
 //! # Repository selection
 //!
@@ -94,6 +95,8 @@ pub enum Command {
     RegisterRoute(RegisterRouteArgs),
     /// Print route coverage, drop rate, evidence mix, hygiene, and probe stats.
     Report(ReportArgs),
+    /// Serve the Nasca MCP tools over stdio (newline-delimited JSON-RPC 2.0).
+    Mcp(McpArgs),
 }
 
 /// Arguments for `nasca init [REPO]`.
@@ -266,6 +269,13 @@ pub struct RegisterRouteArgs {
 /// Arguments for `nasca report`.
 #[derive(Debug, Args)]
 pub struct ReportArgs {}
+
+/// Arguments for `nasca mcp [--repo PATH]`.
+///
+/// The repository root comes from the global `--repo PATH` flag (default `.`).
+/// Stdout is reserved for MCP protocol frames; diagnostics go to stderr only.
+#[derive(Debug, Args)]
+pub struct McpArgs {}
 
 /// Structured result of `nasca init --json`.
 ///
@@ -441,6 +451,10 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
                 print_report_human(&report)?;
             }
         }
+        Command::Mcp(_args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            run_mcp(&repo)?;
+        }
     }
     Ok(())
 }
@@ -548,6 +562,10 @@ fn run_register_route(
 fn run_report(repo: &Path) -> Result<Report, CliError> {
     let app = App::open(repo)?;
     Ok(app.report()?)
+}
+
+fn run_mcp(repo: &Path) -> Result<(), CliError> {
+    crate::mcp::server::run_stdio(repo).map_err(|err| CliError::new("mcp_error", err.to_string()))
 }
 
 /// Read the submitted fragment JSON from `file`, or stdin when `file` is `-`.
