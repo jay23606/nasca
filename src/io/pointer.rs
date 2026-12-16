@@ -66,7 +66,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use crate::core::evidence::ElementKind;
-use crate::core::fragment::{Citation, DraftFragment, PropertyDraft, SchemaFragment};
+use crate::core::fragment::{
+    Citation, DraftFragment, PropertyDraft, RouteFragment, SchemaFragment,
+};
 
 /// Failure of a pointer spelling or pointer identity operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,29 +296,143 @@ pub struct FragmentElement {
     /// The element's citation, when it carries one. Descriptions are uncited
     /// (inferred-only under a verified parent).
     pub citation: Option<Citation>,
-    /// Canonical pointer spelling of the `$ref` target, when the element
-    /// references a shared schema (route fragments only; TODO(T4.3)).
+    /// Canonical pointer spelling of the `$ref` target
+    /// (`/components/schemas/{name}`), when the element references a shared
+    /// schema (route `request_body` / response `schema_ref`).
     pub ref_target: Option<String>,
 }
 
 /// Flatten a [`DraftFragment`] into its canonical pointer entries.
 ///
 /// Schema fragments are flattened completely (declaration, description,
-/// properties, nested properties, array items). Route fragments are a
-/// documented TODO for T4.3: the pointer spelling above is already fixed, but
-/// element kinds and `$ref` targets are assigned when T4.3 builds the
-/// citation-gate batch, so route flattening currently returns an empty
-/// skeleton vector.
+/// properties, nested properties, array items); their structural elements
+/// carry `kind: None` because the kind depends on the use site. Route
+/// fragments are flattened completely with concrete element kinds
+/// (`Operation`, `Param`, `RequestField`, `ResponseField`, `StatusCode`,
+/// `Header`, `Security`, `Description`) and `$ref` targets.
 #[must_use]
 pub fn flatten_fragment(fragment: &DraftFragment) -> Vec<FragmentElement> {
     match fragment {
         DraftFragment::Schema(schema) => flatten_schema_fragment(schema),
-        // TODO(T4.3): flatten route fragments to `/paths/{METHOD} {path}/...`
-        // pointers with concrete kinds (`Param`, `RequestField`,
-        // `ResponseField`, `StatusCode`, `Header`, `Security`, `Description`)
-        // and `$ref` targets.
-        DraftFragment::Route(_) => Vec::new(),
+        DraftFragment::Route(route) => flatten_route_fragment(route),
     }
+}
+
+/// Flatten a route fragment into its canonical pointer entries, in
+/// deterministic order:
+///
+/// 1. the operation (`/paths/{METHOD} {path}`);
+/// 2. optional `summary` / `description` annotations (uncited);
+/// 3. parameters in declared order (`/parameters/{index}`) plus their
+///    optional descriptions;
+/// 4. optional request body (`/requestBody`) plus its description and inline
+///    `/properties/...` fields (and nested `/properties/...` / `/items`);
+/// 5. responses in status-key order (`/responses/{status}`) plus their
+///    descriptions, `/headers/{header}` subtrees (including nested header
+///    fields), and inline `/properties/...` fields;
+/// 6. optional `security` requirement (`/security`).
+///
+/// `ref_target` is populated with the canonical schema pointer for a
+/// `schema_ref` on the request body or a response. The handler citation is
+/// supporting context and is not a separate pointer element.
+#[must_use]
+pub fn flatten_route_fragment(route: &RouteFragment) -> Vec<FragmentElement> {
+    let base = route_pointer(route.method.as_str(), &route.path);
+    let mut out = Vec::new();
+    out.push(FragmentElement {
+        pointer: base.clone(),
+        kind: Some(ElementKind::Operation),
+        citation: Some(route.operation_citation.clone()),
+        ref_target: None,
+    });
+    if route.summary.is_some() {
+        out.push(annotation_element(&base, "summary"));
+    }
+    if route.description.is_some() {
+        out.push(annotation_element(&base, "description"));
+    }
+    if !route.parameters.is_empty() {
+        let params = append_token(&base, "parameters");
+        for (index, parameter) in route.parameters.iter().enumerate() {
+            let pointer = append_token(&params, &index.to_string());
+            out.push(FragmentElement {
+                pointer: pointer.clone(),
+                kind: Some(ElementKind::Param),
+                citation: Some(parameter.citation.clone()),
+                ref_target: None,
+            });
+            if parameter.description.is_some() {
+                out.push(description_element(&pointer));
+            }
+        }
+    }
+    if let Some(body) = &route.request_body {
+        let pointer = append_token(&base, "requestBody");
+        out.push(FragmentElement {
+            pointer: pointer.clone(),
+            kind: Some(ElementKind::RequestField),
+            citation: Some(body.citation.clone()),
+            ref_target: body.schema_ref.as_deref().map(schema_pointer),
+        });
+        if body.description.is_some() {
+            out.push(description_element(&pointer));
+        }
+        if !body.properties.is_empty() {
+            let properties = append_token(&pointer, "properties");
+            for (name, property) in &body.properties {
+                flatten_typed_property(
+                    append_token(&properties, name),
+                    property,
+                    ElementKind::RequestField,
+                    &mut out,
+                );
+            }
+        }
+    }
+    let responses = append_token(&base, "responses");
+    for (status, response) in &route.responses {
+        let pointer = append_token(&responses, status);
+        out.push(FragmentElement {
+            pointer: pointer.clone(),
+            kind: Some(ElementKind::StatusCode),
+            citation: Some(response.citation.clone()),
+            ref_target: response.schema_ref.as_deref().map(schema_pointer),
+        });
+        if response.description.is_some() {
+            out.push(description_element(&pointer));
+        }
+        if !response.headers.is_empty() {
+            let headers = append_token(&pointer, "headers");
+            for (name, header) in &response.headers {
+                flatten_typed_property(
+                    append_token(&headers, name),
+                    header,
+                    ElementKind::Header,
+                    &mut out,
+                );
+            }
+        }
+        if !response.properties.is_empty() {
+            let properties = append_token(&pointer, "properties");
+            for (name, property) in &response.properties {
+                flatten_typed_property(
+                    append_token(&properties, name),
+                    property,
+                    ElementKind::ResponseField,
+                    &mut out,
+                );
+            }
+        }
+    }
+    if let Some(security) = &route.security {
+        out.push(FragmentElement {
+            pointer: append_token(&base, "security"),
+            kind: Some(ElementKind::Security),
+            citation: Some(security.citation.clone()),
+            ref_target: None,
+        });
+    }
+    out
 }
 
 /// Flatten a schema fragment into its canonical pointer entries:
@@ -344,9 +460,27 @@ pub fn flatten_schema_fragment(schema: &SchemaFragment) -> Vec<FragmentElement> 
 }
 
 fn flatten_property(pointer: String, property: &PropertyDraft, out: &mut Vec<FragmentElement>) {
+    flatten_property_with_kind(pointer, property, None, out);
+}
+
+fn flatten_typed_property(
+    pointer: String,
+    property: &PropertyDraft,
+    kind: ElementKind,
+    out: &mut Vec<FragmentElement>,
+) {
+    flatten_property_with_kind(pointer, property, Some(kind), out);
+}
+
+fn flatten_property_with_kind(
+    pointer: String,
+    property: &PropertyDraft,
+    kind: Option<ElementKind>,
+    out: &mut Vec<FragmentElement>,
+) {
     out.push(FragmentElement {
         pointer: pointer.clone(),
-        kind: None,
+        kind,
         citation: Some(property.citation.clone()),
         ref_target: None,
     });
@@ -356,17 +490,28 @@ fn flatten_property(pointer: String, property: &PropertyDraft, out: &mut Vec<Fra
     if !property.properties.is_empty() {
         let properties = append_token(&pointer, "properties");
         for (name, nested) in &property.properties {
-            flatten_property(append_token(&properties, name), nested, out);
+            flatten_property_with_kind(append_token(&properties, name), nested, kind, out);
         }
     }
     if let Some(items) = &property.items {
-        flatten_property(append_token(&pointer, "items"), items, out);
+        flatten_property_with_kind(append_token(&pointer, "items"), items, kind, out);
     }
 }
 
 fn description_element(pointer: &str) -> FragmentElement {
     FragmentElement {
         pointer: append_token(pointer, "description"),
+        kind: Some(ElementKind::Description),
+        citation: None,
+        ref_target: None,
+    }
+}
+
+/// An uncited route annotation (`summary` or `description`) under the
+/// operation pointer.
+fn annotation_element(base: &str, token: &str) -> FragmentElement {
+    FragmentElement {
+        pointer: append_token(base, token),
         kind: Some(ElementKind::Description),
         citation: None,
         ref_target: None,
@@ -635,33 +780,285 @@ mod tests {
     }
 
     #[test]
-    fn route_fragment_flattening_is_a_documented_t4_3_todo() {
-        // Skeleton behaviour until T4.3 assigns route element kinds and refs.
-        let route = crate::core::fragment::RouteFragment {
-            task_id: "route:GET /health".to_owned(),
-            method: crate::core::discovery::Method::Get,
-            path: "/health".to_owned(),
-            transport: crate::core::discovery::Transport::Http,
-            operation_citation: citation("sim/src/server.rs", 1),
-            handler_citation: citation("sim/src/server.rs", 2),
-            summary: None,
-            description: None,
-            security: None,
-            parameters: Vec::new(),
-            request_body: None,
-            responses: BTreeMap::from([(
-                "200".to_owned(),
-                crate::core::fragment::ResponseDraft {
-                    content_type: None,
-                    schema_ref: None,
-                    properties: BTreeMap::new(),
-                    headers: BTreeMap::new(),
-                    citation: citation("sim/src/server.rs", 3),
-                    description: None,
-                },
-            )]),
+    fn flatten_route_fragment_emits_canonical_pointers_kinds_and_refs() {
+        use crate::core::discovery::{Method, Transport};
+        use crate::core::fragment::{
+            ParameterDraft, ParameterLocation, RequestBodyDraft, ResponseDraft, RouteFragment,
+            SchemaType, SecurityDraft,
         };
-        let elements = flatten_fragment(&DraftFragment::Route(Box::new(route)));
-        assert!(elements.is_empty());
+
+        let mut response_properties = BTreeMap::new();
+        response_properties.insert(
+            "error".to_owned(),
+            PropertyDraft {
+                schema_type: SchemaType::String,
+                required: true,
+                citation: citation("sim/src/server.rs", 40),
+                description: Some("Failure detail.".to_owned()),
+                properties: BTreeMap::new(),
+                items: None,
+            },
+        );
+        response_properties.insert(
+            "tags".to_owned(),
+            PropertyDraft {
+                schema_type: SchemaType::Array,
+                required: false,
+                citation: citation("sim/src/server.rs", 41),
+                description: None,
+                properties: BTreeMap::new(),
+                items: Some(Box::new(PropertyDraft {
+                    schema_type: SchemaType::String,
+                    required: false,
+                    citation: citation("sim/src/server.rs", 42),
+                    description: None,
+                    properties: BTreeMap::new(),
+                    items: None,
+                })),
+            },
+        );
+        let mut nested_header = BTreeMap::new();
+        nested_header.insert(
+            "value".to_owned(),
+            PropertyDraft {
+                schema_type: SchemaType::String,
+                required: true,
+                citation: citation("sim/src/server.rs", 43),
+                description: None,
+                properties: BTreeMap::new(),
+                items: None,
+            },
+        );
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "X-Rate-Limit".to_owned(),
+            PropertyDraft {
+                schema_type: SchemaType::Object,
+                required: false,
+                citation: citation("sim/src/server.rs", 44),
+                description: Some("Rate limit metadata.".to_owned()),
+                properties: nested_header,
+                items: None,
+            },
+        );
+        let mut request_properties = BTreeMap::new();
+        request_properties.insert(
+            "seed".to_owned(),
+            PropertyDraft {
+                schema_type: SchemaType::Integer,
+                required: true,
+                citation: citation("sim/src/server.rs", 30),
+                description: None,
+                properties: BTreeMap::new(),
+                items: None,
+            },
+        );
+        let mut responses = BTreeMap::new();
+        responses.insert(
+            "201".to_owned(),
+            ResponseDraft {
+                content_type: Some("application/json".to_owned()),
+                schema_ref: Some("RunSummary".to_owned()),
+                properties: BTreeMap::new(),
+                headers,
+                citation: citation("sim/src/server.rs", 50),
+                description: Some("Created.".to_owned()),
+            },
+        );
+        responses.insert(
+            "400".to_owned(),
+            ResponseDraft {
+                content_type: Some("application/json".to_owned()),
+                schema_ref: None,
+                properties: response_properties,
+                headers: BTreeMap::new(),
+                citation: citation("sim/src/server.rs", 39),
+                description: None,
+            },
+        );
+        responses.insert(
+            "default".to_owned(),
+            ResponseDraft {
+                content_type: None,
+                schema_ref: None,
+                properties: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                citation: citation("sim/src/server.rs", 60),
+                description: None,
+            },
+        );
+        let route = RouteFragment {
+            task_id: "route:POST /api/runs".to_owned(),
+            method: Method::Post,
+            path: "/api/runs".to_owned(),
+            transport: Transport::Http,
+            operation_citation: citation("sim/src/server.rs", 10),
+            handler_citation: citation("sim/src/server.rs", 20),
+            summary: Some("Create a run.".to_owned()),
+            description: Some("Creates a simulation run.".to_owned()),
+            security: Some(SecurityDraft {
+                scheme: "bearer".to_owned(),
+                name: "operatorPasscode".to_owned(),
+                header_name: None,
+                citation: citation("sim/src/server.rs", 70),
+            }),
+            parameters: vec![ParameterDraft {
+                name: "limit".to_owned(),
+                location: ParameterLocation::Query,
+                required: false,
+                schema_type: SchemaType::Integer,
+                citation: citation("sim/src/server.rs", 25),
+                description: Some("Page size.".to_owned()),
+            }],
+            request_body: Some(RequestBodyDraft {
+                content_type: "application/json".to_owned(),
+                schema_ref: None,
+                properties: request_properties,
+                citation: citation("sim/src/server.rs", 29),
+                description: Some("Run parameters.".to_owned()),
+            }),
+            responses,
+        };
+
+        let base = "/paths/POST ~1api~1runs";
+        let elements = flatten_fragment(&DraftFragment::Route(Box::new(route.clone())));
+        let pointers: Vec<&str> = elements.iter().map(|e| e.pointer.as_str()).collect();
+        assert_eq!(
+            pointers,
+            [
+                base.to_owned(),
+                format!("{base}/summary"),
+                format!("{base}/description"),
+                format!("{base}/parameters/0"),
+                format!("{base}/parameters/0/description"),
+                format!("{base}/requestBody"),
+                format!("{base}/requestBody/description"),
+                format!("{base}/requestBody/properties/seed"),
+                format!("{base}/responses/201"),
+                format!("{base}/responses/201/description"),
+                format!("{base}/responses/201/headers/X-Rate-Limit"),
+                format!("{base}/responses/201/headers/X-Rate-Limit/description"),
+                format!("{base}/responses/201/headers/X-Rate-Limit/properties/value"),
+                format!("{base}/responses/400"),
+                format!("{base}/responses/400/properties/error"),
+                format!("{base}/responses/400/properties/error/description"),
+                format!("{base}/responses/400/properties/tags"),
+                format!("{base}/responses/400/properties/tags/items"),
+                format!("{base}/responses/default"),
+                format!("{base}/security"),
+            ]
+        );
+
+        let kinds: Vec<Option<ElementKind>> = elements.iter().map(|e| e.kind).collect();
+        use ElementKind::{
+            Description, Header, Operation, Param, RequestField, ResponseField, Security,
+            StatusCode,
+        };
+        assert_eq!(
+            kinds,
+            [
+                Some(Operation),
+                Some(Description),
+                Some(Description),
+                Some(Param),
+                Some(Description),
+                Some(RequestField),
+                Some(Description),
+                Some(RequestField),
+                Some(StatusCode),
+                Some(Description),
+                Some(Header),
+                Some(Description),
+                Some(Header),
+                Some(StatusCode),
+                Some(ResponseField),
+                Some(Description),
+                Some(ResponseField),
+                Some(ResponseField),
+                Some(StatusCode),
+                Some(Security),
+            ]
+        );
+
+        // Cited structural elements carry their citations; annotations are
+        // uncited inferred-only descriptions.
+        assert_eq!(
+            elements[0].citation,
+            Some(citation("sim/src/server.rs", 10))
+        );
+        assert_eq!(elements[1].citation, None);
+        assert_eq!(elements[2].citation, None);
+        assert_eq!(
+            elements[3].citation,
+            Some(citation("sim/src/server.rs", 25))
+        );
+        assert_eq!(elements[4].citation, None);
+        assert_eq!(
+            elements[5].citation,
+            Some(citation("sim/src/server.rs", 29))
+        );
+        assert_eq!(
+            elements[13].citation,
+            Some(citation("sim/src/server.rs", 39))
+        );
+        assert_eq!(
+            elements[18].citation,
+            Some(citation("sim/src/server.rs", 60))
+        );
+        assert_eq!(
+            elements[19].citation,
+            Some(citation("sim/src/server.rs", 70))
+        );
+
+        // `$ref` targets are canonical schema pointers on body/response only.
+        let ref_targets: Vec<Option<&str>> =
+            elements.iter().map(|e| e.ref_target.as_deref()).collect();
+        let mut expected_refs = vec![None; elements.len()];
+        expected_refs[8] = Some("/components/schemas/RunSummary");
+        assert_eq!(ref_targets, expected_refs);
+
+        // A route with no annotations or sub-elements still yields the
+        // operation pointer, and `schema_ref` on the request body is recorded.
+        let mut minimal = route;
+        minimal.summary = None;
+        minimal.description = None;
+        minimal.security = None;
+        minimal.parameters.clear();
+        minimal.request_body = Some(RequestBodyDraft {
+            content_type: "application/json".to_owned(),
+            schema_ref: Some("CreateRunRequest".to_owned()),
+            properties: BTreeMap::new(),
+            citation: citation("sim/src/server.rs", 80),
+            description: None,
+        });
+        minimal.responses = BTreeMap::from([(
+            "204".to_owned(),
+            ResponseDraft {
+                content_type: None,
+                schema_ref: None,
+                properties: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                citation: citation("sim/src/server.rs", 81),
+                description: None,
+            },
+        )]);
+        let minimal_elements = flatten_fragment(&DraftFragment::Route(Box::new(minimal)));
+        assert_eq!(
+            minimal_elements
+                .iter()
+                .map(|e| (e.pointer.as_str(), e.kind))
+                .collect::<Vec<_>>(),
+            [
+                (base, Some(Operation)),
+                (format!("{base}/requestBody").as_str(), Some(RequestField)),
+                (format!("{base}/responses/204").as_str(), Some(StatusCode)),
+            ]
+        );
+        assert_eq!(
+            minimal_elements[1].ref_target.as_deref(),
+            Some("/components/schemas/CreateRunRequest")
+        );
+        assert_eq!(minimal_elements[0].ref_target, None);
+        assert_eq!(minimal_elements[2].ref_target, None);
     }
 }

@@ -498,9 +498,30 @@ impl AdapterRegistry {
     /// policy.
     #[must_use]
     pub fn anchor_rules(&self) -> CombinedAnchorRules {
+        self.anchor_rules_where(|_| true)
+    }
+
+    /// Union the rule-5 anchor tables of every registered adapter whose
+    /// [`FrameworkAdapter::detect`] returns `true` for `repo`.
+    ///
+    /// An adapter that does not detect the repository contributes no status
+    /// symbols and no markers, matching the empty-policy rule for unsupported
+    /// frameworks described on [`CombinedAnchorRules`].
+    #[must_use]
+    pub fn detected_anchor_rules(&self, repo: &Path) -> CombinedAnchorRules {
+        self.anchor_rules_where(|adapter| adapter.detect(repo))
+    }
+
+    fn anchor_rules_where(
+        &self,
+        mut include: impl FnMut(&dyn FrameworkAdapter) -> bool,
+    ) -> CombinedAnchorRules {
         let mut status_symbols: BTreeMap<u16, Vec<&'static str>> = BTreeMap::new();
         let mut implicit_ok_markers: Vec<&'static str> = Vec::new();
         for adapter in &self.adapters {
+            if !include(adapter.as_ref()) {
+                continue;
+            }
             for code in 100..=599u16 {
                 let symbols = adapter.status_symbols(code);
                 if symbols.is_empty() {

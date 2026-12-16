@@ -364,9 +364,15 @@ the route-path identity). Because a 64-bit hash is not collision-free, any
 caller mapping pointer strings to `Pointer` and back keeps a bidirectional
 `PointerRegistry` for the run and rejects a collision between two different
 spellings instead of silently merging elements. `flatten_fragment` /
-`flatten_schema_fragment` turn a verified `DraftFragment` into ordered
-pointer entries; route-fragment flattening (kinds and `$ref` targets) is a
-documented T4.3 TODO with the pointer spelling already fixed above.
+`flatten_schema_fragment` / `flatten_route_fragment` turn a verified
+`DraftFragment` into ordered pointer entries, including route element kinds
+and `$ref` targets. During T4.3 assembly, stored drafts are pruned to the kept
+pointer set before emission; dropped parameters are compacted and surviving
+route parameter evidence pointers (including nested `/description`) are
+remapped to their new indices. Assembly also validates stored row metadata
+(`task_id`, `kind`, `target_key`) against the parsed fragment and evidence,
+and schema submission resolves `source_kind` from the claimed task's stored
+payload rather than trusting the submitted fragment.
 
 ---
 

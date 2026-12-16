@@ -17,25 +17,38 @@
 //! schema index. [`build_claim_payload`] turns a claimed [`Task`] into the
 //! uniform [`ClaimPayload`] returned by `next`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::adapters::glob::MAX_BRACE_EXPANSIONS;
 use crate::adapters::{
-    AdapterError, AdapterRegistry, AdapterSchema, GlobPattern, RegistryDiscovery, SecurityHint,
+    AdapterError, AdapterRegistry, AdapterSchema, CombinedAnchorRules, GlobPattern,
+    RegistryDiscovery, SecurityHint,
 };
+use crate::core::citation::DropReason;
 use crate::core::discovery::{DiscoverySource, Method, Transport};
+use crate::core::evidence::{ElementKind, Evidence};
 use crate::core::fragment::{
-    Citation, DraftFragment, FragmentError, FragmentKind, SourceKind, is_valid_route_path,
+    Citation, DraftFragment, FragmentError, FragmentKind, PropertyDraft, RouteFragment,
+    SchemaFragment, SourceKind, is_valid_route_path,
+};
+use crate::io::citation_reader::{
+    AnchorRules, AnchorTarget, CitationError, CitationReader, DroppedElement, ElementRequest,
+    ElementResult, VerifiedElement,
+};
+use crate::io::openapi_emit::{EmitError, EmitInput, PointerEvidence, SecurityScheme, emit};
+use crate::io::pointer::{
+    FragmentElement, append_token, flatten_fragment, route_pointer, schema_pointer, unescape_token,
 };
 use crate::io::store::{
-    DEFAULT_LEASE_TTL_SECS, Meta, Store, StoreError, Task, TaskKind, TaskStatus, VerifiedFragment,
-    format_timestamp, unix_now,
+    DEFAULT_LEASE_TTL_SECS, DropRecord, Meta, Store, StoreError, Task, TaskKind, TaskStatus,
+    VerifiedFragment, format_timestamp, unix_now,
 };
 
 impl Serialize for TaskKind {
@@ -1019,6 +1032,43 @@ pub enum AppError {
         /// Repository root recorded on the app, if any.
         repo_root: Option<PathBuf>,
     },
+    /// OpenAPI emission failed (for example a dangling `$ref` or a duplicate
+    /// schema/operation).
+    Emit(EmitError),
+    /// The citation reader could not be constructed for the repository root.
+    Citation(CitationError),
+    /// A submitted fragment's canonical task id has no task row.
+    TaskNotFound {
+        /// Task id the fragment answers.
+        task_id: String,
+    },
+    /// A submitted fragment's task is not currently claimed under the
+    /// supplied `claim_id`.
+    TaskNotClaimed {
+        /// Task id the fragment answers.
+        task_id: String,
+        /// Claim id supplied with the submission.
+        claim_id: String,
+        /// Current task status (`pending`, `claimed`, `done`, `excluded`).
+        status: String,
+    },
+    /// A submitted schema fragment's `source_kind` disagrees with the stored
+    /// `SchemaTaskPayload.source_kind` of its claimed task.
+    SourceKindMismatch {
+        /// Canonical schema task id.
+        task_id: String,
+        /// Source kind recorded in the claimed task payload.
+        expected: SourceKind,
+        /// Source kind claimed by the submitted fragment.
+        submitted: SourceKind,
+    },
+    /// A stored verified fragment or its `evidence_json` could not be parsed.
+    InvalidStoredFragment {
+        /// Task id of the offending stored row.
+        task_id: String,
+        /// Human-readable reason.
+        reason: String,
+    },
 }
 
 impl fmt::Display for AppError {
@@ -1040,6 +1090,32 @@ impl fmt::Display for AppError {
                 ),
                 None => f.write_str("workspace is not open; use App::open or App::init"),
             },
+            Self::Emit(err) => write!(f, "emit error: {err}"),
+            Self::Citation(err) => write!(f, "citation reader error: {err}"),
+            Self::TaskNotFound { task_id } => {
+                write!(f, "no task row for fragment task_id {task_id:?}")
+            }
+            Self::TaskNotClaimed {
+                task_id,
+                claim_id,
+                status,
+            } => write!(
+                f,
+                "task {task_id:?} (status {status}) is not claimed by {claim_id:?}"
+            ),
+            Self::SourceKindMismatch {
+                task_id,
+                expected,
+                submitted,
+            } => write!(
+                f,
+                "schema task {task_id:?} payload source_kind is {:?} but fragment submits source_kind {:?}",
+                expected.as_str(),
+                submitted.as_str()
+            ),
+            Self::InvalidStoredFragment { task_id, reason } => {
+                write!(f, "invalid stored fragment for task {task_id:?}: {reason}")
+            }
         }
     }
 }
@@ -1052,7 +1128,14 @@ impl std::error::Error for AppError {
             Self::Json(err) => Some(err),
             Self::Payload(err) => Some(err),
             Self::Adapter(err) => Some(err),
-            Self::InvalidGlobPattern { .. } | Self::WorkspaceNotOpen { .. } => None,
+            Self::Emit(err) => Some(err),
+            Self::Citation(err) => Some(err),
+            Self::InvalidGlobPattern { .. }
+            | Self::WorkspaceNotOpen { .. }
+            | Self::TaskNotFound { .. }
+            | Self::TaskNotClaimed { .. }
+            | Self::SourceKindMismatch { .. }
+            | Self::InvalidStoredFragment { .. } => None,
         }
     }
 }
@@ -1084,6 +1167,24 @@ impl From<PayloadError> for AppError {
 impl From<AdapterError> for AppError {
     fn from(err: AdapterError) -> Self {
         Self::Adapter(err)
+    }
+}
+
+impl From<FragmentError> for AppError {
+    fn from(err: FragmentError) -> Self {
+        Self::Payload(PayloadError::Fragment(err))
+    }
+}
+
+impl From<EmitError> for AppError {
+    fn from(err: EmitError) -> Self {
+        Self::Emit(err)
+    }
+}
+
+impl From<CitationError> for AppError {
+    fn from(err: CitationError) -> Self {
+        Self::Citation(err)
     }
 }
 
@@ -1439,6 +1540,1276 @@ impl App {
             remaining_counts,
         })
     }
+
+    /// Submit one `DraftFragment` as a JSON payload for a claimed task.
+    ///
+    /// `payload` is the blueprint §5 JSON (either a `schema` or a `route`
+    /// variant, or an error for any other `kind`). The payload is parsed,
+    /// validated, and run through the full citation gate; see
+    /// [`App::submit_fragment`] for the semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Json`] when the payload is not valid JSON or uses
+    /// an unknown fragment `kind`, and [`AppError::Payload`] when it fails
+    /// contract validation. Nothing is mutated before the payload parses,
+    /// validates, and answers a task claimed under `claim_id`.
+    pub fn submit(&mut self, claim_id: &str, payload: &str) -> Result<SubmitResult, AppError> {
+        let fragment: DraftFragment = serde_json::from_str(payload)?;
+        self.submit_fragment(claim_id, &fragment)
+    }
+
+    /// Submit a validated `DraftFragment` for a task claimed under
+    /// `claim_id`, verify every citation, and store the kept fragment, drops,
+    /// and task completion atomically.
+    ///
+    /// # Claim resolution
+    ///
+    /// `claim_id` is **required**: submission completes a lease. The fragment
+    /// must answer its canonical task row (`schema:<name>` for a schema
+    /// fragment, `route:<METHOD> <path>` for a route fragment) with a
+    /// matching `kind` and `target_key`. That canonical task row must exist
+    /// (otherwise [`AppError::TaskNotFound`] is returned before any requeue
+    /// resolution). When the canonical task is currently claimed under
+    /// `claim_id`, the submission completes it. Otherwise (typically because
+    /// a probe mismatch or hygiene finding requeued an already-`done`
+    /// target) the submission completes the earliest requeue task claimed
+    /// under `claim_id` with the same `target_key`, and the verified fragment
+    /// row is **updated in place** under the canonical task id. The fragment
+    /// row, its `evidence_json`, and every `drops` row appended by a requeue
+    /// submission remain attributed to the **canonical** task id (the
+    /// fragment's `task_id`); only the completed task lease belongs to the
+    /// requeue task. If no matching claimed task exists the submission fails
+    /// with [`AppError::TaskNotClaimed`] before any verification or mutation.
+    ///
+    /// # Source-kind authority
+    ///
+    /// For a schema fragment, `source_kind` is resolved from the claimed
+    /// canonical task's stored [`TaskPayload::Schema`]
+    /// (`SchemaTaskPayload.source_kind`), never trusted from the submitted
+    /// fragment. A submitted `SchemaFragment.source_kind` that disagrees is
+    /// rejected with [`AppError::SourceKindMismatch`] before verification or
+    /// any mutation, so an LLM draft cannot claim the deterministic-static
+    /// citation exemption.
+    ///
+    /// # Verification
+    ///
+    /// Anchor rules come from [`AdapterRegistry::anchor_rules`] over the
+    /// built-in adapters that detect this repository (a repository no adapter
+    /// detects gets the documented empty policy, which fails closed for
+    /// framework-symbol anchors). Each element is verified with
+    /// [`CitationReader::verify_element_citation`]
+    /// (Rust/Python language selection by file extension). Two element
+    /// shapes have no stable code anchor and are verified for rules 1–4 only
+    /// (repo confinement, range, span cap, snippet): an inline request body
+    /// (its inline fields are anchored individually) and a `default`/`NXX`
+    /// response status key (there is no canonical token for a catch-all
+    /// status; exact status codes anchor normally). Descriptions are gated on
+    /// their parent element's verification and kept as `inferred` only when
+    /// the parent passed. The handler citation is supporting context carried
+    /// by the contract (shape-validated, returned by `next`) and is not a
+    /// separately gated element.
+    ///
+    /// # Conservation
+    ///
+    /// `proposed == kept + dropped` always holds: every flattened element is
+    /// either kept (stored in `evidence_json` and counted in
+    /// `kept_element_count`) or dropped (appended to `drops` with its exact
+    /// [`DropReason`]) — never both, never neither.
+    ///
+    /// # Atomicity
+    ///
+    /// The verified-fragment upsert, drop appends, and task completion commit
+    /// in one transaction ([`Store::submit_fragment`]); a wrong or stale
+    /// claim rolls everything back so no fragment row, drop row, or task
+    /// state changes.
+    pub fn submit_fragment(
+        &mut self,
+        claim_id: &str,
+        fragment: &DraftFragment,
+    ) -> Result<SubmitResult, AppError> {
+        fragment.validate()?;
+        let repo_root = self
+            .repo_root
+            .clone()
+            .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?;
+        let task_id = fragment.task_id().to_owned();
+        let target_key = fragment.target_key();
+        let fragment_kind = fragment.kind();
+        let expected_task_kind = match fragment_kind {
+            FragmentKind::Schema => TaskKind::Schema,
+            FragmentKind::Route => TaskKind::Route,
+        };
+
+        // Resolve which claimed task row this submission completes, before
+        // touching any file or table. The canonical task row must exist:
+        // a requeue updates an existing canonical fragment/task, it never
+        // invents one.
+        let (canonical_task, submit_task_id) = {
+            let store = self.require_store()?;
+            let Some(canonical) = store.get_task(&task_id)? else {
+                return Err(AppError::TaskNotFound { task_id });
+            };
+            if canonical.kind != expected_task_kind || canonical.target_key != target_key {
+                return Err(AppError::Payload(PayloadError::InvalidPayload {
+                    task_id: task_id.clone(),
+                    reason: format!(
+                        "task {task_id:?} is kind {} with target {:?} but the submitted \
+                         {} fragment has target {target_key:?}",
+                        canonical.kind.as_str(),
+                        canonical.target_key,
+                        fragment_kind.as_str()
+                    ),
+                }));
+            }
+            let canonical_claimed = canonical.status == TaskStatus::Claimed
+                && canonical.claim_id.as_deref() == Some(claim_id);
+            let submit_task_id = if canonical_claimed {
+                task_id.clone()
+            } else {
+                // A requeued target: complete the earliest requeue task
+                // claimed under this claim for the same target key.
+                let requeue = store
+                    .list_tasks(Some(TaskKind::Requeue), Some(TaskStatus::Claimed))?
+                    .into_iter()
+                    .find(|task| {
+                        task.claim_id.as_deref() == Some(claim_id) && task.target_key == target_key
+                    });
+                match requeue {
+                    Some(task) => task.id,
+                    None => {
+                        return Err(AppError::TaskNotClaimed {
+                            task_id,
+                            claim_id: claim_id.to_owned(),
+                            status: canonical.status.as_str().to_owned(),
+                        });
+                    }
+                }
+            };
+            (canonical, submit_task_id)
+        };
+
+        // Schema source kind is authoritative from the claimed task's stored
+        // payload, never from the submitted fragment: an LLM-drafted schema
+        // must not be able to self-declare `deterministic_static` and bypass
+        // the citation gate.
+        let schema_source_kind = match fragment {
+            DraftFragment::Schema(schema) => {
+                let claimed = stored_schema_source_kind(&canonical_task)?;
+                if schema.source_kind != claimed {
+                    return Err(AppError::SourceKindMismatch {
+                        task_id,
+                        expected: claimed,
+                        submitted: schema.source_kind,
+                    });
+                }
+                Some(claimed)
+            }
+            DraftFragment::Route(_) => None,
+        };
+
+        // Citation gate: combined anchor rules over the built-in adapters
+        // that detect this repository, via `AdapterRegistry::anchor_rules`.
+        // A repository no built-in adapter detects gets the empty policy,
+        // which fails closed for framework-symbol anchors (explicit numeric
+        // status codes still anchor).
+        let reader = CitationReader::new(&repo_root)?;
+        let combined_rules = detected_anchor_rules(&repo_root);
+        let rules = combined_rules.rules();
+        let proposed = build_proposed_elements(fragment, schema_source_kind);
+        let proposed_count = proposed.len();
+        let (kept, dropped) = verify_proposed_elements(&reader, &rules, &task_id, &proposed);
+        let kept_count = kept.len();
+        let dropped_count = dropped.len();
+        debug_assert_eq!(
+            proposed_count,
+            kept_count + dropped_count,
+            "citation-gate conservation violated for task {task_id:?}"
+        );
+
+        let kept_elements: Vec<KeptElementRecord> =
+            kept.iter().map(KeptElementRecord::from_verified).collect();
+        let drops: Vec<DropSummary> = dropped.iter().map(DropSummary::from_dropped).collect();
+
+        // Atomic store: fragment upsert + drop appends + claim-checked task
+        // completion, all-or-nothing.
+        let now = format_timestamp(unix_now());
+        let evidence = FragmentEvidence {
+            task_id: task_id.clone(),
+            kind: fragment_kind.as_str().to_owned(),
+            target_key: target_key.clone(),
+            kept: kept_elements.clone(),
+        };
+        let row = verified_fragment_from_draft(
+            fragment,
+            serde_json::to_string(&evidence)?,
+            kept_count,
+            now.clone(),
+        )?;
+        let drop_records: Vec<DropRecord> = dropped
+            .into_iter()
+            .map(|dropped| dropped.into_drop_record(now.clone()))
+            .collect();
+        let store = self.require_store_mut()?;
+        if submit_task_id == task_id {
+            store.submit_fragment(&row, &drop_records, &task_id, claim_id)?;
+        } else {
+            // Requeue completion: the fragment row stays under its canonical
+            // task id (replacing the previous verified draft), while the
+            // requeue task itself is marked done under the same claim checks.
+            store.with_transaction(|tx| {
+                tx.upsert_verified_fragment(&row)?;
+                for drop in &drop_records {
+                    tx.append_drop(drop)?;
+                }
+                if !tx.mark_done_for_claim(&submit_task_id, claim_id)? {
+                    return Err(StoreError::InvalidValue(format!(
+                        "task {submit_task_id:?} is not claimed by {claim_id:?}"
+                    )));
+                }
+                Ok(())
+            })?;
+        }
+
+        Ok(SubmitResult {
+            task_id,
+            claim_id: claim_id.to_owned(),
+            kind: fragment_kind,
+            target_key,
+            proposed: proposed_count,
+            kept: kept_count,
+            dropped: dropped_count,
+            kept_elements,
+            drops,
+        })
+    }
+
+    /// Assemble the verified fragments into `openapi.yaml` and
+    /// `evidence.json` at the repository root.
+    ///
+    /// See [`App::assemble_into`]; the repository root (pinned at
+    /// [`App::init`]/[`App::open`]) is the default output directory.
+    pub fn assemble(&self, inline_evidence: bool) -> Result<AssembleResult, AppError> {
+        let repo_root = self
+            .repo_root
+            .clone()
+            .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?;
+        self.assemble_into(&repo_root, inline_evidence)
+    }
+
+    /// Assemble the verified fragments into `openapi.yaml` and
+    /// `evidence.json` in `out_dir`.
+    ///
+    /// # No fabrication
+    ///
+    /// Every stored `verified_fragments` row contributes the **full submitted
+    /// draft** (`fragment_json`, kept for audit) and its kept-element
+    /// evidence (`evidence_json`). Each draft is pruned to exactly the
+    /// pointers that passed the citation gate before emission, so dropped
+    /// elements can never re-enter the assembled spec through the stored
+    /// draft. A route whose operation or every response was dropped is
+    /// omitted entirely; a schema whose declaration was dropped is omitted
+    /// entirely; a request body whose inline fields were all dropped is
+    /// omitted (it no longer has a representable shape).
+    ///
+    /// # Partial workspaces
+    ///
+    /// Assembling works with partial results: schema-only workspaces emit
+    /// `paths: {}` plus `components.schemas`, and route-only workspaces emit
+    /// `paths` with no `components` section. An empty workspace assembles to
+    /// an empty (but valid) OpenAPI 3.1.0 document.
+    ///
+    /// # Determinism
+    ///
+    /// Output is deterministic ([`emit`] sorts paths, methods, schemas, and
+    /// sidecar keys), so repeated assembly of the same stored fragments
+    /// produces byte-identical files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidStoredFragment`] for an unparsable stored
+    /// draft/evidence document or for a stored row whose `task_id`, `kind`,
+    /// or `target_key` disagrees with the parsed fragment/evidence,
+    /// [`AppError::Emit`] for emission failures (dangling `$ref` target,
+    /// duplicate schema/operation, conflicting security scheme, inadmissible
+    /// evidence), and [`AppError::Io`] if the output files cannot be written.
+    /// `openapi.yaml` and `evidence.json` are written to sibling temporary
+    /// files first and renamed into place; no final files are written unless
+    /// emission succeeds, and temporary files are cleaned up on failure.
+    pub fn assemble_into(
+        &self,
+        out_dir: &Path,
+        inline_evidence: bool,
+    ) -> Result<AssembleResult, AppError> {
+        let store = self.require_store()?;
+        let rows = store.list_verified_fragments()?;
+        let mut schemas: Vec<SchemaFragment> = Vec::new();
+        let mut routes: Vec<RouteFragment> = Vec::new();
+        let mut evidence: Vec<PointerEvidence> = Vec::new();
+        for row in &rows {
+            let fragment: DraftFragment =
+                serde_json::from_str(&row.fragment_json).map_err(|err| {
+                    AppError::InvalidStoredFragment {
+                        task_id: row.task_id.clone(),
+                        reason: format!("fragment_json: {err}"),
+                    }
+                })?;
+            let mut stored: FragmentEvidence =
+                serde_json::from_str(&row.evidence_json).map_err(|err| {
+                    AppError::InvalidStoredFragment {
+                        task_id: row.task_id.clone(),
+                        reason: format!("evidence_json: {err}"),
+                    }
+                })?;
+            validate_stored_fragment_identity(row, &fragment, &stored)?;
+            let original_kept: BTreeSet<String> = stored
+                .kept
+                .iter()
+                .map(|kept| kept.pointer.clone())
+                .collect();
+            let parameter_remap = match &fragment {
+                DraftFragment::Route(route) => {
+                    RouteParameterRemap::from_kept(route, &original_kept)
+                }
+                DraftFragment::Schema(_) => RouteParameterRemap::default(),
+            };
+            if let DraftFragment::Route(route) = &fragment {
+                let base = route_pointer(route.method.as_str(), &route.path);
+                parameter_remap.remap_kept_records(&base, &mut stored.kept);
+            }
+            let kept_pointers: BTreeSet<String> = stored
+                .kept
+                .iter()
+                .map(|kept| kept.pointer.clone())
+                .collect();
+            for kept in &stored.kept {
+                let evidence_grade = parse_evidence(&kept.evidence).ok_or_else(|| {
+                    AppError::InvalidStoredFragment {
+                        task_id: row.task_id.clone(),
+                        reason: format!("unknown evidence spelling {:?}", kept.evidence),
+                    }
+                })?;
+                evidence.push(PointerEvidence {
+                    pointer: kept.pointer.clone(),
+                    evidence: evidence_grade,
+                    citation: kept.citation.clone(),
+                });
+            }
+            if let Some(pruned) =
+                prune_fragment_to_kept(&fragment, &kept_pointers, &parameter_remap)
+            {
+                match pruned {
+                    DraftFragment::Schema(schema) => schemas.push(schema),
+                    DraftFragment::Route(route) => routes.push(*route),
+                }
+            }
+        }
+
+        let security_schemes: Vec<SecurityScheme> = routes
+            .iter()
+            .filter_map(|route| route.security.as_ref())
+            .map(SecurityScheme::from_draft)
+            .collect();
+        let input = EmitInput::new(&schemas, &routes, &evidence)
+            .with_security_schemes(&security_schemes)
+            .with_inline_evidence(inline_evidence);
+        let output = emit(&input)?;
+
+        let path_keys: BTreeSet<&str> = routes.iter().map(|route| route.path.as_str()).collect();
+        let paths = path_keys.len();
+        let operations = routes.len();
+        let schema_count = schemas.len();
+        let evidence_elements = sidecar_element_count(&output.evidence_json)?;
+
+        fs::create_dir_all(out_dir)?;
+        let openapi_path = out_dir.join(OPENAPI_FILENAME);
+        let evidence_path = out_dir.join(EVIDENCE_FILENAME);
+        write_assembled_outputs(
+            out_dir,
+            &openapi_path,
+            &evidence_path,
+            &output.yaml,
+            &output.evidence_json,
+        )?;
+
+        Ok(AssembleResult {
+            openapi_path,
+            evidence_path,
+            yaml: output.yaml,
+            evidence_json: output.evidence_json,
+            paths,
+            routes: operations,
+            schemas: schema_count,
+            counts: AssembleCounts {
+                paths,
+                operations,
+                schemas: schema_count,
+                evidence_elements,
+            },
+        })
+    }
+}
+
+/// Anchor tables for the built-in adapters that detect `repo_root`.
+///
+/// A repository no built-in adapter detects yields
+/// [`CombinedAnchorRules::default`] (the empty fail-closed policy): framework
+/// status-symbol and implicit-200 anchors cannot match, while
+/// framework-independent anchors (operation declarations, identifiers,
+/// security guards, explicit numeric status codes) still work.
+fn detected_anchor_rules(repo_root: &Path) -> CombinedAnchorRules {
+    AdapterRegistry::with_builtin_adapters().detected_anchor_rules(repo_root)
+}
+
+fn sidecar_element_count(evidence_json: &str) -> Result<usize, AppError> {
+    #[derive(Deserialize)]
+    struct Sidecar {
+        elements: BTreeMap<String, serde_json::Value>,
+    }
+    let sidecar: Sidecar = serde_json::from_str(evidence_json)?;
+    Ok(sidecar.elements.len())
+}
+
+/// Output filename of the assembled OpenAPI 3.1.0 document.
+pub const OPENAPI_FILENAME: &str = "openapi.yaml";
+
+/// Output filename of the assembled JSON Pointer evidence sidecar.
+pub const EVIDENCE_FILENAME: &str = "evidence.json";
+
+/// One kept element persisted in a verified fragment's `evidence_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptElementRecord {
+    /// Canonical RFC 6901 pointer spelling (see [`crate::io::pointer`]).
+    pub pointer: String,
+    /// Stable model spelling of the element kind (`operation`, `param`,
+    /// `requestField`, `responseField`, `statusCode`, `header`, `security`,
+    /// `description`).
+    pub element_kind: String,
+    /// Evidence grade spelling (`inferred`, `cited`, `static`,
+    /// `observed:<n>`).
+    pub evidence: String,
+    /// Verified citation provenance, when the element carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation: Option<Citation>,
+}
+
+impl KeptElementRecord {
+    fn from_verified(element: &VerifiedElement) -> Self {
+        Self {
+            pointer: element.pointer.clone(),
+            element_kind: element.element_kind.as_str().to_owned(),
+            evidence: element.evidence.as_str(),
+            citation: element.citation.clone(),
+        }
+    }
+}
+
+/// One dropped element reported by [`SubmitResult`] and appended to `drops`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropSummary {
+    /// Canonical RFC 6901 pointer spelling of the dropped element.
+    pub pointer: String,
+    /// Stable model spelling of the element kind.
+    pub element_kind: String,
+    /// Exact core [`DropReason`] spelling (`fileMissing`, `rangeInvalid`,
+    /// `spanTooWide`, `snippetMismatch`, `anchorMismatch`).
+    pub drop_reason: String,
+    /// Rejected citation, when the element was cited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation: Option<Citation>,
+}
+
+impl DropSummary {
+    fn from_dropped(dropped: &DroppedElement) -> Self {
+        Self {
+            pointer: dropped.pointer.clone(),
+            element_kind: dropped.element_kind.as_str().to_owned(),
+            drop_reason: dropped.drop_reason.as_str().to_owned(),
+            citation: dropped.citation.clone(),
+        }
+    }
+}
+
+/// `evidence_json` document stored alongside a verified fragment.
+///
+/// Keeps the verified (kept) elements of one submission: canonical pointer,
+/// element kind, evidence grade, and citation. Assembly reads it back into
+/// [`PointerEvidence`] and uses the pointer set to prune dropped elements out
+/// of the stored draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FragmentEvidence {
+    /// Owning task id.
+    pub task_id: String,
+    /// Fragment kind (`schema` or `route`).
+    pub kind: String,
+    /// Canonical target key.
+    pub target_key: String,
+    /// Kept elements in verification order.
+    pub kept: Vec<KeptElementRecord>,
+}
+
+/// Structured result of [`App::submit`] / [`App::submit_fragment`].
+///
+/// Accounting conservation: `proposed == kept + dropped` (field `proposed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitResult {
+    /// Canonical task id the fragment answers (`schema:<name>` or
+    /// `route:<METHOD> <path>`).
+    pub task_id: String,
+    /// Claim id under which the submission completed its task.
+    pub claim_id: String,
+    /// Fragment kind.
+    pub kind: FragmentKind,
+    /// Canonical target key.
+    pub target_key: String,
+    /// Total number of proposed elements (`kept + dropped`).
+    pub proposed: usize,
+    /// Number of kept elements stored in the verified fragment.
+    pub kept: usize,
+    /// Number of dropped elements appended to `drops`.
+    pub dropped: usize,
+    /// Kept elements with their pointer, kind, evidence grade, and citation.
+    pub kept_elements: Vec<KeptElementRecord>,
+    /// Dropped elements with their pointer, kind, exact reason, and citation.
+    pub drops: Vec<DropSummary>,
+}
+
+/// Counts describing one assembled OpenAPI document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AssembleCounts {
+    /// Distinct OpenAPI path keys emitted.
+    pub paths: usize,
+    /// Operation fragments emitted.
+    pub operations: usize,
+    /// Component schemas emitted.
+    pub schemas: usize,
+    /// Evidence sidecar element entries emitted.
+    pub evidence_elements: usize,
+}
+
+/// Structured result of [`App::assemble`] / [`App::assemble_into`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssembleResult {
+    /// Path of the written `openapi.yaml`.
+    pub openapi_path: PathBuf,
+    /// Path of the written `evidence.json` sidecar.
+    pub evidence_path: PathBuf,
+    /// Rendered OpenAPI 3.1.0 YAML (identical to the written file).
+    pub yaml: String,
+    /// Rendered evidence sidecar JSON (identical to the written file).
+    pub evidence_json: String,
+    /// Number of distinct OpenAPI path keys emitted.
+    pub paths: usize,
+    /// Number of operation fragments emitted.
+    pub routes: usize,
+    /// Number of schema fragments emitted.
+    pub schemas: usize,
+    /// Detailed emission counts.
+    pub counts: AssembleCounts,
+}
+
+/// One element proposed to the citation gate for a fragment submission.
+enum ProposedElement {
+    /// Full element-aware verification through
+    /// [`CitationReader::verify_element_citation`].
+    Gated(ElementRequest),
+    /// Rules 1–4 only (no stable code anchor exists for this element shape:
+    /// an inline request body or a `default`/`NXX` response status).
+    FactsOnly {
+        kind: ElementKind,
+        pointer: String,
+        citation: Citation,
+    },
+    /// Uncited inferred-only description, gated on its parent element.
+    Description { pointer: String, parent: String },
+}
+
+fn stored_schema_source_kind(task: &Task) -> Result<SourceKind, AppError> {
+    let raw = task.payload_json.as_deref().ok_or_else(|| {
+        AppError::Payload(PayloadError::MissingPayload {
+            task_id: task.id.clone(),
+        })
+    })?;
+    let payload = TaskPayload::from_json(raw)?;
+    match payload {
+        TaskPayload::Schema(schema) => {
+            if schema.task_id != task.id || schema.schema_name != task.target_key {
+                return Err(AppError::Payload(PayloadError::InvalidPayload {
+                    task_id: task.id.clone(),
+                    reason: format!(
+                        "schema payload identity task_id {:?} schema_name {:?} does not \
+                         match task row {:?}/{:?}",
+                        schema.task_id, schema.schema_name, task.id, task.target_key
+                    ),
+                }));
+            }
+            Ok(schema.source_kind)
+        }
+        other => Err(AppError::Payload(PayloadError::InvalidPayload {
+            task_id: task.id.clone(),
+            reason: format!(
+                "expected schema task payload, found {} payload",
+                other.kind().as_str()
+            ),
+        })),
+    }
+}
+
+fn build_proposed_elements(
+    fragment: &DraftFragment,
+    schema_source_kind: Option<SourceKind>,
+) -> Vec<ProposedElement> {
+    let task_id = fragment.task_id().to_owned();
+    let elements = flatten_fragment(fragment);
+    let mut proposed = Vec::with_capacity(elements.len());
+    match fragment {
+        DraftFragment::Schema(_) => {
+            let source_kind = schema_source_kind
+                .expect("schema source kind is resolved from the claimed task before verification");
+            for element in elements {
+                match element.kind {
+                    None => {
+                        // Schema structural elements are gated through the
+                        // identifier-anchor family; the canonical pointer
+                        // identifies the schema location (drop rows record
+                        // them as `requestField`).
+                        let identifier = anchor_identifier_from_pointer(&element.pointer);
+                        let citation = element
+                            .citation
+                            .expect("flattened schema structural element is cited");
+                        proposed.push(ProposedElement::Gated(ElementRequest::new(
+                            task_id.clone(),
+                            ElementKind::RequestField,
+                            element.pointer,
+                            source_kind,
+                            citation,
+                            AnchorTarget::identifier(identifier),
+                        )));
+                    }
+                    Some(ElementKind::Description) => {
+                        proposed.push(description_proposal(&element));
+                    }
+                    Some(_) => {
+                        unreachable!(
+                            "schema flattening emits only structural or description elements"
+                        )
+                    }
+                }
+            }
+        }
+        DraftFragment::Route(route) => {
+            let base = route_pointer(route.method.as_str(), &route.path);
+            for element in elements {
+                let kind = element
+                    .kind
+                    .expect("route flattening assigns concrete element kinds");
+                if kind == ElementKind::Description {
+                    proposed.push(description_proposal(&element));
+                    continue;
+                }
+                let citation = element
+                    .citation
+                    .expect("flattened route structural element is cited");
+                let pointer = element.pointer;
+                match kind {
+                    ElementKind::Operation => {
+                        proposed.push(ProposedElement::Gated(ElementRequest::new(
+                            task_id.clone(),
+                            ElementKind::Operation,
+                            pointer,
+                            SourceKind::LlmDraft,
+                            citation,
+                            AnchorTarget::operation(route.method.as_str(), route.path.as_str()),
+                        )));
+                    }
+                    ElementKind::Param => {
+                        let index = last_pointer_token(&pointer).parse::<usize>();
+                        let name = index
+                            .ok()
+                            .and_then(|index| route.parameters.get(index))
+                            .map(|parameter| parameter.name.clone())
+                            .unwrap_or_default();
+                        proposed.push(ProposedElement::Gated(ElementRequest::new(
+                            task_id.clone(),
+                            ElementKind::Param,
+                            pointer,
+                            SourceKind::LlmDraft,
+                            citation,
+                            AnchorTarget::identifier(name),
+                        )));
+                    }
+                    ElementKind::RequestField => {
+                        if pointer == append_token(&base, "requestBody") {
+                            match route
+                                .request_body
+                                .as_ref()
+                                .and_then(|body| body.schema_ref.as_deref())
+                            {
+                                // A `$ref` body anchors on the referenced
+                                // schema identifier at the extraction site.
+                                Some(schema_ref) => {
+                                    proposed.push(ProposedElement::Gated(ElementRequest::new(
+                                        task_id.clone(),
+                                        ElementKind::RequestField,
+                                        pointer,
+                                        SourceKind::LlmDraft,
+                                        citation,
+                                        AnchorTarget::identifier(schema_ref),
+                                    )));
+                                }
+                                // Inline body: no single identifier anchor;
+                                // its fields are anchored individually.
+                                None => proposed.push(ProposedElement::FactsOnly {
+                                    kind: ElementKind::RequestField,
+                                    pointer,
+                                    citation,
+                                }),
+                            }
+                        } else {
+                            proposed.push(ProposedElement::Gated(ElementRequest::new(
+                                task_id.clone(),
+                                ElementKind::RequestField,
+                                pointer.clone(),
+                                SourceKind::LlmDraft,
+                                citation,
+                                AnchorTarget::identifier(anchor_identifier_from_pointer(&pointer)),
+                            )));
+                        }
+                    }
+                    ElementKind::StatusCode => {
+                        let status =
+                            unescape_token(last_pointer_token(&pointer)).unwrap_or_default();
+                        match parse_exact_status_code(&status) {
+                            Some(code) => {
+                                proposed.push(ProposedElement::Gated(ElementRequest::new(
+                                    task_id.clone(),
+                                    ElementKind::StatusCode,
+                                    pointer,
+                                    SourceKind::LlmDraft,
+                                    citation,
+                                    AnchorTarget::status_code(code),
+                                )));
+                            }
+                            None => proposed.push(ProposedElement::FactsOnly {
+                                kind: ElementKind::StatusCode,
+                                pointer,
+                                citation,
+                            }),
+                        }
+                    }
+                    ElementKind::Header => {
+                        proposed.push(ProposedElement::Gated(ElementRequest::new(
+                            task_id.clone(),
+                            ElementKind::Header,
+                            pointer.clone(),
+                            SourceKind::LlmDraft,
+                            citation,
+                            AnchorTarget::identifier(anchor_identifier_from_pointer(&pointer)),
+                        )));
+                    }
+                    ElementKind::ResponseField => {
+                        proposed.push(ProposedElement::Gated(ElementRequest::new(
+                            task_id.clone(),
+                            ElementKind::ResponseField,
+                            pointer.clone(),
+                            SourceKind::LlmDraft,
+                            citation,
+                            AnchorTarget::identifier(anchor_identifier_from_pointer(&pointer)),
+                        )));
+                    }
+                    ElementKind::Security => {
+                        proposed.push(ProposedElement::Gated(ElementRequest::new(
+                            task_id.clone(),
+                            ElementKind::Security,
+                            pointer,
+                            SourceKind::LlmDraft,
+                            citation,
+                            AnchorTarget::security(),
+                        )));
+                    }
+                    ElementKind::Description => {
+                        unreachable!("descriptions are handled before structural elements")
+                    }
+                }
+            }
+        }
+    }
+    proposed
+}
+
+fn description_proposal(element: &FragmentElement) -> ProposedElement {
+    let parent = parent_pointer(&element.pointer)
+        .map(str::to_owned)
+        .unwrap_or_default();
+    ProposedElement::Description {
+        pointer: element.pointer.clone(),
+        parent,
+    }
+}
+
+/// Verify all proposed elements: structural/facts-only elements first, then
+/// uncited descriptions gated on whether their parent pointer was kept.
+fn verify_proposed_elements(
+    reader: &CitationReader,
+    rules: &AnchorRules<'_>,
+    task_id: &str,
+    proposed: &[ProposedElement],
+) -> (Vec<VerifiedElement>, Vec<DroppedElement>) {
+    let mut kept: Vec<VerifiedElement> = Vec::new();
+    let mut dropped: Vec<DroppedElement> = Vec::new();
+    let mut descriptions: Vec<(&str, &str)> = Vec::new();
+    for element in proposed {
+        match element {
+            ProposedElement::Gated(request) => {
+                match reader.verify_element_citation(request, rules) {
+                    ElementResult::Kept(kept_element) => kept.push(kept_element),
+                    ElementResult::Dropped(dropped_element) => dropped.push(dropped_element),
+                }
+            }
+            ProposedElement::FactsOnly {
+                kind,
+                pointer,
+                citation,
+            } => {
+                // Rules 1–4 only: a permissive anchor predicate reports true
+                // once confinement, range, span cap and snippet all hold.
+                let check = reader.verify_citation(citation, &|_| true);
+                if check.passed() {
+                    kept.push(VerifiedElement {
+                        task_id: task_id.to_owned(),
+                        element_kind: *kind,
+                        pointer: pointer.clone(),
+                        citation: Some(citation.clone()),
+                        evidence: Evidence::Cited,
+                        check,
+                    });
+                } else {
+                    let drop_reason = check.drop_reason().unwrap_or(DropReason::AnchorMismatch);
+                    dropped.push(DroppedElement {
+                        task_id: task_id.to_owned(),
+                        element_kind: *kind,
+                        pointer: pointer.clone(),
+                        drop_reason,
+                        citation: Some(citation.clone()),
+                        check,
+                    });
+                }
+            }
+            ProposedElement::Description { pointer, parent } => {
+                descriptions.push((pointer.as_str(), parent.as_str()));
+            }
+        }
+    }
+    let kept_pointers: BTreeSet<String> =
+        kept.iter().map(|element| element.pointer.clone()).collect();
+    for (pointer, parent) in descriptions {
+        let parent_verified = kept_pointers.contains(parent);
+        match reader.verify_description(task_id, pointer, parent_verified) {
+            ElementResult::Kept(kept_element) => kept.push(kept_element),
+            ElementResult::Dropped(dropped_element) => dropped.push(dropped_element),
+        }
+    }
+    (kept, dropped)
+}
+
+fn last_pointer_token(pointer: &str) -> &str {
+    pointer.rsplit('/').next().unwrap_or("")
+}
+
+fn parent_pointer(pointer: &str) -> Option<&str> {
+    pointer
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .filter(|parent| !parent.is_empty())
+}
+
+/// Identifier anchor for a pointer-derived element: the last reference token,
+/// walking back over trailing `/items` array markers (including multi-
+/// dimensional arrays). A token named `items` directly beneath `properties`,
+/// `schemas`, `headers`, `responses`, `parameters`, or `securitySchemes` is a
+/// real property/schema/header name, not an array marker.
+fn anchor_identifier_from_pointer(pointer: &str) -> String {
+    const STRUCTURAL_PARENTS: [&str; 6] = [
+        "properties",
+        "schemas",
+        "headers",
+        "responses",
+        "parameters",
+        "securitySchemes",
+    ];
+    let tokens: Vec<&str> = pointer.split('/').collect();
+    let mut index = tokens.len().saturating_sub(1);
+    while index > 0
+        && tokens.get(index) == Some(&"items")
+        && !tokens
+            .get(index - 1)
+            .is_some_and(|parent| STRUCTURAL_PARENTS.contains(parent))
+    {
+        index -= 1;
+    }
+    let raw = tokens.get(index).copied().unwrap_or("");
+    unescape_token(raw).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn parse_exact_status_code(status: &str) -> Option<u16> {
+    if status.len() != 3 || !status.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    status
+        .parse::<u16>()
+        .ok()
+        .filter(|code| (100..=599).contains(code))
+}
+
+fn parse_evidence(value: &str) -> Option<Evidence> {
+    match value {
+        "inferred" => Some(Evidence::Inferred),
+        "cited" => Some(Evidence::Cited),
+        "static" => Some(Evidence::Static),
+        _ => value
+            .strip_prefix("observed:")
+            .and_then(|count| count.parse::<u32>().ok())
+            .map(Evidence::Observed),
+    }
+}
+
+/// Validate that a stored `verified_fragments` row's metadata agrees with
+/// its parsed draft fragment and evidence document before assembly uses it.
+fn validate_stored_fragment_identity(
+    row: &VerifiedFragment,
+    fragment: &DraftFragment,
+    evidence: &FragmentEvidence,
+) -> Result<(), AppError> {
+    let invalid = |reason: String| AppError::InvalidStoredFragment {
+        task_id: row.task_id.clone(),
+        reason,
+    };
+    let fragment_kind = fragment.kind().as_str();
+    if row.kind != fragment_kind {
+        return Err(invalid(format!(
+            "row kind {:?} does not match fragment kind {fragment_kind:?}",
+            row.kind
+        )));
+    }
+    if row.task_id != fragment.task_id() {
+        return Err(invalid(format!(
+            "row task_id {:?} does not match fragment task_id {:?}",
+            row.task_id,
+            fragment.task_id()
+        )));
+    }
+    if row.target_key != fragment.target_key() {
+        return Err(invalid(format!(
+            "row target_key {:?} does not match fragment target_key {:?}",
+            row.target_key,
+            fragment.target_key()
+        )));
+    }
+    if evidence.task_id != row.task_id {
+        return Err(invalid(format!(
+            "evidence task_id {:?} does not match row task_id {:?}",
+            evidence.task_id, row.task_id
+        )));
+    }
+    if evidence.kind != row.kind {
+        return Err(invalid(format!(
+            "evidence kind {:?} does not match row kind {:?}",
+            evidence.kind, row.kind
+        )));
+    }
+    if evidence.target_key != row.target_key {
+        return Err(invalid(format!(
+            "evidence target_key {:?} does not match row target_key {:?}",
+            evidence.target_key, row.target_key
+        )));
+    }
+    Ok(())
+}
+
+/// Old-index to compacted-new-index map for surviving route parameters.
+#[derive(Debug, Clone, Default)]
+struct RouteParameterRemap {
+    old_to_new: BTreeMap<usize, usize>,
+}
+
+impl RouteParameterRemap {
+    fn from_kept(route: &RouteFragment, kept: &BTreeSet<String>) -> Self {
+        let base = route_pointer(route.method.as_str(), &route.path);
+        let params_base = append_token(&base, "parameters");
+        let mut old_to_new = BTreeMap::new();
+        let mut next = 0usize;
+        for old_index in 0..route.parameters.len() {
+            let pointer = append_token(&params_base, &old_index.to_string());
+            if kept.contains(&pointer) {
+                old_to_new.insert(old_index, next);
+                next += 1;
+            }
+        }
+        Self { old_to_new }
+    }
+
+    fn new_index(&self, old_index: usize) -> Option<usize> {
+        self.old_to_new.get(&old_index).copied()
+    }
+
+    fn remap_pointer(&self, base: &str, pointer: &str) -> String {
+        let prefix = format!("{}/", append_token(base, "parameters"));
+        let Some(rest) = pointer.strip_prefix(&prefix) else {
+            return pointer.to_owned();
+        };
+        let (old_token, suffix) = match rest.split_once('/') {
+            Some((old, suffix)) => (old, Some(suffix)),
+            None => (rest, None),
+        };
+        let Ok(old_index) = old_token.parse::<usize>() else {
+            return pointer.to_owned();
+        };
+        let Some(new_index) = self.new_index(old_index) else {
+            return pointer.to_owned();
+        };
+        let mut remapped = append_token(&append_token(base, "parameters"), &new_index.to_string());
+        if let Some(suffix) = suffix {
+            remapped.push('/');
+            remapped.push_str(suffix);
+        }
+        remapped
+    }
+
+    fn remap_kept_records(&self, base: &str, kept: &mut [KeptElementRecord]) {
+        for record in kept {
+            record.pointer = self.remap_pointer(base, &record.pointer);
+        }
+    }
+}
+
+static ASSEMBLE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temporary_sibling(out_dir: &Path, filename: &str) -> PathBuf {
+    let seq = ASSEMBLE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    out_dir.join(format!(".{filename}.tmp-{}-{seq}", std::process::id()))
+}
+
+/// Write both assembled outputs to sibling temp files first, then rename
+/// them into place; remove any temporary files if writing or renaming fails.
+fn write_assembled_outputs(
+    out_dir: &Path,
+    openapi_path: &Path,
+    evidence_path: &Path,
+    yaml: &str,
+    evidence_json: &str,
+) -> Result<(), AppError> {
+    fs::create_dir_all(out_dir)?;
+    let openapi_tmp = temporary_sibling(out_dir, OPENAPI_FILENAME);
+    let evidence_tmp = temporary_sibling(out_dir, EVIDENCE_FILENAME);
+    if let Err(err) = fs::write(&openapi_tmp, yaml.as_bytes()) {
+        let _ = fs::remove_file(&openapi_tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::write(&evidence_tmp, evidence_json.as_bytes()) {
+        let _ = fs::remove_file(&openapi_tmp);
+        let _ = fs::remove_file(&evidence_tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&openapi_tmp, openapi_path) {
+        let _ = fs::remove_file(&openapi_tmp);
+        let _ = fs::remove_file(&evidence_tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&evidence_tmp, evidence_path) {
+        let _ = fs::remove_file(&openapi_tmp);
+        let _ = fs::remove_file(&evidence_tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Prune a stored draft down to the elements that passed the citation gate,
+/// so dropped elements can never be emitted. Returns `None` when the
+/// fragment's root (schema declaration or route operation) was dropped, or
+/// when a route has no surviving responses.
+fn prune_fragment_to_kept(
+    fragment: &DraftFragment,
+    kept: &BTreeSet<String>,
+    parameter_remap: &RouteParameterRemap,
+) -> Option<DraftFragment> {
+    match fragment {
+        DraftFragment::Schema(schema) => {
+            let base = schema_pointer(&schema.name);
+            if !kept.contains(&base) {
+                return None;
+            }
+            let description = keep_description(
+                schema.description.as_ref(),
+                &append_token(&base, "description"),
+                kept,
+            );
+            let properties =
+                prune_property_map(&append_token(&base, "properties"), &schema.properties, kept);
+            let mut pruned = schema.clone();
+            pruned.description = description;
+            pruned.properties = properties;
+            Some(DraftFragment::Schema(pruned))
+        }
+        DraftFragment::Route(route) => {
+            let base = route_pointer(route.method.as_str(), &route.path);
+            if !kept.contains(&base) {
+                return None;
+            }
+            let summary = keep_description(
+                route.summary.as_ref(),
+                &append_token(&base, "summary"),
+                kept,
+            );
+            let description = keep_description(
+                route.description.as_ref(),
+                &append_token(&base, "description"),
+                kept,
+            );
+            let params_base = append_token(&base, "parameters");
+            let mut parameters = Vec::new();
+            for (old_index, parameter) in route.parameters.iter().enumerate() {
+                let Some(new_index) = parameter_remap.new_index(old_index) else {
+                    continue;
+                };
+                let pointer = append_token(&params_base, &new_index.to_string());
+                if !kept.contains(&pointer) {
+                    continue;
+                }
+                let mut parameter = parameter.clone();
+                parameter.description = keep_description(
+                    parameter.description.as_ref(),
+                    &append_token(&pointer, "description"),
+                    kept,
+                );
+                parameters.push(parameter);
+            }
+            let request_body = route.request_body.as_ref().and_then(|body| {
+                let pointer = append_token(&base, "requestBody");
+                if !kept.contains(&pointer) {
+                    return None;
+                }
+                let mut body = body.clone();
+                body.description = keep_description(
+                    body.description.as_ref(),
+                    &append_token(&pointer, "description"),
+                    kept,
+                );
+                if !body.properties.is_empty() {
+                    body.properties = prune_property_map(
+                        &append_token(&pointer, "properties"),
+                        &body.properties,
+                        kept,
+                    );
+                }
+                if body.schema_ref.is_none() && body.properties.is_empty() {
+                    return None;
+                }
+                Some(body)
+            });
+            let responses_base = append_token(&base, "responses");
+            let mut responses = BTreeMap::new();
+            for (status, response) in &route.responses {
+                let pointer = append_token(&responses_base, status);
+                if !kept.contains(&pointer) {
+                    continue;
+                }
+                let mut response = response.clone();
+                response.description = keep_description(
+                    response.description.as_ref(),
+                    &append_token(&pointer, "description"),
+                    kept,
+                );
+                if !response.headers.is_empty() {
+                    let headers_base = append_token(&pointer, "headers");
+                    let mut headers = BTreeMap::new();
+                    for (name, header) in &response.headers {
+                        let header_pointer = append_token(&headers_base, name);
+                        if let Some(pruned) = prune_property(header_pointer, header, kept) {
+                            headers.insert(name.clone(), pruned);
+                        }
+                    }
+                    response.headers = headers;
+                }
+                if !response.properties.is_empty() {
+                    response.properties = prune_property_map(
+                        &append_token(&pointer, "properties"),
+                        &response.properties,
+                        kept,
+                    );
+                }
+                responses.insert(status.clone(), response);
+            }
+            if responses.is_empty() {
+                return None;
+            }
+            let security = route.security.as_ref().and_then(|security| {
+                if kept.contains(&append_token(&base, "security")) {
+                    Some(security.clone())
+                } else {
+                    None
+                }
+            });
+            let mut pruned = (**route).clone();
+            pruned.summary = summary;
+            pruned.description = description;
+            pruned.parameters = parameters;
+            pruned.request_body = request_body;
+            pruned.responses = responses;
+            pruned.security = security;
+            Some(DraftFragment::Route(Box::new(pruned)))
+        }
+    }
+}
+
+fn keep_description(
+    description: Option<&String>,
+    pointer: &str,
+    kept: &BTreeSet<String>,
+) -> Option<String> {
+    description.filter(|_| kept.contains(pointer)).cloned()
+}
+
+fn prune_property_map(
+    base: &str,
+    properties: &BTreeMap<String, PropertyDraft>,
+    kept: &BTreeSet<String>,
+) -> BTreeMap<String, PropertyDraft> {
+    let mut out = BTreeMap::new();
+    for (name, property) in properties {
+        let pointer = append_token(base, name);
+        if let Some(pruned) = prune_property(pointer, property, kept) {
+            out.insert(name.clone(), pruned);
+        }
+    }
+    out
+}
+
+fn prune_property(
+    pointer: String,
+    property: &PropertyDraft,
+    kept: &BTreeSet<String>,
+) -> Option<PropertyDraft> {
+    if !kept.contains(&pointer) {
+        return None;
+    }
+    let mut pruned = property.clone();
+    pruned.description = keep_description(
+        pruned.description.as_ref(),
+        &append_token(&pointer, "description"),
+        kept,
+    );
+    if !pruned.properties.is_empty() {
+        pruned.properties = prune_property_map(
+            &append_token(&pointer, "properties"),
+            &pruned.properties,
+            kept,
+        );
+    }
+    if let Some(items) = &pruned.items {
+        let items_pointer = append_token(&pointer, "items");
+        pruned.items = prune_property(items_pointer, items, kept).map(Box::new);
+    }
+    Some(pruned)
 }
 
 fn git_head(repo: &Path) -> String {
@@ -1643,7 +3014,11 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::core::fragment::SchemaFragment;
+    use crate::core::fragment::{
+        ParameterDraft, ParameterLocation, PropertyDraft, RequestBodyDraft, ResponseDraft,
+        RouteFragment, SchemaFragment, SchemaType, SecurityDraft,
+    };
+    use crate::io::openapi_emit::EmitError;
     use crate::io::store::TaskStatus;
 
     const AXUM_CARGO: &str = r#"[package]
@@ -3344,5 +4719,2107 @@ class ApiStatusView(HomeAssistantView):
         assert!(matches!(err, AppError::WorkspaceNotOpen { .. }));
         let err = app.next(None, 1).expect_err("workspace not open");
         assert!(matches!(err, AppError::WorkspaceNotOpen { .. }));
+    }
+    const T43_AXUM_SOURCE: &str = r#"use axum::{Router, routing::get, Json};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct RunSummary {
+    pub id: String,
+    pub seed: u64,
+}
+
+pub fn build() -> Router {
+    Router::new()
+        .route("/api/runs", get(get_runs))
+}
+
+async fn get_runs() -> Json<RunSummary> {
+    let summary = RunSummary { id: "run".to_owned(), seed: 7 };
+    let ok = true;
+    match summary.id.as_str() {
+        "X-Request-Id": {}
+        _ => {}
+    }
+    let limit = 10u64;
+    let tags = vec!["a"];
+    let value = 1u64;
+    let created: u16 = 201;
+    Json(summary)
+}
+
+fn require_write_gate() -> bool {
+    true
+}
+
+// .route("/api/runs", get(get_runs))
+// pub seed: u64,
+"#;
+
+    const T43_PYTHON_SOURCE: &str = r#"from typing import TypedDict
+
+from homeassistant.components.http import HomeAssistantView
+
+
+class RunSummary(TypedDict):
+    id: str
+
+
+class ApiStatusView(HomeAssistantView):
+    url = "/api/status"
+    name = "api:status"
+    requires_auth = True
+
+    async def get(self, request):
+        # return self.json({"message": "ok"})
+        return self.json({"message": "ok"})
+"#;
+
+    const T43_UNSUPPORTED_SOURCE: &str = r#"pub fn register() {
+    let router = make();
+    router.route("/api/runs", get(get_runs));
+    let summary = 1;
+    let response = Json(summary);
+}
+"#;
+
+    fn cite_in_source(source: &str, file: &str, needle: &str) -> Citation {
+        let matches: Vec<(usize, &str)> = source
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains(needle))
+            .map(|(index, line)| (index + 1, line))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected one fixture line containing {needle:?} in {file}, got {matches:?}"
+        );
+        let (line, snippet) = matches[0];
+        Citation {
+            file: file.to_owned(),
+            start_line: line as u32,
+            end_line: line as u32,
+            snippet: snippet.to_owned(),
+        }
+    }
+
+    fn cite_t43(file: &str, needle: &str) -> Citation {
+        cite_in_source(T43_AXUM_SOURCE, file, needle)
+    }
+
+    fn cite_t43_python(file: &str, needle: &str) -> Citation {
+        cite_in_source(T43_PYTHON_SOURCE, file, needle)
+    }
+
+    fn t43_axum_repo() -> (tempfile::TempDir, PathBuf) {
+        write_repo(&[
+            ("Cargo.toml", AXUM_CARGO),
+            ("src/server.rs", T43_AXUM_SOURCE),
+        ])
+    }
+
+    fn t43_schema_fragment() -> SchemaFragment {
+        SchemaFragment {
+            task_id: "schema:RunSummary".to_owned(),
+            name: "RunSummary".to_owned(),
+            source_kind: SourceKind::DeterministicStatic,
+            citation: cite_t43("src/server.rs", "pub struct RunSummary {"),
+            description: Some("Summary metadata for a simulation run.".to_owned()),
+            properties: BTreeMap::from([
+                (
+                    "id".to_owned(),
+                    PropertyDraft {
+                        schema_type: SchemaType::String,
+                        required: true,
+                        citation: cite_t43("src/server.rs", "pub id: String,"),
+                        description: Some("Run identifier.".to_owned()),
+                        properties: BTreeMap::new(),
+                        items: None,
+                    },
+                ),
+                (
+                    "seed".to_owned(),
+                    PropertyDraft {
+                        schema_type: SchemaType::Integer,
+                        required: true,
+                        citation: cite_t43("src/server.rs", "    pub seed: u64,"),
+                        description: None,
+                        properties: BTreeMap::new(),
+                        items: None,
+                    },
+                ),
+            ]),
+        }
+    }
+
+    fn t43_response(status: &str, citation: Citation) -> (String, ResponseDraft) {
+        (
+            status.to_owned(),
+            ResponseDraft {
+                content_type: Some("application/json".to_owned()),
+                schema_ref: None,
+                properties: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                citation,
+                description: None,
+            },
+        )
+    }
+
+    fn t43_minimal_route(
+        operation_citation: Citation,
+        response_citation: Citation,
+    ) -> RouteFragment {
+        RouteFragment {
+            task_id: "route:GET /api/runs".to_owned(),
+            method: Method::Get,
+            path: "/api/runs".to_owned(),
+            transport: Transport::Http,
+            operation_citation,
+            handler_citation: cite_t43("src/server.rs", "async fn get_runs()"),
+            summary: None,
+            description: None,
+            security: None,
+            parameters: Vec::new(),
+            request_body: None,
+            responses: BTreeMap::from([t43_response("200", response_citation)]),
+        }
+    }
+
+    fn t43_full_route() -> RouteFragment {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "X-Request-Id".to_owned(),
+            PropertyDraft {
+                schema_type: SchemaType::String,
+                required: false,
+                citation: cite_t43("src/server.rs", "\"X-Request-Id\": {}"),
+                description: None,
+                properties: BTreeMap::new(),
+                items: None,
+            },
+        );
+        let mut responses = BTreeMap::new();
+        responses.insert(
+            "200".to_owned(),
+            ResponseDraft {
+                content_type: Some("application/json".to_owned()),
+                schema_ref: Some("RunSummary".to_owned()),
+                properties: BTreeMap::new(),
+                headers,
+                citation: cite_t43("src/server.rs", "Json(summary)"),
+                description: Some("Run list.".to_owned()),
+            },
+        );
+        RouteFragment {
+            task_id: "route:GET /api/runs".to_owned(),
+            method: Method::Get,
+            path: "/api/runs".to_owned(),
+            transport: Transport::Http,
+            operation_citation: cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            handler_citation: cite_t43("src/server.rs", "async fn get_runs()"),
+            summary: Some("List runs.".to_owned()),
+            description: Some("Returns all runs.".to_owned()),
+            security: Some(SecurityDraft {
+                scheme: "bearer".to_owned(),
+                name: "operatorPasscode".to_owned(),
+                header_name: None,
+                citation: cite_t43("src/server.rs", "fn require_write_gate()"),
+            }),
+            parameters: vec![ParameterDraft {
+                name: "limit".to_owned(),
+                location: ParameterLocation::Query,
+                required: false,
+                schema_type: SchemaType::Integer,
+                citation: cite_t43("src/server.rs", "let limit = 10u64;"),
+                description: Some("Page size.".to_owned()),
+            }],
+            request_body: Some(RequestBodyDraft {
+                content_type: "application/json".to_owned(),
+                schema_ref: Some("RunSummary".to_owned()),
+                properties: BTreeMap::new(),
+                citation: cite_t43("src/server.rs", "async fn get_runs() -> Json<RunSummary> {"),
+                description: Some("Run request.".to_owned()),
+            }),
+            responses,
+        }
+    }
+
+    fn assert_conservation(result: &SubmitResult) {
+        assert_eq!(
+            result.proposed,
+            result.kept + result.dropped,
+            "proposed == kept + dropped for {result:?}"
+        );
+        assert_eq!(result.kept, result.kept_elements.len());
+        assert_eq!(result.dropped, result.drops.len());
+    }
+
+    fn submit_t43_schema_and_route(app: &mut App) -> (SubmitResult, SubmitResult) {
+        let schema_batch = app
+            .next(Some(TaskKind::Schema), 10)
+            .expect("claim schema task");
+        assert_eq!(schema_batch.tasks.len(), 1);
+        let schema_fragment = DraftFragment::Schema(t43_schema_fragment());
+        let schema_result = app
+            .submit_fragment(&schema_batch.claim_id, &schema_fragment)
+            .expect("submit schema");
+
+        let route_batch = app
+            .next(Some(TaskKind::Route), 10)
+            .expect("claim route task");
+        assert_eq!(route_batch.tasks.len(), 1);
+        let route_fragment = DraftFragment::Route(Box::new(t43_full_route()));
+        let route_result = app
+            .submit_fragment(&route_batch.claim_id, &route_fragment)
+            .expect("submit route");
+        (schema_result, route_result)
+    }
+
+    #[test]
+    fn submit_and_assemble_axum_end_to_end_with_yaml_and_sidecar() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        let summary = app.discover(&[]).expect("discover");
+        assert_eq!(summary.adapters_used, vec!["rust-axum".to_owned()]);
+        assert_eq!(summary.schemas_enqueued, 1);
+        assert_eq!(summary.routes_enqueued, 1);
+
+        // Schema submission through the JSON-string API accepts the blueprint
+        // payload and keeps every element (structural + inferred descriptions).
+        let schema_batch = app
+            .next(Some(TaskKind::Schema), 10)
+            .expect("claim schema task");
+        assert_eq!(schema_batch.tasks[0].task_id, "schema:RunSummary");
+        let schema_fragment = DraftFragment::Schema(t43_schema_fragment());
+        let schema_json = serde_json::to_string(&schema_fragment).expect("serialize schema");
+        let schema_result = app
+            .submit(&schema_batch.claim_id, &schema_json)
+            .expect("submit schema json");
+        assert_eq!(schema_result.task_id, "schema:RunSummary");
+        assert_eq!(schema_result.claim_id, schema_batch.claim_id);
+        assert_eq!(schema_result.proposed, 5);
+        assert_eq!(schema_result.kept, 5);
+        assert_eq!(schema_result.dropped, 0);
+        assert!(schema_result.drops.is_empty());
+        assert_conservation(&schema_result);
+        let schema_kept = schema_result
+            .kept_elements
+            .iter()
+            .map(|element| (element.pointer.as_str(), element.evidence.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            schema_kept,
+            vec![
+                ("/components/schemas/RunSummary", "static"),
+                ("/components/schemas/RunSummary/properties/id", "static"),
+                ("/components/schemas/RunSummary/properties/seed", "static"),
+                ("/components/schemas/RunSummary/description", "inferred"),
+                (
+                    "/components/schemas/RunSummary/properties/id/description",
+                    "inferred"
+                ),
+            ]
+        );
+
+        let stored_schema = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("schema:RunSummary")
+            .expect("get verified schema")
+            .expect("schema row");
+        assert_eq!(stored_schema.kind, "schema");
+        assert_eq!(stored_schema.target_key, "RunSummary");
+        assert_eq!(stored_schema.kept_element_count, 5);
+        let stored_schema_json: serde_json::Value =
+            serde_json::from_str(&stored_schema.evidence_json).expect("evidence json");
+        assert_eq!(stored_schema_json["kept"].as_array().map(Vec::len), Some(5));
+
+        // Route submission references the verified schema and carries every
+        // route element kind with canonical pointers.
+        let route_batch = app
+            .next(Some(TaskKind::Route), 10)
+            .expect("claim route task");
+        assert_eq!(route_batch.tasks.len(), 1);
+        let claim = &route_batch.tasks[0];
+        assert_eq!(claim.task_id, "route:GET /api/runs");
+        assert!(
+            claim
+                .schema_index
+                .iter()
+                .any(|entry| entry.name == "RunSummary"),
+            "fresh schema index should include verified RunSummary"
+        );
+        let route_result = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(t43_full_route())),
+            )
+            .expect("submit route");
+        assert_eq!(route_result.task_id, "route:GET /api/runs");
+        assert_eq!(route_result.proposed, 11);
+        assert_eq!(route_result.kept, 11);
+        assert_eq!(route_result.dropped, 0);
+        assert_conservation(&route_result);
+        let route_pointers = route_result
+            .kept_elements
+            .iter()
+            .map(|element| element.pointer.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            route_pointers,
+            vec![
+                "/paths/GET ~1api~1runs",
+                "/paths/GET ~1api~1runs/parameters/0",
+                "/paths/GET ~1api~1runs/requestBody",
+                "/paths/GET ~1api~1runs/responses/200",
+                "/paths/GET ~1api~1runs/responses/200/headers/X-Request-Id",
+                "/paths/GET ~1api~1runs/security",
+                "/paths/GET ~1api~1runs/summary",
+                "/paths/GET ~1api~1runs/description",
+                "/paths/GET ~1api~1runs/parameters/0/description",
+                "/paths/GET ~1api~1runs/requestBody/description",
+                "/paths/GET ~1api~1runs/responses/200/description",
+            ]
+        );
+        let evidence_for = |pointer: &str| {
+            route_result
+                .kept_elements
+                .iter()
+                .find(|element| element.pointer == pointer)
+                .map(|element| element.evidence.as_str())
+                .expect("kept pointer")
+        };
+        assert_eq!(evidence_for("/paths/GET ~1api~1runs"), "cited");
+        assert_eq!(evidence_for("/paths/GET ~1api~1runs/summary"), "inferred");
+        assert_eq!(
+            evidence_for("/paths/GET ~1api~1runs/responses/200"),
+            "cited"
+        );
+
+        let assembled = app.assemble(false).expect("assemble");
+        assert_eq!(assembled.paths, 1);
+        assert_eq!(assembled.routes, 1);
+        assert_eq!(assembled.schemas, 1);
+        assert_eq!(assembled.counts.paths, 1);
+        assert_eq!(assembled.counts.operations, 1);
+        assert_eq!(assembled.counts.schemas, 1);
+        assert!(assembled.counts.evidence_elements >= 15);
+        assert_eq!(assembled.openapi_path, repo.join("openapi.yaml"));
+        assert_eq!(assembled.evidence_path, repo.join("evidence.json"));
+        assert_eq!(
+            fs::read_to_string(repo.join("openapi.yaml")).expect("read yaml"),
+            assembled.yaml
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("evidence.json")).expect("read sidecar"),
+            assembled.evidence_json
+        );
+
+        assert!(assembled.yaml.contains("openapi: \"3.1.0\""));
+        assert!(assembled.yaml.contains("\"/api/runs\":"));
+        assert!(assembled.yaml.contains("summary: \"List runs.\""));
+        assert!(
+            assembled
+                .yaml
+                .contains("description: \"Returns all runs.\"")
+        );
+        assert!(
+            assembled
+                .yaml
+                .contains("      security:\n        - operatorPasscode: []")
+        );
+        assert!(assembled.yaml.contains("X-Request-Id:"));
+        assert!(
+            assembled
+                .yaml
+                .contains("$ref: \"#/components/schemas/RunSummary\"")
+        );
+        assert!(
+            assembled
+                .yaml
+                .contains("operatorPasscode:\n      type: \"http\"\n      scheme: \"bearer\"")
+        );
+        assert!(
+            assembled
+                .yaml
+                .contains("RunSummary:\n      type: \"object\"\n      description: \"Summary metadata for a simulation run.\"")
+        );
+
+        let sidecar: serde_json::Value =
+            serde_json::from_str(&assembled.evidence_json).expect("sidecar json");
+        assert_eq!(sidecar["openapi"], "3.1.0");
+        let elements = sidecar["elements"].as_object().expect("elements object");
+        assert_eq!(
+            elements["/components/schemas/RunSummary"]["evidence"],
+            "static"
+        );
+        assert_eq!(
+            elements["/components/schemas/RunSummary/properties/id"]["evidence"],
+            "static"
+        );
+        assert_eq!(
+            elements["/components/schemas/RunSummary/description"]["evidence"],
+            "inferred"
+        );
+        assert_eq!(elements["/paths/GET ~1api~1runs"]["evidence"], "cited");
+        assert_eq!(
+            elements["/paths/GET ~1api~1runs/summary"]["evidence"],
+            "inferred"
+        );
+        assert_eq!(
+            elements["/paths/GET ~1api~1runs/responses/200/headers/X-Request-Id"]["evidence"],
+            "cited"
+        );
+        assert_eq!(
+            elements["/components/securitySchemes/operatorPasscode"]["evidence"],
+            "cited"
+        );
+        assert_eq!(
+            elements["/paths/GET ~1api~1runs"]["citation"]["file"],
+            "src/server.rs"
+        );
+    }
+
+    #[test]
+    fn submit_python_ha_route_uses_python_language_and_anchor_rules() {
+        let (_dir, repo) =
+            write_repo(&[("homeassistant/components/api/views.py", T43_PYTHON_SOURCE)]);
+        let mut app = App::init(&repo).expect("init workspace");
+        let summary = app.discover(&[]).expect("discover");
+        assert_eq!(summary.adapters_used, vec!["python-ha".to_owned()]);
+
+        let schema_batch = app.next(Some(TaskKind::Schema), 10).expect("claim schema");
+        assert_eq!(schema_batch.tasks.len(), 1);
+        let schema_claim = &schema_batch.tasks[0];
+        let declaration = schema_claim
+            .source_spans
+            .declaration_span
+            .clone()
+            .expect("declaration span");
+        let id_span = schema_claim
+            .source_spans
+            .property_spans
+            .get("id")
+            .cloned()
+            .expect("id property span");
+        let schema_fragment = DraftFragment::Schema(SchemaFragment {
+            task_id: "schema:RunSummary".to_owned(),
+            name: "RunSummary".to_owned(),
+            source_kind: schema_claim
+                .source_kind
+                .unwrap_or(SourceKind::DeterministicStatic),
+            citation: declaration,
+            description: None,
+            properties: BTreeMap::from([(
+                "id".to_owned(),
+                PropertyDraft {
+                    schema_type: SchemaType::String,
+                    required: true,
+                    citation: id_span,
+                    description: None,
+                    properties: BTreeMap::new(),
+                    items: None,
+                },
+            )]),
+        });
+        let schema_result = app
+            .submit_fragment(&schema_batch.claim_id, &schema_fragment)
+            .expect("submit python schema");
+        assert_eq!(schema_result.dropped, 0);
+        assert_conservation(&schema_result);
+
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        assert_eq!(route_batch.tasks.len(), 1);
+        let route_claim = &route_batch.tasks[0];
+        assert_eq!(route_claim.task_id, "route:GET /api/status");
+        let operation_citation = route_claim
+            .source_spans
+            .route_span
+            .clone()
+            .expect("route span");
+        let handler_citation = route_claim
+            .source_spans
+            .handler_span
+            .clone()
+            .unwrap_or_else(|| operation_citation.clone());
+        let route_fragment = RouteFragment {
+            task_id: "route:GET /api/status".to_owned(),
+            method: Method::Get,
+            path: "/api/status".to_owned(),
+            transport: Transport::Http,
+            operation_citation,
+            handler_citation,
+            summary: Some("API status.".to_owned()),
+            description: None,
+            security: Some(SecurityDraft {
+                scheme: "bearer".to_owned(),
+                name: "operatorPasscode".to_owned(),
+                header_name: None,
+                citation: cite_t43_python(
+                    "homeassistant/components/api/views.py",
+                    "requires_auth = True",
+                ),
+            }),
+            parameters: Vec::new(),
+            request_body: None,
+            responses: BTreeMap::from([(
+                "200".to_owned(),
+                ResponseDraft {
+                    content_type: Some("application/json".to_owned()),
+                    schema_ref: None,
+                    properties: BTreeMap::new(),
+                    headers: BTreeMap::new(),
+                    citation: cite_t43_python(
+                        "homeassistant/components/api/views.py",
+                        "        return self.json(",
+                    ),
+                    description: None,
+                },
+            )]),
+        };
+        let route_result = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(route_fragment)),
+            )
+            .expect("submit python route");
+        assert_eq!(route_result.dropped, 0);
+        assert_eq!(route_result.kept, 4);
+        assert_conservation(&route_result);
+        // The implicit-200 `self.json(` marker comes from the detected
+        // python-ha adapter, not from a Rust table.
+        let response = route_result
+            .kept_elements
+            .iter()
+            .find(|element| element.pointer.ends_with("/responses/200"))
+            .expect("kept python response");
+        assert_eq!(response.evidence, "cited");
+        assert_eq!(response.element_kind, "statusCode");
+
+        let assembled = app.assemble(false).expect("assemble python route");
+        assert!(assembled.yaml.contains("\"/api/status\":"));
+        assert!(assembled.yaml.contains("summary: \"API status.\""));
+        assert!(assembled.yaml.contains("operatorPasscode:"));
+        let sidecar: serde_json::Value =
+            serde_json::from_str(&assembled.evidence_json).expect("sidecar json");
+        assert_eq!(
+            sidecar["elements"]["/paths/GET ~1api~1status/responses/200"]["citation"]["file"],
+            "homeassistant/components/api/views.py"
+        );
+    }
+
+    #[test]
+    fn submit_route_inline_pointer_coverage_keeps_nested_fields_and_items() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        assert_eq!(route_batch.tasks.len(), 1);
+
+        let mut response_properties = BTreeMap::new();
+        response_properties.insert(
+            "ok".to_owned(),
+            PropertyDraft {
+                schema_type: SchemaType::Boolean,
+                required: true,
+                citation: cite_t43("src/server.rs", "let ok = true;"),
+                description: None,
+                properties: BTreeMap::new(),
+                items: None,
+            },
+        );
+        response_properties.insert(
+            "tags".to_owned(),
+            PropertyDraft {
+                schema_type: SchemaType::Array,
+                required: false,
+                citation: cite_t43("src/server.rs", "let tags = vec![\"a\"];"),
+                description: None,
+                properties: BTreeMap::new(),
+                items: Some(Box::new(PropertyDraft {
+                    schema_type: SchemaType::String,
+                    required: false,
+                    citation: cite_t43("src/server.rs", "let tags = vec![\"a\"];"),
+                    description: None,
+                    properties: BTreeMap::new(),
+                    items: None,
+                })),
+            },
+        );
+        let mut nested = BTreeMap::new();
+        nested.insert(
+            "value".to_owned(),
+            PropertyDraft {
+                schema_type: SchemaType::Integer,
+                required: true,
+                citation: cite_t43("src/server.rs", "let value = 1u64;"),
+                description: None,
+                properties: BTreeMap::new(),
+                items: None,
+            },
+        );
+        response_properties.insert(
+            "summary".to_owned(),
+            PropertyDraft {
+                schema_type: SchemaType::Object,
+                required: false,
+                citation: cite_t43("src/server.rs", "let summary = RunSummary"),
+                description: None,
+                properties: nested.clone(),
+                items: None,
+            },
+        );
+
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "X-Request-Id".to_owned(),
+            PropertyDraft {
+                schema_type: SchemaType::Object,
+                required: false,
+                citation: cite_t43("src/server.rs", "\"X-Request-Id\": {}"),
+                description: None,
+                properties: BTreeMap::from([(
+                    "value".to_owned(),
+                    PropertyDraft {
+                        schema_type: SchemaType::Integer,
+                        required: true,
+                        citation: cite_t43("src/server.rs", "let value = 1u64;"),
+                        description: None,
+                        properties: BTreeMap::new(),
+                        items: None,
+                    },
+                )]),
+                items: None,
+            },
+        );
+        let mut request_properties = BTreeMap::new();
+        request_properties.insert(
+            "seed".to_owned(),
+            PropertyDraft {
+                schema_type: SchemaType::Integer,
+                required: true,
+                citation: cite_t43("src/server.rs", "    pub seed: u64,"),
+                description: None,
+                properties: BTreeMap::new(),
+                items: None,
+            },
+        );
+        let route = RouteFragment {
+            task_id: "route:GET /api/runs".to_owned(),
+            method: Method::Get,
+            path: "/api/runs".to_owned(),
+            transport: Transport::Http,
+            operation_citation: cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            handler_citation: cite_t43("src/server.rs", "async fn get_runs()"),
+            summary: None,
+            description: None,
+            security: None,
+            parameters: Vec::new(),
+            request_body: Some(RequestBodyDraft {
+                content_type: "application/json".to_owned(),
+                schema_ref: None,
+                properties: request_properties,
+                citation: cite_t43("src/server.rs", "let ok = true;"),
+                description: None,
+            }),
+            responses: BTreeMap::from([(
+                "200".to_owned(),
+                ResponseDraft {
+                    content_type: Some("application/json".to_owned()),
+                    schema_ref: None,
+                    properties: response_properties,
+                    headers,
+                    citation: cite_t43("src/server.rs", "Json(summary)"),
+                    description: None,
+                },
+            )]),
+        };
+        let result = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(route)),
+            )
+            .expect("submit inline route");
+        assert_eq!(result.dropped, 0);
+        assert_conservation(&result);
+        let pointers = result
+            .kept_elements
+            .iter()
+            .map(|element| element.pointer.as_str())
+            .collect::<Vec<_>>();
+        let base = "/paths/GET ~1api~1runs";
+        assert_eq!(
+            pointers,
+            [
+                base.to_owned(),
+                format!("{base}/requestBody"),
+                format!("{base}/requestBody/properties/seed"),
+                format!("{base}/responses/200"),
+                format!("{base}/responses/200/headers/X-Request-Id"),
+                format!("{base}/responses/200/headers/X-Request-Id/properties/value"),
+                format!("{base}/responses/200/properties/ok"),
+                format!("{base}/responses/200/properties/summary"),
+                format!("{base}/responses/200/properties/summary/properties/value"),
+                format!("{base}/responses/200/properties/tags"),
+                format!("{base}/responses/200/properties/tags/items"),
+            ]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+        );
+        let kinds = result
+            .kept_elements
+            .iter()
+            .map(|element| element.element_kind.as_str())
+            .collect::<Vec<_>>();
+        assert!(kinds.contains(&"requestField"));
+        assert!(kinds.contains(&"responseField"));
+        assert!(kinds.contains(&"header"));
+        assert!(kinds.contains(&"statusCode"));
+    }
+
+    #[test]
+    fn submit_drops_wrong_snippet_and_logs_exact_drop_reason() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        let mut response_citation = cite_t43("src/server.rs", "Json(summary)");
+        response_citation.snippet = "    not the real line".to_owned();
+        let route = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            response_citation,
+        );
+        let result = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(route)),
+            )
+            .expect("submit route with bad snippet");
+        assert_eq!(result.proposed, 2);
+        assert_eq!(result.kept, 1);
+        assert_eq!(result.dropped, 1);
+        assert_conservation(&result);
+        assert_eq!(result.drops.len(), 1);
+        assert_eq!(
+            result.drops[0].pointer,
+            "/paths/GET ~1api~1runs/responses/200"
+        );
+        assert_eq!(result.drops[0].element_kind, "statusCode");
+        assert_eq!(result.drops[0].drop_reason, "snippetMismatch");
+        assert!(result.drops[0].citation.is_some());
+
+        let stored_drops = app
+            .store()
+            .expect("store")
+            .list_drops_for_task("route:GET /api/runs")
+            .expect("list drops");
+        assert_eq!(stored_drops.len(), 1);
+        assert_eq!(stored_drops[0].drop_reason, "snippetMismatch");
+        assert_eq!(
+            stored_drops[0].pointer,
+            "/paths/GET ~1api~1runs/responses/200"
+        );
+        let row = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("route:GET /api/runs")
+            .expect("get fragment")
+            .expect("fragment row");
+        assert_eq!(row.kept_element_count, 1);
+    }
+
+    #[test]
+    fn submit_drops_comment_only_anchor_and_description_without_parent() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        let input = SchemaTaskInput::new(
+            "RunSummary",
+            SourceKind::LlmDraft,
+            cite_t43("src/server.rs", "pub struct RunSummary {"),
+        )
+        .with_property_span("seed", cite_t43("src/server.rs", "// pub seed: u64,"));
+        let task = build_schema_task(&input, &[]).expect("build llm schema task");
+        app.store_mut()
+            .expect("store")
+            .enqueue_task(&task)
+            .expect("enqueue schema task");
+        let schema_batch = app.next(Some(TaskKind::Schema), 10).expect("claim schema");
+        let schema = SchemaFragment {
+            task_id: "schema:RunSummary".to_owned(),
+            name: "RunSummary".to_owned(),
+            source_kind: SourceKind::LlmDraft,
+            citation: cite_t43("src/server.rs", "pub struct RunSummary {"),
+            description: None,
+            properties: BTreeMap::from([(
+                "seed".to_owned(),
+                PropertyDraft {
+                    schema_type: SchemaType::Integer,
+                    required: true,
+                    // A comment-only mention of `seed` must not anchor.
+                    citation: cite_t43("src/server.rs", "// pub seed: u64,"),
+                    description: Some("Stale inferred description.".to_owned()),
+                    properties: BTreeMap::new(),
+                    items: None,
+                },
+            )]),
+        };
+        let result = app
+            .submit_fragment(&schema_batch.claim_id, &DraftFragment::Schema(schema))
+            .expect("submit schema with comment-only anchor");
+        assert_eq!(result.proposed, 3);
+        assert_eq!(result.kept, 1);
+        assert_eq!(result.dropped, 2);
+        assert_conservation(&result);
+        let reasons: Vec<(&str, &str)> = result
+            .drops
+            .iter()
+            .map(|drop| (drop.pointer.as_str(), drop.drop_reason.as_str()))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                (
+                    "/components/schemas/RunSummary/properties/seed",
+                    "anchorMismatch"
+                ),
+                (
+                    "/components/schemas/RunSummary/properties/seed/description",
+                    "anchorMismatch"
+                ),
+            ]
+        );
+        assert_eq!(result.drops[0].element_kind, "requestField");
+        assert_eq!(result.drops[1].element_kind, "description");
+        assert_eq!(result.kept_elements[0].evidence, "cited");
+    }
+
+    #[test]
+    fn submit_drops_non_200_implicit_ok_marker() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        let mut route = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            cite_t43("src/server.rs", "Json(summary)"),
+        );
+        // `Json(` is an implicit-200 marker only; status 201 needs an
+        // explicit 201 literal or StatusCode::CREATED.
+        route.responses = BTreeMap::from([t43_response(
+            "201",
+            cite_t43("src/server.rs", "Json(summary)"),
+        )]);
+        let result = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(route)),
+            )
+            .expect("submit route with non-200 marker");
+        assert_eq!(result.proposed, 2);
+        assert_eq!(result.kept, 1);
+        assert_eq!(result.dropped, 1);
+        assert_conservation(&result);
+        assert_eq!(
+            result.drops[0].pointer,
+            "/paths/GET ~1api~1runs/responses/201"
+        );
+        assert_eq!(result.drops[0].element_kind, "statusCode");
+        assert_eq!(result.drops[0].drop_reason, "anchorMismatch");
+
+        // A line with an explicit 201 literal anchors the same response.
+        let (_dir2, repo2) = t43_axum_repo();
+        let mut app2 = App::init(&repo2).expect("init workspace");
+        app2.discover(&[]).expect("discover");
+        let route_batch2 = app2.next(Some(TaskKind::Route), 10).expect("claim route");
+        let mut route2 = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            cite_t43("src/server.rs", "Json(summary)"),
+        );
+        route2.responses = BTreeMap::from([t43_response(
+            "201",
+            cite_t43("src/server.rs", "let created: u16 = 201;"),
+        )]);
+        let result2 = app2
+            .submit_fragment(
+                &route_batch2.claim_id,
+                &DraftFragment::Route(Box::new(route2)),
+            )
+            .expect("submit route with explicit 201");
+        assert_eq!(result2.proposed, 2);
+        assert_eq!(result2.kept, 2);
+        assert_eq!(result2.dropped, 0);
+        assert_conservation(&result2);
+    }
+
+    #[test]
+    fn submit_drops_route_description_when_parent_operation_fails() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        let mut bad_operation = cite_t43("src/server.rs", "        .route(\"/api/runs\"");
+        bad_operation.snippet = "not the route line".to_owned();
+        let mut route =
+            t43_minimal_route(bad_operation, cite_t43("src/server.rs", "Json(summary)"));
+        route.summary = Some("Should be dropped with parent.".to_owned());
+        let result = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(route)),
+            )
+            .expect("submit route with bad operation");
+        assert_eq!(result.proposed, 3);
+        assert_eq!(result.kept, 1);
+        assert_eq!(result.dropped, 2);
+        assert_conservation(&result);
+        let drops: Vec<(&str, &str, &str)> = result
+            .drops
+            .iter()
+            .map(|drop| {
+                (
+                    drop.pointer.as_str(),
+                    drop.drop_reason.as_str(),
+                    drop.element_kind.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            drops,
+            vec![
+                ("/paths/GET ~1api~1runs", "snippetMismatch", "operation"),
+                (
+                    "/paths/GET ~1api~1runs/summary",
+                    "anchorMismatch",
+                    "description"
+                ),
+            ]
+        );
+        assert_eq!(
+            result
+                .kept_elements
+                .iter()
+                .map(|element| element.pointer.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/paths/GET ~1api~1runs/responses/200"]
+        );
+    }
+
+    #[test]
+    fn submit_wrong_claim_and_task_not_claimed_persist_nothing() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let schema_batch = app.next(Some(TaskKind::Schema), 10).expect("claim schema");
+        let fragment = DraftFragment::Schema(t43_schema_fragment());
+
+        let err = app
+            .submit_fragment("wrong-claim", &fragment)
+            .expect_err("wrong claim must fail");
+        assert!(matches!(
+            err,
+            AppError::TaskNotClaimed {
+                ref task_id,
+                ref claim_id,
+                ref status,
+            } if task_id == "schema:RunSummary"
+                && claim_id == "wrong-claim"
+                && status == "claimed"
+        ));
+        {
+            let store = app.store().expect("store");
+            assert_eq!(store.count_verified_fragments().expect("count"), 0);
+            assert_eq!(store.count_kept_elements().expect("count"), 0);
+            assert_eq!(store.count_drops().expect("count"), 0);
+            let task = store
+                .get_task("schema:RunSummary")
+                .expect("get task")
+                .expect("task row");
+            assert_eq!(task.status, TaskStatus::Claimed);
+            assert_eq!(
+                task.claim_id.as_deref(),
+                Some(schema_batch.claim_id.as_str())
+            );
+        }
+
+        // Invalid JSON also fails before mutating anything.
+        let err = app
+            .submit(&schema_batch.claim_id, "{not json")
+            .expect_err("invalid json");
+        assert!(matches!(err, AppError::Json(_)));
+        assert_eq!(
+            app.store()
+                .expect("store")
+                .count_verified_fragments()
+                .expect("count"),
+            0
+        );
+
+        // The correct claim still completes cleanly afterwards.
+        let result = app
+            .submit_fragment(&schema_batch.claim_id, &fragment)
+            .expect("correct claim succeeds");
+        assert_eq!(result.kept, 5);
+        let (count_before, drops_before) = {
+            let store = app.store().expect("store");
+            (
+                store.count_verified_fragments().expect("count"),
+                store.count_drops().expect("count"),
+            )
+        };
+
+        // Submitting again after the task is done is rejected with the
+        // current status and changes nothing.
+        let err = app
+            .submit_fragment("another-claim", &fragment)
+            .expect_err("done task is not claimed");
+        assert!(matches!(
+            err,
+            AppError::TaskNotClaimed { ref status, .. } if status == "done"
+        ));
+        let store = app.store().expect("store");
+        assert_eq!(
+            store.count_verified_fragments().expect("count"),
+            count_before
+        );
+        assert_eq!(store.count_drops().expect("count"), drops_before);
+    }
+
+    #[test]
+    fn submit_requeue_updates_canonical_fragment_and_completes_requeue_task() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        let mut route = t43_full_route();
+        let first = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(route.clone())),
+            )
+            .expect("first route submit");
+        assert_eq!(first.dropped, 0);
+
+        let mut requeue =
+            Task::pending("requeue:GET /api/runs", TaskKind::Requeue, "GET /api/runs");
+        requeue.payload_json = Some(
+            TaskPayload::Requeue(RequeuePayload::new(
+                "requeue:GET /api/runs",
+                "GET /api/runs",
+                "unexpectedStatus",
+            ))
+            .to_json()
+            .expect("requeue payload"),
+        );
+        app.store_mut()
+            .expect("store")
+            .enqueue_task(&requeue)
+            .expect("enqueue requeue");
+        let requeue_batch = app
+            .next(Some(TaskKind::Requeue), 10)
+            .expect("claim requeue");
+        assert_eq!(requeue_batch.tasks.len(), 1);
+        assert_eq!(requeue_batch.tasks[0].task_id, "requeue:GET /api/runs");
+
+        route.description = Some("Updated after probe mismatch.".to_owned());
+        let updated = app
+            .submit_fragment(
+                &requeue_batch.claim_id,
+                &DraftFragment::Route(Box::new(route)),
+            )
+            .expect("requeue submit");
+        assert_eq!(updated.task_id, "route:GET /api/runs");
+        assert_eq!(updated.claim_id, requeue_batch.claim_id);
+        assert_conservation(&updated);
+
+        let store = app.store().expect("store");
+        let canonical = store
+            .get_verified_fragment("route:GET /api/runs")
+            .expect("get canonical")
+            .expect("canonical row");
+        assert!(
+            canonical
+                .fragment_json
+                .contains("Updated after probe mismatch.")
+        );
+        let requeue_row = store
+            .get_task("requeue:GET /api/runs")
+            .expect("get requeue")
+            .expect("requeue row");
+        assert_eq!(requeue_row.status, TaskStatus::Done);
+        let canonical_row = store
+            .get_task("route:GET /api/runs")
+            .expect("get canonical task")
+            .expect("canonical task row");
+        assert_eq!(canonical_row.status, TaskStatus::Done);
+    }
+
+    #[test]
+    fn assemble_rejects_dangling_ref_without_writing_files() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        let mut route = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            cite_t43("src/server.rs", "Json(summary)"),
+        );
+        route.responses = BTreeMap::from([(
+            "200".to_owned(),
+            ResponseDraft {
+                content_type: Some("application/json".to_owned()),
+                schema_ref: Some("MissingSchema".to_owned()),
+                properties: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                citation: cite_t43("src/server.rs", "Json(summary)"),
+                description: None,
+            },
+        )]);
+        let result = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(route)),
+            )
+            .expect("submit route with dangling ref");
+        assert_eq!(result.dropped, 0);
+
+        let err = app.assemble(false).expect_err("dangling ref must fail");
+        assert!(matches!(
+            err,
+            AppError::Emit(EmitError::DanglingRef {
+                ref pointer,
+                ref target,
+            }) if pointer == "/paths/GET ~1api~1runs/responses/200"
+                && target == "MissingSchema"
+        ));
+        assert!(!repo.join(OPENAPI_FILENAME).exists());
+        assert!(!repo.join(EVIDENCE_FILENAME).exists());
+    }
+
+    #[test]
+    fn assemble_inline_evidence_and_repeated_runs_are_deterministic() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let (schema_result, route_result) = submit_t43_schema_and_route(&mut app);
+        assert_eq!(schema_result.dropped, 0);
+        assert_eq!(route_result.dropped, 0);
+
+        let first = app.assemble(false).expect("first assemble");
+        let yaml_first = fs::read_to_string(repo.join(OPENAPI_FILENAME)).expect("read yaml");
+        let sidecar_first = fs::read_to_string(repo.join(EVIDENCE_FILENAME)).expect("read sidecar");
+        let second = app.assemble(false).expect("second assemble");
+        assert_eq!(first.yaml, second.yaml);
+        assert_eq!(first.evidence_json, second.evidence_json);
+        assert_eq!(first.counts, second.counts);
+        assert_eq!(
+            yaml_first,
+            fs::read_to_string(repo.join(OPENAPI_FILENAME)).expect("read yaml again")
+        );
+        assert_eq!(
+            sidecar_first,
+            fs::read_to_string(repo.join(EVIDENCE_FILENAME)).expect("read sidecar again")
+        );
+        assert!(!first.yaml.contains("x-evidence"));
+
+        let inline = app.assemble(true).expect("inline assemble");
+        assert!(inline.yaml.contains("x-evidence:"));
+        assert!(inline.yaml.contains("evidence: \"cited\""));
+        assert_eq!(inline.evidence_json, first.evidence_json);
+        assert_eq!(inline.counts, first.counts);
+        assert_eq!(
+            fs::read_to_string(repo.join(OPENAPI_FILENAME)).expect("read inline yaml"),
+            inline.yaml
+        );
+    }
+
+    #[test]
+    fn assemble_empty_workspace_and_partial_schema_only_workspace() {
+        let (_dir, repo) = t43_axum_repo();
+        let app = App::init(&repo).expect("init workspace");
+        let empty = app.assemble(false).expect("assemble empty workspace");
+        assert_eq!(empty.paths, 0);
+        assert_eq!(empty.routes, 0);
+        assert_eq!(empty.schemas, 0);
+        assert!(empty.yaml.contains("paths: {}"));
+        assert!(empty.yaml.contains("openapi: \"3.1.0\""));
+
+        let (_dir2, repo2) = t43_axum_repo();
+        let mut app2 = App::init(&repo2).expect("init workspace");
+        app2.discover(&[]).expect("discover");
+        let schema_batch = app2.next(Some(TaskKind::Schema), 10).expect("claim schema");
+        app2.submit_fragment(
+            &schema_batch.claim_id,
+            &DraftFragment::Schema(t43_schema_fragment()),
+        )
+        .expect("submit schema");
+        let schema_only = app2.assemble(false).expect("assemble schema only");
+        assert_eq!(schema_only.paths, 0);
+        assert_eq!(schema_only.routes, 0);
+        assert_eq!(schema_only.schemas, 1);
+        assert!(schema_only.yaml.contains("paths: {}"));
+        assert!(schema_only.yaml.contains("components:"));
+        assert!(schema_only.yaml.contains("RunSummary:"));
+        assert!(!schema_only.yaml.contains("\"/api/runs\""));
+    }
+
+    #[test]
+    fn submit_unsupported_framework_uses_empty_fail_closed_anchor_rules() {
+        let (_dir, repo) = write_repo(&[("src/server.rs", T43_UNSUPPORTED_SOURCE)]);
+        let mut app = App::init(&repo).expect("init workspace");
+        let meta = app
+            .store()
+            .expect("store")
+            .get_meta()
+            .expect("meta")
+            .expect("meta row");
+        assert_eq!(meta.adapters_json, "[]");
+        let operation_citation = cite_in_source(
+            T43_UNSUPPORTED_SOURCE,
+            "src/server.rs",
+            "router.route(\"/api/runs\"",
+        );
+        let input = RouteTaskInput::new(
+            Method::Get,
+            "/api/runs",
+            Transport::Http,
+            DiscoverySource::AdapterStatic,
+            operation_citation,
+            None,
+        );
+        let task = build_route_task(&input, &[]).expect("build route task");
+        app.store_mut()
+            .expect("store")
+            .enqueue_task(&task)
+            .expect("enqueue route");
+        let batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        let route = t43_minimal_route(
+            cite_in_source(
+                T43_UNSUPPORTED_SOURCE,
+                "src/server.rs",
+                "router.route(\"/api/runs\"",
+            ),
+            cite_in_source(
+                T43_UNSUPPORTED_SOURCE,
+                "src/server.rs",
+                "let response = Json(summary);",
+            ),
+        );
+        let result = app
+            .submit_fragment(&batch.claim_id, &DraftFragment::Route(Box::new(route)))
+            .expect("submit unsupported route");
+        assert_eq!(result.proposed, 2);
+        assert_eq!(result.kept, 1);
+        assert_eq!(result.dropped, 1);
+        assert_eq!(result.drops[0].drop_reason, "anchorMismatch");
+        assert_eq!(
+            result.drops[0].pointer,
+            "/paths/GET ~1api~1runs/responses/200"
+        );
+    }
+
+    #[test]
+    fn submit_rejects_schema_source_kind_mismatch_without_mutating() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        let input = SchemaTaskInput::new(
+            "RunSummary",
+            SourceKind::LlmDraft,
+            cite_t43("src/server.rs", "pub struct RunSummary {"),
+        );
+        let task = build_schema_task(&input, &[]).expect("build llm schema task");
+        app.store_mut()
+            .expect("store")
+            .enqueue_task(&task)
+            .expect("enqueue schema task");
+        let batch = app.next(Some(TaskKind::Schema), 10).expect("claim schema");
+        assert_eq!(
+            batch.tasks[0].source_kind,
+            Some(SourceKind::LlmDraft),
+            "task payload records llm_draft"
+        );
+
+        // The task was claimed as llm_draft; the fragment must not be able to
+        // self-declare deterministic_static and bypass the citation gate.
+        let mut fragment = t43_schema_fragment();
+        assert_eq!(fragment.source_kind, SourceKind::DeterministicStatic);
+        let err = app
+            .submit_fragment(&batch.claim_id, &DraftFragment::Schema(fragment.clone()))
+            .expect_err("source_kind mismatch must be rejected");
+        assert!(matches!(
+            err,
+            AppError::SourceKindMismatch {
+                ref task_id,
+                expected: SourceKind::LlmDraft,
+                submitted: SourceKind::DeterministicStatic,
+            } if task_id == "schema:RunSummary"
+        ));
+        {
+            let store = app.store().expect("store");
+            assert_eq!(store.count_verified_fragments().expect("count"), 0);
+            assert_eq!(store.count_kept_elements().expect("count"), 0);
+            assert_eq!(store.count_drops().expect("count"), 0);
+            let row = store
+                .get_task("schema:RunSummary")
+                .expect("get task")
+                .expect("task row");
+            assert_eq!(row.status, TaskStatus::Claimed);
+            assert_eq!(row.claim_id.as_deref(), Some(batch.claim_id.as_str()));
+        }
+
+        // A matching llm_draft fragment still completes normally.
+        fragment.source_kind = SourceKind::LlmDraft;
+        let result = app
+            .submit_fragment(&batch.claim_id, &DraftFragment::Schema(fragment))
+            .expect("matching source_kind accepted");
+        assert_eq!(result.dropped, 0);
+        assert_eq!(result.kept, 5);
+    }
+
+    #[test]
+    fn assemble_remaps_dropped_route_parameter_evidence_indices() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+
+        let mut bad_limit = cite_t43("src/server.rs", "let limit = 10u64;");
+        bad_limit.snippet = "not the real line".to_owned();
+        let value_citation = cite_t43("src/server.rs", "let value = 1u64;");
+        let tags_citation = cite_t43("src/server.rs", "let tags = vec![\"a\"];");
+        let mut route = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            cite_t43("src/server.rs", "Json(summary)"),
+        );
+        route.parameters = vec![
+            ParameterDraft {
+                name: "limit".to_owned(),
+                location: ParameterLocation::Query,
+                required: false,
+                schema_type: SchemaType::Integer,
+                citation: bad_limit,
+                description: None,
+            },
+            ParameterDraft {
+                name: "value".to_owned(),
+                location: ParameterLocation::Query,
+                required: false,
+                schema_type: SchemaType::Integer,
+                citation: value_citation.clone(),
+                description: Some("Surviving first parameter.".to_owned()),
+            },
+            ParameterDraft {
+                name: "tags".to_owned(),
+                location: ParameterLocation::Query,
+                required: false,
+                schema_type: SchemaType::Array,
+                citation: tags_citation.clone(),
+                description: Some("Surviving second parameter.".to_owned()),
+            },
+        ];
+        let result = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(route)),
+            )
+            .expect("submit route with dropped parameter 0");
+        assert_eq!(result.dropped, 1);
+        assert_eq!(
+            result.drops[0].pointer,
+            "/paths/GET ~1api~1runs/parameters/0"
+        );
+        assert_conservation(&result);
+
+        let assembled = app.assemble(false).expect("assemble compacted route");
+        assert_eq!(assembled.paths, 1);
+        assert_eq!(assembled.routes, 1);
+        assert!(assembled.yaml.contains("name: \"value\""));
+        assert!(assembled.yaml.contains("name: \"tags\""));
+        assert!(!assembled.yaml.contains("name: \"limit\""));
+
+        let sidecar: serde_json::Value =
+            serde_json::from_str(&assembled.evidence_json).expect("sidecar json");
+        let elements = sidecar["elements"].as_object().expect("elements object");
+        let base = "/paths/GET ~1api~1runs";
+        let p0 = format!("{base}/parameters/0");
+        let p1 = format!("{base}/parameters/1");
+        assert_eq!(
+            elements[p0.as_str()]["citation"]["start_line"],
+            serde_json::json!(value_citation.start_line)
+        );
+        assert_eq!(
+            elements[p1.as_str()]["citation"]["start_line"],
+            serde_json::json!(tags_citation.start_line)
+        );
+        assert_eq!(
+            elements[format!("{base}/parameters/0/description").as_str()]["evidence"],
+            "inferred"
+        );
+        assert_eq!(
+            elements[format!("{base}/parameters/1/description").as_str()]["evidence"],
+            "inferred"
+        );
+        assert!(!elements.contains_key(&format!("{base}/parameters/2")));
+        assert!(!elements.contains_key(&format!("{base}/parameters/2/description")));
+    }
+
+    #[test]
+    fn anchor_identifier_from_pointer_handles_items_names_and_nested_arrays() {
+        // Real names called `items` under every structural parent keep their
+        // own identifier.
+        assert_eq!(
+            anchor_identifier_from_pointer("/components/schemas/RunSummary/properties/items"),
+            "items"
+        );
+        assert_eq!(
+            anchor_identifier_from_pointer("/components/schemas/items"),
+            "items"
+        );
+        assert_eq!(
+            anchor_identifier_from_pointer("/paths/GET ~1api/responses/200/headers/items"),
+            "items"
+        );
+        assert_eq!(
+            anchor_identifier_from_pointer("/paths/GET ~1api/responses/200/properties/items"),
+            "items"
+        );
+        // Item markers (including nested multi-dimensional arrays) walk back
+        // to the owning property/header/schema identifier.
+        assert_eq!(
+            anchor_identifier_from_pointer("/components/schemas/RunSummary/properties/tags/items"),
+            "tags"
+        );
+        assert_eq!(
+            anchor_identifier_from_pointer(
+                "/components/schemas/RunSummary/properties/tags/items/items"
+            ),
+            "tags"
+        );
+        assert_eq!(
+            anchor_identifier_from_pointer("/components/schemas/RunSummary/properties/items/items"),
+            "items"
+        );
+        assert_eq!(
+            anchor_identifier_from_pointer(
+                "/paths/GET ~1api/requestBody/properties/tags/items/items"
+            ),
+            "tags"
+        );
+    }
+
+    #[test]
+    fn submit_requeue_drops_are_attributed_to_canonical_task() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        app.submit_fragment(
+            &route_batch.claim_id,
+            &DraftFragment::Route(Box::new(t43_full_route())),
+        )
+        .expect("first route submit");
+
+        let mut requeue =
+            Task::pending("requeue:GET /api/runs", TaskKind::Requeue, "GET /api/runs");
+        requeue.payload_json = Some(
+            TaskPayload::Requeue(RequeuePayload::new(
+                "requeue:GET /api/runs",
+                "GET /api/runs",
+                "unexpectedStatus",
+            ))
+            .to_json()
+            .expect("requeue payload"),
+        );
+        app.store_mut()
+            .expect("store")
+            .enqueue_task(&requeue)
+            .expect("enqueue requeue");
+        let requeue_batch = app
+            .next(Some(TaskKind::Requeue), 10)
+            .expect("claim requeue");
+
+        let mut bad_response = cite_t43("src/server.rs", "Json(summary)");
+        bad_response.snippet = "not the real response line".to_owned();
+        let route = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            bad_response,
+        );
+        let result = app
+            .submit_fragment(
+                &requeue_batch.claim_id,
+                &DraftFragment::Route(Box::new(route)),
+            )
+            .expect("requeue submit with drop");
+        assert_eq!(result.task_id, "route:GET /api/runs");
+        assert_eq!(result.dropped, 1);
+        assert_eq!(
+            result.drops[0].pointer,
+            "/paths/GET ~1api~1runs/responses/200"
+        );
+
+        let store = app.store().expect("store");
+        let canonical_drops = store
+            .list_drops_for_task("route:GET /api/runs")
+            .expect("canonical drops");
+        assert_eq!(canonical_drops.len(), 1);
+        assert_eq!(
+            canonical_drops[0].pointer,
+            "/paths/GET ~1api~1runs/responses/200"
+        );
+        assert!(
+            store
+                .list_drops_for_task("requeue:GET /api/runs")
+                .expect("requeue drops")
+                .is_empty()
+        );
+        let requeue_row = store
+            .get_task("requeue:GET /api/runs")
+            .expect("get requeue")
+            .expect("requeue row");
+        assert_eq!(requeue_row.status, TaskStatus::Done);
+    }
+
+    #[test]
+    fn submit_requeue_requires_canonical_task_row() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        let mut requeue =
+            Task::pending("requeue:GET /api/runs", TaskKind::Requeue, "GET /api/runs");
+        requeue.payload_json = Some(
+            TaskPayload::Requeue(RequeuePayload::new(
+                "requeue:GET /api/runs",
+                "GET /api/runs",
+                "unexpectedStatus",
+            ))
+            .to_json()
+            .expect("requeue payload"),
+        );
+        app.store_mut()
+            .expect("store")
+            .enqueue_task(&requeue)
+            .expect("enqueue requeue");
+        let batch = app
+            .next(Some(TaskKind::Requeue), 10)
+            .expect("claim requeue");
+        let route = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            cite_t43("src/server.rs", "Json(summary)"),
+        );
+        let err = app
+            .submit_fragment(&batch.claim_id, &DraftFragment::Route(Box::new(route)))
+            .expect_err("missing canonical task must be rejected");
+        assert!(matches!(
+            err,
+            AppError::TaskNotFound { ref task_id } if task_id == "route:GET /api/runs"
+        ));
+        let store = app.store().expect("store");
+        assert_eq!(store.count_verified_fragments().expect("count"), 0);
+        assert_eq!(store.count_drops().expect("count"), 0);
+        let row = store
+            .get_task("requeue:GET /api/runs")
+            .expect("get requeue")
+            .expect("requeue row");
+        assert_eq!(row.status, TaskStatus::Claimed);
+    }
+
+    #[test]
+    fn assemble_omits_route_whose_operation_was_dropped() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        let mut bad_operation = cite_t43("src/server.rs", "        .route(\"/api/runs\"");
+        bad_operation.snippet = "not the route line".to_owned();
+        let route = t43_minimal_route(bad_operation, cite_t43("src/server.rs", "Json(summary)"));
+        let result = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(route)),
+            )
+            .expect("submit route with dropped operation");
+        assert_eq!(result.proposed, 2);
+        assert_eq!(result.kept, 1);
+        assert_eq!(result.dropped, 1);
+        assert_conservation(&result);
+
+        let assembled = app.assemble(false).expect("assemble omitted operation");
+        assert_eq!(assembled.paths, 0);
+        assert_eq!(assembled.routes, 0);
+        assert!(assembled.yaml.contains("paths: {}"));
+        assert!(!assembled.yaml.contains("/api/runs"));
+        let sidecar: serde_json::Value =
+            serde_json::from_str(&assembled.evidence_json).expect("sidecar json");
+        assert_eq!(
+            sidecar["elements"].as_object().map(serde_json::Map::len),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn assemble_schema_with_dropped_properties_has_complete_evidence() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        let declaration = cite_t43("src/server.rs", "pub struct RunSummary {");
+        let input = SchemaTaskInput::new("RunSummary", SourceKind::LlmDraft, declaration.clone())
+            .with_property_span("id", cite_t43("src/server.rs", "pub id: String,"));
+        let task = build_schema_task(&input, &[]).expect("build llm schema task");
+        app.store_mut()
+            .expect("store")
+            .enqueue_task(&task)
+            .expect("enqueue schema task");
+        let schema_batch = app.next(Some(TaskKind::Schema), 10).expect("claim schema");
+
+        let mut bad_seed = cite_t43("src/server.rs", "    pub seed: u64,");
+        bad_seed.snippet = "not the real field line".to_owned();
+        let schema = SchemaFragment {
+            task_id: "schema:RunSummary".to_owned(),
+            name: "RunSummary".to_owned(),
+            source_kind: SourceKind::LlmDraft,
+            citation: declaration,
+            description: Some("Summary metadata for a simulation run.".to_owned()),
+            properties: BTreeMap::from([
+                (
+                    "id".to_owned(),
+                    PropertyDraft {
+                        schema_type: SchemaType::String,
+                        required: true,
+                        citation: cite_t43("src/server.rs", "pub id: String,"),
+                        description: None,
+                        properties: BTreeMap::new(),
+                        items: None,
+                    },
+                ),
+                (
+                    "seed".to_owned(),
+                    PropertyDraft {
+                        schema_type: SchemaType::Integer,
+                        required: true,
+                        citation: bad_seed,
+                        description: Some("Dropped child description.".to_owned()),
+                        properties: BTreeMap::new(),
+                        items: None,
+                    },
+                ),
+            ]),
+        };
+        let result = app
+            .submit_fragment(&schema_batch.claim_id, &DraftFragment::Schema(schema))
+            .expect("submit schema with dropped property");
+        assert_eq!(result.proposed, 5);
+        assert_eq!(result.kept, 3);
+        assert_eq!(result.dropped, 2);
+        assert_conservation(&result);
+
+        let assembled = app.assemble(false).expect("assemble pruned schema");
+        assert_eq!(assembled.schemas, 1);
+        assert!(assembled.yaml.contains("RunSummary:"));
+        assert!(assembled.yaml.contains("id:"));
+        assert!(!assembled.yaml.contains("seed:"));
+        assert!(!assembled.yaml.contains("Dropped child description."));
+
+        let sidecar: serde_json::Value =
+            serde_json::from_str(&assembled.evidence_json).expect("sidecar json");
+        let elements = sidecar["elements"].as_object().expect("elements object");
+        let keys: Vec<&str> = elements.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "/components/schemas/RunSummary",
+                "/components/schemas/RunSummary/description",
+                "/components/schemas/RunSummary/properties/id",
+            ]
+        );
+        assert_eq!(
+            elements["/components/schemas/RunSummary"]["evidence"],
+            "cited"
+        );
+        assert_eq!(
+            elements["/components/schemas/RunSummary/description"]["evidence"],
+            "inferred"
+        );
+        assert_eq!(
+            elements["/components/schemas/RunSummary/properties/id"]["evidence"],
+            "cited"
+        );
+        assert_eq!(assembled.counts.evidence_elements, 3);
+    }
+
+    #[test]
+    fn assemble_rejects_malformed_stored_fragment_and_evidence_json() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        let fragment = DraftFragment::Schema(t43_schema_fragment());
+        let mut bad_fragment =
+            verified_fragment_from_draft(&fragment, "{}", 0, "2026-01-01T00:00:00Z").expect("row");
+        bad_fragment.fragment_json = "{not json".to_owned();
+        app.store_mut()
+            .expect("store")
+            .upsert_verified_fragment(&bad_fragment)
+            .expect("upsert bad fragment");
+        let err = app.assemble(false).expect_err("malformed fragment_json");
+        assert!(matches!(
+            err,
+            AppError::InvalidStoredFragment { ref reason, .. }
+                if reason.contains("fragment_json")
+        ));
+
+        let bad_evidence =
+            verified_fragment_from_draft(&fragment, "{not json", 0, "2026-01-01T00:00:00Z")
+                .expect("row");
+        app.store_mut()
+            .expect("store")
+            .upsert_verified_fragment(&bad_evidence)
+            .expect("upsert bad evidence");
+        let err = app.assemble(false).expect_err("malformed evidence_json");
+        assert!(matches!(
+            err,
+            AppError::InvalidStoredFragment { ref reason, .. }
+                if reason.contains("evidence_json")
+        ));
+        assert!(!repo.join(OPENAPI_FILENAME).exists());
+        assert!(!repo.join(EVIDENCE_FILENAME).exists());
+    }
+
+    #[test]
+    fn assemble_validates_stored_row_metadata_against_fragment_and_evidence() {
+        type Mutation = (
+            &'static str,
+            Box<dyn Fn(&mut VerifiedFragment, &mut FragmentEvidence)>,
+        );
+        let cases: Vec<Mutation> = vec![
+            (
+                "row kind",
+                Box::new(|row: &mut VerifiedFragment, _: &mut FragmentEvidence| {
+                    row.kind = "route".to_owned();
+                }),
+            ),
+            (
+                "row task_id",
+                Box::new(|row: &mut VerifiedFragment, _: &mut FragmentEvidence| {
+                    row.task_id = "schema:Other".to_owned();
+                }),
+            ),
+            (
+                "row target_key",
+                Box::new(|row: &mut VerifiedFragment, _: &mut FragmentEvidence| {
+                    row.target_key = "Other".to_owned();
+                }),
+            ),
+            (
+                "evidence task_id",
+                Box::new(
+                    |_: &mut VerifiedFragment, evidence: &mut FragmentEvidence| {
+                        evidence.task_id = "schema:Other".to_owned();
+                    },
+                ),
+            ),
+            (
+                "evidence kind",
+                Box::new(
+                    |_: &mut VerifiedFragment, evidence: &mut FragmentEvidence| {
+                        evidence.kind = "route".to_owned();
+                    },
+                ),
+            ),
+            (
+                "evidence target_key",
+                Box::new(
+                    |_: &mut VerifiedFragment, evidence: &mut FragmentEvidence| {
+                        evidence.target_key = "Other".to_owned();
+                    },
+                ),
+            ),
+        ];
+        for (needle, mutate) in cases {
+            let (_dir, repo) = t43_axum_repo();
+            let mut app = App::init(&repo).expect("init workspace");
+            let fragment = DraftFragment::Schema(t43_schema_fragment());
+            let mut evidence = FragmentEvidence {
+                task_id: fragment.task_id().to_owned(),
+                kind: fragment.kind().as_str().to_owned(),
+                target_key: fragment.target_key(),
+                kept: Vec::new(),
+            };
+            let mut row = verified_fragment_from_draft(&fragment, "{}", 0, "2026-01-01T00:00:00Z")
+                .expect("row");
+            mutate(&mut row, &mut evidence);
+            row.evidence_json = serde_json::to_string(&evidence).expect("evidence json");
+            app.store_mut()
+                .expect("store")
+                .upsert_verified_fragment(&row)
+                .expect("upsert mutated row");
+            let err = app
+                .assemble(false)
+                .expect_err("mismatched stored metadata must be rejected");
+            assert!(
+                matches!(
+                    err,
+                    AppError::InvalidStoredFragment { ref reason, .. }
+                        if reason.contains(needle)
+                ),
+                "expected InvalidStoredFragment mentioning {needle:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assemble_rejects_conflicting_security_scheme() {
+        const CONFLICT_SOURCE: &str = r#"use axum::{Router, routing::get, Json};
+use serde::Serialize;
+
+pub fn build() -> Router {
+    Router::new()
+        .route("/api/a", get(get_a))
+        .route("/api/b", get(get_b))
+}
+
+async fn get_a() -> Json<String> {
+    Json("a".to_owned())
+}
+
+async fn get_b() -> Json<String> {
+    Json("b".to_owned())
+}
+
+fn require_write_gate() -> bool {
+    true
+}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("Cargo.toml", AXUM_CARGO),
+            ("src/server.rs", CONFLICT_SOURCE),
+        ]);
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let batch = app.next(Some(TaskKind::Route), 10).expect("claim routes");
+        assert_eq!(batch.tasks.len(), 2);
+
+        let specs = [
+            ("/api/a", "async fn get_a()", "Json(\"a\"", "bearer", None),
+            (
+                "/api/b",
+                "async fn get_b()",
+                "Json(\"b\"",
+                "api_key",
+                Some("X-API-Key"),
+            ),
+        ];
+        for (path, handler_needle, response_needle, scheme, header_name) in specs {
+            let mut responses = BTreeMap::new();
+            responses.insert(
+                "200".to_owned(),
+                ResponseDraft {
+                    content_type: Some("application/json".to_owned()),
+                    schema_ref: None,
+                    properties: BTreeMap::new(),
+                    headers: BTreeMap::new(),
+                    citation: cite_in_source(CONFLICT_SOURCE, "src/server.rs", response_needle),
+                    description: None,
+                },
+            );
+            let route = RouteFragment {
+                task_id: format!("route:GET {path}"),
+                method: Method::Get,
+                path: path.to_owned(),
+                transport: Transport::Http,
+                operation_citation: cite_in_source(
+                    CONFLICT_SOURCE,
+                    "src/server.rs",
+                    &format!(".route(\"{path}\""),
+                ),
+                handler_citation: cite_in_source(CONFLICT_SOURCE, "src/server.rs", handler_needle),
+                summary: None,
+                description: None,
+                security: Some(SecurityDraft {
+                    scheme: scheme.to_owned(),
+                    name: "sharedAuth".to_owned(),
+                    header_name: header_name.map(str::to_owned),
+                    citation: cite_in_source(
+                        CONFLICT_SOURCE,
+                        "src/server.rs",
+                        "fn require_write_gate()",
+                    ),
+                }),
+                parameters: Vec::new(),
+                request_body: None,
+                responses,
+            };
+            let result = app
+                .submit_fragment(&batch.claim_id, &DraftFragment::Route(Box::new(route)))
+                .expect("submit route");
+            assert_eq!(result.dropped, 0);
+            assert_eq!(result.kept, 3);
+        }
+
+        let err = app
+            .assemble(false)
+            .expect_err("conflicting scheme must fail");
+        assert!(matches!(
+            err,
+            AppError::Emit(EmitError::ConflictingSecurityScheme { ref name })
+                if name == "sharedAuth"
+        ));
+        assert!(!repo.join(OPENAPI_FILENAME).exists());
+        assert!(!repo.join(EVIDENCE_FILENAME).exists());
+    }
+
+    #[test]
+    fn assemble_end_to_end_inline_route_emits_nested_fields_and_evidence() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+
+        let request_body = RequestBodyDraft {
+            content_type: "application/json".to_owned(),
+            schema_ref: None,
+            properties: BTreeMap::from([(
+                "seed".to_owned(),
+                PropertyDraft {
+                    schema_type: SchemaType::Integer,
+                    required: true,
+                    citation: cite_t43("src/server.rs", "    pub seed: u64,"),
+                    description: None,
+                    properties: BTreeMap::new(),
+                    items: None,
+                },
+            )]),
+            citation: cite_t43("src/server.rs", "let ok = true;"),
+            description: None,
+        };
+        let response = ResponseDraft {
+            content_type: Some("application/json".to_owned()),
+            schema_ref: None,
+            properties: BTreeMap::from([
+                (
+                    "ok".to_owned(),
+                    PropertyDraft {
+                        schema_type: SchemaType::Boolean,
+                        required: true,
+                        citation: cite_t43("src/server.rs", "let ok = true;"),
+                        description: None,
+                        properties: BTreeMap::new(),
+                        items: None,
+                    },
+                ),
+                (
+                    "tags".to_owned(),
+                    PropertyDraft {
+                        schema_type: SchemaType::Array,
+                        required: false,
+                        citation: cite_t43("src/server.rs", "let tags = vec![\"a\"];"),
+                        description: None,
+                        properties: BTreeMap::new(),
+                        items: Some(Box::new(PropertyDraft {
+                            schema_type: SchemaType::String,
+                            required: false,
+                            citation: cite_t43("src/server.rs", "let tags = vec![\"a\"];"),
+                            description: None,
+                            properties: BTreeMap::new(),
+                            items: None,
+                        })),
+                    },
+                ),
+            ]),
+            headers: BTreeMap::new(),
+            citation: cite_t43("src/server.rs", "Json(summary)"),
+            description: None,
+        };
+        let route = RouteFragment {
+            task_id: "route:GET /api/runs".to_owned(),
+            method: Method::Get,
+            path: "/api/runs".to_owned(),
+            transport: Transport::Http,
+            operation_citation: cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            handler_citation: cite_t43("src/server.rs", "async fn get_runs()"),
+            summary: None,
+            description: None,
+            security: None,
+            parameters: Vec::new(),
+            request_body: Some(request_body),
+            responses: BTreeMap::from([("200".to_owned(), response)]),
+        };
+        let result = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(route)),
+            )
+            .expect("submit inline route");
+        assert_eq!(result.dropped, 0);
+        assert_conservation(&result);
+        assert_eq!(result.kept, 7);
+
+        let assembled = app.assemble(false).expect("assemble inline route");
+        assert_eq!(assembled.paths, 1);
+        assert_eq!(assembled.routes, 1);
+        assert_eq!(assembled.schemas, 0);
+        assert!(assembled.yaml.contains("\"/api/runs\":"));
+        assert!(assembled.yaml.contains("requestBody:"));
+        assert!(assembled.yaml.contains("seed:"));
+        assert!(assembled.yaml.contains("ok:"));
+        assert!(assembled.yaml.contains("tags:"));
+        assert!(assembled.yaml.contains("items:"));
+
+        let sidecar: serde_json::Value =
+            serde_json::from_str(&assembled.evidence_json).expect("sidecar json");
+        let elements = sidecar["elements"].as_object().expect("elements object");
+        let base = "/paths/GET ~1api~1runs";
+        let expected = [
+            format!("{base}/requestBody"),
+            format!("{base}/requestBody/properties/seed"),
+            format!("{base}/responses/200"),
+            format!("{base}/responses/200/properties/ok"),
+            format!("{base}/responses/200/properties/tags"),
+            format!("{base}/responses/200/properties/tags/items"),
+        ];
+        for pointer in &expected {
+            let entry = elements
+                .get(pointer.as_str())
+                .unwrap_or_else(|| panic!("missing evidence for {pointer}"));
+            assert_eq!(entry["citation"]["file"], "src/server.rs");
+        }
+        for kept in &result.kept_elements {
+            assert!(
+                elements.contains_key(kept.pointer.as_str()),
+                "kept pointer {} missing from sidecar",
+                kept.pointer
+            );
+        }
+    }
+
+    #[test]
+    fn assemble_writes_temp_siblings_and_cleans_up_on_failure() {
+        let (_dir, repo) = t43_axum_repo();
+        let app = App::init(&repo).expect("init workspace");
+
+        let temp_entries = |repo: &Path| -> Vec<String> {
+            fs::read_dir(repo)
+                .expect("read repo")
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| {
+                    name.starts_with(".openapi.yaml.tmp") || name.starts_with(".evidence.json.tmp")
+                })
+                .collect()
+        };
+
+        // Make the final evidence rename fail (a directory blocks rename to
+        // `evidence.json`): temp siblings must be cleaned up.
+        fs::create_dir(repo.join(EVIDENCE_FILENAME)).expect("blocking directory");
+        let err = app.assemble(false).expect_err("rename failure must error");
+        assert!(matches!(err, AppError::Io(_)));
+        assert!(
+            temp_entries(&repo).is_empty(),
+            "temp files leaked after failure: {:?}",
+            temp_entries(&repo)
+        );
+
+        fs::remove_dir(repo.join(EVIDENCE_FILENAME)).expect("remove blocker");
+        app.assemble(false).expect("assemble succeeds");
+        assert!(temp_entries(&repo).is_empty());
+        assert!(repo.join(OPENAPI_FILENAME).is_file());
+        assert!(repo.join(EVIDENCE_FILENAME).is_file());
     }
 }
