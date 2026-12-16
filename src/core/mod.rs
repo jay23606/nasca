@@ -7,5 +7,6 @@ pub mod citation;
 pub mod discovery;
 pub mod evidence;
 pub mod formal_oracle;
+pub mod fragment;
 pub mod merge;
 pub mod probe;
