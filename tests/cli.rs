@@ -1,0 +1,680 @@
+//! Parser and end-to-end tests for the T4.4 `clap` CLI surface.
+//!
+//! Uses only std process invocation via `CARGO_BIN_EXE_nasca` plus the
+//! existing `tempfile` dev-dependency; no extra test crates.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use clap::Parser;
+use clap::error::ErrorKind;
+use nasca::cli::commands::KindArg;
+use nasca::cli::{Cli, Command as CliCommand};
+use serde_json::Value;
+use tempfile::tempdir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_nasca");
+
+const AXUM_CARGO: &str = r#"[package]
+name = "fixture"
+
+[dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+"#;
+
+const AXUM_SOURCE: &str = r#"use axum::{Router, routing::get, Json};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct RunSummary {
+    pub id: String,
+    pub seed: u64,
+}
+
+pub fn build() -> Router {
+    Router::new()
+        .route("/api/runs", get(get_runs))
+        .route_service("/operator", ServeFile::new("operator.html"))
+}
+
+async fn get_runs() -> Json<RunSummary> {
+    let summary = RunSummary { id: "run".to_owned(), seed: 7 };
+    Json(summary)
+}
+"#;
+
+fn write_repo(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempdir().expect("tempdir");
+    for (rel, content) in files {
+        let path = dir.path().join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(&path, content).expect("write fixture");
+    }
+    let root = dir.path().to_path_buf();
+    (dir, root)
+}
+
+fn axum_repo() -> (tempfile::TempDir, PathBuf) {
+    write_repo(&[("Cargo.toml", AXUM_CARGO), ("src/server.rs", AXUM_SOURCE)])
+}
+
+fn repo_str(repo: &Path) -> &str {
+    repo.to_str().expect("UTF-8 temp path")
+}
+
+fn git_head(repo: &Path) -> String {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn run_args<I, S>(args: I) -> Output
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    Command::new(BIN).args(args).output().expect("spawn nasca")
+}
+
+fn run_args_with_stdin(args: &[&str], stdin: &str) -> Output {
+    let mut child = Command::new(BIN)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn nasca");
+    {
+        let mut handle = child.stdin.take().expect("piped stdin");
+        handle.write_all(stdin.as_bytes()).expect("write stdin");
+    }
+    child.wait_with_output().expect("wait for nasca")
+}
+
+fn parse_stdout_json(output: &Output) -> Value {
+    assert!(
+        output.status.success(),
+        "expected success, got {:?}; stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "stdout is not JSON ({err}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+fn parse_stderr_json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stderr).unwrap_or_else(|err| {
+        panic!(
+            "stderr is not JSON ({err}): {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn assert_exit_code(output: &Output, expected: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "unexpected exit code; stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn find_line(source: &str, needle: &str) -> (u32, String) {
+    let matches: Vec<(u32, String)> = source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(needle))
+        .map(|(index, line)| (index as u32 + 1, line.to_owned()))
+        .collect();
+    assert_eq!(matches.len(), 1, "expected one fixture line for {needle:?}");
+    matches[0].clone()
+}
+
+fn citation_json(source: &str, file: &str, needle: &str) -> Value {
+    let (line, snippet) = find_line(source, needle);
+    serde_json::json!({
+        "file": file,
+        "start_line": line,
+        "end_line": line,
+        "snippet": snippet,
+    })
+}
+
+fn minimal_schema_fragment(source: &str) -> Value {
+    serde_json::json!({
+        "kind": "schema",
+        "task_id": "schema:RunSummary",
+        "name": "RunSummary",
+        "source_kind": "deterministic_static",
+        "citation": citation_json(source, "src/server.rs", "pub struct RunSummary {"),
+        "properties": {},
+    })
+}
+
+fn init_and_discover(repo: &Path) -> Value {
+    let init = run_args(["init", repo_str(repo), "--json"]);
+    parse_stdout_json(&init);
+    let discover = run_args(["discover", "--repo", repo_str(repo), "--json"]);
+    parse_stdout_json(&discover)
+}
+
+#[test]
+fn parser_defaults_and_global_flags() {
+    let cli = Cli::try_parse_from(["nasca", "init"]).expect("parse init");
+    assert!(cli.repo.is_none());
+    assert!(!cli.json);
+    match cli.command {
+        CliCommand::Init(args) => assert!(args.repo.is_none()),
+        other => panic!("expected init, got {other:?}"),
+    }
+
+    let cli =
+        Cli::try_parse_from(["nasca", "init", "/tmp/repo", "--json"]).expect("parse init repo");
+    assert!(cli.json);
+    match cli.command {
+        CliCommand::Init(args) => assert_eq!(args.repo, Some(PathBuf::from("/tmp/repo"))),
+        other => panic!("expected init, got {other:?}"),
+    }
+
+    // Global options are accepted after the subcommand too.
+    let cli = Cli::try_parse_from(["nasca", "next", "--repo", "/tmp/repo", "--json"])
+        .expect("parse global flags after subcommand");
+    assert!(cli.json);
+    assert_eq!(cli.repo, Some(PathBuf::from("/tmp/repo")));
+    match cli.command {
+        CliCommand::Next(args) => {
+            assert!(args.kind.is_none());
+            assert_eq!(args.batch, 1);
+        }
+        other => panic!("expected next, got {other:?}"),
+    }
+}
+
+#[test]
+fn parser_discover_includes_and_repo_positional() {
+    let cli = Cli::try_parse_from([
+        "nasca",
+        "discover",
+        "/tmp/repo",
+        "--include",
+        "src/**",
+        "--include",
+        "tests/**",
+    ])
+    .expect("parse discover");
+    match cli.command {
+        CliCommand::Discover(args) => {
+            assert_eq!(args.repo, Some(PathBuf::from("/tmp/repo")));
+            assert_eq!(
+                args.include,
+                vec!["src/**".to_owned(), "tests/**".to_owned()]
+            );
+        }
+        other => panic!("expected discover, got {other:?}"),
+    }
+}
+
+#[test]
+fn parser_next_flags_and_validation() {
+    let cli = Cli::try_parse_from(["nasca", "next", "--kind", "route", "--batch", "3"])
+        .expect("parse next");
+    match cli.command {
+        CliCommand::Next(args) => {
+            assert_eq!(args.kind, Some(KindArg::Route));
+            assert_eq!(args.batch, 3);
+        }
+        other => panic!("expected next, got {other:?}"),
+    }
+
+    for kind in ["schema", "route", "requeue"] {
+        let cli = Cli::try_parse_from(["nasca", "next", "--kind", kind]).expect("parse kind");
+        match cli.command {
+            CliCommand::Next(args) => assert!(args.kind.is_some()),
+            other => panic!("expected next, got {other:?}"),
+        }
+    }
+
+    let err =
+        Cli::try_parse_from(["nasca", "next", "--batch", "0"]).expect_err("reject zero batch");
+    assert_eq!(err.kind(), ErrorKind::ValueValidation);
+    let err = Cli::try_parse_from(["nasca", "next", "--batch", "abc"])
+        .expect_err("reject non-numeric batch");
+    assert_eq!(err.kind(), ErrorKind::ValueValidation);
+    let err =
+        Cli::try_parse_from(["nasca", "next", "--kind", "bogus"]).expect_err("reject unknown kind");
+    assert_eq!(err.kind(), ErrorKind::InvalidValue);
+    let err =
+        Cli::try_parse_from(["nasca", "next", "--batch=-1"]).expect_err("reject negative batch");
+    assert_eq!(err.kind(), ErrorKind::ValueValidation);
+}
+
+#[test]
+fn parser_submit_and_assemble_flags() {
+    let cli = Cli::try_parse_from(["nasca", "submit", "fragment.json", "--claim-id", "claim-1"])
+        .expect("parse submit");
+    match cli.command {
+        CliCommand::Submit(args) => {
+            assert_eq!(args.file, PathBuf::from("fragment.json"));
+            assert_eq!(args.claim_id, "claim-1");
+        }
+        other => panic!("expected submit, got {other:?}"),
+    }
+
+    let cli =
+        Cli::try_parse_from(["nasca", "submit", "-", "--claim-id", "c"]).expect("stdin submit");
+    match cli.command {
+        CliCommand::Submit(args) => assert_eq!(args.file, PathBuf::from("-")),
+        other => panic!("expected submit, got {other:?}"),
+    }
+
+    let err = Cli::try_parse_from(["nasca", "submit", "fragment.json"])
+        .expect_err("claim id is required");
+    assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    let err =
+        Cli::try_parse_from(["nasca", "submit", "--claim-id", "c"]).expect_err("file required");
+    assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+
+    let cli = Cli::try_parse_from(["nasca", "assemble"]).expect("parse assemble");
+    match cli.command {
+        CliCommand::Assemble(args) => assert!(!args.inline_evidence),
+        other => panic!("expected assemble, got {other:?}"),
+    }
+    let cli = Cli::try_parse_from(["nasca", "assemble", "--inline-evidence"])
+        .expect("parse assemble inline");
+    match cli.command {
+        CliCommand::Assemble(args) => assert!(args.inline_evidence),
+        other => panic!("expected assemble, got {other:?}"),
+    }
+}
+
+#[test]
+fn parser_rejects_unknown_flags_and_subcommands() {
+    let err = Cli::try_parse_from(["nasca", "next", "--bogus"]).expect_err("unknown flag");
+    assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+    let err = Cli::try_parse_from(["nasca", "--nope"]).expect_err("unknown global flag");
+    assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+    let err = Cli::try_parse_from(["nasca", "frobnicate"]).expect_err("unknown subcommand");
+    assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+}
+
+#[test]
+fn init_json_and_human_outputs() {
+    let (_dir, repo) = axum_repo();
+
+    let output = run_args(["init", repo_str(&repo), "--json"]);
+    let json = parse_stdout_json(&output);
+    assert_eq!(
+        json["repo_root"],
+        Value::String(
+            fs::canonicalize(&repo)
+                .expect("canonicalize")
+                .display()
+                .to_string()
+        )
+    );
+    assert!(
+        json["workspace_path"]
+            .as_str()
+            .expect("workspace_path")
+            .ends_with(".nasca/state.db")
+    );
+    assert_eq!(json["git_commit"], Value::String(git_head(&repo)));
+    assert_eq!(json["adapters"], serde_json::json!(["rust-axum"]));
+    assert!(
+        json["created_at"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+
+    let human = run_args(["init", "--repo", repo_str(&repo)]);
+    assert_exit_code(&human, 0);
+    assert!(human.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("initialized workspace at"), "{stdout}");
+    assert!(stdout.contains("adapters: rust-axum"), "{stdout}");
+}
+
+#[test]
+fn discover_json_with_axum_fixture() {
+    let (_dir, repo) = axum_repo();
+    let summary = init_and_discover(&repo);
+
+    assert_eq!(summary["adapters_used"], serde_json::json!(["rust-axum"]));
+    assert_eq!(summary["schemas_enqueued"], 1);
+    assert_eq!(summary["routes_enqueued"], 1);
+    assert_eq!(summary["exclusions"], 1);
+    assert_eq!(summary["tasks_total"], 3);
+}
+
+#[test]
+fn discover_honors_include_and_positional_repo() {
+    let (_dir, repo) = axum_repo();
+    let init = run_args(["init", repo_str(&repo), "--json"]);
+    parse_stdout_json(&init);
+
+    let output = run_args(["discover", repo_str(&repo), "--include", "src/**", "--json"]);
+    let summary = parse_stdout_json(&output);
+    assert_eq!(summary["routes_enqueued"], 1);
+    assert_eq!(summary["schemas_enqueued"], 1);
+
+    let human = run_args(["discover", "--repo", repo_str(&repo)]);
+    assert_exit_code(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("adapters: rust-axum"), "{stdout}");
+    assert!(stdout.contains("tasks total:"), "{stdout}");
+}
+
+#[test]
+fn next_json_claims_batch_and_human_output() {
+    let (_dir, repo) = axum_repo();
+    init_and_discover(&repo);
+
+    let output = run_args(["next", "--repo", repo_str(&repo), "--json"]);
+    let batch = parse_stdout_json(&output);
+    assert!(batch["claim_id"].as_str().is_some_and(|id| !id.is_empty()));
+    let tasks = batch["tasks"].as_array().expect("tasks array");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["task_id"], "schema:RunSummary");
+    assert_eq!(tasks[0]["kind"], "schema");
+    assert_eq!(batch["remaining_counts"]["schema"], 0);
+    assert_eq!(batch["remaining_counts"]["route"], 1);
+    assert_eq!(batch["remaining_counts"]["total"], 1);
+
+    let route = run_args([
+        "next",
+        "--repo",
+        repo_str(&repo),
+        "--kind",
+        "route",
+        "--batch",
+        "5",
+        "--json",
+    ]);
+    let batch = parse_stdout_json(&route);
+    assert_eq!(batch["tasks"].as_array().expect("tasks").len(), 1);
+    assert_eq!(batch["tasks"][0]["kind"], "route");
+    assert_eq!(batch["remaining_counts"]["total"], 0);
+
+    let human = run_args(["next", "--repo", repo_str(&repo)]);
+    assert_exit_code(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("claim id:"), "{stdout}");
+    assert!(stdout.contains("claimed tasks: 0"), "{stdout}");
+    assert!(stdout.contains("remaining:"), "{stdout}");
+}
+
+#[test]
+fn usage_errors_exit_2() {
+    let zero_batch = run_args(["next", "--batch", "0"]);
+    assert_exit_code(&zero_batch, 2);
+    assert!(zero_batch.stdout.is_empty());
+    assert!(!zero_batch.stderr.is_empty());
+
+    let bad_kind = run_args(["next", "--kind", "bogus"]);
+    assert_exit_code(&bad_kind, 2);
+    assert!(bad_kind.stdout.is_empty());
+
+    let unknown = run_args(["next", "--bogus"]);
+    assert_exit_code(&unknown, 2);
+
+    let missing_claim = run_args(["submit", "fragment.json"]);
+    assert_exit_code(&missing_claim, 2);
+
+    let no_subcommand = run_args(Vec::<&str>::new());
+    assert_exit_code(&no_subcommand, 2);
+
+    // With --json, usage errors emit a structured JSON error on stderr.
+    let json_zero = run_args(["next", "--batch", "0", "--json"]);
+    assert_exit_code(&json_zero, 2);
+    assert!(json_zero.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&json_zero.stderr);
+    let parsed: Value = serde_json::from_str(stderr.trim()).expect("json usage error");
+    assert_eq!(parsed["error"]["code"], "usage_error");
+    assert!(
+        parsed["error"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty())
+    );
+}
+
+#[test]
+fn missing_submit_file_error_names_the_file() {
+    let (_dir, repo) = axum_repo();
+    init_and_discover(&repo);
+    let missing = repo.join("does-not-exist.json");
+    let output = run_args([
+        "submit",
+        repo_str(&missing),
+        "--claim-id",
+        "claim-1",
+        "--repo",
+        repo_str(&repo),
+        "--json",
+    ]);
+    assert_exit_code(&output, 1);
+    let payload: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stderr).trim()).expect("json error");
+    assert_eq!(payload["error"]["code"], "io_error");
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("does-not-exist.json")
+    );
+}
+
+#[test]
+fn submit_json_from_stdin_and_assemble_writes_outputs() {
+    let (_dir, repo) = axum_repo();
+    init_and_discover(&repo);
+
+    let next = run_args(["next", "--repo", repo_str(&repo), "--json"]);
+    let batch = parse_stdout_json(&next);
+    let claim_id = batch["claim_id"].as_str().expect("claim id").to_owned();
+    let fragment = minimal_schema_fragment(AXUM_SOURCE);
+    let fragment_text = serde_json::to_string(&fragment).expect("serialize fragment");
+
+    let submit = run_args_with_stdin(
+        &[
+            "submit",
+            "-",
+            "--repo",
+            repo_str(&repo),
+            "--claim-id",
+            &claim_id,
+            "--json",
+        ],
+        &fragment_text,
+    );
+    let result = parse_stdout_json(&submit);
+    assert_eq!(result["task_id"], "schema:RunSummary");
+    assert_eq!(result["claim_id"], claim_id);
+    assert_eq!(result["kind"], "schema");
+    assert_eq!(result["target_key"], "RunSummary");
+    assert_eq!(result["proposed"], 1);
+    assert_eq!(result["kept"], 1);
+    assert_eq!(result["dropped"], 0);
+
+    let assemble = run_args(["assemble", "--repo", repo_str(&repo), "--json"]);
+    let assembled = parse_stdout_json(&assemble);
+    let openapi_path = PathBuf::from(assembled["openapi_path"].as_str().expect("openapi_path"));
+    let evidence_path = PathBuf::from(assembled["evidence_path"].as_str().expect("evidence_path"));
+    let canonical_repo = fs::canonicalize(&repo).expect("canonicalize");
+    assert_eq!(openapi_path, canonical_repo.join("openapi.yaml"));
+    assert_eq!(evidence_path, canonical_repo.join("evidence.json"));
+    assert!(openapi_path.is_file());
+    assert!(evidence_path.is_file());
+    assert_eq!(assembled["schemas"], 1);
+    let yaml = assembled["yaml"].as_str().expect("yaml string");
+    assert!(yaml.contains("3.1.0"), "{yaml}");
+    assert!(yaml.contains("RunSummary"), "{yaml}");
+    assert!(!yaml.contains("x-evidence"), "{yaml}");
+
+    let inline = run_args([
+        "assemble",
+        "--repo",
+        repo_str(&repo),
+        "--inline-evidence",
+        "--json",
+    ]);
+    let inline_result = parse_stdout_json(&inline);
+    let inline_yaml = inline_result["yaml"].as_str().expect("inline yaml");
+    assert!(inline_yaml.contains("x-evidence"), "{inline_yaml}");
+    let written = fs::read_to_string(&openapi_path).expect("read written openapi.yaml");
+    assert!(written.contains("x-evidence"), "{written}");
+    let written_evidence = fs::read_to_string(&evidence_path).expect("read evidence.json");
+    assert_eq!(
+        written_evidence,
+        inline_result["evidence_json"]
+            .as_str()
+            .expect("evidence json")
+    );
+
+    let human = run_args(["assemble", "--repo", repo_str(&repo)]);
+    assert_exit_code(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("openapi:"), "{stdout}");
+    assert!(stdout.contains("evidence:"), "{stdout}");
+}
+
+#[test]
+fn submit_from_file_with_invalid_fragment_errors_json_exit_1() {
+    let (_dir, repo) = axum_repo();
+    init_and_discover(&repo);
+
+    let next = run_args(["next", "--repo", repo_str(&repo), "--json"]);
+    let batch = parse_stdout_json(&next);
+    let claim_id = batch["claim_id"].as_str().expect("claim id").to_owned();
+
+    let fragment_path = repo.join("bad-fragment.json");
+    fs::write(&fragment_path, r#"{"kind":"schema"}"#).expect("write invalid fragment");
+
+    let output = run_args([
+        "submit",
+        fragment_path.to_str().expect("utf8 path"),
+        "--repo",
+        repo_str(&repo),
+        "--claim-id",
+        &claim_id,
+        "--json",
+    ]);
+    assert_exit_code(&output, 1);
+    assert!(output.stdout.is_empty());
+    let error = parse_stderr_json(&output);
+    assert_eq!(error["error"]["code"], "json_error");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty())
+    );
+
+    // A valid JSON fragment that fails contract validation is a payload error.
+    let bad_contract_path = repo.join("bad-contract.json");
+    fs::write(
+        &bad_contract_path,
+        serde_json::json!({
+            "kind": "schema",
+            "task_id": "schema:Other",
+            "name": "RunSummary",
+            "source_kind": "deterministic_static",
+            "citation": citation_json(AXUM_SOURCE, "src/server.rs", "pub struct RunSummary {"),
+            "properties": {},
+        })
+        .to_string(),
+    )
+    .expect("write contract-invalid fragment");
+    let output = run_args([
+        "submit",
+        bad_contract_path.to_str().expect("utf8 path"),
+        "--repo",
+        repo_str(&repo),
+        "--claim-id",
+        &claim_id,
+        "--json",
+    ]);
+    assert_exit_code(&output, 1);
+    let error = parse_stderr_json(&output);
+    assert_eq!(error["error"]["code"], "payload_error");
+
+    let human = run_args([
+        "submit",
+        bad_contract_path.to_str().expect("utf8 path"),
+        "--repo",
+        repo_str(&repo),
+        "--claim-id",
+        &claim_id,
+    ]);
+    assert_exit_code(&human, 1);
+    assert!(human.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(stderr.starts_with("nasca: "), "{stderr}");
+}
+
+#[test]
+fn runtime_errors_exit_1_with_json_or_human_stderr() {
+    let missing = tempdir().expect("tempdir").path().join("does-not-exist");
+    let output = run_args(["init", missing.to_str().expect("utf8"), "--json"]);
+    assert_exit_code(&output, 1);
+    assert!(output.stdout.is_empty());
+    let error = parse_stderr_json(&output);
+    assert_eq!(error["error"]["code"], "io_error");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty())
+    );
+
+    let human = run_args(["init", missing.to_str().expect("utf8")]);
+    assert_exit_code(&human, 1);
+    assert!(human.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(stderr.starts_with("nasca: "), "{stderr}");
+
+    let (_dir, repo) = axum_repo();
+    let init = run_args(["init", repo_str(&repo), "--json"]);
+    parse_stdout_json(&init);
+    let bad_glob = run_args([
+        "discover",
+        "--repo",
+        repo_str(&repo),
+        "--include",
+        "   ",
+        "--json",
+    ]);
+    assert_exit_code(&bad_glob, 1);
+    let error = parse_stderr_json(&bad_glob);
+    assert_eq!(error["error"]["code"], "invalid_glob_pattern");
+}
+
+#[test]
+fn assemble_empty_workspace_writes_valid_files() {
+    let (_dir, repo) = axum_repo();
+    let init = run_args(["init", repo_str(&repo), "--json"]);
+    parse_stdout_json(&init);
+
+    let output = run_args(["assemble", "--repo", repo_str(&repo), "--json"]);
+    let result = parse_stdout_json(&output);
+    assert_eq!(result["paths"], 0);
+    assert_eq!(result["routes"], 0);
+    assert_eq!(result["schemas"], 0);
+    assert!(repo.join("openapi.yaml").is_file());
+    assert!(repo.join("evidence.json").is_file());
+}

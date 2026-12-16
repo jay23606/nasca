@@ -1,13 +1,96 @@
-//! Human and `--json` CLI surface.
-//!
-//! Placeholder until T4.4: `clap` is not yet a dependency and [`run`] is a
-//! no-op stub.
+//! Human and `--json` CLI surface over [`crate::app::App`].
 //!
 //! See `docs/implementation.md`, section 7.
+//!
+//! # Surface (T4.4)
+//!
+//! `clap` parses the five subcommands implemented on the shared service
+//! layer: `init`, `discover`, `next`, `submit`, and `assemble`. `--json` and
+//! `--repo PATH` are global flags. Later tasks add `register-route`, `check`,
+//! `probe`, `report`, and `mcp`; no placeholders are registered here.
+//!
+//! # Exit codes
+//!
+//! - `0` — success (including `--help`/`--version`).
+//! - `2` — clap usage or argument validation error. Plain clap text on stderr,
+//!   except when `--json` was passed anywhere on the command line: then a
+//!   structured `{"error":{"code":"usage_error","message":"..."}}` object is
+//!   written to stderr instead (exit code stays `2`).
+//! - `1` — runtime or [`crate::app::AppError`] failure. Human mode writes
+//!   `nasca: <message>` to stderr; `--json` mode writes one structured JSON
+//!   object `{"error":{"code":"<kind>","message":"..."}}` to stderr and keeps
+//!   stdout empty.
+
+use std::ffi::OsString;
+
+use clap::Parser;
 
 pub mod commands;
 
-/// Entry point for the `nasca` binary (placeholder until T4.4).
-pub fn run() -> Result<(), String> {
-    Ok(())
+pub use commands::{Cli, CliError, Command};
+
+/// Entry point for the `nasca` binary.
+///
+/// Parses process arguments with `clap`, dispatches to [`App`](crate::app::App)
+/// handlers, and returns the process exit code:
+/// `0` on success, `2` on clap usage errors, `1` on runtime errors.
+pub fn run() -> i32 {
+    run_from(std::env::args_os())
+}
+
+/// Parse `args` and run the selected subcommand, returning the exit code.
+///
+/// Exposed for tests; `args[0]` is the program name as with clap.
+pub fn run_from<I, T>(args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let wants_json = args.iter().any(|arg| arg == "--json");
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            if !err.use_stderr() {
+                let _ = err.print();
+                return 0;
+            }
+            if wants_json {
+                report_json_error("usage_error", &err.to_string());
+            } else {
+                let _ = err.print();
+            }
+            return 2;
+        }
+    };
+    let json = cli.json;
+    match commands::dispatch(cli) {
+        Ok(()) => 0,
+        Err(err) => {
+            report_error(&err, json);
+            1
+        }
+    }
+}
+
+fn report_error(err: &CliError, json: bool) {
+    if json {
+        report_json_error(err.code, &err.message);
+    } else {
+        eprintln!("nasca: {}", err.message);
+    }
+}
+
+fn report_json_error(code: &str, message: &str) {
+    let payload = serde_json::json!({
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    });
+    let line = serde_json::to_string(&payload).unwrap_or_else(|_| {
+        "{\"error\":{\"code\":\"serialization_error\",\"message\":\"failed to serialize error\"}}"
+            .to_owned()
+    });
+    eprintln!("{line}");
 }

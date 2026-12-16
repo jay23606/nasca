@@ -393,13 +393,15 @@ Single SQLite database in WAL mode lets `nasca mcp` (including parallel subagent
 
 Both interfaces delegate to `src/app.rs` (`App`) and return the same structured payloads.
 
+All CLI subcommands accept the global flags `--json` and `--repo PATH` (default `.`); `init` and `discover` also accept an optional positional `REPO`, which takes precedence over `--repo` when both are supplied.
+
 | Operation | CLI Subcommand (`--json` supported on all) | MCP Tool (`nasca mcp`) | Purpose |
 |---|---|---|---|
 | Init workspace | `nasca init [REPO]` | `nasca_init` (optional auto-init) | Initialize `.nasca/state.db` and pin repo root + git SHA |
-| Discover | `nasca discover [--include GLOB...]` | `nasca_discover` | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + exclusions |
+| Discover | `nasca discover [REPO] [--include GLOB...]` | `nasca_discover` | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + exclusions |
 | Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N]` | `nasca_next` | Lease next batch with source spans + verified `$ref` schema index |
 | Register fallback | `nasca register-route --method M --path P --citation ...` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
-| Submit fragment | `nasca submit <FILE\|->` | `nasca_submit` | Verify citations, store kept elements, log drops, return counts |
+| Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, return counts |
 | Assemble spec | `nasca assemble [--inline-evidence]` | `nasca_assemble` | Emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` sidecar |
 | Hygiene check | `nasca check` | `nasca_check` | Run `vimanam 2.7.0`, ingest Contract v2 JSON, enqueue `requeue` tasks |
 | Live probe | `nasca probe --config nasca.probe.toml [--allow-remote]` | `nasca_probe` | Execute probe plan, upgrade `cited` → `observed`, enqueue mismatches |
