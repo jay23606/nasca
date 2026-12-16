@@ -126,6 +126,12 @@ pub enum FragmentError {
         /// Location of the request body.
         pointer: String,
     },
+    /// A request body or response declared both a `schema_ref` and inline
+    /// `properties`; the contract allows exactly one of the two.
+    ConflictingBodySchema {
+        /// Location of the offending request body or response.
+        pointer: String,
+    },
     /// A route fragment declared no responses.
     EmptyResponses,
     /// A response status key is not `default`, a 3-digit code, or an `NXX`
@@ -181,6 +187,12 @@ impl fmt::Display for FragmentError {
                 write!(
                     f,
                     "request body at {pointer} has neither schema_ref nor inline fields"
+                )
+            }
+            Self::ConflictingBodySchema { pointer } => {
+                write!(
+                    f,
+                    "body at {pointer} declares both schema_ref and inline properties; use exactly one"
                 )
             }
             Self::EmptyResponses => f.write_str("route fragment has no responses"),
@@ -715,6 +727,11 @@ pub struct SecurityDraft {
     pub scheme: String,
     /// Security scheme name (e.g. `operatorPasscode`).
     pub name: String,
+    /// Optional `apiKey` header name override (for example `X-API-Key` when
+    /// the scheme component is named `operatorPasscode`). When absent, the
+    /// emitter falls back to [`Self::name`] as the header name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_name: Option<String>,
     /// Citation for the auth guard/middleware declaration.
     pub citation: Citation,
 }
@@ -752,6 +769,9 @@ impl SecurityDraft {
         require_nonempty(&format!("{pointer}.scheme"), &self.scheme)?;
         Self::parse_scheme(&self.scheme)?;
         require_nonempty(&format!("{pointer}.name"), &self.name)?;
+        if let Some(header_name) = &self.header_name {
+            require_nonempty(&format!("{pointer}.header_name"), header_name)?;
+        }
         self.citation.validate_at(&format!("{pointer}.citation"))
     }
 }
@@ -788,6 +808,11 @@ impl RequestBodyDraft {
         self.citation.validate_at(&format!("{pointer}.citation"))?;
         if let Some(schema_ref) = &self.schema_ref {
             require_nonempty(&format!("{pointer}.schema_ref"), schema_ref)?;
+        }
+        if self.schema_ref.is_some() && !self.properties.is_empty() {
+            return Err(FragmentError::ConflictingBodySchema {
+                pointer: pointer.to_owned(),
+            });
         }
         if self.schema_ref.is_none() && self.properties.is_empty() {
             return Err(FragmentError::MissingRequestBodySchema {
@@ -840,6 +865,11 @@ impl ResponseDraft {
         }
         if let Some(schema_ref) = &self.schema_ref {
             require_nonempty(&format!("{pointer}.schema_ref"), schema_ref)?;
+        }
+        if self.schema_ref.is_some() && !self.properties.is_empty() {
+            return Err(FragmentError::ConflictingBodySchema {
+                pointer: pointer.to_owned(),
+            });
         }
         validate_property_map(&self.headers, &format!("{pointer}.headers"))?;
         validate_property_map(&self.properties, pointer)
@@ -1586,6 +1616,76 @@ mod tests {
         assert!(matches!(
             fragment.validate(),
             Err(FragmentError::MissingField { ref field, .. }) if field == "description"
+        ));
+    }
+
+    #[test]
+    fn schema_ref_and_inline_properties_are_mutually_exclusive() {
+        // Request body with both schema_ref and inline properties fails.
+        let mut value = blueprint_route();
+        value["request_body"]["properties"] = json!({
+            "seed": {
+                "schema_type": "integer",
+                "required": true,
+                "citation": {
+                    "file": "sim/src/server.rs",
+                    "start_line": 482,
+                    "end_line": 482,
+                    "snippet": "\"seed\": seed"
+                }
+            }
+        });
+        let fragment: DraftFragment = serde_json::from_value(value).expect("parse");
+        assert!(matches!(
+            fragment.validate(),
+            Err(FragmentError::ConflictingBodySchema { ref pointer }) if pointer == "request_body"
+        ));
+
+        // Response with both schema_ref and inline properties fails.
+        let mut value = blueprint_route();
+        value["responses"]["201"]["properties"] = json!({
+            "id": {
+                "schema_type": "string",
+                "required": true,
+                "citation": {
+                    "file": "sim/src/server.rs",
+                    "start_line": 505,
+                    "end_line": 505,
+                    "snippet": "summary.id"
+                }
+            }
+        });
+        let fragment: DraftFragment = serde_json::from_value(value).expect("parse");
+        assert!(matches!(
+            fragment.validate(),
+            Err(FragmentError::ConflictingBodySchema { ref pointer }) if pointer == "responses.201"
+        ));
+    }
+
+    #[test]
+    fn security_header_name_is_optional_and_validated() {
+        // Absent header_name is omitted on the wire (documented fallback: the
+        // scheme name is used as the apiKey header name).
+        let bare: DraftFragment = serde_json::from_value(blueprint_route()).expect("parse");
+        let serialized = serde_json::to_value(&bare).expect("serialize");
+        assert!(serialized["security"].get("header_name").is_none());
+
+        // Present header_name roundtrips and validates.
+        let mut value = blueprint_route();
+        value["security"]["scheme"] = json!("api_key");
+        value["security"]["name"] = json!("operatorKey");
+        value["security"]["header_name"] = json!("X-Operator-Key");
+        let fragment: DraftFragment = serde_json::from_value(value.clone()).expect("parse");
+        fragment.validate().expect("valid api_key with header_name");
+        assert_eq!(serde_json::to_value(&fragment).expect("serialize"), value);
+
+        // Empty/whitespace header_name is rejected.
+        let mut empty = value;
+        empty["security"]["header_name"] = json!("   ");
+        let fragment: DraftFragment = serde_json::from_value(empty).expect("parse");
+        assert!(matches!(
+            fragment.validate(),
+            Err(FragmentError::MissingField { ref field }) if field == "security.header_name"
         ));
     }
 

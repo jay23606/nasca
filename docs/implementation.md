@@ -312,7 +312,9 @@ pub trait FrameworkAdapter: Send + Sync {
 }
 ```
 
-*(Inline object fields are also permitted on `request_body` / `responses` when no shared struct exists — e.g., `serde_json::json!{}` or Python dict literals — with each property carrying its own `citation`, verified as `cited` rather than `static`.)*
+*(Inline object fields are also permitted on `request_body` / `responses` when no shared struct exists — e.g., `serde_json::json!{}` or Python dict literals — with each property carrying its own `citation`, verified as `cited` rather than `static`. A body or response must pick exactly one shape: `schema_ref` **or** inline properties, never both.)*
+
+*A route `security` requirement may also carry an optional `"header_name"` string (for `api_key` schemes) naming the header that carries the key, e.g. `"header_name": "X-API-Key"`; when absent, the emitter falls back to the scheme `name` as the OpenAPI `apiKey` header name.*
 
 ### Citation Gate Rules (`src/io/citation_reader.rs`)
 
@@ -342,12 +344,20 @@ share, with every reference token escaped (`~` → `~0`, `/` → `~1`):
   `/components/schemas/{name}/properties/{property}` for a property, with
   nested object fields appending `/properties/{property}` and array item
   schemas appending `/items`.
+- **Security schemes:** `/components/securitySchemes/{name}` for lifted
+  scheme components.
 - **Routes:** `/paths/{METHOD} {path}` where the operation target key (for
   example `POST /api/runs`) is a single escaped reference token, so
   `POST /api/runs` becomes `/paths/POST ~1api~1runs`; sub-pointers append
   `/parameters/{index}`, `/requestBody`, `/responses/{status}`,
   `/responses/{status}/headers/{header}`, `/security`, `/summary`, and
-  `/description`.
+  `/description`. Inline request/response object fields extend the pointer
+  with `/properties/{property}` (and nested `/properties/...` / `/items`)
+  beneath `/requestBody` or `/responses/{status}`, and nested header fields
+  extend `/responses/{status}/headers/{header}` the same way. The axum
+  `.fallback(...)` catch-all is reported under the literal path `/*` with
+  transport `static_fallback` — a nasca convention, not OpenAPI path
+  templating — so its operation pointer is `/paths/GET ~1*`.
 
 `pointer_id(pointer)` is FNV-1a over the canonical spelling (same discipline as
 the route-path identity). Because a 64-bit hash is not collision-free, any

@@ -17,6 +17,9 @@
 //!   - `/components/schemas/{name}/properties/{property}` — one property;
 //!   - nested object fields append `/properties/{property}`;
 //!   - array item schemas append `/items`.
+//! - **Security scheme elements** live under
+//!   `/components/securitySchemes/{name}` (lifted from verified route
+//!   `security` requirements and extra scheme declarations).
 //! - **Route elements** live under `/paths/{method+path}`, where the single
 //!   operation reference token is the canonical target key
 //!   `{METHOD} {path}` (for example `POST /api/runs`), escaped:
@@ -28,9 +31,26 @@
 //!   - `/responses/{status}/headers/{header}`
 //!   - `/security`
 //!   - `/summary`, `/description`
+//!   - inline request/response object fields extend the route scheme with
+//!     `/properties/{property}` (and nested `/properties/...` / `/items`)
+//!     beneath `/requestBody` or `/responses/{status}`;
+//!   - nested header fields extend `/responses/{status}/headers/{header}`
+//!     with `/properties/{property}` (and nested `/properties/...` /
+//!     `/items`).
 //!
 //! In the schema scheme, `{name}`/`{property}` stand for the escaped
 //! schema/property name, not literal braces.
+//!
+//! # Static fallback path convention
+//!
+//! The rust-axum adapter reports an axum `.fallback(...)` / `.fallback_service`
+//! catch-all route under the literal path `/*` (`FALLBACK_PATH`) with
+//! transport `static_fallback`. `/*` is **not** OpenAPI path templating
+//! (OpenAPI templates use `{param}`; `*` has no wildcard meaning in a path
+//! key): it is nasca's fixed spelling for the otherwise-unmatched fallback
+//! handler, and the emitter renders it under the literal path key `/*` with
+//! `x-transport: static_fallback`. Its operation pointer is therefore
+//! `/paths/GET ~1*` (`*` needs no RFC 6901 escaping, `/` does).
 //!
 //! # Identity and collision discipline
 //!
@@ -161,6 +181,16 @@ pub fn append_token(pointer: &str, token: &str) -> String {
 pub fn schema_pointer(name: &str) -> String {
     append_token(
         &append_token(&append_token("", "components"), "schemas"),
+        name,
+    )
+}
+
+/// Canonical pointer of a lifted security scheme component:
+/// `/components/securitySchemes/{name}`.
+#[must_use]
+pub fn security_scheme_pointer(name: &str) -> String {
+    append_token(
+        &append_token(&append_token("", "components"), "securitySchemes"),
         name,
     )
 }
@@ -420,6 +450,13 @@ mod tests {
             append_token("/components/schemas/RunSummary/properties", "a/b"),
             "/components/schemas/RunSummary/properties/a~1b"
         );
+        assert_eq!(
+            security_scheme_pointer("operator/Passcode~1"),
+            "/components/securitySchemes/operator~1Passcode~01"
+        );
+        // Static fallback convention: literal `/*` path key (not OpenAPI
+        // templating) escaped as one operation token.
+        assert_eq!(route_pointer("GET", "/*"), "/paths/GET ~1*");
     }
 
     #[test]
