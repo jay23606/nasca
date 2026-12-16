@@ -51,6 +51,7 @@ Persist tasks in SQLite WAL, verify citations deterministically and discover rou
 | [T3.7 Implement rust-axum serde schema discovery and status markers](https://github.com/noemaforge/nasca/issues/50) | T3.6 | M | frontier |
 | [T3.8 Implement python-ha scoped view discovery](https://github.com/noemaforge/nasca/issues/51) | T3.5 | M | frontier |
 | [T3.9 Implement python-ha schema discovery and status markers](https://github.com/noemaforge/nasca/issues/52) | T3.8 | S | mid |
+| [T3.10 Surface serde property metadata and anchor rename_all wire names](https://github.com/noemaforge/nasca/issues/82) | T3.7, T4.3 | M | frontier |
 
 ## P4 Assembly, service layer, CLI and MCP
 
