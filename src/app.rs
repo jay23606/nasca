@@ -26,13 +26,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::adapters::fallback::{self, RegisterRouteError, RegisterRouteRequest};
 use crate::adapters::glob::MAX_BRACE_EXPANSIONS;
 use crate::adapters::{
     AdapterError, AdapterRegistry, AdapterSchema, CombinedAnchorRules, GlobPattern,
-    RegistryDiscovery, SecurityHint,
+    RegistryDiscovery, SecurityHint, route_key,
 };
 use crate::core::citation::DropReason;
-use crate::core::discovery::{DiscoverySource, Method, Transport};
+use crate::core::discovery::{Candidate, DiscoverySource, Method, Transport, merge_discovered};
 use crate::core::evidence::{ElementKind, Evidence};
 use crate::core::fragment::{
     Citation, DraftFragment, FragmentError, FragmentKind, PropertyDraft, RouteFragment,
@@ -50,6 +51,25 @@ use crate::io::store::{
     DEFAULT_LEASE_TTL_SECS, DropRecord, Meta, Store, StoreError, Task, TaskKind, TaskStatus,
     VerifiedFragment, format_timestamp, unix_now,
 };
+
+impl Serialize for TaskStatus {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
+    }
+}
 
 impl Serialize for TaskKind {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -1069,6 +1089,10 @@ pub enum AppError {
         /// Human-readable reason.
         reason: String,
     },
+    /// Fallback route registration was rejected (invalid method/path,
+    /// deterministic-route override, duplicate agent route, or failed
+    /// citation gate).
+    RegisterRoute(RegisterRouteError),
 }
 
 impl fmt::Display for AppError {
@@ -1116,6 +1140,7 @@ impl fmt::Display for AppError {
             Self::InvalidStoredFragment { task_id, reason } => {
                 write!(f, "invalid stored fragment for task {task_id:?}: {reason}")
             }
+            Self::RegisterRoute(err) => write!(f, "register route error: {err}"),
         }
     }
 }
@@ -1136,6 +1161,7 @@ impl std::error::Error for AppError {
             | Self::TaskNotClaimed { .. }
             | Self::SourceKindMismatch { .. }
             | Self::InvalidStoredFragment { .. } => None,
+            Self::RegisterRoute(err) => Some(err),
         }
     }
 }
@@ -1188,6 +1214,12 @@ impl From<CitationError> for AppError {
     }
 }
 
+impl From<RegisterRouteError> for AppError {
+    fn from(err: RegisterRouteError) -> Self {
+        Self::RegisterRoute(err)
+    }
+}
+
 /// Summary returned by [`App::discover`].
 ///
 /// Counts describe the discovery run (idempotent re-runs report the same
@@ -1230,6 +1262,257 @@ pub struct NextBatch {
     pub tasks: Vec<ClaimPayload>,
     /// Pending task counts remaining after this claim.
     pub remaining_counts: TaskCounts,
+}
+
+/// Structured input for [`App::register_route`].
+///
+/// Mirrors the CLI flags for `nasca register-route`: a raw HTTP method and
+/// route path, an optional transport (defaults to HTTP), the required
+/// operation citation, and an optional handler citation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRouteInput {
+    /// HTTP method spelling (case-insensitive, canonicalized by `App`).
+    pub method: String,
+    /// Raw route path; must start with `/` and contain no whitespace/control
+    /// characters.
+    pub path: String,
+    /// How the route is served; `None` defaults to [`Transport::Http`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<Transport>,
+    /// Citation of the route registration / router declaration (operation
+    /// anchor).
+    pub operation_citation: Citation,
+    /// Optional handler declaration citation (rules 1–4 only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_citation: Option<Citation>,
+}
+
+impl RegisterRouteInput {
+    /// Construct an input with default HTTP transport and no handler citation.
+    #[must_use]
+    pub fn new(
+        method: impl Into<String>,
+        path: impl Into<String>,
+        operation_citation: Citation,
+    ) -> Self {
+        Self {
+            method: method.into(),
+            path: path.into(),
+            transport: None,
+            operation_citation,
+            handler_citation: None,
+        }
+    }
+
+    /// Set the route transport (an omitted transport defaults to HTTP).
+    #[must_use]
+    pub fn with_transport(mut self, transport: Transport) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    /// Attach an optional handler citation.
+    #[must_use]
+    pub fn with_handler_citation(mut self, citation: Citation) -> Self {
+        self.handler_citation = Some(citation);
+        self
+    }
+}
+
+/// Structured result of [`App::register_route`].
+///
+/// On success the task row has already been enqueued as a pending `route`
+/// task with `discovery_source = agent_registered` and a complete
+/// [`RouteTaskPayload`]. On failure nothing is enqueued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRouteResult {
+    /// Canonical task id (`route:METHOD /path`).
+    pub task_id: String,
+    /// Canonical uppercase HTTP method.
+    pub method: Method,
+    /// Validated raw route path from the request.
+    pub path: String,
+    /// Route transport (`http` when omitted in the input).
+    pub transport: Transport,
+    /// Verified operation citation.
+    pub operation_citation: Citation,
+    /// Verified handler citation, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_citation: Option<Citation>,
+    /// Route discovery source (always `agent_registered`).
+    pub discovery_source: DiscoverySource,
+    /// Enqueued task status (always `pending` on success).
+    pub status: TaskStatus,
+}
+
+/// An exact integer ratio with a rounded basis-point representation.
+///
+/// `basis_points` is `round(numerator * 10_000 / denominator)` using integer
+/// arithmetic (half up), or `0` when `denominator == 0`. Serializing an
+/// integer rate avoids floating-point `NaN`/`infinity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rate {
+    /// Ratio numerator.
+    pub numerator: usize,
+    /// Ratio denominator.
+    pub denominator: usize,
+    /// Rounded basis points (`0..=10_000` for ratios <= 1), or `0` when the
+    /// denominator is zero.
+    pub basis_points: u32,
+}
+
+impl Rate {
+    /// Build a rate from numerator and denominator counts.
+    #[must_use]
+    pub fn from_counts(numerator: usize, denominator: usize) -> Self {
+        let basis_points = if denominator == 0 {
+            0
+        } else {
+            let numerator = u128::try_from(numerator).unwrap_or(u128::MAX);
+            let denominator = u128::try_from(denominator).unwrap_or(u128::MAX);
+            let rounded = (numerator
+                .saturating_mul(10_000)
+                .saturating_add(denominator / 2))
+                / denominator;
+            u32::try_from(rounded.min(u128::from(u32::MAX))).unwrap_or(u32::MAX)
+        };
+        Self {
+            numerator,
+            denominator,
+            basis_points,
+        }
+    }
+}
+
+/// Route coverage section of [`Report`].
+///
+/// Counts `route` tasks by lifecycle status plus deterministic adapter
+/// exclusions, which discovery records as `kind = requeue`, `status =
+/// excluded`, id `exclude:<METHOD> <path>`. `total` is the sum of `done`,
+/// `pending`, `claimed`, and `excluded`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteCoverage {
+    /// Total route work items (`done + pending + claimed + excluded`).
+    pub total: usize,
+    /// Route tasks completed by a verified submission.
+    pub done: usize,
+    /// Route tasks waiting to be claimed.
+    pub pending: usize,
+    /// Route tasks currently leased to a claim.
+    pub claimed: usize,
+    /// Excluded route rows (adapter exclusions plus any excluded route task).
+    pub excluded: usize,
+    /// Exclusion reason breakdown from stored requeue payloads (`unknown`
+    /// when an excluded row has no parseable payload).
+    pub excluded_reasons: BTreeMap<String, usize>,
+}
+
+/// Drop-rate section of [`Report`].
+///
+/// `kept` is the sum of `verified_fragments.kept_element_count`; `dropped` is
+/// the append-only `drops` row count; `proposed = kept + dropped`. `rate` is
+/// `dropped / proposed` as a [`Rate`] (basis points).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropRate {
+    /// Total dropped elements in the `drops` table.
+    pub dropped: usize,
+    /// Total kept elements across verified fragments.
+    pub kept: usize,
+    /// Total proposed elements (`kept + dropped`).
+    pub proposed: usize,
+    /// Drop rate (`dropped / proposed`) in basis points.
+    pub rate: Rate,
+    /// Drop counts keyed by `drops.element_kind` (deterministic order).
+    pub by_element_kind: BTreeMap<String, usize>,
+    /// Drop counts keyed by `drops.drop_reason` (deterministic order).
+    pub by_drop_reason: BTreeMap<String, usize>,
+}
+
+/// Evidence-grade mix across kept elements in all verified fragments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceMix {
+    /// Total kept elements counted from `evidence_json` records.
+    pub total: usize,
+    /// Kept elements with `static` evidence.
+    #[serde(rename = "static")]
+    pub static_count: usize,
+    /// Kept elements with `cited` evidence.
+    pub cited: usize,
+    /// Kept elements with `inferred` evidence.
+    pub inferred: usize,
+    /// Kept elements with `observed` evidence (any probe count).
+    pub observed: usize,
+}
+
+/// Hygiene and requeue-task section of [`Report`].
+///
+/// Counts every `requeue` task row (including route exclusions stored as
+/// `requeue` rows) by status, reason, and vimanam hygiene finding code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HygieneStats {
+    /// Total `requeue` task rows.
+    pub requeue_tasks: usize,
+    /// Pending requeue tasks.
+    pub pending: usize,
+    /// Currently claimed requeue tasks.
+    pub claimed: usize,
+    /// Completed requeue tasks.
+    pub done: usize,
+    /// Excluded requeue rows (including adapter route exclusions).
+    pub excluded: usize,
+    /// Requeue reason breakdown from stored payloads.
+    pub by_reason: BTreeMap<String, usize>,
+    /// Number of requeue payloads carrying a `hygiene_finding` code.
+    pub hygiene_findings: usize,
+    /// Counts keyed by stored `hygiene_finding` code.
+    pub by_hygiene_finding: BTreeMap<String, usize>,
+}
+
+/// One probe-run entry in [`ProbeStats`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeRunReport {
+    /// Store row id, when assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    /// Base URL that was probed.
+    pub base_url: String,
+    /// Run start timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub started_at: String,
+    /// Run finish timestamp, when finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// Parsed `summary_json`, when present (malformed JSON is preserved as a
+    /// JSON string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<serde_json::Value>,
+}
+
+/// Live-probe section of [`Report`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeStats {
+    /// Total `probe_runs` rows.
+    pub runs: usize,
+    /// Probe runs with a `finished_at` timestamp.
+    pub finished: usize,
+    /// Probe runs without a `finished_at` timestamp.
+    pub unfinished: usize,
+    /// Probe-run entries in store id order.
+    pub entries: Vec<ProbeRunReport>,
+}
+
+/// Serializable scorecard returned by [`App::report`] and `nasca report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    /// Route coverage by status and exclusion reason.
+    pub route_coverage: RouteCoverage,
+    /// Drop counts, rate, and breakdowns.
+    pub drop_rate: DropRate,
+    /// Evidence-grade mix across kept elements.
+    pub evidence_mix: EvidenceMix,
+    /// Hygiene/requeue task statistics.
+    pub hygiene: HygieneStats,
+    /// Probe-run statistics and summaries.
+    pub probes: ProbeStats,
 }
 
 /// Shared application service over `.nasca/state.db`.
@@ -1948,6 +2231,315 @@ impl App {
             },
         })
     }
+
+    /// Register one citation-gated fallback route and enqueue it as a
+    /// pending Phase 2 route task.
+    ///
+    /// # Deterministic-route protection
+    ///
+    /// Existing routes are computed from both (a) a fresh built-in adapter
+    /// discovery pass over the repository (all files, ignoring `--include`)
+    /// and (b) stored `route` tasks, merged with `core::discovery` precedence
+    /// (`AdapterStatic` beats `AgentRegistered`). The fallback therefore
+    /// refuses to override an identical canonical `(Method, Path)` that an
+    /// adapter already discovers, even if `discover` has not been run, and
+    /// refuses a duplicate agent-registered route via
+    /// [`RegisterRouteError::DuplicateAgentRegisteredRoute`] (re-registering
+    /// is an error, not a silent upsert, and leaves the existing task
+    /// untouched).
+    ///
+    /// # Citation gate
+    ///
+    /// The operation citation is checked with the full rule-5 gate anchored
+    /// on `METHOD /path`; an optional handler citation is checked for rules
+    /// 1–4 only. Invalid method/path, a citation failure, a deterministic
+    /// override, or a duplicate agent route returns
+    /// [`AppError::RegisterRoute`] before anything is enqueued.
+    ///
+    /// On success the task is built with [`build_route_task`] (schema index
+    /// from current verified schema fragments), stored as `kind = route`,
+    /// `discovery_source = agent_registered`, `status = pending`.
+    pub fn register_route(
+        &mut self,
+        input: &RegisterRouteInput,
+    ) -> Result<RegisterRouteResult, AppError> {
+        let repo_root = self
+            .repo_root
+            .clone()
+            .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?;
+        let transport = input.transport.unwrap_or(Transport::Http);
+        let mut request = RegisterRouteRequest::parse(
+            &input.method,
+            &input.path,
+            transport,
+            input.operation_citation.clone(),
+        )?;
+        if let Some(handler_citation) = &input.handler_citation {
+            request = request.with_handler_citation(handler_citation.clone());
+        }
+
+        // Fail fast before adapter/citation work when no workspace is open.
+        self.require_store()?;
+
+        let registry = AdapterRegistry::with_builtin_adapters();
+        let discovery = registry.discover(&repo_root, &[])?;
+        let mut candidates: Vec<Candidate> = discovery.candidates();
+        {
+            let store = self.require_store()?;
+            for task in store.list_tasks(Some(TaskKind::Route), None)? {
+                if let Some(candidate) = stored_route_candidate(&task) {
+                    candidates.push(candidate);
+                }
+            }
+        }
+        let existing = merge_discovered(&candidates);
+
+        let reader = CitationReader::new(&repo_root)?;
+        let combined_rules = detected_anchor_rules(&repo_root);
+        let rules = combined_rules.rules();
+        let registered = fallback::register_route(&reader, &request, &existing, &rules)?;
+
+        let schema_index = {
+            let store = self.require_store()?;
+            let fragments = store.list_verified_fragments()?;
+            schema_index_from_verified_fragments(&fragments)
+        };
+        let route_input = RouteTaskInput {
+            method: registered.candidate.key.method,
+            path: registered.path.clone(),
+            transport: registered.candidate.transport,
+            discovery_source: registered.candidate.source,
+            operation_citation: registered.operation_citation.clone(),
+            handler_citation: registered.handler_citation.clone(),
+            nearby_schema_spans: BTreeMap::new(),
+            security: None,
+            view_name: None,
+        };
+        let task = build_route_task(&route_input, &schema_index)?;
+        let status = task.status;
+        let task_id = task.id.clone();
+        self.require_store_mut()?.enqueue_task(&task)?;
+
+        Ok(RegisterRouteResult {
+            task_id,
+            method: route_input.method,
+            path: route_input.path,
+            transport: route_input.transport,
+            operation_citation: route_input.operation_citation,
+            handler_citation: route_input.handler_citation,
+            discovery_source: route_input.discovery_source,
+            status,
+        })
+    }
+
+    /// Compute the workspace scorecard from `state.db`.
+    ///
+    /// Works on an empty workspace (all counts zero). Breakdowns use
+    /// `BTreeMap` keys so JSON and human output are deterministic; rates are
+    /// serialized as exact integer counts plus rounded basis points (no
+    /// floating-point NaN/infinity). See [`Report`] for each section.
+    pub fn report(&self) -> Result<Report, AppError> {
+        let store = self.require_store()?;
+        let tasks = store.list_tasks(None, None)?;
+        let drops = store.list_drops()?;
+        let fragments = store.list_verified_fragments()?;
+        let probe_runs = store.list_probe_runs()?;
+        let kept_total = store.count_kept_elements()?;
+
+        let mut coverage = RouteCoverage {
+            total: 0,
+            done: 0,
+            pending: 0,
+            claimed: 0,
+            excluded: 0,
+            excluded_reasons: BTreeMap::new(),
+        };
+        let mut hygiene = HygieneStats {
+            requeue_tasks: 0,
+            pending: 0,
+            claimed: 0,
+            done: 0,
+            excluded: 0,
+            by_reason: BTreeMap::new(),
+            hygiene_findings: 0,
+            by_hygiene_finding: BTreeMap::new(),
+        };
+        for task in &tasks {
+            let is_route_exclusion = task.kind == TaskKind::Requeue
+                && task.status == TaskStatus::Excluded
+                && task.id.starts_with("exclude:");
+            if is_route_exclusion {
+                // Adapter route exclusions are route coverage, not hygiene work.
+                coverage.excluded += 1;
+                let reason = task_requeue_reason(task).unwrap_or_else(|| "unknown".to_owned());
+                *coverage.excluded_reasons.entry(reason).or_default() += 1;
+                continue;
+            }
+            match task.kind {
+                TaskKind::Schema => {}
+                TaskKind::Route => match task.status {
+                    TaskStatus::Done => coverage.done += 1,
+                    TaskStatus::Pending => coverage.pending += 1,
+                    TaskStatus::Claimed => coverage.claimed += 1,
+                    TaskStatus::Excluded => {
+                        coverage.excluded += 1;
+                        let reason =
+                            task_requeue_reason(task).unwrap_or_else(|| "unknown".to_owned());
+                        *coverage.excluded_reasons.entry(reason).or_default() += 1;
+                    }
+                },
+                TaskKind::Requeue => {
+                    hygiene.requeue_tasks += 1;
+                    match task.status {
+                        TaskStatus::Done => hygiene.done += 1,
+                        TaskStatus::Pending => hygiene.pending += 1,
+                        TaskStatus::Claimed => hygiene.claimed += 1,
+                        TaskStatus::Excluded => hygiene.excluded += 1,
+                    }
+                    if let Some(payload) = task_requeue_payload(task) {
+                        *hygiene.by_reason.entry(payload.reason).or_default() += 1;
+                        if let Some(finding) = payload.hygiene_finding {
+                            hygiene.hygiene_findings += 1;
+                            *hygiene.by_hygiene_finding.entry(finding).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        coverage.total = coverage.done + coverage.pending + coverage.claimed + coverage.excluded;
+
+        let mut by_element_kind = BTreeMap::new();
+        let mut by_drop_reason = BTreeMap::new();
+        for drop in &drops {
+            *by_element_kind
+                .entry(drop.element_kind.clone())
+                .or_default() += 1;
+            *by_drop_reason.entry(drop.drop_reason.clone()).or_default() += 1;
+        }
+        let dropped = drops.len();
+        let proposed = kept_total + dropped;
+        let drop_rate = DropRate {
+            dropped,
+            kept: kept_total,
+            proposed,
+            rate: Rate::from_counts(dropped, proposed),
+            by_element_kind,
+            by_drop_reason,
+        };
+
+        let mut evidence_mix = EvidenceMix {
+            total: 0,
+            static_count: 0,
+            cited: 0,
+            inferred: 0,
+            observed: 0,
+        };
+        for row in &fragments {
+            let evidence: FragmentEvidence =
+                serde_json::from_str(&row.evidence_json).map_err(|err| {
+                    AppError::InvalidStoredFragment {
+                        task_id: row.task_id.clone(),
+                        reason: format!("evidence_json: {err}"),
+                    }
+                })?;
+            for kept in &evidence.kept {
+                let grade = parse_evidence(&kept.evidence).ok_or_else(|| {
+                    AppError::InvalidStoredFragment {
+                        task_id: row.task_id.clone(),
+                        reason: format!("unknown evidence spelling {:?}", kept.evidence),
+                    }
+                })?;
+                evidence_mix.total += 1;
+                match grade {
+                    Evidence::Static => evidence_mix.static_count += 1,
+                    Evidence::Cited => evidence_mix.cited += 1,
+                    Evidence::Inferred => evidence_mix.inferred += 1,
+                    Evidence::Observed(_) => evidence_mix.observed += 1,
+                }
+            }
+        }
+
+        let mut probe_entries = Vec::with_capacity(probe_runs.len());
+        let mut finished = 0usize;
+        for run in &probe_runs {
+            if run.finished_at.is_some() {
+                finished += 1;
+            }
+            let summary = run.summary_json.as_deref().map(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .unwrap_or_else(|_| serde_json::Value::String(raw.to_owned()))
+            });
+            probe_entries.push(ProbeRunReport {
+                id: run.id,
+                base_url: run.base_url.clone(),
+                started_at: run.started_at.clone(),
+                finished_at: run.finished_at.clone(),
+                summary,
+            });
+        }
+        let runs = probe_entries.len();
+        let probes = ProbeStats {
+            runs,
+            finished,
+            unfinished: runs - finished,
+            entries: probe_entries,
+        };
+
+        Ok(Report {
+            route_coverage: coverage,
+            drop_rate,
+            evidence_mix,
+            hygiene,
+            probes,
+        })
+    }
+}
+
+fn stored_route_candidate(task: &Task) -> Option<Candidate> {
+    let parsed = task
+        .payload_json
+        .as_deref()
+        .and_then(|raw| TaskPayload::from_json(raw).ok())
+        .and_then(|payload| match payload {
+            TaskPayload::Route(route) => Some((
+                route.method,
+                route.path,
+                route.transport,
+                route.discovery_source,
+            )),
+            _ => None,
+        });
+    let (method, path, transport, source) = match parsed {
+        Some(values) => values,
+        None => {
+            let (method_text, path) = task.target_key.split_once(' ')?;
+            let method = Method::parse(method_text).ok()?;
+            let transport = task
+                .transport
+                .as_deref()
+                .and_then(|value| Transport::parse(value).ok())
+                .unwrap_or(Transport::Http);
+            let source = DiscoverySource::parse(task.discovery_source.as_deref()?).ok()?;
+            (method, path.to_owned(), transport, source)
+        }
+    };
+    Some(Candidate {
+        key: route_key(method, &path),
+        source,
+        transport,
+    })
+}
+
+fn task_requeue_payload(task: &Task) -> Option<RequeuePayload> {
+    let raw = task.payload_json.as_deref()?;
+    match TaskPayload::from_json(raw).ok()? {
+        TaskPayload::Requeue(payload) => Some(payload),
+        _ => None,
+    }
+}
+
+fn task_requeue_reason(task: &Task) -> Option<String> {
+    task_requeue_payload(task).map(|payload| payload.reason)
 }
 
 /// Anchor tables for the built-in adapters that detect `repo_root`.
@@ -6821,5 +7413,579 @@ fn require_write_gate() -> bool {
         assert!(temp_entries(&repo).is_empty());
         assert!(repo.join(OPENAPI_FILENAME).is_file());
         assert!(repo.join(EVIDENCE_FILENAME).is_file());
+    }
+
+    const UNSUPPORTED_ROUTE_SOURCE: &str = "pub struct Note {\n    pub id: String,\n}\n\npub fn register() {\n    let router = make();\n    router.route(\"/api/notes\", get(list_notes));\n}\n\nasync fn list_notes() -> Json<Vec<Note>> {\n    todo!()\n}\n";
+
+    #[test]
+    fn register_route_enqueues_pending_agent_task_with_payload_and_schema_index() {
+        let (_dir, repo) = write_repo(&[("src/routes.rs", UNSUPPORTED_ROUTE_SOURCE)]);
+        let mut app = App::init(&repo).expect("init workspace");
+
+        // Seed one verified schema fragment so the route payload's schema
+        // index is populated from verified fragments.
+        let schema = SchemaFragment {
+            task_id: "schema:Note".to_owned(),
+            name: "Note".to_owned(),
+            source_kind: SourceKind::LlmDraft,
+            citation: cite_in_source(
+                UNSUPPORTED_ROUTE_SOURCE,
+                "src/routes.rs",
+                "pub struct Note {",
+            ),
+            description: None,
+            properties: BTreeMap::new(),
+        };
+        let row = verified_fragment_from_draft(
+            &DraftFragment::Schema(schema),
+            "{}",
+            1,
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("verified fragment row");
+        app.store_mut()
+            .expect("store")
+            .upsert_verified_fragment(&row)
+            .expect("upsert schema fragment");
+
+        let operation = cite_in_source(
+            UNSUPPORTED_ROUTE_SOURCE,
+            "src/routes.rs",
+            "router.route(\"/api/notes\"",
+        );
+        let handler = cite_in_source(
+            UNSUPPORTED_ROUTE_SOURCE,
+            "src/routes.rs",
+            "async fn list_notes",
+        );
+        let input = RegisterRouteInput::new("get", "/api/notes", operation.clone())
+            .with_handler_citation(handler.clone());
+        let result = app.register_route(&input).expect("register fallback route");
+
+        assert_eq!(result.task_id, "route:GET /api/notes");
+        assert_eq!(result.method, Method::Get);
+        assert_eq!(result.path, "/api/notes");
+        assert_eq!(result.transport, Transport::Http);
+        assert_eq!(result.operation_citation, operation);
+        assert_eq!(result.handler_citation, Some(handler.clone()));
+        assert_eq!(result.discovery_source, DiscoverySource::AgentRegistered);
+        assert_eq!(result.status, TaskStatus::Pending);
+
+        let store = app.store().expect("store");
+        let tasks = store
+            .list_tasks(Some(TaskKind::Route), None)
+            .expect("route tasks");
+        assert_eq!(tasks.len(), 1);
+        let task = &tasks[0];
+        assert_eq!(task.id, "route:GET /api/notes");
+        assert_eq!(task.kind, TaskKind::Route);
+        assert_eq!(task.target_key, "GET /api/notes");
+        assert_eq!(task.transport.as_deref(), Some("http"));
+        assert_eq!(task.discovery_source.as_deref(), Some("agent_registered"));
+        assert_eq!(task.status, TaskStatus::Pending);
+        let payload = TaskPayload::from_json(task.payload_json.as_deref().expect("payload"))
+            .expect("parse route payload");
+        let TaskPayload::Route(route) = payload else {
+            panic!("expected route payload");
+        };
+        assert_eq!(route.method, Method::Get);
+        assert_eq!(route.path, "/api/notes");
+        assert_eq!(route.discovery_source, DiscoverySource::AgentRegistered);
+        assert_eq!(route.source_spans.route_span, Some(operation));
+        assert_eq!(route.source_spans.handler_span, Some(handler));
+        assert_eq!(route.schema_index.len(), 1);
+        assert_eq!(route.schema_index[0].name, "Note");
+        assert_eq!(
+            route.schema_index[0].task_id.as_deref(),
+            Some("schema:Note")
+        );
+    }
+
+    #[test]
+    fn register_route_rejects_bad_method_path_and_citations_without_enqueuing() {
+        let (_dir, repo) = write_repo(&[("src/routes.rs", UNSUPPORTED_ROUTE_SOURCE)]);
+        let mut app = App::init(&repo).expect("init workspace");
+        let valid = cite_in_source(
+            UNSUPPORTED_ROUTE_SOURCE,
+            "src/routes.rs",
+            "router.route(\"/api/notes\"",
+        );
+        let mut bad_snippet = valid.clone();
+        bad_snippet.snippet = "router.route(\"/api/notes\", get(other))".to_owned();
+
+        let err = app
+            .register_route(&RegisterRouteInput::new(
+                "GET",
+                "/api/notes",
+                bad_snippet.clone(),
+            ))
+            .expect_err("snippet mismatch must fail");
+        assert!(matches!(
+            err,
+            AppError::RegisterRoute(
+                crate::adapters::fallback::RegisterRouteError::CitationFailed {
+                    which: crate::adapters::fallback::CitedElement::Operation,
+                    drop_reason: DropReason::SnippetMismatch,
+                    ..
+                }
+            )
+        ));
+
+        let err = app
+            .register_route(&RegisterRouteInput::new(
+                "FETCH",
+                "/api/notes",
+                valid.clone(),
+            ))
+            .expect_err("invalid method must fail");
+        assert!(matches!(
+            err,
+            AppError::RegisterRoute(
+                crate::adapters::fallback::RegisterRouteError::InvalidMethod { ref value }
+            ) if value == "FETCH"
+        ));
+
+        let err = app
+            .register_route(&RegisterRouteInput::new("GET", "api/notes", valid.clone()))
+            .expect_err("invalid path must fail");
+        assert!(matches!(
+            err,
+            AppError::RegisterRoute(
+                crate::adapters::fallback::RegisterRouteError::InvalidPath { .. }
+            )
+        ));
+
+        let err = app
+            .register_route(
+                &RegisterRouteInput::new("GET", "/api/notes", valid)
+                    .with_handler_citation(bad_snippet),
+            )
+            .expect_err("handler citation failure must fail");
+        assert!(matches!(
+            err,
+            AppError::RegisterRoute(
+                crate::adapters::fallback::RegisterRouteError::CitationFailed {
+                    which: crate::adapters::fallback::CitedElement::Handler,
+                    drop_reason: DropReason::SnippetMismatch,
+                    ..
+                }
+            )
+        ));
+
+        let tasks = app
+            .store()
+            .expect("store")
+            .list_tasks(None, None)
+            .expect("tasks");
+        assert!(
+            tasks.is_empty(),
+            "no task may be enqueued on failure: {tasks:?}"
+        );
+    }
+
+    #[test]
+    fn register_route_refuses_to_override_deterministic_discovered_route() {
+        let (_dir, repo) = axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let citation = cite_in_source(AXUM_SOURCE, "src/server.rs", ".route(\"/api/runs\"");
+        let err = app
+            .register_route(&RegisterRouteInput::new("GET", "/api/runs", citation))
+            .expect_err("deterministic route cannot be overridden");
+        assert!(matches!(
+            err,
+            AppError::RegisterRoute(
+                crate::adapters::fallback::RegisterRouteError::OverridesDeterministicRoute {
+                    method: Method::Get,
+                    ref path,
+                    existing_transport: Transport::Http,
+                }
+            ) if path == "/api/runs"
+        ));
+        let tasks = app
+            .store()
+            .expect("store")
+            .list_tasks(Some(TaskKind::Route), None)
+            .expect("route tasks");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].discovery_source.as_deref(), Some("adapter_static"));
+    }
+
+    #[test]
+    fn register_route_refuses_override_without_prior_discover() {
+        let (_dir, repo) = axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        let citation = cite_in_source(AXUM_SOURCE, "src/server.rs", ".route(\"/api/runs\"");
+        let err = app
+            .register_route(&RegisterRouteInput::new("GET", "/api/runs", citation))
+            .expect_err("fresh adapter discovery must still detect the override");
+        assert!(matches!(
+            err,
+            AppError::RegisterRoute(
+                crate::adapters::fallback::RegisterRouteError::OverridesDeterministicRoute {
+                    method: Method::Get,
+                    ref path,
+                    ..
+                }
+            ) if path == "/api/runs"
+        ));
+        let tasks = app
+            .store()
+            .expect("store")
+            .list_tasks(Some(TaskKind::Route), None)
+            .expect("route tasks");
+        assert!(tasks.is_empty(), "nothing must be enqueued: {tasks:?}");
+    }
+
+    #[test]
+    fn register_route_rejects_duplicate_agent_route_and_keeps_single_task() {
+        let (_dir, repo) = write_repo(&[("src/routes.rs", UNSUPPORTED_ROUTE_SOURCE)]);
+        let mut app = App::init(&repo).expect("init workspace");
+        let citation = cite_in_source(
+            UNSUPPORTED_ROUTE_SOURCE,
+            "src/routes.rs",
+            "router.route(\"/api/notes\"",
+        );
+        let input = RegisterRouteInput::new("GET", "/api/notes", citation);
+        app.register_route(&input)
+            .expect("first registration succeeds");
+        let err = app
+            .register_route(&input)
+            .expect_err("second registration is a duplicate error");
+        assert!(matches!(
+            err,
+            AppError::RegisterRoute(
+                crate::adapters::fallback::RegisterRouteError::DuplicateAgentRegisteredRoute {
+                    method: Method::Get,
+                    ref path,
+                }
+            ) if path == "/api/notes"
+        ));
+        let tasks = app
+            .store()
+            .expect("store")
+            .list_tasks(Some(TaskKind::Route), None)
+            .expect("route tasks");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(
+            tasks[0].discovery_source.as_deref(),
+            Some("agent_registered")
+        );
+    }
+
+    #[test]
+    fn report_on_empty_workspace_is_all_zeros_and_deterministic() {
+        let (_dir, repo) = axum_repo();
+        let app = App::init(&repo).expect("init workspace");
+        let report = app.report().expect("empty report");
+
+        assert_eq!(report.route_coverage.total, 0);
+        assert_eq!(report.route_coverage.done, 0);
+        assert_eq!(report.route_coverage.pending, 0);
+        assert_eq!(report.route_coverage.claimed, 0);
+        assert_eq!(report.route_coverage.excluded, 0);
+        assert!(report.route_coverage.excluded_reasons.is_empty());
+        assert_eq!(report.drop_rate.dropped, 0);
+        assert_eq!(report.drop_rate.kept, 0);
+        assert_eq!(report.drop_rate.proposed, 0);
+        assert_eq!(report.drop_rate.rate, Rate::from_counts(0, 0));
+        assert_eq!(report.drop_rate.rate.basis_points, 0);
+        assert!(report.drop_rate.by_element_kind.is_empty());
+        assert!(report.drop_rate.by_drop_reason.is_empty());
+        assert_eq!(report.evidence_mix.total, 0);
+        assert_eq!(report.evidence_mix.static_count, 0);
+        assert_eq!(report.evidence_mix.cited, 0);
+        assert_eq!(report.evidence_mix.inferred, 0);
+        assert_eq!(report.evidence_mix.observed, 0);
+        assert_eq!(report.hygiene.requeue_tasks, 0);
+        assert_eq!(report.hygiene.hygiene_findings, 0);
+        assert_eq!(report.probes.runs, 0);
+        assert_eq!(report.probes.finished, 0);
+        assert_eq!(report.probes.unfinished, 0);
+        assert!(report.probes.entries.is_empty());
+
+        let first = serde_json::to_string(&report).expect("serialize report");
+        let second =
+            serde_json::to_string(&app.report().expect("report again")).expect("serialize");
+        assert_eq!(first, second);
+        assert!(first.contains("\"basis_points\":0"));
+    }
+
+    const REPORT_SOURCE: &str = r#"use axum::{Router, routing::get, Json};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct RunSummary {
+    pub id: String,
+}
+
+pub fn build() -> Router {
+    Router::new()
+        .route("/api/runs", get(get_runs))
+        .route_service("/operator", ServeFile::new("operator.html"))
+}
+
+async fn get_runs() -> Json<RunSummary> {
+    let summary = RunSummary { id: "run".to_owned() };
+    Json(summary)
+}
+"#;
+
+    fn report_repo() -> (tempfile::TempDir, PathBuf) {
+        write_repo(&[("Cargo.toml", AXUM_CARGO), ("src/server.rs", REPORT_SOURCE)])
+    }
+
+    #[test]
+    fn report_after_full_workflow_matches_expected_counts() {
+        let (_dir, repo) = report_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+
+        let initial = app.report().expect("report after discover");
+        assert_eq!(initial.route_coverage.total, 2);
+        assert_eq!(initial.route_coverage.pending, 1);
+        assert_eq!(initial.route_coverage.done, 0);
+        assert_eq!(initial.route_coverage.claimed, 0);
+        assert_eq!(initial.route_coverage.excluded, 1);
+        assert_eq!(
+            initial.route_coverage.excluded_reasons.get("route_service"),
+            Some(&1)
+        );
+        assert_eq!(initial.hygiene.requeue_tasks, 0);
+        assert_eq!(initial.hygiene.excluded, 0);
+        assert_eq!(initial.evidence_mix.total, 0);
+
+        // Submit a schema: deterministic static structural elements plus one
+        // inferred description.
+        let schema_batch = app.next(Some(TaskKind::Schema), 1).expect("claim schema");
+        assert_eq!(schema_batch.tasks.len(), 1);
+        let schema = SchemaFragment {
+            task_id: "schema:RunSummary".to_owned(),
+            name: "RunSummary".to_owned(),
+            source_kind: SourceKind::DeterministicStatic,
+            citation: cite_in_source(REPORT_SOURCE, "src/server.rs", "pub struct RunSummary {"),
+            description: Some("Run summary.".to_owned()),
+            properties: BTreeMap::from([(
+                "id".to_owned(),
+                PropertyDraft {
+                    schema_type: SchemaType::String,
+                    required: true,
+                    citation: cite_in_source(REPORT_SOURCE, "src/server.rs", "pub id: String,"),
+                    description: None,
+                    properties: BTreeMap::new(),
+                    items: None,
+                },
+            )]),
+        };
+        let schema_result = app
+            .submit_fragment(&schema_batch.claim_id, &DraftFragment::Schema(schema))
+            .expect("submit schema");
+        assert_eq!(schema_result.proposed, 3);
+        assert_eq!(schema_result.kept, 3);
+        assert_eq!(schema_result.dropped, 0);
+
+        // Claim the route: route coverage now reports one claimed route.
+        let route_batch = app.next(Some(TaskKind::Route), 1).expect("claim route");
+        assert_eq!(route_batch.tasks.len(), 1);
+        let claimed = app.report().expect("report after claim");
+        assert_eq!(claimed.route_coverage.claimed, 1);
+        assert_eq!(claimed.route_coverage.pending, 0);
+
+        // Submit a route with one kept operation, one kept response, one
+        // dropped parameter (snippet mismatch), and one dropped status code
+        // (missing file).
+        let mut responses = BTreeMap::new();
+        responses.insert(
+            "200".to_owned(),
+            ResponseDraft {
+                content_type: Some("application/json".to_owned()),
+                schema_ref: None,
+                properties: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                citation: cite_in_source(REPORT_SOURCE, "src/server.rs", "Json(summary)"),
+                description: None,
+            },
+        );
+        responses.insert(
+            "201".to_owned(),
+            ResponseDraft {
+                content_type: Some("application/json".to_owned()),
+                schema_ref: None,
+                properties: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                citation: Citation {
+                    file: "missing.rs".to_owned(),
+                    start_line: 1,
+                    end_line: 1,
+                    snippet: "missing".to_owned(),
+                },
+                description: None,
+            },
+        );
+        let route = RouteFragment {
+            task_id: "route:GET /api/runs".to_owned(),
+            method: Method::Get,
+            path: "/api/runs".to_owned(),
+            transport: Transport::Http,
+            operation_citation: cite_in_source(
+                REPORT_SOURCE,
+                "src/server.rs",
+                ".route(\"/api/runs\"",
+            ),
+            handler_citation: cite_in_source(REPORT_SOURCE, "src/server.rs", "async fn get_runs"),
+            summary: None,
+            description: None,
+            security: None,
+            parameters: vec![ParameterDraft {
+                name: "limit".to_owned(),
+                location: ParameterLocation::Query,
+                required: false,
+                schema_type: SchemaType::Integer,
+                citation: Citation {
+                    file: "src/server.rs".to_owned(),
+                    start_line: 1,
+                    end_line: 1,
+                    snippet: "not the first line".to_owned(),
+                },
+                description: None,
+            }],
+            request_body: None,
+            responses,
+        };
+        let route_result = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(route)),
+            )
+            .expect("submit route");
+        assert_eq!(route_result.proposed, 4);
+        assert_eq!(route_result.kept, 2);
+        assert_eq!(route_result.dropped, 2);
+
+        app.assemble(false).expect("assemble workspace");
+
+        // Mark the kept 200 response evidence as observed to exercise the
+        // observed grade count in the scorecard.
+        {
+            let store = app.store_mut().expect("store");
+            let mut row = store
+                .get_verified_fragment("route:GET /api/runs")
+                .expect("get route fragment")
+                .expect("route fragment row");
+            let mut evidence: FragmentEvidence =
+                serde_json::from_str(&row.evidence_json).expect("parse evidence");
+            let mut changed = false;
+            for kept in &mut evidence.kept {
+                if kept.pointer.ends_with("/responses/200") {
+                    kept.evidence = "observed:2".to_owned();
+                    changed = true;
+                }
+            }
+            assert!(changed, "expected kept 200 response evidence");
+            row.evidence_json = serde_json::to_string(&evidence).expect("serialize evidence");
+            store
+                .upsert_verified_fragment(&row)
+                .expect("update route evidence");
+        }
+
+        // Add a hygiene requeue task and a finished probe run.
+        {
+            let store = app.store_mut().expect("store");
+            let mut requeue =
+                RequeuePayload::new("requeue:GET /api/runs", "GET /api/runs", "hygiene");
+            requeue.hygiene_finding = Some("missing-operation-description".to_owned());
+            let mut task =
+                Task::pending("requeue:GET /api/runs", TaskKind::Requeue, "GET /api/runs");
+            task.discovery_source = Some(DiscoverySource::AdapterStatic.as_str().to_owned());
+            task.payload_json = Some(TaskPayload::Requeue(requeue).to_json().expect("json"));
+            store.enqueue_task(&task).expect("enqueue requeue");
+            let probe = crate::io::store::ProbeRun {
+                id: None,
+                base_url: "http://127.0.0.1:8080".to_owned(),
+                started_at: "2026-01-01T00:00:00Z".to_owned(),
+                finished_at: Some("2026-01-01T00:00:02Z".to_owned()),
+                summary_json: Some(r#"{"confirmed":2}"#.to_owned()),
+            };
+            store.insert_probe_run(&probe).expect("insert probe run");
+        }
+
+        let report = app.report().expect("final report");
+        let coverage = &report.route_coverage;
+        assert_eq!(coverage.total, 2);
+        assert_eq!(coverage.done, 1);
+        assert_eq!(coverage.pending, 0);
+        assert_eq!(coverage.claimed, 0);
+        assert_eq!(coverage.excluded, 1);
+        assert_eq!(coverage.excluded_reasons.len(), 1);
+        assert_eq!(coverage.excluded_reasons.get("route_service"), Some(&1));
+
+        let drops = &report.drop_rate;
+        assert_eq!(drops.dropped, 2);
+        assert_eq!(drops.kept, 5);
+        assert_eq!(drops.proposed, 7);
+        assert_eq!(
+            drops.rate,
+            Rate {
+                numerator: 2,
+                denominator: 7,
+                basis_points: 2857,
+            }
+        );
+        assert_eq!(drops.by_element_kind.get("param"), Some(&1));
+        assert_eq!(drops.by_element_kind.get("statusCode"), Some(&1));
+        assert_eq!(drops.by_drop_reason.get("fileMissing"), Some(&1));
+        assert_eq!(drops.by_drop_reason.get("snippetMismatch"), Some(&1));
+
+        let evidence = &report.evidence_mix;
+        assert_eq!(evidence.total, 5);
+        assert_eq!(evidence.static_count, 2);
+        assert_eq!(evidence.cited, 1);
+        assert_eq!(evidence.inferred, 1);
+        assert_eq!(evidence.observed, 1);
+
+        let hygiene = &report.hygiene;
+        assert_eq!(hygiene.requeue_tasks, 1);
+        assert_eq!(hygiene.pending, 1);
+        assert_eq!(hygiene.claimed, 0);
+        assert_eq!(hygiene.done, 0);
+        assert_eq!(hygiene.excluded, 0);
+        assert_eq!(hygiene.by_reason.get("hygiene"), Some(&1));
+        assert_eq!(hygiene.by_reason.get("route_service"), None);
+        assert_eq!(hygiene.hygiene_findings, 1);
+        assert_eq!(
+            hygiene
+                .by_hygiene_finding
+                .get("missing-operation-description"),
+            Some(&1)
+        );
+
+        let probes = &report.probes;
+        assert_eq!(probes.runs, 1);
+        assert_eq!(probes.finished, 1);
+        assert_eq!(probes.unfinished, 0);
+        assert_eq!(probes.entries.len(), 1);
+        assert_eq!(probes.entries[0].id, Some(1));
+        assert_eq!(probes.entries[0].base_url, "http://127.0.0.1:8080");
+        assert_eq!(
+            probes.entries[0].summary,
+            Some(serde_json::json!({"confirmed": 2}))
+        );
+
+        let json = serde_json::to_string(&report).expect("serialize final report");
+        assert_eq!(
+            json,
+            serde_json::to_string(&app.report().expect("report again")).expect("serialize")
+        );
+        // BTreeMap breakdown keys serialize deterministically sorted.
+        let split = json
+            .split("\"by_drop_reason\":{")
+            .nth(1)
+            .expect("by_drop_reason in JSON");
+        assert!(
+            split.find("\"fileMissing\"").expect("fileMissing key")
+                < split
+                    .find("\"snippetMismatch\"")
+                    .expect("snippetMismatch key")
+        );
     }
 }

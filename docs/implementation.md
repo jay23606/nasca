@@ -203,7 +203,7 @@ pub trait FrameworkAdapter: Send + Sync {
    - **Status & OK markers:** `HTTPStatus.OK`, `HTTPStatus.CREATED`, `HTTPStatus.BAD_REQUEST`, `HTTPStatus.UNAUTHORIZED`, `HTTPStatus.FORBIDDEN`, `HTTPStatus.NOT_FOUND`, `HTTPStatus.UNPROCESSABLE_ENTITY`, `HTTPStatus.INTERNAL_SERVER_ERROR`, etc.; implicit `200` markers `self.json(`, `self.json_message(`, `web.Response(`.
 
 3. **Fallback (`nasca_register_route` / `nasca register-route`)**
-   - Always available for unsupported frameworks (Express, Next.js, FastAPI, Rails, Go) or dynamically computed routes. Requires a valid code citation and never overrides an identical `(Method, Path)` already discovered by a deterministic adapter (`Discovery.lean`).
+   - Always available for unsupported frameworks (Express, Next.js, FastAPI, Rails, Go) or dynamically computed routes. Requires a valid code citation and never overrides an identical `(Method, Path)` already discovered by a deterministic adapter (`Discovery.lean`); existing routes are checked against fresh adapter discovery merged with stored route tasks, and duplicate agent registrations are rejected (see §7).
 
 ---
 
@@ -400,13 +400,51 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Init workspace | `nasca init [REPO]` | `nasca_init` (optional auto-init) | Initialize `.nasca/state.db` and pin repo root + git SHA |
 | Discover | `nasca discover [REPO] [--include GLOB...]` | `nasca_discover` | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + exclusions |
 | Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N]` | `nasca_next` | Lease next batch with source spans + verified `$ref` schema index |
-| Register fallback | `nasca register-route --method M --path P --citation ...` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
+| Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, return counts |
 | Assemble spec | `nasca assemble [--inline-evidence]` | `nasca_assemble` | Emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` sidecar |
 | Hygiene check | `nasca check` | `nasca_check` | Run `vimanam 2.7.0`, ingest Contract v2 JSON, enqueue `requeue` tasks |
 | Live probe | `nasca probe --config nasca.probe.toml [--allow-remote]` | `nasca_probe` | Execute probe plan, upgrade `cited` → `observed`, enqueue mismatches |
 | Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene & probe stats |
 | MCP server | `nasca mcp` | *(server entrypoint)* | Serve tools + **`nasca_spec_repo` MCP prompt** over `rmcp` stdio |
+
+### `register-route` and `report` semantics
+
+- **Fallback registration:** `App::register_route` / `nasca register-route` validates the
+  method and path, checks the operation citation with the full rule-5 gate anchored on
+  `METHOD /path` (the optional handler citation is checked for rules 1–4 only), and
+  checks for route conflicts against the merge of (a) a fresh built-in adapter
+  discovery pass over the repository (ignoring includes) and (b) stored `route` tasks.
+  `adapter_static` wins over `agent_registered`, so an identical deterministic route is
+  refused (`OverridesDeterministicRoute`); an identical prior agent route is refused as
+  `DuplicateAgentRegisteredRoute` rather than treated as an idempotent upsert. On any
+  failure the structured error contains the exact `DropReason`/failure and nothing is
+  enqueued. On success the route is enqueued as a pending `route` task with
+  `discovery_source = agent_registered`, the verified citations as source spans, and
+  the current verified schema index. `--transport` defaults to `http` and accepts
+  `http`, `sse`, `websocket`, and `static-fallback` (alias `static_fallback`).
+  `--handler-file`, `--handler-start-line`, `--handler-end-line`, and
+  `--handler-snippet` must be supplied together.
+- **Scorecard:** `App::report` / `nasca report` reads `state.db` only and is serialized
+  as a deterministic `Report` struct (`--json` or human lines). Sections:
+  - `route_coverage`: `done`/`pending`/`claimed`/excluded counts for `route` tasks plus
+    adapter exclusions (stored as `kind = requeue`, `status = excluded`, id
+    `exclude:METHOD /path`), with `total = done + pending + claimed + excluded` and a
+    sorted `excluded_reasons` map parsed from requeue payloads (`unknown` when absent).
+  - `drop_rate`: `dropped` (all `drops` rows), `kept` (sum of
+    `verified_fragments.kept_element_count`), `proposed = kept + dropped`, an exact
+    `Rate` (`numerator`, `denominator`, `basis_points` rounded half-up as an integer, or
+    `0` basis points when the denominator is zero — no floating point/NaN), and sorted
+    `by_element_kind` / `by_drop_reason` breakdowns.
+  - `evidence_mix`: counts of `static`/`cited`/`inferred`/`observed` grades parsed from
+    kept elements in every `verified_fragments.evidence_json`, plus `total`.
+  - `hygiene`: counts of non-exclusion `requeue` task rows by status, sorted
+    `by_reason` and `by_hygiene_finding` maps, and `hygiene_findings` (payloads
+    carrying a vimanam finding code). Adapter route exclusions (`exclude:*`,
+    `status = excluded`) are counted only under `route_coverage.excluded`, never
+    as hygiene requeue work.
+  - `probes`: `probe_runs` count split into `finished`/`unfinished` plus per-run entries
+    with optional parsed `summary_json`. Empty workspaces report all zeros.
 
 ### Why Stdio Is Default (and How HTTP Remains Additive)
 

@@ -2,20 +2,22 @@
 //!
 //! See `docs/implementation.md`, section 7.
 //!
-//! # Command surface (T4.4)
+//! # Command surface (T4.4 + T4.5)
 //!
-//! This task owns the five commands backed by the current [`crate::app::App`]
-//! service layer:
+//! This module owns the commands backed by the [`crate::app::App`] service
+//! layer:
 //!
 //! - `nasca init [REPO]`
 //! - `nasca discover [REPO] [--include GLOB]...`
 //! - `nasca next [--kind schema|route|requeue] [--batch N]`
 //! - `nasca submit <FILE|-> --claim-id ID`
 //! - `nasca assemble [--inline-evidence]`
+//! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
+//! - `nasca report`
 //!
-//! Later tasks add `register-route`, `check`, `probe`, `report`, and `mcp`.
-//! They are intentionally not registered here as placeholders so `nasca
-//! --help` never advertises an unimplemented command.
+//! Later tasks add `check`, `probe`, and `mcp`. They are intentionally not
+//! registered here as placeholders so `nasca --help` never advertises an
+//! unimplemented command.
 //!
 //! # Repository selection
 //!
@@ -48,7 +50,9 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
-use crate::app::{App, AppError};
+use crate::app::{App, AppError, RegisterRouteInput, RegisterRouteResult, Report};
+use crate::core::discovery::Transport;
+use crate::core::fragment::Citation;
 use crate::io::store::{StoreError, TaskKind};
 
 /// Top-level `nasca` command line.
@@ -73,7 +77,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Supported `nasca` subcommands (T4.4 surface).
+/// Supported `nasca` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Initialize `.nasca/state.db` and pin repo root + git SHA.
@@ -86,6 +90,10 @@ pub enum Command {
     Submit(SubmitArgs),
     /// Emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` from verified fragments.
     Assemble(AssembleArgs),
+    /// Register a citation-gated fallback route missed by deterministic adapters.
+    RegisterRoute(RegisterRouteArgs),
+    /// Print route coverage, drop rate, evidence mix, hygiene, and probe stats.
+    Report(ReportArgs),
 }
 
 /// Arguments for `nasca init [REPO]`.
@@ -161,6 +169,104 @@ pub struct AssembleArgs {
     pub inline_evidence: bool,
 }
 
+/// Route transport accepted by `nasca register-route --transport`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TransportArg {
+    /// Ordinary request/response HTTP.
+    Http,
+    /// Server-sent events.
+    Sse,
+    /// WebSocket upgrade.
+    Websocket,
+    /// SPA/asset static fallback (`static-fallback`, alias `static_fallback`).
+    #[value(name = "static-fallback", alias = "static_fallback")]
+    StaticFallback,
+}
+
+impl From<TransportArg> for Transport {
+    fn from(value: TransportArg) -> Self {
+        match value {
+            TransportArg::Http => Self::Http,
+            TransportArg::Sse => Self::Sse,
+            TransportArg::Websocket => Self::Websocket,
+            TransportArg::StaticFallback => Self::StaticFallback,
+        }
+    }
+}
+
+/// Arguments for `nasca register-route ...`.
+#[derive(Debug, Args)]
+pub struct RegisterRouteArgs {
+    /// HTTP method (case-insensitive; canonicalized uppercase).
+    #[arg(long = "method", value_name = "METHOD")]
+    pub method: String,
+
+    /// Raw route path (must start with `/`).
+    #[arg(long = "path", value_name = "PATH")]
+    pub path: String,
+
+    /// Repo-relative file containing the route registration citation.
+    #[arg(long = "file", value_name = "FILE")]
+    pub file: String,
+
+    /// First cited line (1-based) of the operation citation.
+    #[arg(long = "start-line", value_name = "N")]
+    pub start_line: u32,
+
+    /// Last cited line (1-based, inclusive) of the operation citation.
+    #[arg(long = "end-line", value_name = "N")]
+    pub end_line: u32,
+
+    /// Verbatim source snippet at [start-line..=end-line].
+    #[arg(long = "snippet", value_name = "SNIPPET")]
+    pub snippet: String,
+
+    /// Optional handler citation file (requires all other handler flags).
+    #[arg(
+        long = "handler-file",
+        value_name = "FILE",
+        requires_all = ["handler_start_line", "handler_end_line", "handler_snippet"]
+    )]
+    pub handler_file: Option<String>,
+
+    /// Optional handler citation first line (1-based).
+    #[arg(
+        long = "handler-start-line",
+        value_name = "N",
+        requires_all = ["handler_file", "handler_end_line", "handler_snippet"]
+    )]
+    pub handler_start_line: Option<u32>,
+
+    /// Optional handler citation last line (1-based, inclusive).
+    #[arg(
+        long = "handler-end-line",
+        value_name = "N",
+        requires_all = ["handler_file", "handler_start_line", "handler_snippet"]
+    )]
+    pub handler_end_line: Option<u32>,
+
+    /// Optional handler citation verbatim source snippet.
+    #[arg(
+        long = "handler-snippet",
+        value_name = "SNIPPET",
+        requires_all = ["handler_file", "handler_start_line", "handler_end_line"]
+    )]
+    pub handler_snippet: Option<String>,
+
+    /// Route transport (default: http).
+    #[arg(
+        long = "transport",
+        value_enum,
+        default_value = "http",
+        value_name = "TRANSPORT"
+    )]
+    pub transport: TransportArg,
+}
+
+/// Arguments for `nasca report`.
+#[derive(Debug, Args)]
+pub struct ReportArgs {}
+
 /// Structured result of `nasca init --json`.
 ///
 /// `App::init` returns the live [`App`] handle rather than a serializable
@@ -223,6 +329,7 @@ impl From<AppError> for CliError {
             AppError::TaskNotClaimed { .. } => "task_not_claimed",
             AppError::SourceKindMismatch { .. } => "source_kind_mismatch",
             AppError::InvalidStoredFragment { .. } => "invalid_stored_fragment",
+            AppError::RegisterRoute(_) => "register_route_error",
         };
         Self::new(code, err.to_string())
     }
@@ -315,8 +422,64 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
                 print_assemble_human(&result)?;
             }
         }
+        Command::RegisterRoute(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let input = register_route_input(args)?;
+            let result = run_register_route(&repo, &input)?;
+            if json {
+                print_json(&result)?;
+            } else {
+                print_register_route_human(&result)?;
+            }
+        }
+        Command::Report(_args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let report = run_report(&repo)?;
+            if json {
+                print_json(&report)?;
+            } else {
+                print_report_human(&report)?;
+            }
+        }
     }
     Ok(())
+}
+
+fn register_route_input(args: RegisterRouteArgs) -> Result<RegisterRouteInput, CliError> {
+    let operation_citation = Citation {
+        file: args.file,
+        start_line: args.start_line,
+        end_line: args.end_line,
+        snippet: args.snippet,
+    };
+    let handler_citation = match (
+        args.handler_file,
+        args.handler_start_line,
+        args.handler_end_line,
+        args.handler_snippet,
+    ) {
+        (Some(file), Some(start_line), Some(end_line), Some(snippet)) => Some(Citation {
+            file,
+            start_line,
+            end_line,
+            snippet,
+        }),
+        (None, None, None, None) => None,
+        _ => {
+            return Err(CliError::new(
+                "missing_handler_citation",
+                "handler citation requires --handler-file, --handler-start-line, \
+                 --handler-end-line, and --handler-snippet together",
+            ));
+        }
+    };
+    Ok(RegisterRouteInput {
+        method: args.method,
+        path: args.path,
+        transport: Some(args.transport.into()),
+        operation_citation,
+        handler_citation,
+    })
 }
 
 fn run_init(repo: &Path) -> Result<InitResult, CliError> {
@@ -372,6 +535,19 @@ fn run_assemble(
 ) -> Result<crate::app::AssembleResult, CliError> {
     let app = App::open(repo)?;
     Ok(app.assemble(inline_evidence)?)
+}
+
+fn run_register_route(
+    repo: &Path,
+    input: &RegisterRouteInput,
+) -> Result<RegisterRouteResult, CliError> {
+    let mut app = App::open(repo)?;
+    Ok(app.register_route(input)?)
+}
+
+fn run_report(repo: &Path) -> Result<Report, CliError> {
+    let app = App::open(repo)?;
+    Ok(app.report()?)
 }
 
 /// Read the submitted fragment JSON from `file`, or stdin when `file` is `-`.
@@ -488,6 +664,92 @@ fn print_assemble_human(result: &crate::app::AssembleResult) -> Result<(), CliEr
         result.counts.schemas,
         result.counts.evidence_elements,
     ))
+}
+
+fn print_register_route_human(result: &RegisterRouteResult) -> Result<(), CliError> {
+    write_stdout(&format!(
+        "registered route: {} {}\n  task: {}\n  transport: {}\n  discovery source: {}\n  status: {}\n  citation: {}:{}-{}\n",
+        result.method.as_str(),
+        result.path,
+        result.task_id,
+        result.transport.as_str(),
+        result.discovery_source.as_str(),
+        result.status.as_str(),
+        result.operation_citation.file,
+        result.operation_citation.start_line,
+        result.operation_citation.end_line,
+    ))
+}
+
+fn format_breakdown(breakdown: &std::collections::BTreeMap<String, usize>) -> String {
+    if breakdown.is_empty() {
+        return "(none)".to_owned();
+    }
+    breakdown
+        .iter()
+        .map(|(key, count)| format!("{key}={count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn print_report_human(report: &Report) -> Result<(), CliError> {
+    let coverage = &report.route_coverage;
+    let drops = &report.drop_rate;
+    let evidence = &report.evidence_mix;
+    let hygiene = &report.hygiene;
+    let probes = &report.probes;
+    let mut out = format!(
+        "route coverage: total={} done={} pending={} claimed={} excluded={}\n",
+        coverage.total, coverage.done, coverage.pending, coverage.claimed, coverage.excluded,
+    );
+    out.push_str(&format!(
+        "  excluded reasons: {}\n",
+        format_breakdown(&coverage.excluded_reasons)
+    ));
+    out.push_str(&format!(
+        "drop rate: dropped={} kept={} proposed={} ({} bp)\n",
+        drops.dropped, drops.kept, drops.proposed, drops.rate.basis_points,
+    ));
+    out.push_str(&format!(
+        "  by element kind: {}\n",
+        format_breakdown(&drops.by_element_kind)
+    ));
+    out.push_str(&format!(
+        "  by drop reason: {}\n",
+        format_breakdown(&drops.by_drop_reason)
+    ));
+    out.push_str(&format!(
+        "evidence mix: total={} static={} cited={} inferred={} observed={}\n",
+        evidence.total, evidence.static_count, evidence.cited, evidence.inferred, evidence.observed,
+    ));
+    out.push_str(&format!(
+        "hygiene: requeue={} pending={} claimed={} done={} excluded={} findings={}\n",
+        hygiene.requeue_tasks,
+        hygiene.pending,
+        hygiene.claimed,
+        hygiene.done,
+        hygiene.excluded,
+        hygiene.hygiene_findings,
+    ));
+    out.push_str(&format!(
+        "  by reason: {}\n",
+        format_breakdown(&hygiene.by_reason)
+    ));
+    out.push_str(&format!(
+        "  by hygiene finding: {}\n",
+        format_breakdown(&hygiene.by_hygiene_finding)
+    ));
+    out.push_str(&format!(
+        "probes: runs={} finished={} unfinished={}\n",
+        probes.runs, probes.finished, probes.unfinished,
+    ));
+    for entry in &probes.entries {
+        if let Some(summary) = &entry.summary {
+            let id = entry.id.map_or_else(|| "-".to_owned(), |id| id.to_string());
+            out.push_str(&format!("  probe {id} {}: {summary}\n", entry.base_url));
+        }
+    }
+    write_stdout(&out)
 }
 
 #[cfg(test)]
