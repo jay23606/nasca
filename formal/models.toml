@@ -25,6 +25,7 @@
 
 [[model]]
 lean = "formal/NascaProofs/Evidence.lean"
+read_against = "c48f27a6fb85"
 read_digest = "v1:sha256:f5baf6a784e512f72b36dd5015e636930d7d2328a47c5dec387240509e1e5f80"
 rust = [
   "src/core/evidence.rs",
@@ -32,6 +33,7 @@ rust = [
 
 [[model]]
 lean = "formal/NascaProofs/Citation.lean"
+read_against = "c48f27a6fb85"
 read_digest = "v1:sha256:ffa75b46132e8d40c2395382d715b8c9ff630e386dddeef52cc4e7ce295a190c"
 rust = [
   "src/core/citation.rs",
@@ -39,7 +41,7 @@ rust = [
 
 [[model]]
 lean = "formal/NascaProofs/Discovery.lean"
-read_against = "ea26308055a6"
+read_against = "c48f27a6fb85"
 read_digest = "v1:sha256:4ef1fb45cc9566575a07f1b0a27eb2feb2a84b9487ffd0f680ecdc13b6040762"
 rust = [
   "src/core/discovery.rs",
@@ -47,7 +49,7 @@ rust = [
 
 [[model]]
 lean = "formal/NascaProofs/Merge.lean"
-read_against = "ea26308055a6"
+read_against = "c48f27a6fb85"
 read_digest = "v1:sha256:3ce739c2e71432eff6d9131aedbcaa0f596f1a29ddb6eda48c74078dd4f29387"
 rust = [
   "src/core/merge.rs",
@@ -55,7 +57,7 @@ rust = [
 
 [[model]]
 lean = "formal/NascaProofs/Probe.lean"
-read_against = "ea26308055a6"
+read_against = "c48f27a6fb85"
 read_digest = "v1:sha256:0b5b7c6b4edaac8b7609761b9983d6a6e0908173930450b2dc79b3816e3ddbaa"
 rust = [
   "src/core/probe.rs",
