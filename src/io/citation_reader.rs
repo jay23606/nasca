@@ -53,62 +53,21 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::core::citation::{CitationFacts, DropReason, SourceKind, VerifyResult, verify_element};
 use crate::core::evidence::{ElementKind, Evidence};
+use crate::core::fragment::{description_allowed, is_valid_route_path};
 use crate::io::store::DropRecord;
 
-// T3.3 owns only this module (plus one doc line in `adapters/mod.rs`), so the
-// logging string conversions live here as inherent methods on the core enums.
-impl DropReason {
-    /// Stable snake-free model spelling for the `drops.drop_reason` column,
-    /// matching `formal/oracle/Citation.json` (`fileMissing`, `anchorMismatch`,
-    /// ...).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FileMissing => "fileMissing",
-            Self::RangeInvalid => "rangeInvalid",
-            Self::SpanTooWide => "spanTooWide",
-            Self::SnippetMismatch => "snippetMismatch",
-            Self::AnchorMismatch => "anchorMismatch",
-        }
-    }
-}
-
-impl ElementKind {
-    /// Stable model spelling for the `drops.element_kind` column, matching
-    /// `formal/oracle/Evidence.json` (`operation`, `requestField`, ...).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Operation => "operation",
-            Self::Param => "param",
-            Self::RequestField => "requestField",
-            Self::ResponseField => "responseField",
-            Self::StatusCode => "statusCode",
-            Self::Header => "header",
-            Self::Security => "security",
-            Self::Description => "description",
-        }
-    }
-}
+/// One code citation as submitted by an agent (blueprint §5 `DraftFragment`).
+///
+/// Re-exported from [`crate::core::fragment::Citation`] so the fragment
+/// contract, adapters, the citation gate, and task payloads share one
+/// serde-enabled type.
+pub use crate::core::fragment::Citation;
 
 /// Anti-gaming span cap (blueprint §5 rule 2): `end_line - start_line` must
 /// not exceed this value. A citation may therefore cover at most
 /// `MAX_SPAN_LINE_DIFF + 1` = 16 consecutive lines, so a model cannot cite an
 /// entire 300-line handler to smuggle a substring match.
 pub const MAX_SPAN_LINE_DIFF: u32 = 15;
-
-/// One code citation as submitted by an agent (blueprint §5 `DraftFragment`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Citation {
-    /// Repo-relative file path exactly as cited (e.g. `sim/src/domain.rs`).
-    pub file: String,
-    /// First cited line, 1-based.
-    pub start_line: u32,
-    /// Last cited line, 1-based, inclusive.
-    pub end_line: u32,
-    /// The exact text the agent claims appears at `[start_line..=end_line]`.
-    pub snippet: String,
-}
 
 /// Rule-5 anchor predicate, owned by the element-aware anchor layer (T3.3).
 ///
@@ -145,7 +104,7 @@ type LanguageAnchorPredicate<'a> = &'a dyn Fn(&str, AnchorLanguage) -> bool;
 ///
 /// ```ignore
 /// let rules = AnchorRules::new(
-///     &|code| adapter.status_symbols(code),
+///     |code| adapter.status_symbols(code),
 ///     adapter.implicit_ok_markers(),
 /// );
 /// ```
@@ -157,19 +116,23 @@ type LanguageAnchorPredicate<'a> = &'a dyn Fn(&str, AnchorLanguage) -> bool;
 ///   implicit `200 OK` citation (e.g. `Json(`, `self.json(`,
 ///   `IntoResponse`). Never consulted for non-200 status codes.
 pub struct AnchorRules<'a> {
-    status_symbols: &'a dyn Fn(u16) -> &'static [&'static str],
+    status_symbols: Box<dyn Fn(u16) -> &'a [&'static str] + 'a>,
     implicit_ok_markers: &'a [&'static str],
 }
 
 impl<'a> AnchorRules<'a> {
     /// Build rules from framework-supplied status symbols and implicit-200
     /// markers.
-    pub fn new(
-        status_symbols: &'a dyn Fn(u16) -> &'static [&'static str],
-        implicit_ok_markers: &'a [&'static str],
-    ) -> Self {
+    ///
+    /// The status-symbol function is boxed so an owning rule table (for
+    /// example [`crate::adapters::CombinedAnchorRules`]) can lend slices it
+    /// owns for the lifetime of the rules value.
+    pub fn new<F>(status_symbols: F, implicit_ok_markers: &'a [&'static str]) -> Self
+    where
+        F: Fn(u16) -> &'a [&'static str] + 'a,
+    {
         Self {
-            status_symbols,
+            status_symbols: Box::new(status_symbols),
             implicit_ok_markers,
         }
     }
@@ -180,13 +143,12 @@ impl<'a> AnchorRules<'a> {
         fn no_symbols(_: u16) -> &'static [&'static str] {
             &[]
         }
-        static NO_SYMBOLS: fn(u16) -> &'static [&'static str] = no_symbols;
-        AnchorRules::new(&NO_SYMBOLS, &[])
+        AnchorRules::new(no_symbols, &[])
     }
 
     /// The status symbol spellings declared for `code`.
     #[must_use]
-    pub fn status_symbols(&self, code: u16) -> &'static [&'static str] {
+    pub fn status_symbols(&self, code: u16) -> &[&'static str] {
         (self.status_symbols)(code)
     }
 
@@ -237,7 +199,7 @@ impl<'a> AnchorRules<'a> {
                 security_anchor_matches_in(text, language)
             }
             (ElementKind::Description, AnchorTarget::Description { parent_verified }) => {
-                description_anchor_allowed(*parent_verified)
+                description_allowed(*parent_verified)
             }
             _ => false,
         }
@@ -376,12 +338,6 @@ impl AnchorTarget {
 /// ASCII alphabetic (e.g. `GET`, `POST`, `DELETE`; matched case-insensitively).
 fn is_valid_http_method(method: &str) -> bool {
     !method.is_empty() && method.bytes().all(|byte| byte.is_ascii_alphabetic())
-}
-
-/// A valid route path for [`AnchorTarget::parse_for_kind`]: starts with `/`
-/// and contains no whitespace or control characters.
-fn is_valid_route_path(path: &str) -> bool {
-    path.starts_with('/') && !path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 /// A valid identifier target: at least one alphanumeric character, with only
@@ -611,25 +567,6 @@ pub struct ElementBatchResult {
     pub kept: Vec<VerifiedElement>,
     /// Elements dropped with their exact reason and citation.
     pub dropped: Vec<DroppedElement>,
-}
-
-/// Whether a `Description` anchor is allowed: only when its parent element
-/// passed verification (blueprint §5 rule 5).
-#[must_use]
-pub const fn description_anchor_allowed(parent_verified: bool) -> bool {
-    parent_verified
-}
-
-/// Evidence grade for an uncited description annotation: `Inferred` is
-/// permitted only when its parent element passed verification; otherwise the
-/// description must be dropped.
-#[must_use]
-pub const fn description_evidence(parent_verified: bool) -> Option<Evidence> {
-    if parent_verified {
-        Some(Evidence::Inferred)
-    } else {
-        None
-    }
 }
 
 /// Rule-5 anchor for [`ElementKind::Operation`]: the span must contain the
@@ -2501,9 +2438,7 @@ impl CitationReader {
     ) -> ElementResult {
         let is_description = element.kind == ElementKind::Description;
         let description_gate_ok = match &element.target {
-            AnchorTarget::Description { parent_verified } => {
-                description_anchor_allowed(*parent_verified)
-            }
+            AnchorTarget::Description { parent_verified } => description_allowed(*parent_verified),
             // Wrong target shape for a Description fails closed.
             _ => false,
         };
@@ -3289,6 +3224,7 @@ mod tests {
     use super::*;
     use crate::core::citation::{SourceKind, VerifyResult, verify_element};
     use crate::core::evidence::{ElementKind, Evidence};
+    use crate::core::fragment::description_evidence;
 
     /// Four-line sample used by most range and snippet tests.
     const SAMPLE: &str = "fn handler() {\n    let mode = \"fast\";\n    Json(mode)\n}\n";
@@ -4401,12 +4337,12 @@ mod tests {
 
     fn axum_rules() -> AnchorRules<'static> {
         static SYMBOLS: fn(u16) -> &'static [&'static str] = axum_status_symbols;
-        AnchorRules::new(&SYMBOLS, AXUM_IMPLICIT_OK)
+        AnchorRules::new(SYMBOLS, AXUM_IMPLICIT_OK)
     }
 
     fn ha_rules() -> AnchorRules<'static> {
         static SYMBOLS: fn(u16) -> &'static [&'static str] = ha_status_symbols;
-        AnchorRules::new(&SYMBOLS, HA_IMPLICIT_OK)
+        AnchorRules::new(SYMBOLS, HA_IMPLICIT_OK)
     }
 
     fn request(
@@ -4965,7 +4901,7 @@ raise HTTPStatus.UNPROCESSABLE_ENTITY
         // Custom adapter rules for a non-built-in code.
         let custom_rules = {
             static SYMBOLS: fn(u16) -> &'static [&'static str] = teapot_status_symbols;
-            AnchorRules::new(&SYMBOLS, &["teapot("])
+            AnchorRules::new(SYMBOLS, &["teapot("])
         };
         let teapot = "    return teapot(StatusCode::IM_A_TEAPOT);";
         let (_dir, reader) = repo_with_file("tea.rs", &format!("{teapot}\n"));
@@ -5075,8 +5011,8 @@ class MyView(HomeAssistantView):
 
     #[test]
     fn description_is_gated_on_verified_parent() {
-        assert!(!description_anchor_allowed(false));
-        assert!(description_anchor_allowed(true));
+        assert!(!description_allowed(false));
+        assert!(description_allowed(true));
         assert_eq!(description_evidence(false), None);
         assert_eq!(description_evidence(true), Some(Evidence::Inferred));
 

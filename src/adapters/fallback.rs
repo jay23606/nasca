@@ -293,7 +293,12 @@ impl fmt::Display for RegisterRouteError {
                 drop_reason,
                 failure,
             } => {
-                write!(f, "{} citation failed ({drop_reason:?})", which.as_str())?;
+                write!(
+                    f,
+                    "{} citation failed ({})",
+                    which.as_str(),
+                    drop_reason.as_str()
+                )?;
                 if let Some(failure) = failure {
                     write!(f, ": {failure}")?;
                 }
@@ -333,14 +338,14 @@ pub fn verify_route_citations(
         ElementKind::Operation,
         "/operation",
         SourceKind::LlmDraft,
-        to_io_citation(&request.operation_citation),
+        request.operation_citation.clone(),
         AnchorTarget::operation(request.method.as_str(), request.path.as_str()),
     );
     let operation = reader.verify_element_citation(&operation_request, rules);
     let handler = request.handler_citation.as_ref().map(|citation| {
         // Rules 1-4 only: a permissive anchor predicate reports `true` once
         // every earlier rule passes.
-        reader.verify_citation(&to_io_citation(citation), &|_| true)
+        reader.verify_citation(citation, &|_| true)
     });
     RouteVerification {
         task_id,
@@ -477,15 +482,6 @@ fn ensure_kept(result: &ElementResult, which: CitedElement) -> Result<(), Regist
             drop_reason: dropped.drop_reason,
             failure: dropped.check.failure.clone(),
         }),
-    }
-}
-
-fn to_io_citation(citation: &Citation) -> crate::io::citation_reader::Citation {
-    crate::io::citation_reader::Citation {
-        file: citation.file.clone(),
-        start_line: citation.start_line,
-        end_line: citation.end_line,
-        snippet: citation.snippet.clone(),
     }
 }
 

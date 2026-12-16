@@ -91,8 +91,23 @@ pub enum FragmentError {
         /// The rejected spelling.
         value: String,
     },
+    /// A `discovery_source` spelling is not recognised.
+    InvalidDiscoverySource {
+        /// The rejected spelling.
+        value: String,
+    },
     /// A `transport` spelling is not recognised.
     InvalidTransport {
+        /// The rejected spelling.
+        value: String,
+    },
+    /// A `ParameterLocation` (`in`) spelling is not recognised.
+    InvalidParameterLocation {
+        /// The rejected spelling.
+        value: String,
+    },
+    /// A security `scheme` spelling is not in the supported vocabulary.
+    InvalidSecurityScheme {
         /// The rejected spelling.
         value: String,
     },
@@ -150,7 +165,16 @@ impl fmt::Display for FragmentError {
             }
             Self::InvalidKind { value } => write!(f, "invalid fragment kind {value:?}"),
             Self::InvalidSourceKind { value } => write!(f, "invalid source_kind {value:?}"),
+            Self::InvalidDiscoverySource { value } => {
+                write!(f, "invalid discovery_source {value:?}")
+            }
             Self::InvalidTransport { value } => write!(f, "invalid transport {value:?}"),
+            Self::InvalidParameterLocation { value } => {
+                write!(f, "invalid parameter location {value:?}")
+            }
+            Self::InvalidSecurityScheme { value } => {
+                write!(f, "invalid security scheme {value:?}")
+            }
             Self::InvalidMethod { value } => write!(f, "invalid HTTP method {value:?}"),
             Self::InvalidPath { path } => write!(f, "invalid route path {path:?}"),
             Self::MissingRequestBodySchema { pointer } => {
@@ -264,7 +288,7 @@ impl DiscoverySource {
         match value {
             "adapter_static" => Ok(Self::AdapterStatic),
             "agent_registered" => Ok(Self::AgentRegistered),
-            other => Err(FragmentError::InvalidSourceKind {
+            other => Err(FragmentError::InvalidDiscoverySource {
                 value: other.to_owned(),
             }),
         }
@@ -641,6 +665,19 @@ impl ParameterLocation {
             Self::Cookie => "cookie",
         }
     }
+
+    /// Parse an OpenAPI parameter location (`in`) spelling.
+    pub fn parse(value: &str) -> Result<Self, FragmentError> {
+        match value {
+            "query" => Ok(Self::Query),
+            "path" => Ok(Self::Path),
+            "header" => Ok(Self::Header),
+            "cookie" => Ok(Self::Cookie),
+            other => Err(FragmentError::InvalidParameterLocation {
+                value: other.to_owned(),
+            }),
+        }
+    }
 }
 
 /// One operation parameter with its own citation.
@@ -683,9 +720,37 @@ pub struct SecurityDraft {
 }
 
 impl SecurityDraft {
+    /// Security scheme vocabulary accepted by the contract (v1).
+    ///
+    /// These are the OpenAPI security-scheme spellings the blueprint's
+    /// `DraftFragment` uses: bearer tokens, API keys, HTTP basic/digest,
+    /// OAuth 2.0, and OpenID Connect. Validation is fail-closed: a new
+    /// framework spelling must be added here explicitly rather than passing
+    /// through unchecked.
+    pub const SCHEMES: [&'static str; 6] = [
+        "api_key",
+        "bearer",
+        "basic",
+        "digest",
+        "oauth2",
+        "openIdConnect",
+    ];
+
+    /// Parse a security `scheme` spelling against [`Self::SCHEMES`].
+    pub fn parse_scheme(value: &str) -> Result<&'static str, FragmentError> {
+        Self::SCHEMES
+            .iter()
+            .find(|scheme| **scheme == value)
+            .copied()
+            .ok_or_else(|| FragmentError::InvalidSecurityScheme {
+                value: value.to_owned(),
+            })
+    }
+
     /// Validate this security requirement at `pointer`.
     pub fn validate_at(&self, pointer: &str) -> Result<(), FragmentError> {
         require_nonempty(&format!("{pointer}.scheme"), &self.scheme)?;
+        Self::parse_scheme(&self.scheme)?;
         require_nonempty(&format!("{pointer}.name"), &self.name)?;
         self.citation.validate_at(&format!("{pointer}.citation"))
     }
@@ -800,6 +865,14 @@ pub struct RouteFragment {
     /// parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Optional inferred operation description, permitted only under a
+    /// verified parent.
+    ///
+    /// Descriptions are free text and carry **no citation** (blueprint §5
+    /// rule 5): the citation gate admits them only as `Evidence::Inferred`
+    /// when the parent operation verified, and drops them otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Optional security requirement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security: Option<SecurityDraft>,
@@ -828,6 +901,9 @@ impl RouteFragment {
         }
         self.operation_citation.validate_at("operation_citation")?;
         self.handler_citation.validate_at("handler_citation")?;
+        if let Some(description) = &self.description {
+            require_nonempty("description", description)?;
+        }
         if let Some(security) = &self.security {
             security.validate_at("security")?;
         }
@@ -892,6 +968,16 @@ impl DraftFragment {
         match self {
             Self::Schema(schema) => &schema.task_id,
             Self::Route(route) => &route.task_id,
+        }
+    }
+
+    /// The canonical target key for this fragment: the schema name for a
+    /// schema fragment, or `METHOD /path` for a route fragment.
+    #[must_use]
+    pub fn target_key(&self) -> String {
+        match self {
+            Self::Schema(schema) => schema.name.clone(),
+            Self::Route(route) => route.target_key(),
         }
     }
 
@@ -963,16 +1049,29 @@ fn validate_kind_task_id(kind: FragmentKind, task_id: &str) -> Result<(), Fragme
     Ok(())
 }
 
+/// Whether `path` is a valid raw route path: non-empty, starting with `/`,
+/// and containing no whitespace or control characters.
+///
+/// This is the single shared route-path rule used by `RouteFragment`
+/// validation, adapter-emitted path checks (`adapters`), `register-route`
+/// (`adapters::fallback`), `AnchorTarget::parse_for_kind`
+/// (`io::citation_reader`), and route task construction
+/// (`app::build_route_task`).
+#[must_use]
+pub fn is_valid_route_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.starts_with('/')
+        && !path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
 fn validate_path(path: &str) -> Result<(), FragmentError> {
-    if path.is_empty()
-        || !path.starts_with('/')
-        || path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-    {
-        return Err(FragmentError::InvalidPath {
+    if is_valid_route_path(path) {
+        Ok(())
+    } else {
+        Err(FragmentError::InvalidPath {
             path: path.to_owned(),
-        });
+        })
     }
-    Ok(())
 }
 
 fn validate_property_map(
@@ -1443,7 +1542,87 @@ mod tests {
                 format!("\"{spelling}\"")
             );
         }
-        assert!(DiscoverySource::parse("fallback").is_err());
+        assert_eq!(
+            DiscoverySource::parse("fallback"),
+            Err(FragmentError::InvalidDiscoverySource {
+                value: "fallback".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn route_description_roundtrips_without_citation() {
+        let mut value = blueprint_route();
+        value["description"] = json!("Create a new simulation run from a seed.");
+        let fragment: DraftFragment = serde_json::from_value(value.clone()).expect("deserialize");
+        fragment
+            .validate()
+            .expect("description is valid without a citation");
+        let DraftFragment::Route(route) = &fragment else {
+            panic!("expected route");
+        };
+        assert_eq!(
+            route.description.as_deref(),
+            Some("Create a new simulation run from a seed.")
+        );
+        assert_eq!(serde_json::to_value(&fragment).expect("serialize"), value);
+
+        // A route without a description omits the field on the wire.
+        let bare = serde_json::to_value(
+            serde_json::from_value::<DraftFragment>(blueprint_route()).expect("parse"),
+        )
+        .expect("serialize");
+        assert!(
+            !bare
+                .as_object()
+                .expect("object")
+                .contains_key("description")
+        );
+
+        // Empty/whitespace description is rejected by validation.
+        let mut empty = blueprint_route();
+        empty["description"] = json!("   ");
+        let fragment: DraftFragment = serde_json::from_value(empty).expect("parse");
+        assert!(matches!(
+            fragment.validate(),
+            Err(FragmentError::MissingField { ref field, .. }) if field == "description"
+        ));
+    }
+
+    #[test]
+    fn parameter_location_parse_and_security_scheme_validation() {
+        for (location, spelling) in [
+            (ParameterLocation::Query, "query"),
+            (ParameterLocation::Path, "path"),
+            (ParameterLocation::Header, "header"),
+            (ParameterLocation::Cookie, "cookie"),
+        ] {
+            assert_eq!(location.as_str(), spelling);
+            assert_eq!(ParameterLocation::parse(spelling).expect("parse"), location);
+        }
+        assert_eq!(
+            ParameterLocation::parse("body"),
+            Err(FragmentError::InvalidParameterLocation {
+                value: "body".to_owned()
+            })
+        );
+        for scheme in SecurityDraft::SCHEMES {
+            assert_eq!(SecurityDraft::parse_scheme(scheme).expect("scheme"), scheme);
+        }
+        assert_eq!(
+            SecurityDraft::parse_scheme("mutual_tls"),
+            Err(FragmentError::InvalidSecurityScheme {
+                value: "mutual_tls".to_owned()
+            })
+        );
+
+        let mut bad_scheme = blueprint_route();
+        bad_scheme["security"]["scheme"] = json!("mutual_tls");
+        let fragment: DraftFragment = serde_json::from_value(bad_scheme).expect("parse");
+        assert!(matches!(
+            fragment.validate(),
+            Err(FragmentError::InvalidSecurityScheme { .. })
+        ));
     }
 
     #[test]

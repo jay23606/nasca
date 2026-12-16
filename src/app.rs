@@ -23,8 +23,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::adapters::SecurityHint;
 use crate::core::discovery::{DiscoverySource, Method, Transport};
-use crate::core::fragment::{Citation, DraftFragment, FragmentError, SourceKind};
+use crate::core::fragment::{
+    Citation, DraftFragment, FragmentError, FragmentKind, SourceKind, is_valid_route_path,
+};
 use crate::io::store::{Store, StoreError, Task, TaskKind, VerifiedFragment};
 
 impl Serialize for TaskKind {
@@ -43,28 +46,6 @@ impl<'de> Deserialize<'de> for TaskKind {
     {
         let value = String::deserialize(deserializer)?;
         Self::parse(&value).map_err(serde::de::Error::custom)
-    }
-}
-
-impl From<crate::io::citation_reader::Citation> for Citation {
-    fn from(citation: crate::io::citation_reader::Citation) -> Self {
-        Self {
-            file: citation.file,
-            start_line: citation.start_line,
-            end_line: citation.end_line,
-            snippet: citation.snippet,
-        }
-    }
-}
-
-impl From<Citation> for crate::io::citation_reader::Citation {
-    fn from(citation: Citation) -> Self {
-        Self {
-            file: citation.file,
-            start_line: citation.start_line,
-            end_line: citation.end_line,
-            snippet: citation.snippet,
-        }
     }
 }
 
@@ -292,10 +273,16 @@ pub struct RouteTaskInput {
     pub discovery_source: DiscoverySource,
     /// Router declaration citation.
     pub operation_citation: SourceSpan,
-    /// Handler declaration citation.
-    pub handler_citation: SourceSpan,
+    /// Optional handler declaration citation. Route sources that cannot
+    /// anchor a handler span (for example `register-route` fallback routes)
+    /// leave this `None`; a handler span is never fabricated.
+    pub handler_citation: Option<SourceSpan>,
     /// Nearby struct/schema declaration spans keyed by schema name.
     pub nearby_schema_spans: BTreeMap<String, SourceSpan>,
+    /// Discovery-time auth hint observed in source, when known.
+    pub security: Option<SecurityHint>,
+    /// Framework operation/view name declared in source, when known.
+    pub view_name: Option<String>,
 }
 
 impl RouteTaskInput {
@@ -307,7 +294,7 @@ impl RouteTaskInput {
         transport: Transport,
         discovery_source: DiscoverySource,
         operation_citation: SourceSpan,
-        handler_citation: SourceSpan,
+        handler_citation: Option<SourceSpan>,
     ) -> Self {
         Self {
             method,
@@ -317,6 +304,8 @@ impl RouteTaskInput {
             operation_citation,
             handler_citation,
             nearby_schema_spans: BTreeMap::new(),
+            security: None,
+            view_name: None,
         }
     }
 
@@ -324,6 +313,20 @@ impl RouteTaskInput {
     #[must_use]
     pub fn with_nearby_schema_span(mut self, name: impl Into<String>, span: SourceSpan) -> Self {
         self.nearby_schema_spans.insert(name.into(), span);
+        self
+    }
+
+    /// Attach a discovery-time auth hint.
+    #[must_use]
+    pub fn with_security_hint(mut self, hint: SecurityHint) -> Self {
+        self.security = Some(hint);
+        self
+    }
+
+    /// Attach the framework operation/view name declared in source.
+    #[must_use]
+    pub fn with_view_name(mut self, name: impl Into<String>) -> Self {
+        self.view_name = Some(name.into());
         self
     }
 }
@@ -365,20 +368,31 @@ impl TaskSourceSpans {
         }
     }
 
-    /// Source spans for a route task.
+    /// Source spans for a route task; `handler_span` is optional because some
+    /// route sources (fallback registrations) have no handler citation.
     #[must_use]
     pub fn for_route(
         route_span: SourceSpan,
-        handler_span: SourceSpan,
+        handler_span: Option<SourceSpan>,
         nearby_schema_spans: BTreeMap<String, SourceSpan>,
     ) -> Self {
         Self {
             route_span: Some(route_span),
-            handler_span: Some(handler_span),
+            handler_span,
             declaration_span: None,
             property_spans: BTreeMap::new(),
             nearby_schema_spans,
         }
+    }
+
+    /// Whether no span of any kind is present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.route_span.is_none()
+            && self.handler_span.is_none()
+            && self.declaration_span.is_none()
+            && self.property_spans.is_empty()
+            && self.nearby_schema_spans.is_empty()
     }
 }
 
@@ -416,6 +430,82 @@ pub struct RouteTaskPayload {
     pub source_spans: TaskSourceSpans,
     /// Verified component schemas available for `$ref` resolution.
     pub schema_index: Vec<SchemaIndexEntry>,
+    /// Discovery-time auth hint observed in source, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<SecurityHint>,
+    /// Framework operation/view name declared in source, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_name: Option<String>,
+}
+
+/// `payload_json` for a `requeue` task (probe mismatch or hygiene finding).
+///
+/// Serde shape (extensible: new optional fields may be added without breaking
+/// older rows; optional fields are omitted rather than serialized as null):
+///
+/// ```json
+/// {
+///   "kind": "requeue",
+///   "task_id": "requeue:POST /api/runs",
+///   "target_key": "POST /api/runs",
+///   "reason": "unexpectedStatus",
+///   "http_status": 418,
+///   "response_json": "{\"error\":\"teapot\"}",
+///   "hygiene_finding": "missing-operation-description"
+/// }
+/// ```
+///
+/// - `task_id` and `target_key` mirror the `tasks` row.
+/// - `reason` is a stable machine-readable classification (`unexpectedStatus`,
+///   `typeMismatch`, `missingRequired`, `undocumentedField`, or a hygiene
+///   finding code).
+/// - `http_status` + `response_json` carry live-probe mismatch evidence (T5.3);
+///   `response_json` is sanitized response JSON, never a secret.
+/// - `hygiene_finding` carries the vimanam Contract v2 finding code (T5.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequeuePayload {
+    /// Owning task id.
+    pub task_id: String,
+    /// Canonical target key (`METHOD /path` or schema name).
+    pub target_key: String,
+    /// Stable machine-readable reason the task was requeued.
+    pub reason: String,
+    /// Observed HTTP status for a probe mismatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Sanitized response JSON for a probe mismatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_json: Option<String>,
+    /// vimanam Contract v2 hygiene finding code, when requeued by `check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hygiene_finding: Option<String>,
+    /// Source spans for the requeued target, when known (omitted when empty).
+    #[serde(default, skip_serializing_if = "TaskSourceSpans::is_empty")]
+    pub source_spans: TaskSourceSpans,
+    /// Verified component schema index at requeue time (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_index: Vec<SchemaIndexEntry>,
+}
+
+impl RequeuePayload {
+    /// Construct a minimal requeue payload with no optional evidence.
+    #[must_use]
+    pub fn new(
+        task_id: impl Into<String>,
+        target_key: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            task_id: task_id.into(),
+            target_key: target_key.into(),
+            reason: reason.into(),
+            http_status: None,
+            response_json: None,
+            hygiene_finding: None,
+            source_spans: TaskSourceSpans::default(),
+            schema_index: Vec::new(),
+        }
+    }
 }
 
 /// Typed task payload stored in `tasks.payload_json`.
@@ -426,6 +516,8 @@ pub enum TaskPayload {
     Schema(SchemaTaskPayload),
     /// Phase 2 route task payload.
     Route(RouteTaskPayload),
+    /// Requeue task payload (probe mismatch or hygiene finding).
+    Requeue(RequeuePayload),
 }
 
 impl TaskPayload {
@@ -445,6 +537,7 @@ impl TaskPayload {
         match self {
             Self::Schema(_) => TaskKind::Schema,
             Self::Route(_) => TaskKind::Route,
+            Self::Requeue(_) => TaskKind::Requeue,
         }
     }
 
@@ -454,6 +547,7 @@ impl TaskPayload {
         match self {
             Self::Schema(payload) => &payload.task_id,
             Self::Route(payload) => &payload.task_id,
+            Self::Requeue(payload) => &payload.task_id,
         }
     }
 
@@ -463,6 +557,7 @@ impl TaskPayload {
         match self {
             Self::Schema(payload) => &payload.source_spans,
             Self::Route(payload) => &payload.source_spans,
+            Self::Requeue(payload) => &payload.source_spans,
         }
     }
 
@@ -472,6 +567,7 @@ impl TaskPayload {
         match self {
             Self::Schema(payload) => &payload.schema_index,
             Self::Route(payload) => &payload.schema_index,
+            Self::Requeue(payload) => &payload.schema_index,
         }
     }
 }
@@ -489,6 +585,11 @@ pub struct ClaimPayload {
     pub transport: Option<Transport>,
     /// Discovery source, when known.
     pub discovery_source: Option<DiscoverySource>,
+    /// Draft source kind (`llm_draft` vs `deterministic_static`) from the
+    /// task payload, when the task carries one (schema tasks do; route and
+    /// requeue tasks do not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<SourceKind>,
     /// Lease/claim id under which the task was claimed.
     pub claim_id: String,
     /// Self-contained route/handler/schema source spans.
@@ -564,20 +665,16 @@ pub fn build_route_task(
     input: &RouteTaskInput,
     schema_index: &[SchemaIndexEntry],
 ) -> Result<Task, PayloadError> {
-    if input.path.is_empty()
-        || !input.path.starts_with('/')
-        || input
-            .path
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
+    if !is_valid_route_path(&input.path) {
         return Err(FragmentError::InvalidPath {
             path: input.path.clone(),
         }
         .into());
     }
     input.operation_citation.validate_at("operation_citation")?;
-    input.handler_citation.validate_at("handler_citation")?;
+    if let Some(handler_citation) = &input.handler_citation {
+        handler_citation.validate_at("handler_citation")?;
+    }
     for (name, span) in &input.nearby_schema_spans {
         span.validate_at(&format!("nearby_schema_spans.{name}"))?;
     }
@@ -596,6 +693,8 @@ pub fn build_route_task(
             input.nearby_schema_spans.clone(),
         ),
         schema_index: schema_index.to_vec(),
+        security: input.security,
+        view_name: input.view_name.clone(),
     });
     let payload_json = payload.to_json()?;
     let mut task = Task::pending(task_id, TaskKind::Route, target_key);
@@ -685,34 +784,38 @@ pub fn build_claim_payload_with_schema_index(
         })?),
         None => None,
     };
-    let (source_spans, stored_index) = match task.kind {
-        TaskKind::Schema | TaskKind::Route => {
-            let raw = task
-                .payload_json
-                .as_deref()
-                .ok_or_else(|| PayloadError::MissingPayload {
-                    task_id: task.id.clone(),
-                })?;
-            let payload = TaskPayload::from_json(raw)?;
-            let found = payload.kind();
-            if found != task.kind {
-                return Err(PayloadError::PayloadKindMismatch {
-                    task_id: task.id.clone(),
-                    expected: task.kind,
-                    found,
-                });
-            }
-            if payload.task_id() != task.id {
-                return Err(PayloadError::InvalidPayload {
-                    task_id: task.id.clone(),
-                    reason: format!(
-                        "payload task_id {:?} does not match task id {:?}",
-                        payload.task_id(),
-                        task.id
-                    ),
-                });
-            }
-            if let TaskPayload::Route(route) = &payload {
+    // A requeue task created before payload passthrough carries no
+    // `payload_json`; it claims with empty spans and no schema index.
+    let payload = match (&task.kind, task.payload_json.as_deref()) {
+        (_, Some(raw)) => Some(TaskPayload::from_json(raw)?),
+        (TaskKind::Requeue, None) => None,
+        (_, None) => {
+            return Err(PayloadError::MissingPayload {
+                task_id: task.id.clone(),
+            });
+        }
+    };
+    if let Some(payload) = &payload {
+        let found = payload.kind();
+        if found != task.kind {
+            return Err(PayloadError::PayloadKindMismatch {
+                task_id: task.id.clone(),
+                expected: task.kind,
+                found,
+            });
+        }
+        if payload.task_id() != task.id {
+            return Err(PayloadError::InvalidPayload {
+                task_id: task.id.clone(),
+                reason: format!(
+                    "payload task_id {:?} does not match task id {:?}",
+                    payload.task_id(),
+                    task.id
+                ),
+            });
+        }
+        match payload {
+            TaskPayload::Route(route) => {
                 let expected_target = format!("{} {}", route.method.as_str(), route.path);
                 if task.target_key != expected_target {
                     return Err(PayloadError::InvalidPayload {
@@ -723,13 +826,46 @@ pub fn build_claim_payload_with_schema_index(
                         ),
                     });
                 }
+                if task.transport.as_deref() != Some(route.transport.as_str()) {
+                    return Err(PayloadError::InvalidPayload {
+                        task_id: task.id.clone(),
+                        reason: format!(
+                            "route transport {:?} does not match payload transport {:?}",
+                            task.transport,
+                            route.transport.as_str()
+                        ),
+                    });
+                }
             }
-            (
-                payload.source_spans().clone(),
-                payload.schema_index().to_vec(),
-            )
+            TaskPayload::Requeue(requeue) => {
+                if requeue.target_key != task.target_key {
+                    return Err(PayloadError::InvalidPayload {
+                        task_id: task.id.clone(),
+                        reason: format!(
+                            "requeue target_key {:?} does not match task row {:?}",
+                            requeue.target_key, task.target_key
+                        ),
+                    });
+                }
+            }
+            TaskPayload::Schema(_) => {}
         }
-        TaskKind::Requeue => (TaskSourceSpans::default(), Vec::new()),
+    }
+    let (source_spans, stored_index, source_kind) = match &payload {
+        Some(TaskPayload::Schema(schema)) => (
+            schema.source_spans.clone(),
+            schema.schema_index.clone(),
+            Some(schema.source_kind),
+        ),
+        Some(TaskPayload::Route(route)) => {
+            (route.source_spans.clone(), route.schema_index.clone(), None)
+        }
+        Some(TaskPayload::Requeue(requeue)) => (
+            requeue.source_spans.clone(),
+            requeue.schema_index.clone(),
+            None,
+        ),
+        None => (TaskSourceSpans::default(), Vec::new(), None),
     };
     let schema_index = schema_index
         .map(|index| index.to_vec())
@@ -740,6 +876,7 @@ pub fn build_claim_payload_with_schema_index(
         target_key: task.target_key.clone(),
         transport,
         discovery_source,
+        source_kind,
         claim_id: claim_id.into(),
         source_spans,
         schema_index,
@@ -754,7 +891,7 @@ pub fn schema_index_from_verified_fragments(
 ) -> Vec<SchemaIndexEntry> {
     let mut entries = Vec::new();
     for fragment in fragments {
-        if fragment.kind != "schema" {
+        if FragmentKind::parse(&fragment.kind) != Ok(FragmentKind::Schema) {
             continue;
         }
         let mut entry = SchemaIndexEntry::new(fragment.target_key.clone())
@@ -771,6 +908,30 @@ pub fn schema_index_from_verified_fragments(
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     entries.dedup_by(|a, b| a.name == b.name);
     entries
+}
+
+/// Build a [`VerifiedFragment`] row from a verified draft fragment.
+///
+/// Computes the typed kind spelling ([`FragmentKind::as_str`]), the canonical
+/// target key ([`DraftFragment::target_key`]), the fragment JSON, and records
+/// `kept_element_count`, so T4.3 does not hand-roll the row. The store keeps
+/// `VerifiedFragment::kind` as text; rows read back are interpreted through
+/// [`FragmentKind::parse`].
+pub fn verified_fragment_from_draft(
+    fragment: &DraftFragment,
+    evidence_json: impl Into<String>,
+    kept_element_count: usize,
+    updated_at: impl Into<String>,
+) -> Result<VerifiedFragment, PayloadError> {
+    Ok(VerifiedFragment {
+        task_id: fragment.task_id().to_owned(),
+        kind: fragment.kind().as_str().to_owned(),
+        target_key: fragment.target_key(),
+        fragment_json: serde_json::to_string(fragment)?,
+        evidence_json: evidence_json.into(),
+        kept_element_count,
+        updated_at: updated_at.into(),
+    })
 }
 
 /// Shared application service over `.nasca/state.db`.
@@ -831,11 +992,11 @@ mod tests {
                 334,
                 ".route(\"/api/runs\", get(get_runs).post(post_run))",
             ),
-            span(
+            Some(span(
                 "sim/src/server.rs",
                 480,
                 "async fn post_run(Json(req): Json<CreateRunRequest>) -> Json<RunSummary>",
-            ),
+            )),
         )
         .with_nearby_schema_span(
             "CreateRunRequest",
@@ -979,13 +1140,15 @@ mod tests {
                     334,
                     ".route(\"/api/runs\", post(post_run))",
                 ),
-                span("sim/src/server.rs", 480, "async fn post_run()"),
+                Some(span("sim/src/server.rs", 480, "async fn post_run()")),
                 BTreeMap::from([(
                     "CreateRunRequest".to_owned(),
                     span("sim/src/domain.rs", 90, "pub struct CreateRunRequest {}"),
                 )]),
             ),
             schema_index: index,
+            security: None,
+            view_name: None,
         });
         for payload in [schema_payload, route_payload] {
             let json = payload.to_json().expect("serialize");
@@ -1097,6 +1260,7 @@ mod tests {
         assert_eq!(claim.discovery_source, Some(DiscoverySource::AdapterStatic));
         assert_eq!(claim.claim_id, batch.claim_id);
         assert_eq!(claim.schema_index, index);
+        assert_eq!(claim.source_kind, None, "route tasks carry no source kind");
         assert_eq!(
             claim.source_spans.handler_span,
             Some(span(
@@ -1136,6 +1300,7 @@ mod tests {
         assert_eq!(claim.kind, TaskKind::Schema);
         assert_eq!(claim.transport, None);
         assert_eq!(claim.discovery_source, Some(DiscoverySource::AdapterStatic));
+        assert_eq!(claim.source_kind, Some(SourceKind::DeterministicStatic));
         assert_eq!(
             claim.source_spans.declaration_span,
             Some(span("sim/src/domain.rs", 120, "pub struct RunSummary {"))
@@ -1157,6 +1322,151 @@ mod tests {
             .expect("claim payload");
         assert_eq!(claim.schema_index, fresh);
         assert_eq!(claim.claim_id, "claim-9");
+    }
+
+    #[test]
+    fn requeue_payload_roundtrips_documented_shape() {
+        let full = TaskPayload::Requeue(RequeuePayload {
+            http_status: Some(418),
+            response_json: Some("{\"error\":\"teapot\"}".to_owned()),
+            ..RequeuePayload::new(
+                "requeue:POST /api/runs",
+                "POST /api/runs",
+                "unexpectedStatus",
+            )
+        });
+        let json = full.to_json().expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).expect("json value"),
+            serde_json::json!({
+                "kind": "requeue",
+                "task_id": "requeue:POST /api/runs",
+                "target_key": "POST /api/runs",
+                "reason": "unexpectedStatus",
+                "http_status": 418,
+                "response_json": "{\"error\":\"teapot\"}",
+            })
+        );
+        assert_eq!(TaskPayload::from_json(&json).expect("deserialize"), full);
+        assert_eq!(full.kind(), TaskKind::Requeue);
+        assert_eq!(full.task_id(), "requeue:POST /api/runs");
+
+        // Minimal payload: optional evidence fields are omitted, not null.
+        let minimal = TaskPayload::Requeue(RequeuePayload::new(
+            "requeue:GET /health",
+            "GET /health",
+            "missing-operation-description",
+        ));
+        let json = minimal.to_json().expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).expect("value"),
+            serde_json::json!({
+                "kind": "requeue",
+                "task_id": "requeue:GET /health",
+                "target_key": "GET /health",
+                "reason": "missing-operation-description",
+            })
+        );
+        assert_eq!(TaskPayload::from_json(&json).expect("parse"), minimal);
+    }
+
+    #[test]
+    fn claim_payload_passes_through_requeue_payload_json() {
+        let mut store = Store::open(":memory:").expect("open store");
+        let index = schema_index();
+        let mut with_payload = Task::pending(
+            "requeue:POST /api/runs",
+            TaskKind::Requeue,
+            "POST /api/runs",
+        );
+        with_payload.discovery_source = Some("agent_registered".to_owned());
+        let requeue = RequeuePayload {
+            source_spans: TaskSourceSpans::for_route(
+                span(
+                    "sim/src/server.rs",
+                    334,
+                    ".route(\"/api/runs\", post(post_run))",
+                ),
+                Some(span("sim/src/server.rs", 480, "async fn post_run()")),
+                BTreeMap::new(),
+            ),
+            schema_index: index.clone(),
+            ..RequeuePayload::new(
+                "requeue:POST /api/runs",
+                "POST /api/runs",
+                "unexpectedStatus",
+            )
+        };
+        with_payload.payload_json = Some(TaskPayload::Requeue(requeue).to_json().expect("json"));
+        store.enqueue_task(&with_payload).expect("enqueue");
+        store
+            .enqueue_task(&Task::pending(
+                "requeue:GET /health",
+                TaskKind::Requeue,
+                "GET /health",
+            ))
+            .expect("enqueue bare");
+
+        let batch = store
+            .claim_batch_at(Some(TaskKind::Requeue), 2, 300, 1_000)
+            .expect("claim requeues");
+        assert_eq!(batch.tasks.len(), 2);
+
+        // With a payload: spans, schema index, and transport-free metadata
+        // pass through.
+        let claim = build_claim_payload(&batch.tasks[0], &batch.claim_id).expect("claim payload");
+        assert_eq!(claim.kind, TaskKind::Requeue);
+        assert_eq!(claim.target_key, "POST /api/runs");
+        assert_eq!(claim.transport, None);
+        assert_eq!(claim.source_kind, None);
+        assert_eq!(
+            claim.discovery_source,
+            Some(DiscoverySource::AgentRegistered)
+        );
+        assert_eq!(
+            claim.source_spans.route_span,
+            Some(span(
+                "sim/src/server.rs",
+                334,
+                ".route(\"/api/runs\", post(post_run))"
+            ))
+        );
+        assert_eq!(claim.schema_index, index);
+
+        // Without a payload (legacy requeue rows): empty spans and index.
+        let bare = build_claim_payload(&batch.tasks[1], &batch.claim_id).expect("bare claim");
+        assert_eq!(bare.kind, TaskKind::Requeue);
+        assert_eq!(bare.source_spans, TaskSourceSpans::default());
+        assert!(bare.schema_index.is_empty());
+    }
+
+    #[test]
+    fn claim_payload_rejects_requeue_target_key_mismatch() {
+        let mut task = Task::pending("requeue:POST /api/runs", TaskKind::Requeue, "POST /other");
+        task.payload_json = Some(
+            TaskPayload::Requeue(RequeuePayload::new(
+                "requeue:POST /api/runs",
+                "POST /api/runs",
+                "unexpectedStatus",
+            ))
+            .to_json()
+            .expect("json"),
+        );
+        assert!(matches!(
+            build_claim_payload(&task, "claim-1"),
+            Err(PayloadError::InvalidPayload { ref reason, .. }) if reason.contains("target_key")
+        ));
+    }
+
+    #[test]
+    fn claim_payload_rejects_route_transport_mismatch() {
+        let input = route_input(Method::Post, "/api/runs");
+        let mut task = build_route_task(&input, &[]).expect("build route");
+        task.transport = Some("sse".to_owned());
+        assert!(matches!(
+            build_claim_payload(&task, "claim-1"),
+            Err(PayloadError::InvalidPayload { ref reason, .. }) if reason.contains("transport")
+        ));
     }
 
     #[test]
@@ -1276,12 +1586,22 @@ mod tests {
         ));
 
         let mut bad_handler = route_input(Method::Post, "/api/runs");
-        bad_handler.handler_citation = span("sim/src/server.rs", 480, "");
+        bad_handler.handler_citation = Some(span("sim/src/server.rs", 480, ""));
         assert!(matches!(
             build_route_task(&bad_handler, &[]),
             Err(PayloadError::Fragment(FragmentError::InvalidCitation { ref pointer, .. }))
                 if pointer == "handler_citation"
         ));
+
+        // A route task without a handler citation is valid and carries no
+        // fabricated handler span.
+        let mut no_handler = route_input(Method::Post, "/api/runs");
+        no_handler.handler_citation = None;
+        let task = build_route_task(&no_handler, &[]).expect("build without handler");
+        let payload = TaskPayload::from_json(task.payload_json.as_deref().expect("payload"))
+            .expect("parse payload");
+        assert_eq!(payload.source_spans().handler_span, None);
+        assert!(payload.source_spans().route_span.is_some());
 
         let mut bad_nearby = route_input(Method::Post, "/api/runs");
         bad_nearby.nearby_schema_spans.insert(
@@ -1400,24 +1720,59 @@ mod tests {
     }
 
     #[test]
-    fn io_citation_converts_to_and_from_source_span() {
-        let io_citation = crate::io::citation_reader::Citation {
-            file: "src/lib.rs".to_owned(),
-            start_line: 1,
-            end_line: 2,
-            snippet: "fn main() {}".to_owned(),
+    fn route_payload_carries_security_hint_and_view_name() {
+        let input = route_input(Method::Get, "/api/status")
+            .with_security_hint(SecurityHint {
+                requires_auth: false,
+            })
+            .with_view_name("api:status");
+        let task = build_route_task(&input, &[]).expect("build route task");
+        let payload = TaskPayload::from_json(task.payload_json.as_deref().expect("payload_json"))
+            .expect("parse payload");
+        let TaskPayload::Route(route) = payload else {
+            panic!("expected route payload");
         };
-        let core_citation: Citation = io_citation.clone().into();
         assert_eq!(
-            core_citation,
-            Citation {
-                file: "src/lib.rs".to_owned(),
-                start_line: 1,
-                end_line: 2,
-                snippet: "fn main() {}".to_owned(),
-            }
+            route.security,
+            Some(SecurityHint {
+                requires_auth: false
+            })
         );
-        let roundtripped: crate::io::citation_reader::Citation = core_citation.into();
-        assert_eq!(roundtripped, io_citation);
+        assert_eq!(route.view_name.as_deref(), Some("api:status"));
+
+        let json = task.payload_json.expect("payload json");
+        assert!(json.contains("\"requires_auth\":false"));
+        assert!(json.contains("\"view_name\":\"api:status\""));
+
+        // Absent metadata is omitted from the wire shape.
+        let plain =
+            build_route_task(&route_input(Method::Get, "/health"), &[]).expect("build plain route");
+        let plain_json = plain.payload_json.expect("payload json");
+        assert!(!plain_json.contains("requires_auth"));
+        assert!(!plain_json.contains("view_name"));
+    }
+
+    #[test]
+    fn verified_fragment_from_draft_sets_kind_target_and_count() {
+        let schema_fragment = DraftFragment::Schema(SchemaFragment {
+            task_id: "schema:RunSummary".to_owned(),
+            name: "RunSummary".to_owned(),
+            source_kind: SourceKind::DeterministicStatic,
+            citation: span("sim/src/domain.rs", 120, "pub struct RunSummary {"),
+            description: None,
+            properties: BTreeMap::new(),
+        });
+        let row = verified_fragment_from_draft(&schema_fragment, "{}", 3, "2026-01-01T00:00:00Z")
+            .expect("verified fragment row");
+        assert_eq!(row.task_id, "schema:RunSummary");
+        assert_eq!(row.kind, FragmentKind::Schema.as_str());
+        assert_eq!(row.target_key, "RunSummary");
+        assert_eq!(row.kept_element_count, 3);
+        assert_eq!(row.evidence_json, "{}");
+        assert_eq!(row.updated_at, "2026-01-01T00:00:00Z");
+        assert_eq!(
+            serde_json::from_str::<DraftFragment>(&row.fragment_json).expect("roundtrip"),
+            schema_fragment
+        );
     }
 }

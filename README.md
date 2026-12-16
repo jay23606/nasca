@@ -31,8 +31,9 @@ and [task index](docs/tasks.md) for the build plan.
 
 - [docs/implementation.md](docs/implementation.md) — architecture and build blueprint
 - [docs/tasks.md](docs/tasks.md) — phased task index
-- [docs/](docs/) — quickstart, evidence and citations, adapters, probing,
-  CLI and MCP, Nasca ❤️ Lean, and benchmarks.
+- MDX pages (quickstart, evidence and citations, adapters, probing, CLI and
+  MCP, Nasca ❤️ Lean, and benchmarks) — **upcoming in P7** (not written yet;
+  see `docs/tasks.md`).
 
 ## License
 

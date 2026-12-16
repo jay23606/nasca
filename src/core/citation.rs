@@ -72,6 +72,34 @@ pub enum DropReason {
     AnchorMismatch,
 }
 
+impl DropReason {
+    /// Stable model spelling for the `drops.drop_reason` column, matching
+    /// `formal/oracle/Citation.json` (`fileMissing`, `anchorMismatch`, ...).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FileMissing => "fileMissing",
+            Self::RangeInvalid => "rangeInvalid",
+            Self::SpanTooWide => "spanTooWide",
+            Self::SnippetMismatch => "snippetMismatch",
+            Self::AnchorMismatch => "anchorMismatch",
+        }
+    }
+
+    /// Parse a drop-reason spelling (inverse of [`Self::as_str`]).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "fileMissing" => Some(Self::FileMissing),
+            "rangeInvalid" => Some(Self::RangeInvalid),
+            "spanTooWide" => Some(Self::SpanTooWide),
+            "snippetMismatch" => Some(Self::SnippetMismatch),
+            "anchorMismatch" => Some(Self::AnchorMismatch),
+            _ => None,
+        }
+    }
+}
+
 /// The outcome of verifying one proposed element.
 ///
 /// Mirrors `VerifyResult` in `formal/NascaProofs/Citation.lean`:
@@ -518,6 +546,29 @@ mod tests {
         for perm in permutations(&batch) {
             assert_eq!(batch_counts(&perm), expected, "perm = {perm:?}");
         }
+    }
+
+    #[test]
+    fn drop_reason_as_str_parse_roundtrips_oracle_spellings() {
+        for reason in ALL_REASONS {
+            let spelling = reason.as_str();
+            assert_eq!(DropReason::parse(spelling), Some(reason), "{spelling}");
+        }
+        assert_eq!(
+            ALL_REASONS
+                .iter()
+                .map(|reason| reason.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "fileMissing",
+                "rangeInvalid",
+                "spanTooWide",
+                "snippetMismatch",
+                "anchorMismatch",
+            ]
+        );
+        assert_eq!(DropReason::parse("file_missing"), None);
+        assert_eq!(DropReason::parse(""), None);
     }
 
     #[test]

@@ -87,7 +87,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::core::discovery::{Method, Transport};
-use crate::core::fragment::{Citation, SchemaType, SourceKind};
+use crate::core::fragment::{Citation, SchemaType, SourceKind, is_valid_route_path};
 use crate::io::citation_reader::{MAX_SPAN_LINE_DIFF, operation_anchor_matches, strip_comments};
 
 use super::{
@@ -110,7 +110,8 @@ const MAX_DETECT_FILES: usize = 256;
 const MAX_DETECT_DEPTH: usize = 8;
 const MAX_DETECT_FILE_BYTES: u64 = 1_000_000;
 
-/// Placeholder adapter for `axum` repositories.
+/// Rust `axum` + `serde` adapter: deterministic route, transport, and shared
+/// schema discovery over `axum` routers and serde types.
 #[derive(Debug, Default)]
 pub struct RustAxumAdapter;
 
@@ -1215,12 +1216,6 @@ fn classify_transport(code: &str) -> Transport {
     } else {
         Transport::Http
     }
-}
-
-fn is_valid_route_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.starts_with('/')
-        && !path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 // ---------------------------------------------------------------------------

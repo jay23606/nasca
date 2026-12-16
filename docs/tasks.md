@@ -53,6 +53,12 @@ Persist tasks in SQLite WAL, verify citations deterministically and discover rou
 | [T3.9 Implement python-ha schema discovery and status markers](https://github.com/noemaforge/nasca/issues/52) | T3.8 | S | mid |
 | [T3.10 Surface serde property metadata and anchor rename_all wire names](https://github.com/noemaforge/nasca/issues/82) | T3.7, T4.3 | M | frontier |
 
+> **T3.10 status note:** discovery-level route metadata is already surfaced —
+> python-ha's `requires_auth` is carried as a `SecurityHint` and its `name = "..."`
+> as `view_name` on `AdapterRoute`, `RouteTaskInput`, and `RouteTaskPayload`.
+> The open T3.10 gap remains serde property metadata and anchoring `rename_all`
+> wire names (plus the citation-backed `SecurityDraft`).
+
 ## P4 Assembly, service layer, CLI and MCP
 
 Emit OpenAPI 3.1 with evidence and expose the shared App layer through co-equal CLI and stdio MCP.

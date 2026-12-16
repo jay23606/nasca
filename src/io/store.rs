@@ -155,8 +155,11 @@ pub type StoreResult<T> = std::result::Result<T, StoreError>;
 /// Task category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskKind {
+    /// Phase 1.5 shared component schema task.
     Schema,
+    /// Phase 2 per-operation route task.
     Route,
+    /// Requeue task created by probe mismatches or hygiene findings.
     Requeue,
 }
 
@@ -199,9 +202,13 @@ impl FromSql for TaskKind {
 /// Task lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskStatus {
+    /// Waiting to be claimed.
     Pending,
+    /// Leased to a claimer under `claim_id` until the lease expires.
     Claimed,
+    /// Completed by a submitted fragment.
     Done,
+    /// Deliberately excluded from work.
     Excluded,
 }
 
@@ -246,9 +253,13 @@ impl FromSql for TaskStatus {
 /// Workspace metadata row (`meta` table).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Meta {
+    /// Repository root the workspace was initialized for.
     pub repo_path: String,
+    /// Git commit SHA pinned at initialization.
     pub git_commit: String,
+    /// JSON array of adapter ids used for discovery.
     pub adapters_json: String,
+    /// Creation timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
     pub created_at: String,
 }
 

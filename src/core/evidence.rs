@@ -67,6 +67,39 @@ impl ElementKind {
             | Self::Security => true,
         }
     }
+
+    /// Stable model spelling for the `drops.element_kind` column and the
+    /// oracle encoding (`operation`, `requestField`, ...), matching
+    /// `formal/oracle/Evidence.json`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Operation => "operation",
+            Self::Param => "param",
+            Self::RequestField => "requestField",
+            Self::ResponseField => "responseField",
+            Self::StatusCode => "statusCode",
+            Self::Header => "header",
+            Self::Security => "security",
+            Self::Description => "description",
+        }
+    }
+
+    /// Parse an element-kind spelling (inverse of [`Self::as_str`]).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "operation" => Some(Self::Operation),
+            "param" => Some(Self::Param),
+            "requestField" => Some(Self::RequestField),
+            "responseField" => Some(Self::ResponseField),
+            "statusCode" => Some(Self::StatusCode),
+            "header" => Some(Self::Header),
+            "security" => Some(Self::Security),
+            "description" => Some(Self::Description),
+            _ => None,
+        }
+    }
 }
 
 /// Join of two evidence grades: the stronger grade wins
@@ -107,6 +140,23 @@ pub const fn is_admissible(k: ElementKind, e: Evidence) -> bool {
 }
 
 impl Evidence {
+    /// Production spelling consistent with the oracle encoding.
+    ///
+    /// The oracle encodes nullary constructors as `inferred`, `cited`, and
+    /// `static`, and `Observed(n)` as the JSON pair `["observed", n]`. The
+    /// string form returns `"inferred"`, `"cited"`, `"static"`, or
+    /// `"observed:<n>"` (for example `observed:3`) for logs, diagnostics, and
+    /// text columns.
+    #[must_use]
+    pub fn as_str(self) -> String {
+        match self {
+            Self::Inferred => "inferred".to_owned(),
+            Self::Cited => "cited".to_owned(),
+            Self::Static => "static".to_owned(),
+            Self::Observed(count) => format!("observed:{count}"),
+        }
+    }
+
     /// Evidence strength order induced by the merge join: `a.le(b)` holds when
     /// merging `a` with `b` yields `b`, i.e. `b` is at least as strong as `a`.
     ///
@@ -406,5 +456,40 @@ mod tests {
                 assert_eq!(e, Evidence::Observed(n));
             }
         }
+    }
+
+    #[test]
+    fn element_kind_as_str_parse_roundtrips_oracle_spellings() {
+        for kind in ALL_KINDS {
+            let spelling = kind.as_str();
+            assert_eq!(ElementKind::parse(spelling), Some(kind), "{spelling}");
+        }
+        assert_eq!(
+            ALL_KINDS
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "operation",
+                "param",
+                "requestField",
+                "responseField",
+                "statusCode",
+                "header",
+                "security",
+                "description",
+            ]
+        );
+        assert_eq!(ElementKind::parse("Operation"), None);
+        assert_eq!(ElementKind::parse(""), None);
+    }
+
+    #[test]
+    fn evidence_as_str_matches_oracle_encoding() {
+        assert_eq!(Evidence::Inferred.as_str(), "inferred");
+        assert_eq!(Evidence::Cited.as_str(), "cited");
+        assert_eq!(Evidence::Static.as_str(), "static");
+        assert_eq!(Evidence::Observed(0).as_str(), "observed:0");
+        assert_eq!(Evidence::Observed(3).as_str(), "observed:3");
     }
 }

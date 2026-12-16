@@ -45,6 +45,11 @@ Build-ready specification for **`github.com/noemaforge/nasca`** (crates.io crate
 └───────────────────────────────────────────────────────────────────────┘
 ```
 
+The canonical JSON Pointer identity seam (`src/io/pointer.rs`) maps RFC 6901
+pointer strings to `core::merge`'s opaque `Pointer = u64` through a
+collision-checked bidirectional registry; the single canonical spelling is
+defined in §5 ("Canonical JSON Pointer identity").
+
 ### Repository Tree (`noemaforge/nasca`)
 
 ```text
@@ -66,6 +71,12 @@ nasca/
 │   │   ├── Probe.lean
 │   │   └── Audit.lean               # #print axioms for every theorem
 │   ├── OracleExport/
+│   │   ├── Gen.lean                 # shared input generators for the oracle
+│   │   ├── EvidenceVectors.lean
+│   │   ├── CitationVectors.lean
+│   │   ├── DiscoveryVectors.lean
+│   │   ├── MergeVectors.lean
+│   │   ├── ProbeVectors.lean
 │   │   └── Main.lean                # `lake exe oracle` -> formal/oracle/*.json
 │   └── oracle/
 │       ├── Evidence.json
@@ -86,17 +97,21 @@ nasca/
 │   │   ├── evidence.rs
 │   │   ├── citation.rs
 │   │   ├── discovery.rs
+│   │   ├── fragment.rs              # typed DraftFragment contract + validation
 │   │   ├── merge.rs
 │   │   ├── probe.rs
 │   │   └── formal_oracle.rs         # replays formal/oracle/*.json under cargo test
 │   ├── adapters/
 │   │   ├── mod.rs                   # FrameworkAdapter trait + registry
 │   │   ├── rust_axum.rs             # Kindread / axum + serde
-│   │   └── python_ha.rs             # Home Assistant / aiohttp HomeAssistantView
+│   │   ├── python_ha.rs             # Home Assistant / aiohttp HomeAssistantView
+│   │   ├── fallback.rs              # citation-gated register-route fallback
+│   │   └── glob.rs                  # std-only --include glob matching
 │   ├── io/
 │   │   ├── mod.rs
 │   │   ├── store.rs                 # .nasca/state.db (SQLite WAL)
 │   │   ├── citation_reader.rs       # repo-confined snippet & anchor checks
+│   │   ├── pointer.rs               # canonical RFC 6901 pointer identity seam
 │   │   ├── openapi_emit.rs          # sole OpenAPI 3.1.0 YAML + evidence.json writer
 │   │   ├── vimanam.rs               # shells out to `vimanam` 2.7.0 CLI
 │   │   └── probe_runner.rs          # ordered HTTP runner + variable capture
@@ -315,6 +330,33 @@ pub trait FrameworkAdapter: Send + Sync {
    - **`Description`:** Permitted with `Evidence::Inferred` **only** when attached to a parent element that passed verification.
 
 Every failed element is dropped, logged to `.nasca/state.db` (`drops` table) with its exact `DropReason`, and returned immediately in the tool/CLI response so the agent sees what failed and why.
+
+### Canonical JSON Pointer identity (`src/io/pointer.rs`)
+
+`core::merge` treats `Pointer = u64` as opaque; `io::pointer` defines the ONE
+canonical RFC 6901 pointer spelling that T4.1 (assembly) and T4.3 (submit)
+share, with every reference token escaped (`~` → `~0`, `/` → `~1`):
+
+- **Schemas:** `/components/schemas/{name}` for the declaration,
+  `/components/schemas/{name}/description` for its description,
+  `/components/schemas/{name}/properties/{property}` for a property, with
+  nested object fields appending `/properties/{property}` and array item
+  schemas appending `/items`.
+- **Routes:** `/paths/{METHOD} {path}` where the operation target key (for
+  example `POST /api/runs`) is a single escaped reference token, so
+  `POST /api/runs` becomes `/paths/POST ~1api~1runs`; sub-pointers append
+  `/parameters/{index}`, `/requestBody`, `/responses/{status}`,
+  `/responses/{status}/headers/{header}`, `/security`, `/summary`, and
+  `/description`.
+
+`pointer_id(pointer)` is FNV-1a over the canonical spelling (same discipline as
+the route-path identity). Because a 64-bit hash is not collision-free, any
+caller mapping pointer strings to `Pointer` and back keeps a bidirectional
+`PointerRegistry` for the run and rejects a collision between two different
+spellings instead of silently merging elements. `flatten_fragment` /
+`flatten_schema_fragment` turn a verified `DraftFragment` into ordered
+pointer entries; route-fragment flattening (kinds and `$ref` targets) is a
+documented T4.3 TODO with the pointer spelling already fixed above.
 
 ---
 

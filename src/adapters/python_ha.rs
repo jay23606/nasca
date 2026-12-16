@@ -21,9 +21,11 @@
 //!   concatenation is joined). `PREFIX + "/x"`, f-strings and conditional
 //!   expressions are dynamic. The bracket must directly follow `=`.
 //! - `requires_auth = False/True` (default `True` when absent) and the
-//!   optional `name = "..."` attribute. The current [`AdapterRoute`] contract
-//!   carries no auth or operation-name field, so these are parsed and kept on
-//!   the internal view model for the security/naming phases (T3.9 and later).
+//!   optional `name = "..."` attribute. Both are surfaced on the discovered
+//!   [`AdapterRoute`] metadata: `requires_auth` as a
+//!   [`SecurityHint`] and `name` as the view name (T3.10 note: the verified
+//!   `SecurityDraft` citation and serde wire-name anchoring remain later
+//!   work).
 //! - HTTP handlers `def get|post|put|patch|delete|head|options(...)` and
 //!   `async def ...`, including multiline signatures. A `websocket` handler
 //!   maps to the `GET` upgrade handler; because the Python operation anchor
@@ -62,10 +64,10 @@
 //! # Exclusions
 //!
 //! - a view with no `url`: `GET /*` with reason `missing_url`;
-//! - a computed/f-string `url`: `<declared method> /<dynamic>` with reason
+//! - a computed/f-string `url`: `<declared method> /<dynamic-url>` with reason
 //!   `dynamic_url` (the concrete path is unknowable statically);
-//! - a dynamic `extra_urls` entry: `<declared method> /<dynamic>` with reason
-//!   `dynamic_url`;
+//! - a dynamic `extra_urls` entry: `<declared method> /<dynamic-url>` with
+//!   reason `dynamic_url`;
 //! - a view with a URL but no HTTP methods: `GET <url>` with reason
 //!   `missing_methods`;
 //! - a URL that is not a valid route path: `/*` with reason `invalid_url`;
@@ -83,14 +85,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::core::discovery::{Method, RouteKey, Transport};
-use crate::core::fragment::Citation;
+use crate::core::fragment::{Citation, is_valid_route_path};
 use crate::io::citation_reader::{
     AnchorLanguage, MAX_SPAN_LINE_DIFF, operation_anchor_matches_in, strip_comments,
 };
 
 use super::{
     AdapterDiscovery, AdapterError, AdapterExclusion, AdapterRoute, FrameworkAdapter, GlobPattern,
-    route_key,
+    SecurityHint, route_key,
 };
 
 const REASON_MISSING_URL: &str = "missing_url";
@@ -103,8 +105,13 @@ const REASON_HANDLER_SPAN_CAP: &str = "handler_citation_exceeds_span_cap";
 
 /// Wildcard exclusion path used when a view declares no static URL.
 const UNKNOWN_PATH: &str = "/*";
-/// Placeholder exclusion path used for a computed/f-string `url`.
-const DYNAMIC_PATH: &str = "/<dynamic>";
+/// Sentinel exclusion path used for a computed/f-string `url`.
+///
+/// The hyphen makes `<dynamic-url>` a non-simple-identifier segment, so
+/// [`crate::adapters::canonical_route_path`] leaves it literal instead of
+/// collapsing it to `{}` (it therefore cannot collide with a real placeholder
+/// route like `/{id}`).
+const DYNAMIC_PATH: &str = "/<dynamic-url>";
 
 /// Base classes (last dotted component) that make a class a Home Assistant
 /// view.
@@ -1332,9 +1339,8 @@ struct ResolvedView {
     url_owner: ClassId,
     extra_urls: Option<ExtraUrlDecl>,
     extra_owner: ClassId,
-    /// Resolved but not yet carried by the route contract (security phase).
-    #[allow(dead_code)]
     requires_auth: bool,
+    name_attr: Option<String>,
     methods: Vec<OwnedMethod>,
     websocket_class: bool,
 }
@@ -1439,6 +1445,10 @@ fn resolve_views(files: &[ParsedFile]) -> Vec<Vec<ResolvedView>> {
                 .find_map(|owner| files[owner.file].classes[owner.class].requires_auth)
                 .unwrap_or(true);
 
+            let name_attr = chain
+                .iter()
+                .find_map(|owner| files[owner.file].classes[owner.class].name_attr.clone());
+
             let mut methods = Vec::new();
             let mut seen_methods = HashSet::new();
             for owner in &chain {
@@ -1466,6 +1476,7 @@ fn resolve_views(files: &[ParsedFile]) -> Vec<Vec<ResolvedView>> {
                 extra_urls,
                 extra_owner,
                 requires_auth,
+                name_attr,
                 methods,
                 websocket_class,
             });
@@ -1717,13 +1728,20 @@ fn collect_view_routes(
                 Some(operation_citation) => {
                     let key = route_key(method.decl.method, entry.path);
                     if seen_routes.insert(key) {
-                        routes.push(AdapterRoute::new(
+                        let mut route = AdapterRoute::new(
                             method.decl.method,
                             entry.path,
                             classify_transport(view, &method.decl, entry.path),
                             operation_citation,
                             handler_citation.clone(),
-                        ));
+                        )
+                        .with_security_hint(SecurityHint {
+                            requires_auth: view.requires_auth,
+                        });
+                        if let Some(name) = &view.name_attr {
+                            route = route.with_view_name(name.clone());
+                        }
+                        routes.push(route);
                     }
                 }
                 None => push_exclusion(
@@ -1736,12 +1754,6 @@ fn collect_view_routes(
             }
         }
     }
-}
-
-fn is_valid_route_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.starts_with('/')
-        && !path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 /// Pick the smallest deterministic window around the class header, URL
@@ -2060,6 +2072,65 @@ class PublicAuthView(HomeAssistantView):
         let resolved = resolve_views(std::slice::from_ref(&parsed));
         assert!(resolved[0][0].requires_auth, "default resolves to True");
         assert!(!resolved[0][1].requires_auth, "explicit False resolves");
+        assert_eq!(resolved[0][0].name_attr, None);
+        assert_eq!(resolved[0][1].name_attr.as_deref(), Some("api:public"));
+    }
+
+    #[test]
+    fn dynamic_sentinel_does_not_canonicalize_to_placeholder() {
+        assert_eq!(DYNAMIC_PATH, "/<dynamic-url>");
+        assert_eq!(
+            crate::adapters::canonical_route_path(DYNAMIC_PATH),
+            "/<dynamic-url>"
+        );
+        assert_ne!(
+            crate::adapters::canonical_route_path(DYNAMIC_PATH),
+            crate::adapters::canonical_route_path("/{id}")
+        );
+    }
+
+    #[test]
+    fn discovery_surfaces_security_hint_and_view_name() {
+        let source = r#"from homeassistant.components.http import HomeAssistantView
+
+
+class DefaultAuthView(HomeAssistantView):
+    url = "/api/default-auth"
+
+    async def get(self, request):
+        return self.json({})
+
+
+class PublicAuthView(HomeAssistantView):
+    url = "/api/public"
+    name = "api:public"
+    requires_auth = False
+
+    async def get(self, request):
+        return self.json({})
+"#;
+        let (_dir, repo) = write_repo(&[("homeassistant/components/api/views.py", source)]);
+        let discovery = discover(&repo, &[]);
+
+        let default_auth = find_route(&discovery, Method::Get, "/api/default-auth");
+        assert_eq!(
+            default_auth.security,
+            Some(SecurityHint {
+                requires_auth: true
+            })
+        );
+        assert_eq!(default_auth.view_name, None);
+
+        let public = find_route(&discovery, Method::Get, "/api/public");
+        assert_eq!(
+            public.security,
+            Some(SecurityHint {
+                requires_auth: false
+            })
+        );
+        assert_eq!(public.view_name.as_deref(), Some("api:public"));
+
+        assert_all_citations(&repo, &discovery);
     }
 
     #[test]

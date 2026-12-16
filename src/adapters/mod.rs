@@ -27,11 +27,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::core::citation::SourceKind;
 use crate::core::discovery::{
     Candidate, DiscoveredRoute, DiscoverySource, Method, RouteKey, Transport, merge_discovered,
 };
-use crate::core::fragment::Citation;
+use crate::core::fragment::{Citation, is_valid_route_path};
 use crate::io::citation_reader::AnchorRules;
 
 pub mod fallback;
@@ -103,6 +105,19 @@ impl AdapterDiscovery {
     }
 }
 
+/// Discovery-time authentication hint from an adapter.
+///
+/// Carries the auth requirement an adapter observed while scanning source
+/// (python-ha's `requires_auth = False/True`, default `true`). This is
+/// metadata only: the citation-backed
+/// [`SecurityDraft`](crate::core::fragment::SecurityDraft) is drafted and
+/// gated later, so no citation is fabricated here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SecurityHint {
+    /// Whether the route requires authentication.
+    pub requires_auth: bool,
+}
+
 /// One Phase 2 route claim from an adapter, aligned field-for-field with
 /// `app::RouteTaskInput`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +136,11 @@ pub struct AdapterRoute {
     pub handler_citation: Citation,
     /// Nearby struct/schema declaration spans keyed by schema name.
     pub nearby_schema_spans: BTreeMap<String, Citation>,
+    /// Discovery-time auth hint observed in source, when the adapter has one.
+    pub security: Option<SecurityHint>,
+    /// Framework operation/view name declared in source, when the adapter has
+    /// one (python-ha's `name = "..."` class attribute).
+    pub view_name: Option<String>,
 }
 
 impl AdapterRoute {
@@ -142,6 +162,8 @@ impl AdapterRoute {
             operation_citation,
             handler_citation,
             nearby_schema_spans: BTreeMap::new(),
+            security: None,
+            view_name: None,
         }
     }
 
@@ -156,6 +178,20 @@ impl AdapterRoute {
     #[must_use]
     pub fn with_nearby_schema_span(mut self, name: impl Into<String>, span: Citation) -> Self {
         self.nearby_schema_spans.insert(name.into(), span);
+        self
+    }
+
+    /// Attach a discovery-time auth hint.
+    #[must_use]
+    pub fn with_security_hint(mut self, hint: SecurityHint) -> Self {
+        self.security = Some(hint);
+        self
+    }
+
+    /// Attach the framework operation/view name declared in source.
+    #[must_use]
+    pub fn with_view_name(mut self, name: impl Into<String>) -> Self {
+        self.view_name = Some(name.into());
         self
     }
 
@@ -328,7 +364,7 @@ impl<'a> AdapterAnchorRules<'a> {
     /// Lend the [`AnchorRules`] consumed by the citation gate.
     #[must_use]
     pub fn rules(&self) -> AnchorRules<'_> {
-        AnchorRules::new(self.status_symbols.as_ref(), self.implicit_ok_markers)
+        AnchorRules::new(|code| (self.status_symbols)(code), self.implicit_ok_markers)
     }
 }
 
@@ -337,6 +373,60 @@ impl fmt::Debug for AdapterAnchorRules<'_> {
         f.debug_struct("AdapterAnchorRules")
             .field("implicit_ok_markers", &self.implicit_ok_markers)
             .finish_non_exhaustive()
+    }
+}
+
+/// Anchor tables unioned across adapters (T4.x seam).
+///
+/// [`AdapterRegistry::anchor_rules`] folds every registered adapter into one
+/// policy: [`Self::status_symbols`] unions the symbol spellings each adapter
+/// declares for a status code (registration order, then declaration order,
+/// duplicates removed), and [`Self::implicit_ok_markers`] concatenates every
+/// adapter's implicit-200 markers in registration order (duplicates removed).
+/// The status-symbol union is collected over the valid HTTP status range
+/// `100..=599`.
+///
+/// # Empty policy for unsupported frameworks
+///
+/// An empty registry, or a repository no adapter detects, yields empty rules:
+/// no status symbols and no implicit-200 markers. The citation gate then
+/// fails closed for anchors that need a framework symbol (an explicit numeric
+/// literal still anchors a status code). Unsupported frameworks get no anchor
+/// vocabulary rather than a guessed one; [`AnchorRules::empty`] has the same
+/// fail-closed behaviour.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CombinedAnchorRules {
+    status_symbols: BTreeMap<u16, Vec<&'static str>>,
+    implicit_ok_markers: Vec<&'static str>,
+}
+
+impl CombinedAnchorRules {
+    /// The union of adapter-declared status symbol spellings for `code`.
+    #[must_use]
+    pub fn status_symbols(&self, code: u16) -> &[&'static str] {
+        self.status_symbols.get(&code).map_or(&[], Vec::as_slice)
+    }
+
+    /// The concatenated adapter-declared implicit-200 return-expression
+    /// markers.
+    #[must_use]
+    pub fn implicit_ok_markers(&self) -> &[&'static str] {
+        &self.implicit_ok_markers
+    }
+
+    /// Whether the combined policy has no status symbols and no markers.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.status_symbols.is_empty() && self.implicit_ok_markers.is_empty()
+    }
+
+    /// Lend the [`AnchorRules`] consumed by the citation gate.
+    #[must_use]
+    pub fn rules(&self) -> AnchorRules<'_> {
+        AnchorRules::new(
+            |code| self.status_symbols(code),
+            self.implicit_ok_markers.as_slice(),
+        )
     }
 }
 
@@ -396,6 +486,43 @@ impl AdapterRegistry {
     /// Iterate the registered adapters in registration order.
     pub fn iter(&self) -> impl Iterator<Item = &dyn FrameworkAdapter> {
         self.adapters.iter().map(|adapter| adapter.as_ref())
+    }
+
+    /// Union the rule-5 anchor tables of every registered adapter.
+    ///
+    /// Status symbols for each code in `100..=599` are unioned across
+    /// adapters in registration order; implicit-200 markers are concatenated
+    /// in registration order; duplicates are removed preserving first
+    /// occurrence. An empty registry produces an empty policy that fails
+    /// closed — see [`CombinedAnchorRules`] for the unsupported-framework
+    /// policy.
+    #[must_use]
+    pub fn anchor_rules(&self) -> CombinedAnchorRules {
+        let mut status_symbols: BTreeMap<u16, Vec<&'static str>> = BTreeMap::new();
+        let mut implicit_ok_markers: Vec<&'static str> = Vec::new();
+        for adapter in &self.adapters {
+            for code in 100..=599u16 {
+                let symbols = adapter.status_symbols(code);
+                if symbols.is_empty() {
+                    continue;
+                }
+                let entry = status_symbols.entry(code).or_default();
+                for symbol in symbols {
+                    if !entry.contains(symbol) {
+                        entry.push(*symbol);
+                    }
+                }
+            }
+            for marker in adapter.implicit_ok_markers() {
+                if !implicit_ok_markers.contains(marker) {
+                    implicit_ok_markers.push(*marker);
+                }
+            }
+        }
+        CombinedAnchorRules {
+            status_symbols,
+            implicit_ok_markers,
+        }
     }
 
     /// Ids of the adapters whose [`FrameworkAdapter::detect`] returns `true`
@@ -473,9 +600,15 @@ impl AdapterRegistry {
                 })
                 .cloned()
                 .ok_or_else(|| {
+                    let path_hint = discoveries
+                        .iter()
+                        .flat_map(|(_, discovery)| discovery.routes.iter())
+                        .find(|route| route.route_key() == merged.key)
+                        .map_or("<unknown>", |route| route.path.as_str());
                     AdapterError::new(format!(
-                        "merged route {} has no matching adapter claim",
-                        merged.key.method.as_str()
+                        "merged route {} {} has no matching adapter claim",
+                        merged.key.method.as_str(),
+                        path_hint
                     ))
                 })?;
             result.routes.push(MergedRoute { claim, merged });
@@ -686,15 +819,6 @@ pub fn route_key(method: Method, path: &str) -> RouteKey {
     }
 }
 
-/// Whether `path` is a valid raw route path: non-empty, starting with `/`,
-/// and containing no whitespace or control characters (same rules as
-/// `app::build_route_task`).
-fn is_valid_route_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.starts_with('/')
-        && !path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-}
-
 /// Validate an adapter-emitted route or exclusion path, naming the adapter in
 /// the error.
 fn validate_adapter_path(adapter_id: &str, kind: &str, path: &str) -> Result<(), AdapterError> {
@@ -708,8 +832,8 @@ fn validate_adapter_path(adapter_id: &str, kind: &str, path: &str) -> Result<(),
 }
 
 /// Validate a raw route path for registration: non-empty, starting with `/`,
-/// and containing no whitespace or control characters (same rules as
-/// `app::build_route_task`).
+/// and containing no whitespace or control characters (the shared rule in
+/// [`crate::core::fragment::is_valid_route_path`]).
 pub fn validate_route_path(path: &str) -> Result<(), fallback::RegisterRouteError> {
     if is_valid_route_path(path) {
         Ok(())
@@ -817,19 +941,18 @@ mod tests {
     }
 
     #[test]
-    fn trait_is_object_safe_and_builtin_stubs_implement_it() {
+    fn trait_is_object_safe_and_builtin_adapters_implement_it() {
         fn takes_object_safe(_adapter: &dyn FrameworkAdapter) {}
 
-        let stubs: [Box<dyn FrameworkAdapter>; 2] =
+        let adapters: [Box<dyn FrameworkAdapter>; 2] =
             [Box::new(RustAxumAdapter), Box::new(PythonHaAdapter)];
-        let ids: Vec<&'static str> = stubs.iter().map(|stub| stub.id()).collect();
+        let ids: Vec<&'static str> = adapters.iter().map(|adapter| adapter.id()).collect();
         assert_eq!(ids, ["rust-axum", "python-ha"]);
-        for stub in &stubs {
-            takes_object_safe(stub.as_ref());
-            // Trait methods are callable through the trait object; T3.6-T3.9
-            // own the concrete stub tables and scanning behaviour.
-            let _ = stub.status_symbols(200);
-            let _ = stub.implicit_ok_markers();
+        for adapter in &adapters {
+            takes_object_safe(adapter.as_ref());
+            // Trait methods are callable through the trait object.
+            let _ = adapter.status_symbols(200);
+            let _ = adapter.implicit_ok_markers();
         }
     }
 
@@ -1237,6 +1360,137 @@ mod tests {
         );
         assert!(rules.status_symbols(500).is_empty());
         assert_eq!(rules.implicit_ok_markers(), ["Json(", "IntoResponse"]);
+    }
+
+    #[test]
+    fn registry_anchor_rules_union_status_symbols_and_concatenate_markers() {
+        let first = TestAdapter {
+            statuses: &[
+                (200, &["StatusCode::OK"]),
+                (404, &["StatusCode::NOT_FOUND"]),
+            ],
+            markers: &["Json(", "IntoResponse"],
+            ..TestAdapter::detecting("test-a", "a.marker")
+        };
+        let second = TestAdapter {
+            statuses: &[
+                (404, &["StatusCode::NOT_FOUND", "HTTPStatus.NOT_FOUND"]),
+                (418, &["HTTPStatus.IM_A_TEAPOT"]),
+            ],
+            markers: &["IntoResponse", "self.json("],
+            ..TestAdapter::detecting("test-b", "b.marker")
+        };
+        let mut registry = AdapterRegistry::new();
+        registry.register(Box::new(first)).expect("register a");
+        registry.register(Box::new(second)).expect("register b");
+
+        let combined = registry.anchor_rules();
+        assert_eq!(combined.status_symbols(200), ["StatusCode::OK"]);
+        assert_eq!(
+            combined.status_symbols(404),
+            ["StatusCode::NOT_FOUND", "HTTPStatus.NOT_FOUND"]
+        );
+        assert_eq!(combined.status_symbols(418), ["HTTPStatus.IM_A_TEAPOT"]);
+        assert!(combined.status_symbols(500).is_empty());
+        assert_eq!(
+            combined.implicit_ok_markers(),
+            ["Json(", "IntoResponse", "self.json("]
+        );
+        assert!(!combined.is_empty());
+
+        let rules = combined.rules();
+        assert_eq!(
+            rules.status_symbols(404),
+            ["StatusCode::NOT_FOUND", "HTTPStatus.NOT_FOUND"]
+        );
+        assert_eq!(
+            rules.implicit_ok_markers(),
+            ["Json(", "IntoResponse", "self.json("]
+        );
+    }
+
+    #[test]
+    fn registry_anchor_rules_empty_policy_for_unsupported_frameworks() {
+        let empty = AdapterRegistry::new().anchor_rules();
+        assert!(empty.is_empty());
+        assert!(empty.status_symbols(200).is_empty());
+        assert!(empty.implicit_ok_markers().is_empty());
+        assert!(empty.rules().status_symbols(404).is_empty());
+
+        // The built-in registry unions rust-axum's tables (python-ha's
+        // status/OK tables are still empty until T3.9).
+        let builtins = AdapterRegistry::with_builtin_adapters().anchor_rules();
+        assert_eq!(builtins.status_symbols(404), ["StatusCode::NOT_FOUND"]);
+        assert_eq!(builtins.status_symbols(200), ["StatusCode::OK"]);
+        assert_eq!(
+            builtins.implicit_ok_markers(),
+            ["Json(", "IntoResponse", "(StatusCode::OK"]
+        );
+    }
+
+    #[test]
+    fn registry_anchor_rules_feed_the_citation_gate() {
+        let dir = tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("server.py"),
+            "def get(self):\n    return self.json({'ok': True})\n",
+        )
+        .expect("write server");
+        let reader = CitationReader::new(dir.path()).expect("reader");
+
+        // A status-200 citation anchored only by an adapter's implicit-OK
+        // marker (`self.json(`) passes with the combined rules and fails
+        // closed with the empty policy.
+        let element = ElementRequest::new(
+            "route:GET /api/health",
+            ElementKind::StatusCode,
+            "/responses/200",
+            SourceKind::LlmDraft,
+            crate::io::citation_reader::Citation {
+                file: "server.py".to_owned(),
+                start_line: 2,
+                end_line: 2,
+                snippet: "    return self.json({'ok': True})".to_owned(),
+            },
+            AnchorTarget::status_code(200),
+        );
+
+        let mut registry = AdapterRegistry::new();
+        // python-ha's implicit-200 markers are still empty until T3.9, so
+        // use a local adapter table to exercise the combined rules path.
+        struct MarkerAdapter;
+        impl FrameworkAdapter for MarkerAdapter {
+            fn id(&self) -> &'static str {
+                "marker"
+            }
+            fn detect(&self, _repo: &Path) -> bool {
+                true
+            }
+            fn discover(
+                &self,
+                _repo: &Path,
+                _includes: &[GlobPattern],
+            ) -> Result<AdapterDiscovery, AdapterError> {
+                Ok(AdapterDiscovery::empty())
+            }
+            fn status_symbols(&self, _code: u16) -> &'static [&'static str] {
+                &[]
+            }
+            fn implicit_ok_markers(&self) -> &'static [&'static str] {
+                &["self.json("]
+            }
+        }
+        registry
+            .register(Box::new(MarkerAdapter))
+            .expect("register marker adapter");
+
+        let combined = registry.anchor_rules();
+        let kept = reader.verify_element_citation(&element, &combined.rules());
+        assert!(kept.is_kept(), "combined marker must anchor 200: {kept:?}");
+
+        let dropped = reader
+            .verify_element_citation(&element, &AdapterRegistry::new().anchor_rules().rules());
+        assert!(dropped.drop_record().is_some());
     }
 
     #[test]

@@ -11,6 +11,15 @@ repository = "https://github.com/noemaforge/nasca"
 homepage = "https://vimanam.dev/nasca"
 keywords = ["openapi", "citations", "provenance", "cli", "mcp"]
 categories = ["command-line-utilities", "development-tools"]
+# Keep Python bytecode caches (scripts/formal tooling) and repository-only
+# trees (Lean proofs, CI workflows, docs site) out of the published crate.
+exclude = [
+    "**/__pycache__",
+    "**/*.pyc",
+    "/formal",
+    "/.github",
+    "/site",
+]
 
 [lib]
 path = "src/lib.rs"
