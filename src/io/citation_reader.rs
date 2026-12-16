@@ -659,6 +659,10 @@ pub const fn description_evidence(parent_verified: bool) -> Option<Evidence> {
 ///   contains multiple route-path assignments (multiple `url =` declarations
 ///   or multiple assigned slash-prefixed path literals) without a class
 ///   header, the fallback fails closed (no anchor).
+/// - In Rust, a balanced `.fallback(...)` or `.fallback_service(...)`
+///   declaration anchors only the canonical `GET /*` static-fallback
+///   operation; any other method or path still requires the normal route or
+///   handler rules.
 ///
 /// Example: `.route("/api/runs", get(get_runs).post(post_run))` anchors on
 /// path `/api/runs` plus method call syntax `get(` or `.post(`.
@@ -676,6 +680,13 @@ pub fn operation_anchor_matches_in(
     path: &str,
     language: AnchorLanguage,
 ) -> bool {
+    if language == AnchorLanguage::Rust
+        && path == "/*"
+        && method.eq_ignore_ascii_case("GET")
+        && rust_fallback_declaration_present(text)
+    {
+        return true;
+    }
     let declarations = route_declaration_slices(text, language);
     if !declarations.is_empty() {
         return declarations.iter().any(|declaration| {
@@ -691,6 +702,39 @@ pub fn operation_anchor_matches_in(
         });
     }
     fallback_operation_matches(text, method, path, language)
+}
+
+/// Whether `text` contains a balanced Rust `.fallback(...)` or
+/// `.fallback_service(...)` declaration outside string literals.
+fn rust_fallback_declaration_present(text: &str) -> bool {
+    let spans = find_string_spans(text, AnchorLanguage::Rust);
+    let bytes = text.as_bytes();
+    let mut search = 0usize;
+    while search < text.len() {
+        let Some(rel) = text[search..].find(".fallback") else {
+            break;
+        };
+        let start = search + rel;
+        let token_end = start + ".fallback".len();
+        if occurrence_in_string(&spans, start, token_end) {
+            search = next_char_boundary(text, start);
+            continue;
+        }
+        let mut open = token_end;
+        if text[open..].starts_with("_service") {
+            open += "_service".len();
+        }
+        while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+            open += 1;
+        }
+        if bytes.get(open) == Some(&b'(')
+            && matching_paren(text, open, AnchorLanguage::Rust).is_some()
+        {
+            return true;
+        }
+        search = next_char_boundary(text, start);
+    }
+    false
 }
 
 /// Extract the first string-literal argument of a `.route(...)` declaration
@@ -4500,6 +4544,75 @@ let app = Router::new()
             result.drop_record().map(|d| d.drop_reason),
             Some(DropReason::AnchorMismatch)
         );
+    }
+
+    #[test]
+    fn operation_anchor_matches_axum_fallback_declarations() {
+        let server = "\
+let app = Router::new()
+    .route(\"/api/runs\", get(get_runs))
+    .fallback(static_fallback)
+    .fallback_service(serve_dir());
+";
+        let (_dir, reader) = repo_with_file("server.rs", server);
+        let rules = AnchorRules::empty();
+
+        for (line, snippet) in [
+            (3, "    .fallback(static_fallback)"),
+            (4, "    .fallback_service(serve_dir());"),
+        ] {
+            let citation = cite("server.rs", line, line, snippet);
+            for method in ["GET", "get"] {
+                let result = reader.verify_element_citation(
+                    &request(
+                        "route:GET /*",
+                        ElementKind::Operation,
+                        "/paths",
+                        citation.clone(),
+                        AnchorTarget::operation(method, "/*"),
+                    ),
+                    &rules,
+                );
+                assert!(
+                    result.is_kept(),
+                    "fallback line {line} method {method}: {result:?}"
+                );
+            }
+            for (method, path) in [("POST", "/*"), ("GET", "/"), ("GET", "/api/runs")] {
+                let result = reader.verify_element_citation(
+                    &request(
+                        "route:GET /*",
+                        ElementKind::Operation,
+                        "/paths",
+                        citation.clone(),
+                        AnchorTarget::operation(method, path),
+                    ),
+                    &rules,
+                );
+                assert_eq!(
+                    result.drop_record().map(|d| d.drop_reason),
+                    Some(DropReason::AnchorMismatch),
+                    "method {method} path {path} must not anchor on fallback"
+                );
+            }
+        }
+
+        // String literals and unbalanced declarations fail closed.
+        assert!(!operation_anchor_matches(
+            "let s = \".fallback(static_fallback)\";",
+            "GET",
+            "/*"
+        ));
+        assert!(!operation_anchor_matches(
+            "app.fallback(static_fallback",
+            "GET",
+            "/*"
+        ));
+        assert!(!operation_anchor_matches(
+            &strip_comments("// .fallback(static_fallback)\nlet x = 1;", true),
+            "GET",
+            "/*"
+        ));
     }
 
     #[test]
