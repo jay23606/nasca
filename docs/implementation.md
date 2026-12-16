@@ -565,6 +565,8 @@ expect_status = [200, 204]
 ### Probe Rules
 
 - **Localhost safety lock:** Only `127.0.0.1`, `localhost`, and `[::1]` are allowed by default; remote hosts require `--allow-remote` and an explicit confirmation flag.
+- **Origin-only `base_url`:** `base_url` must be an origin with no path component other than empty or `/` (for example `http://127.0.0.1:8080` or `http://127.0.0.1:8080/`); any other path such as `/base` is rejected with `InvalidBaseUrl` so step paths are always joined at the origin root instead of silently discarding a base path. Plans can only be built through constructors that validate `base_url` against the stored policy, and the runner revalidates that policy before sending any request.
+- **Sanitized output:** Run and step summaries, `Serialize` output, and `Debug` formatting never include expanded `[auth]` values, response bodies, or saved variable values.
 - **Unauthenticated auth check:** For routes citing `security` (e.g. `bearer`), optionally run an unauthenticated probe first to confirm `401`/`403` and upgrade the security element to `observed`.
 - **`$ref` traversal:** When a response references `#/components/schemas/RunSummary`, field confirmations upgrade `observed(n)` on the shared schema itself while preserving its original `file:line` citation.
 - **Verdicts (`src/core/probe.rs`):**
