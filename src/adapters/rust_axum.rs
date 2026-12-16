@@ -42,6 +42,7 @@ const REASON_ROUTE_SERVICE: &str = "route_service";
 const REASON_UNRESOLVED_METHOD_ROUTER: &str = "unresolved_method_router";
 const REASON_METHOD_ROUTER_VARIABLE: &str = "method_router_variable";
 const REASON_OPERATION_SPAN_CAP: &str = "operation_citation_exceeds_span_cap";
+const REASON_OPERATION_ANCHOR_UNAVAILABLE: &str = "operation_anchor_unavailable";
 
 /// Bounds for cheap `detect` repository probing.
 const MAX_DETECT_FILES: usize = 256;
@@ -568,6 +569,26 @@ fn scan_route_calls(source: &str, lines: &LineMap, rel: &str) -> RouteScan {
         if i >= bytes.len() {
             break;
         }
+        if is_ident_start(bytes[i]) {
+            let ident_end = scan_ident_end(source, i);
+            if &source[i..ident_end] == "macro_rules" {
+                // A `macro_rules!` token tree is a template, not routes.
+                let bang = skip_trivia_until(source, ident_end, bytes.len());
+                if bytes.get(bang) == Some(&b'!') {
+                    let name_end =
+                        scan_ident_end(source, skip_trivia_until(source, bang + 1, bytes.len()));
+                    let open = skip_trivia_until(source, name_end, bytes.len());
+                    if bytes.get(open) == Some(&b'{')
+                        && let Some(close) = find_matching_delim(source, open, b'{', b'}')
+                    {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            i = ident_end;
+            continue;
+        }
         if bytes[i] == b'.' {
             let ident_start = i + 1;
             let ident_end = scan_ident_end(source, ident_start);
@@ -701,7 +722,18 @@ fn parse_route_call(
         }
         return result;
     }
+    // A hashed raw-string path (`r#"..."#`) is truncated by the fail-closed
+    // comment stripper used by the anchor gate, so it can never anchor.
+    let hashed_raw_path = hashed_raw_string_prefix(&source[path_pos..]);
     for call in method_calls {
+        if hashed_raw_path {
+            result.exclusions.push(AdapterExclusion::new(
+                call.method,
+                path.clone(),
+                REASON_OPERATION_ANCHOR_UNAVAILABLE,
+            ));
+            continue;
+        }
         let Some(operation_citation) =
             select_operation_citation(lines, rel, dot_start, close, path_pos, &call, &path)
         else {
@@ -756,6 +788,27 @@ fn select_operation_citation(
         }
     }
     None
+}
+
+/// Whether `text` starts with a raw-string prefix carrying `#` delimiters
+/// (`r#"`, `br##"`, ...). Such paths are cut by the fail-closed comment
+/// stripper and can never pass the operation anchor gate.
+fn hashed_raw_string_prefix(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    if matches!(bytes.get(i), Some(b'b' | b'c')) {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'r') {
+        return false;
+    }
+    i += 1;
+    let mut hashes = 0usize;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    hashes > 0 && bytes.get(i) == Some(&b'"')
 }
 
 fn citation_anchors(citation: &Citation, method: Method, path: &str) -> bool {
@@ -1844,6 +1897,11 @@ fn build() -> Router {
 }
 // .route("/in-comment", get(fake))
 const _: &str = ".route(\"/in-string\", get(fake))";
+macro_rules! template {
+    () => {
+        Router::new().route("/api/macro-template", get(macro_handler))
+    };
+}
 
 async fn get_runs() {}
 async fn post_run(
@@ -1873,13 +1931,17 @@ async fn routing_handler() {}
         let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
         let discovery = discover(&repo, &[]);
 
+        // `r#"/api/raw"#` is discovered but cannot anchor through the
+        // fail-closed comment stripper, so it is reported as an exclusion.
+        let raw_exclusion = find_exclusion(&discovery, Method::Get, "/api/raw");
+        assert_eq!(raw_exclusion.reason, REASON_OPERATION_ANCHOR_UNAVAILABLE);
+
         let pairs = route_pairs(&discovery);
         let expected = vec![
             (Method::Get, "/api/chain".to_owned()),
             (Method::Get, "/api/comment".to_owned()),
             (Method::Get, "/api/complex".to_owned()),
             (Method::Get, "/api/not-route".to_owned()),
-            (Method::Get, "/api/raw".to_owned()),
             (Method::Get, "/api/runs".to_owned()),
             (Method::Post, "/api/chain".to_owned()),
             (Method::Post, "/api/complex".to_owned()),
@@ -1889,10 +1951,11 @@ async fn routing_handler() {}
         ];
         assert_eq!(pairs, expected);
 
-        // No fake routes from strings or comments.
+        // No fake routes from strings, comments or macro templates.
         for route in &discovery.routes {
             assert!(!route.path.starts_with("/fake"), "{route:?}");
             assert_ne!(route.path, "/in-comment");
+            assert_ne!(route.path, "/api/macro-template");
             assert_ne!(route.path, "/in-string");
         }
 
@@ -1948,13 +2011,13 @@ async fn routing_handler() {}
                 .contains("async fn delete_operator_preset(")
         );
 
-        // Raw-string path and handler citation resolution.
-        let raw = find_route(&discovery, Method::Get, "/api/raw");
-        assert!(raw.operation_citation.snippet.contains("r#\"/api/raw\"#"));
+        // Non-hashed raw-string paths still resolve handler citations.
+        let not_route = find_route(&discovery, Method::Get, "/api/not-route");
         assert!(
-            raw.handler_citation
+            not_route
+                .handler_citation
                 .snippet
-                .contains("async fn raw_handler()")
+                .contains("async fn routing_handler()")
         );
 
         // Unknown/complex handler expression falls back to the route citation.

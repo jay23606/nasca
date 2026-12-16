@@ -705,16 +705,28 @@ pub fn operation_anchor_matches_in(
 }
 
 /// Whether `text` contains a balanced Rust `.fallback(...)` or
-/// `.fallback_service(...)` declaration outside string literals.
+/// `.fallback_service(...)` declaration outside string literals and block
+/// comments.
 fn rust_fallback_declaration_present(text: &str) -> bool {
     let spans = find_string_spans(text, AnchorLanguage::Rust);
     let bytes = text.as_bytes();
     let mut search = 0usize;
     while search < text.len() {
-        let Some(rel) = text[search..].find(".fallback") else {
-            break;
+        // Skip block comments: the citation gate strips line comments only,
+        // so a commented-out declaration must not anchor.
+        let block = text[search..].find("/*").map(|rel| search + rel);
+        let fallback = text[search..].find(".fallback").map(|rel| search + rel);
+        let start = match (block, fallback) {
+            (Some(open), Some(call)) if open < call => match text[open + 2..].find("*/") {
+                Some(close) => {
+                    search = open + 2 + close + 2;
+                    continue;
+                }
+                None => break,
+            },
+            (_, Some(call)) => call,
+            _ => break,
         };
-        let start = search + rel;
         let token_end = start + ".fallback".len();
         if occurrence_in_string(&spans, start, token_end) {
             search = next_char_boundary(text, start);
@@ -4610,6 +4622,11 @@ let app = Router::new()
         ));
         assert!(!operation_anchor_matches(
             &strip_comments("// .fallback(static_fallback)\nlet x = 1;", true),
+            "GET",
+            "/*"
+        ));
+        assert!(!operation_anchor_matches(
+            "let x = 1; /* .fallback(static_fallback) */",
             "GET",
             "/*"
         ));
