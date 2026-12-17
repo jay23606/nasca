@@ -180,7 +180,7 @@ pub trait FrameworkAdapter: Send + Sync {
     /// Deterministically discover Phase 1.5 shared schemas and Phase 2 routes.
     fn discover(&self, repo: &Path, includes: &[GlobPattern]) -> Result<AdapterDiscovery>;
 
-    /// Framework symbol spellings accepted for a non-200 HTTP status code.
+    /// Framework symbol spellings accepted for an HTTP status code (including 200).
     fn status_symbols(&self, code: u16) -> &'static [&'static str];
 
     /// Return-expression markers that justify an implicit 200 OK citation.
@@ -324,7 +324,7 @@ pub trait FrameworkAdapter: Send + Sync {
 4. **Comment stripping:** Strip `//` and `#` line comments before running anchor checks so field names mentioned in comments never pass as code evidence.
 5. **Element-aware anchor checks:**
    - **`Operation`:** Matches the discovered router declaration or canonical route path/method.
-   - **`Field` / `Parameter` / `Header` / `$ref`:** Identifier-boundary regex (`\b<ident>\b`), also accepting explicit serialization renames (`#[serde(rename = "<name>")]` or Python dict key strings `"<name>"`).
+   - **`Field` / `Parameter` / `Header`:** Identifier-boundary regex (`\b<ident>\b`), also accepting explicit serialization renames (`#[serde(rename = "<name>")]` or Python dict key strings `"<name>"` in key position). A request-body `$ref` target is identifier-anchored at its extraction site; a response `$ref` rides on its status element, whose citation anchors as a status code.
    - **`StatusCode`:**
      - **`200`:** May cite either an explicit `200`/status symbol **or** an adapter `implicit_ok_marker` (`Json(`, `self.json(`, etc.).
      - **Non-`200` (`201`, `204`, `400`, `401`, `404`, `422`, ...):** MUST match the numeric literal OR an adapter-declared symbol (`StatusCode::NOT_FOUND`, `HTTPStatus.NOT_FOUND`, etc.).
@@ -489,7 +489,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   --output-mode skill -o ./<skill-out>` for a redistributable skill tree, and
   `vimanam diff` / `vimanam history` for breaking-change drift and dated
   timelines. It restates the §5 citation rules (repo-relative `file:line`,
-  15-line span cap, verbatim snippet, comment stripping, identifier anchors,
+  span cap (`end_line - start_line <= 15`, up to 16 lines), verbatim snippet, comment stripping, identifier anchors,
   implicit-OK markers only for 200 vs explicit symbols for non-200, inferred
   description parent rule, schema `source_kind` matching the task payload) and
   forbids writing raw OpenAPI YAML. Unknown prompt names return a protocol

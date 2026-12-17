@@ -1,0 +1,311 @@
+---
+title: "Nasca Hearts Lean"
+description: "Why Lean guards Nasca's trust boundary, the toolchain pin and module map, the differential oracle, drift and axiom checks, model boundaries, and the contribution rule for core edits."
+---
+
+# Nasca Hearts Lean
+
+Nasca's trust boundary is a small set of pure decision functions: merge
+evidence grades, decide whether a citation is kept or dropped, merge
+discovered routes, assemble the pointer sidecar, and reconcile probe verdicts.
+Those decisions are modelled in Lean 4 (`formal/NascaProofs/`) and mirrored
+rule-for-rule in pure Rust (`src/core/`). The rest of Nasca — filesystem
+reads, source scanning, HTTP probing, SQLite, and YAML/JSON emission — is
+ordinary Rust outside the proof boundary.
+
+This page explains why the Lean layer exists, how the models map to Rust,
+how the differential oracle keeps them in step, what the proofs do **not**
+cover, and how to run the checks. The full specification and theorem tables
+live in the [formal README](../formal/README.md); the architecture blueprint
+is the [implementation plan](./implementation.md).
+
+## Why Lean: the trust boundary
+
+Nasca's promise is that every emitted structural element is backed by a
+verified citation or deterministic adapter derivation, and that live probes
+can only strengthen confirmed evidence while mismatches requeue work. Those
+are safety properties of pure decision logic:
+
+- evidence merges must be order-independent and structural elements must
+  never be guessed;
+- the citation gate must not accept an element that failed any check, must
+  account for every proposed element (`proposed = kept + dropped`), and must
+  never fabricate `observed` evidence;
+- discovery must prefer deterministic adapter routes, avoid double counting,
+  and isolate adapters from the citation gate and `observed` evidence;
+- assembled specs must preserve provenance and have closed `$ref`s;
+- probe mismatches must requeue and must not upgrade evidence, while
+  confirmations preserve citations and clean runs terminate.
+
+Lean lets those finite rules be stated and proved once, with an axiom audit
+proving no hidden dependencies or escape hatches. The models use pure Lean 4
+only: no Mathlib, no Lake dependencies, no `sorry`, no `admit`, and no
+`native_decide`. Every public theorem is audited by `#print axioms` in
+`Audit.lean` and must rely only on Lean's standard axioms (`propext`,
+`Classical.choice`, `Quot.sound`, or none). The current audit covers 80
+public theorems, including supporting lemmas.
+
+## Toolchain pin and layout
+
+The Lean toolchain is pinned in `formal/lean-toolchain`; that file is the
+source of truth for the version. It currently contains
+`leanprover/lean4:v4.37.0`.
+
+Repository layout:
+
+| Path | What it is |
+|---|---|
+| `formal/NascaProofs/Evidence.lean` | Evidence grades, element kinds, admissibility, merge and probe transitions. Mirrors `src/core/evidence.rs`. |
+| `formal/NascaProofs/Citation.lean` | Citation facts, source kinds, drop reasons, gate and batch accounting. Mirrors `src/core/citation.rs`. |
+| `formal/NascaProofs/Discovery.lean` | Canonical route identity, sources, transports, candidate precedence and merge. Mirrors `src/core/discovery.rs`. |
+| `formal/NascaProofs/Merge.lean` | Canonical pointer table, assembly, provenance and `$ref` closure. Mirrors `src/core/merge.rs`. |
+| `formal/NascaProofs/Probe.lean` | Primitive types, observed presence, verdicts and reconciliation. Mirrors `src/core/probe.rs`. |
+| `formal/NascaProofs/Audit.lean` | One `#print axioms` line for every public theorem (80 in total). |
+| `formal/OracleExport/` | `lake exe oracle` vector generator. |
+| `formal/oracle/` | Committed oracle vectors replayed by `src/core/formal_oracle.rs`. |
+| `formal/models.toml` | Model-to-Rust map with `read_digest` fingerprints. |
+| `scripts/formal/` | Axiom-audit, oracle-staleness, and model-drift checks. |
+
+The published crate layout ships `formal/oracle/`, `formal/models.toml`, and
+`formal/README.md`, but not the Lean proofs, `OracleExport/`, the Lake files,
+or `scripts/formal/`. The audit, oracle, and drift commands are meant to run
+from a repository checkout.
+
+## Module-by-module map
+
+| Lean module | Mirrors Rust | Core model | Key theorems |
+|---|---|---|---|
+| `Evidence.lean` | `src/core/evidence.rs` | `Evidence` (`inferred \| cited \| static \| observed n`), `ElementKind`, `mergeEvidence`, `isAdmissible`, `applyProbe` | `merge_comm`, `merge_assoc`, `merge_idem`, `structural_never_inferred`, `observed_positive`, `probe_confirm_monotone`, `probe_mismatch_never_upgrades` |
+| `Citation.lean` | `src/core/citation.rs` | `SourceKind`, `CitationFacts`, `DropReason`, `VerifyResult`, `verifyElement`, `filterBatch`, `batchCounts` | `Nasca.Citation.kept_implies_valid`, `Nasca.Citation.citation_never_observed`, `Nasca.Citation.accounting_conservation`, `Nasca.Citation.counts_perm_invariant` |
+| `Discovery.lean` | `src/core/discovery.rs` | `Method`, opaque `Path`, `RouteKey`, `DiscoverySource`, `Transport`, `GateStatus`, `Candidate`, `DiscoveredRoute`, `pick`, `insertSorted`, `mergeCandidates`, `mergeDiscovered` | `Nasca.Discovery.adapter_static_precedence`, `Nasca.Discovery.merge_order_independent`, `Nasca.Discovery.trust_isolation`, `Nasca.Discovery.merge_no_double_count`, `Nasca.Discovery.agent_registered_when_no_static` |
+| `Merge.lean` | `src/core/merge.rs` | `PointerEntry`, `SpecElement`, `SidecarEntry`, `AssembledSpec`, `canonicalize`, `admissibleEntry`, `resolves`, `assembleSpec` | `Nasca.Merge.assemble_subset_of_verified`, `Nasca.Merge.every_spec_element_has_evidence`, `Nasca.Merge.resolved_refs_closed` |
+| `Probe.lean` | `src/core/probe.rs` | `PrimType`, `ObservedPresence`, `ProbeVerdict`, `Observation`, `ProbeState`, `ProbeOutcome`, `verdictOf`, `emitsTask`, `confirm`, `applyVerdict`, `reconcile` | `Nasca.Probe.mismatch_emits_task`, `Nasca.Probe.mismatch_not_observed`, `Nasca.Probe.confirmed_preserves_citation`, `Nasca.Probe.confirmed_no_requeue` |
+| `Audit.lean` | none (the axiom audit) | 80 `#print axioms` lines, one per public theorem | Enforced by `scripts/formal/check-axiom-audit.sh` |
+
+### What the main theorems say
+
+- **Evidence:** `merge_comm`, `merge_assoc`, and `merge_idem` make
+  `mergeEvidence` a join-semilattice, so parallel assembly is order
+  independent. `structural_never_inferred` forbids `inferred` on structural
+  kinds. `observed_positive` states an admissible `observed n` has `n >= 1`.
+  `probe_confirm_monotone` states confirmation upgrades `cited` to `observed`
+  monotonically; `probe_mismatch_never_upgrades` states a mismatch never
+  upgrades evidence.
+- **Citation:** `kept_implies_valid` is gate soundness: nothing enters `kept`
+  unless every citation fact holds, or the source is `deterministicStatic`.
+  `accounting_conservation` is `proposed.length = kept.length +
+  dropped.length`. `citation_never_observed` proves citation checking alone
+  never fabricates `observed` evidence. `counts_perm_invariant` proves the
+  kept/dropped counts are unchanged by permuting the proposed batch.
+- **Discovery:** `adapter_static_precedence` gives deterministic
+  `adapterStatic` discovery precedence over `agentRegistered` for the same
+  canonical `(Method, Path)` without double counting. `merge_order_independent`
+  (with `mergeCandidates_perm`, `merge_order_independent_append`, and
+  supporting lemmas) proves the merge is order-independent across adapters.
+  `trust_isolation` proves no adapter can bypass the citation gate or emit
+  `observed` evidence. `merge_no_double_count` and
+  `agent_registered_when_no_static` are also audited, along with the ordering
+  and sortedness lemmas.
+- **Merge:** `assemble_subset_of_verified` proves no fabrication (every
+  emitted pointer traces to a verified input); `every_spec_element_has_evidence`
+  proves 100% sidecar provenance coverage; `resolved_refs_closed` proves every
+  `$ref` target resolves inside `components/schemas` with no dangling
+  pointers. Supporting lemmas cover admissibility and provenance traces.
+- **Probe:** `mismatch_emits_task` proves every non-confirmed verdict emits a
+  requeue task; `mismatch_not_observed` proves mismatches never upgrade
+  evidence; `confirmed_preserves_citation` proves live confirmation
+  strengthens evidence while keeping the original citation token unchanged;
+  `confirmed_no_requeue` proves clean runs enqueue no requeue task.
+
+The exact theorem names above match `formal/NascaProofs/Audit.lean`. The
+[formal README](../formal/README.md) groups the supporting lemmas per module.
+
+## Differential oracle flow
+
+The oracle is the bridge between the Lean definitions and the Rust mirrors:
+
+1. **Export:** `lake exe oracle` (from `formal/`) runs
+   `formal/OracleExport/Main.lean`, evaluating `Evidence`, `Citation`,
+   `Discovery`, `Merge`, and `Probe` over exhaustive or fixed representative
+   inputs. The generator is deterministic (no PRNG), so rerunning produces the
+   same files byte for byte. It writes:
+
+   ```text
+   formal/oracle/Evidence.json
+   formal/oracle/Citation.json
+   formal/oracle/Discovery.json
+   formal/oracle/Merge.json
+   formal/oracle/Probe.json
+   ```
+
+   An optional argument overrides the output directory, for example
+   `lake exe oracle /tmp/out`.
+
+2. **Vector schema:** each JSON file records `model`, `lean`, `generator`,
+   `seed`, `notes`, and `functions`. Each function entry names its `lean`
+   definition, the `rust` mirror it is compared with, and `cases` of
+   `input`/`output`. Values encode structs as objects with exact Lean field
+   names, nullary constructors as exact Lean strings, constructors with fields
+   as arrays, `Option` as `null` or the value, lists as arrays, and `Bool` as
+   JSON booleans.
+
+3. **Replay:** `cargo test --lib formal_oracle` runs
+   `src/core/formal_oracle.rs`, which embeds the committed
+   `formal/oracle/*.json` vectors, maps Lean lowerCamelCase names to Rust
+   snake_case (for example `fileExists` to `file_exists`,
+   `adapterStatic` to `AdapterStatic`), calls the corresponding `src/core/`
+   function, and asserts exact equality with the recorded output.
+
+4. **Staleness check:** `./scripts/formal/check-oracle.sh` builds the oracle
+   target, regenerates the vectors into a temporary directory, compares the
+   file set and bytes against the committed `formal/oracle/*.json`, and fails
+   if anything differs. A deliberate model change must be committed together
+   with the regenerated vectors.
+
+## How to run audits and checks
+
+From the repository root:
+
+```bash
+(cd formal && lake build --wfail)              # the proofs; warnings are errors
+(cd formal && lake exe oracle)                 # regenerate formal/oracle/*.json
+./scripts/formal/check-axiom-audit.sh          # every theorem audited, standard axioms only
+./scripts/formal/check-oracle.sh               # committed vectors match the models byte-for-byte
+cargo test --lib formal_oracle                 # replay vectors through the Rust mirrors
+python3 -I scripts/formal/check-model-drift.py # fail if src/core/ drifted from models.toml
+```
+
+From `formal/` (the scripts resolve the repository root themselves):
+
+```bash
+lake build --wfail
+lake exe oracle
+../scripts/formal/check-axiom-audit.sh
+../scripts/formal/check-oracle.sh
+../scripts/formal/check-axiom-audit.sh --self-test
+python3 -I ../scripts/formal/check-model-drift.py
+```
+
+Additional checks:
+
+- `python3 -I scripts/formal/check-model-drift.py --self-test` runs the drift
+  script's own tests.
+- `python3 -I scripts/formal/check-axiom-audit.sh --self-test` runs the axiom
+  audit script's own tests.
+- `check-axiom-audit.sh` rejects `sorry`, `admit`, and `native_decide` in
+  `NascaProofs/` and `OracleExport/` outside comments and strings, requires
+  one audited answer per public theorem, and requires every answer to use
+  only Lean's standard axioms (or none).
+- `check-model-drift.py` reads `formal/models.toml`. Each `[[model]]` entry
+  maps a Lean file (all model files except `Audit.lean`) to one or more Rust
+  refs and a `v1:sha256:` `read_digest`. The digest is recomputed over the
+  refs with comments and test-only items blanked and whitespace collapsed
+  outside literals. Exit codes are `0` for no drift, `1` for drift, `2` for
+  usage, and `3` for a broken manifest. Comments, formatting, and test-only
+  edits do not count as drift; any other code edit in a modelled ref does.
+
+## Model boundaries
+
+**What Lean proves:** the finite and shallowly inductive decision logic of the
+trust boundary:
+
+- `Evidence`: lattice laws, admissibility (structural never `inferred`,
+  `observed` count at least 1), and the evidence effects of probe
+  confirmations and mismatches.
+- `Citation`: deterministic gate soundness, drop accounting conservation,
+  permutation-invariant counts, and inability to manufacture `observed`
+  evidence. The model treats the five citation checks as `CitationFacts`
+  booleans supplied by Rust.
+- `Discovery`: route-identity precedence, order-independent merge without
+  double counting, and trust isolation (source-derived evidence only, gate
+  always `pending`, never `observed`). The canonical path is an opaque
+  natural-number identity.
+- `Merge`: provenance preservation, 100% sidecar coverage, and `$ref` closure
+  over the finite pointer table. Pointers are opaque natural numbers in Lean.
+- `Probe`: verdict classification and reconciliation: requeue on mismatch,
+  no `observed` upgrade on mismatch, citation preservation on confirmation,
+  and termination on clean runs. The citation is an opaque token preserved
+  unchanged; token allocation is Rust's job.
+
+**What Lean does not prove (Rust and HTTP handle it):**
+
+- **HTTP execution** — actually sending requests, headers/body handling,
+  timeouts, disabled redirects, response byte caps, unauthenticated probe
+  duplicates, status capture, and error mapping (`src/io/probe_runner.rs`).
+- **URL joining** — parsing `base_url`, joining step paths, percent-encoding
+  path segments, rejecting backslashes and `//`, and validating the
+  localhost/remote policy. The runner's origin recheck after joining mirrors
+  the base URL policy operationally; Lean does not model URLs.
+- **Framework and source parsing** — `rust-axum` and `python-ha` scanning
+  (`src/adapters/`), including `serde` attributes, route forms, glob
+  expansion, and exclusions.
+- **Citation mechanics** — repo confinement, symlink canonicalization, line
+  range counting, snippet normalization, comment stripping, string scanning,
+  and anchor matching (`src/io/citation_reader.rs`). Lean proves what follows
+  once the five boolean facts are supplied.
+- **Persistence and orchestration** — SQLite WAL state, task leases, drop
+  logs, probe run persistence, transaction/requeue reopening, and evidence
+  write-back (`src/io/store.rs`, `src/app.rs`).
+- **Emission and pointer formatting** — canonical RFC 6901 pointer string
+  parsing/escaping and identity collision checks (`src/io/pointer.rs`),
+  OpenAPI 3.1.0 YAML serialization, and `evidence.json` emission with inline
+  evidence extensions (`src/io/openapi_emit.rs`).
+- **Probe details beyond the finite decision** — JSON parsing, variable
+  capture, `$ref` traversal across shared schemas, response sanitization and
+  redaction, requeue payload contents, content-type compatibility, and
+  non-JSON routes verified on status plus `Content-Type` only
+  (`src/io/probe_runner.rs`).
+- **Surfaces and external integration** — CLI, stdio MCP, and the
+  configurable external `vimanam` binary capability probe and hygiene
+  derivation (`src/io/vimanam.rs`).
+
+Raw strings, `HashMap`s, and recursive JSON ASTs never enter Lean; Rust
+computes the finite boolean/enum facts and `src/core/` mirrors the Lean
+decision functions rule-for-rule.
+
+## Contribution rule for core edits
+
+Any edit to the Rust mirrored by a model in `formal/models.toml` — currently
+`src/core/evidence.rs`, `src/core/citation.rs`, `src/core/discovery.rs`,
+`src/core/merge.rs`, and `src/core/probe.rs` — requires model review:
+
+1. Run `python3 -I scripts/formal/check-model-drift.py`; it fails and names
+   the changed refs when the Rust no longer matches the model's
+   `read_digest`.
+2. Re-read the Lean model against the changed Rust. If the pure decision
+   logic changed, update the Lean definitions and proofs, add or adjust
+   theorems, and ensure `Audit.lean` covers every public theorem.
+3. Run `(cd formal && lake build --wfail)` and
+   `./scripts/formal/check-axiom-audit.sh`.
+4. If model definitions or outputs changed, regenerate the vectors with
+   `(cd formal && lake exe oracle)`, run `cargo test --lib formal_oracle`, and
+   run `./scripts/formal/check-oracle.sh`.
+5. Once the model has been re-read and updated if needed, bump the
+   fingerprint; never hand-edit `read_digest`:
+
+   ```bash
+   python3 -I scripts/formal/check-model-drift.py --bump Evidence
+   # or, after re-reading every model:
+   python3 -I scripts/formal/check-model-drift.py --bump-all
+   ```
+
+`--bump` writes the new `read_digest` and records `read_against` (a commit
+whose refs fingerprint to that digest when available), so future drift
+reports can name only the changed refs. Do not silence drift by bumping
+without model review; if a core decision changes semantics, the Lean
+definitions, proofs, and oracle vectors must move with it.
+
+## Related pages
+
+- [Formal models and theorem table](../formal/README.md)
+- [Evidence and Citations](./evidence-and-citations.mdx)
+- [Adapters](./adapters.mdx)
+- [Probing](./probing.mdx)
+- [Quickstart](./quickstart.mdx)
+- [CLI and MCP reference](./cli-and-mcp.mdx)
+- [README](../README.md)
+- [Implementation blueprint](./implementation.md)
+- [Task index](./tasks.md)
+- [Nasca skill wrapper](../skills/nasca/SKILL.md)
+- [Kindread benchmark](./benchmarks/kindread.mdx) and
+  [Home Assistant benchmark](./benchmarks/home-assistant.mdx)

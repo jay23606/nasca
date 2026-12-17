@@ -1,0 +1,689 @@
+---
+title: "Evidence and Citations"
+description: "Evidence grades and merge semantics, the DraftFragment contract, citation gate rules 1-5, drop accounting, the evidence.json sidecar, and worked citation examples."
+---
+
+# Evidence and Citations
+
+Every element Nasca emits carries an evidence grade and, except for inferred
+text annotations, a verified `file:line` citation. The deterministic Rust core
+(`src/core/evidence.rs`, `src/core/citation.rs`, `src/core/merge.rs`) and the
+citation gate (`src/io/citation_reader.rs`) enforce this without any model
+calls; the Lean models in `formal/` prove the pure decision rules.
+
+For a hands-on first citation, see the [Quickstart](./quickstart.mdx). For the
+architecture blueprint, see the [implementation plan](./implementation.md).
+
+## Evidence grades
+
+The grade vocabulary is `inferred`, `cited`, `static`, and `observed:N`.
+`Evidence::as_str` produces these exact spellings for logs, stored fragment
+evidence, and `evidence.json`; the oracle encodes `Observed(n)` as the pair
+`["observed", n]`.
+
+| Grade | Meaning | Where it comes from |
+|---|---|---|
+| `static` | Deterministic adapter-derived static fact. | Schema tasks whose stored payload has `source_kind = deterministic_static` (shared schema declarations and properties discovered by `rust-axum` or `python-ha`). The pure discovery model also grades an `adapter_static` route source as `static`; emitted route fragments still pass the citation gate as LLM drafts and carry `cited` evidence. |
+| `cited` | A verified LLM-drafted element backed by a passing `file:line` citation. | Route fragments (operation, parameters, request body, responses/status codes, headers, security, inline fields) and schema fragments submitted as `llm_draft`. Every structural element proposed by a route or an `llm_draft` schema must pass all five gate rules. |
+| `observed:N` | Confirmed live at least `N` times by probing. | `nasca probe` reconciliation upgrades a confirmed element's grade: `observed n` increments to `observed n+1`, and every other grade becomes `observed:1`. Mismatches never upgrade evidence. The count saturates at `u32::MAX` in Rust. |
+| `inferred` | Uncited free-text annotation permitted only under a verified parent. | Operation `summary`/`description` and schema/property/parameter/response/header `description` fields. Inferred descriptions are never structural; if the parent element fails verification, the description is dropped. |
+
+The underlying types are in `src/core/evidence.rs` and mirror
+`formal/NascaProofs/Evidence.lean`:
+
+- `Evidence` is `inferred | cited | static | observed n`.
+- `ElementKind` is `operation | param | requestField | responseField |
+  statusCode | header | security | description`. Every kind except
+  `description` is structural.
+- `merge_evidence(a, b)` is the join used when parallel work is assembled:
+  the stronger grade wins (`inferred < cited < static < observed`), and two
+  `observed` counts combine by taking the **larger** count, never by summing.
+- `is_admissible(kind, evidence)` requires that structural elements are never
+  `inferred`, and that any `observed` count is at least `1` (`observed:0` is
+  inadmissible).
+- `apply_probe(confirmed, evidence)` increments an existing `observed` count
+  or turns any other grade into `observed:1` when `confirmed` is true; a
+  mismatch (`false`) returns the grade unchanged.
+
+The join is a semilattice: commutative, associative, and idempotent. Lean
+proves these properties and the admissibility constraints as
+`merge_comm`, `merge_assoc`, `merge_idem`, `structural_never_inferred`,
+`observed_positive`, `probe_confirm_monotone`, and
+`probe_mismatch_never_upgrades` in `formal/NascaProofs/Evidence.lean`.
+
+Assembly and emission check admissibility **before** merging. An inadmissible
+entry is never laundered by an admissible duplicate for the same pointer; the
+emitter rejects it with `EmitError::InadmissibleEvidence`. When a probe upgrade
+replaces a grade, the element's original `file:line` citation is preserved
+unchanged.
+
+## DraftFragment contract
+
+Models never write raw OpenAPI 3.1.0 YAML. Agents submit one of two typed
+`DraftFragment` JSON variants; Rust (`src/io/openapi_emit.rs`) is the sole
+emitter. Contract validation lives in `src/core/fragment.rs`.
+
+Common rules:
+
+- `task_id` must answer the canonical task: `schema:<Name>` for variant A and
+  `route:<METHOD> <path>` for variant B.
+- Every `Citation` object has `file` (repo-relative), `start_line` (1-based),
+  `end_line` (1-based inclusive), and `snippet` (verbatim source text).
+  Citations must have non-empty file/snippet, `start_line >= 1`, and
+  `end_line >= start_line` before the gate runs.
+- Schema types are `string`, `integer`, `number`, `boolean`, `array`, `object`,
+  and `null`.
+- Route paths must start with `/` and contain no whitespace or control
+  characters. Response status keys are `default`, a three-digit status code
+  in `100..=599`, or an `NXX` range key (`1XX` through `5XX`).
+- `source_kind` is `llm_draft` or `deterministic_static` on schema fragments.
+  For a schema submission, the gate resolves `source_kind` from the claimed
+  canonical task's stored `SchemaTaskPayload`, never from the submitted
+  fragment; a mismatch is rejected with `source_kind_mismatch` before
+  verification or mutation. Route fragments have no `source_kind` field and
+  are always gated as `llm_draft`.
+- Inline object fields are always verified as `llm_draft` (`cited`), never
+  trusted as adapter-derived `static`.
+- `handler_citation` on a route fragment is supporting context: the contract
+  validates its shape and `nasca next` returns it, but it is not a separately
+  gated element. Structural anchoring uses `operation_citation`.
+
+### Variant A: `schema`
+
+```json
+{
+  "kind": "schema",
+  "task_id": "schema:RunSummary",
+  "name": "RunSummary",
+  "source_kind": "deterministic_static",
+  "citation": {
+    "file": "src/server.rs",
+    "start_line": 5,
+    "end_line": 5,
+    "snippet": "pub struct RunSummary {"
+  },
+  "description": "Summary metadata for a run.",
+  "properties": {
+    "id": {
+      "schema_type": "string",
+      "required": true,
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 6,
+        "end_line": 6,
+        "snippet": "    pub id: String,"
+      }
+    }
+  }
+}
+```
+
+`properties` maps JSON property names to `PropertyDraft` objects. A property
+has `schema_type`, `required` (defaults to `false`), `citation`, optional
+`description`, optional inline `properties` (object schemas only), and optional
+`items` (array schemas only). Nested fields use the same shape.
+
+### Variant B: `route`
+
+```json
+{
+  "kind": "route",
+  "task_id": "route:POST /api/runs",
+  "method": "POST",
+  "path": "/api/runs",
+  "transport": "http",
+  "operation_citation": {
+    "file": "sim/src/server.rs",
+    "start_line": 334,
+    "end_line": 334,
+    "snippet": ".route(\"/api/runs\", get(get_runs).post(post_run))"
+  },
+  "handler_citation": {
+    "file": "sim/src/server.rs",
+    "start_line": 480,
+    "end_line": 484,
+    "snippet": "async fn post_run(\n    State(state): State<AppState>,\n    Json(req): Json<CreateRunRequest>,\n) -> Result<(StatusCode, Json<RunSummary>), Response>"
+  },
+  "summary": "Create a new simulation run.",
+  "security": {
+    "scheme": "bearer",
+    "name": "operatorPasscode",
+    "citation": {
+      "file": "sim/src/server.rs",
+      "start_line": 485,
+      "end_line": 487,
+      "snippet": "if let Err(resp) = require_write_gate(&state, &headers, addr) {"
+    }
+  },
+  "parameters": [],
+  "request_body": {
+    "content_type": "application/json",
+    "schema_ref": "CreateRunRequest",
+    "citation": {
+      "file": "sim/src/server.rs",
+      "start_line": 482,
+      "end_line": 482,
+      "snippet": "    Json(req): Json<CreateRunRequest>,"
+    }
+  },
+  "responses": {
+    "201": {
+      "content_type": "application/json",
+      "schema_ref": "RunSummary",
+      "headers": {},
+      "citation": {
+        "file": "sim/src/server.rs",
+        "start_line": 505,
+        "end_line": 505,
+        "snippet": "Ok((StatusCode::CREATED, Json(summary)))"
+      }
+    }
+  }
+}
+```
+
+Route-specific fields:
+
+- `method` accepts `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`
+  case-insensitively and serializes uppercase.
+- `transport` is `http | sse | websocket | static_fallback`.
+- `parameters` entries have `name`, `in` (alias `location`; one of `query`,
+  `path`, `header`, `cookie`), `required` (defaults to `false`), `schema_type`,
+  `citation`, and optional `description`.
+- `request_body` has `content_type`, `citation`, optional `description`, and
+  **exactly one** of `schema_ref` (`$ref` to a shared component schema) or
+  non-empty inline `properties`. Declaring both is `ConflictingBodySchema`;
+  declaring neither is `MissingRequestBodySchema`.
+- `responses` maps status keys to objects with `citation`, optional
+  `content_type`, optional `description`, optional `headers` (each a typed
+  field with its own citation), and either `schema_ref` or inline `properties`
+  (again never both); a response may have neither for a status-only entry.
+- `security` has `scheme` from `api_key`, `bearer`, `basic`, `digest`,
+  `oauth2`, `openIdConnect`; `name`; optional `header_name` (the `apiKey`
+  header name override); and `citation`. Verified schemes are lifted into
+  `components.securitySchemes`; when `header_name` is absent, the emitter uses
+  `name` as the `apiKey` header name.
+- `$ref` targets are schema names in `request_body.schema_ref` or
+  `responses.<status>.schema_ref`; the emitter renders
+  `#/components/schemas/<escaped name>` and rejects dangling references.
+- `summary` and all `description` fields carry no citation. They are kept as
+  `inferred` only when their parent pointer verified and are dropped otherwise.
+
+## Citation gate rules
+
+The five rules are evaluated in order. The first failing check determines the
+`DropReason`: `fileMissing`, `rangeInvalid`, `spanTooWide`, `snippetMismatch`,
+then `anchorMismatch`. A deterministic static schema keeps its `static`
+exemption for structural kinds, but the description parent gate applies to
+every source kind.
+
+### Rule 1: repository confinement
+
+`CitationReader` canonicalizes the repository root once. For each citation:
+
+- Absolute paths are rejected (`AbsolutePath`).
+- Any `..` path component is rejected (`ParentTraversal`), even if the path
+  would stay inside the repository after normalization.
+- The cited path is joined to the canonical root and fully canonicalized,
+  resolving intermediate symlinks and the final component. A missing path or
+  dangling symlink fails as `FileMissing`; a symlink chain resolving outside
+  the canonical repository root fails as `EscapingSymlink` (both map to the
+  `fileMissing` drop reason).
+- The canonical target must be a regular file; directories and other non-file
+  targets fail as `NotARegularFile` (also `fileMissing`).
+- `./main.rs` and in-repo symlinks are accepted because canonicalization stays
+  inside the root.
+
+### Rule 2: line range and span cap
+
+A citation must satisfy `1 <= start_line <= end_line <= total_lines`, where
+`total_lines` is counted over LF-split lines with an optional single final line
+ending not creating an extra line. In addition:
+
+```text
+end_line - start_line <= 15
+```
+
+That allows at most **16 consecutive lines**. A range failure is
+`rangeInvalid`; a wider span is `spanTooWide`. The cap prevents citing a whole
+handler to smuggle a substring match.
+
+### Rule 3: snippet normalization
+
+Both the cited file lines `[start_line..=end_line]` and the submitted snippet
+are normalized identically before line-by-line comparison:
+
+- Content is split on `\n`. A single final line ending (LF or CRLF) does not
+  create an extra empty line, so snippets with or without a trailing newline
+  match the same span.
+- Each line has trailing ASCII whitespace trimmed (spaces, tabs, and the `\r`
+  of CRLF). Leading whitespace is preserved.
+- The normalized span must equal the normalized snippet line for line.
+- Empty content has zero lines: an empty file has no citable lines and an empty
+  snippet matches no span.
+
+A mismatch is `snippetMismatch`. Snippet comparison happens before comment
+stripping, so the submitted snippet must match the raw source text (including
+comment markers that are physically on those lines); comment stripping affects
+rule 5 only.
+
+### Rule 4: comment stripping
+
+Before anchor checks, the gate strips `//` and `#` comments from the cited
+span so a field or status mentioned only in a comment can never pass as code
+evidence. The algorithm is deliberately minimal and **fail-closed**:
+
+- Each line is cut at the **earliest** occurrence of `//` or `#`.
+- The single exception is a Rust (`.rs`) line-leading, bracket-balanced
+  `#[serde(...)]` or `#![serde(...)]` attribute. Double-quoted strings inside
+  the attribute are respected, so `#[serde(rename = "runId")]` and
+  `#[serde(rename = "a]b")]` survive as anchor evidence. A comment marker
+  outside those strings (`//`, `/*`, `#`) disqualifies the line's attribute;
+  scanning then cuts the line at its leading `#`. After the closing `]`, the
+  line is cut at any later `//` or `#`.
+- Non-`serde` attributes (`#[doc = "..."]`, `#[derive(...)]`,
+  `#[allow(...)]`) are stripped like comments, so doc text never anchors.
+- Unbalanced or multi-line serde attributes are not preserved and are stripped
+  at their leading `#`.
+- Everything else, in `.rs` and every non-`.rs` file including Python, is cut
+  at the earliest `//` or `#` unconditionally.
+
+All consequences are over-stripping (fail-closed) examples:
+
+```rust
+// A URL literal loses everything from //:
+let endpoint = "https://example.test/api";   // keeps `let endpoint = "`
+
+// A raw string with hashes is cut at the first #:
+let raw = r#"pub id: String"#;               // keeps `let raw = r`
+
+// A non-serde attribute is stripped at #:
+#[doc = "RunSummary schema"]                 // becomes empty
+```
+
+In Python, `//` floor division is cut like a Rust comment, and `#` starts a
+comment even inside a raw string if it appears before any other marker.
+Multiline string continuation lines are additionally masked fail-closed in
+both languages: Rust normal/raw strings and Python triple-quoted or
+backslash-continued strings are tracked from the start of the full file so a
+span starting inside a string cannot expose string content as code.
+
+### Rule 5: element-aware anchors
+
+Anchor checks run over the comment-stripped span text. String-literal handling
+is language-aware: `.rs` files use Rust string/raw-string/char/lifetime
+scanning; every other file uses Python-style same-line single/double-quoted
+strings. A mismatched kind/target pair fails closed.
+
+#### `Operation`
+
+The span must anchor the route in the same declaration or class block:
+
+- **Rust `.route(...)`:** the path is the first string-literal argument of a
+  balanced `.route(...)` declaration (including raw strings), and the method
+  must appear as a top-level routing call (for example `get(` or chained
+  `.post(`) at parenthesis depth 1 inside that declaration. Calls inside
+  handler closures or bodies at deeper depth do not count. Each balanced
+  `.route(...)` declaration is checked independently, so a path from one route
+  cannot combine with a method from another. `.route` inside string literals
+  is ignored; malformed declarations with an unterminated `(` are discarded.
+- **Rust fallback:** a balanced `.fallback(...)` or `.fallback_service(...)`
+  declaration anchors only the canonical `GET /*` static-fallback operation.
+  Any other method or path requires the normal route or handler rules.
+- **Python class blocks:** each indentation-scoped `class ...:` block is
+  checked independently. The path must be the string assigned to `url =` or an
+  entry in `extra_urls = [...]`/`(...)`, never a handler-body string; the
+  method must be a handler definition such as `def get(` or `async def post(`.
+- **Fallback block matching:** spans with no `.route(...)` declarations and no
+  class headers are split into contiguous indentation blocks and require the
+  path assignment and handler definition in one block. If the span contains
+  more than one route-path assignment without a class header, the check fails
+  closed.
+- The path must match as a path token, not merely a prefix, and the method is
+  case-insensitive.
+
+#### `Field`, `Parameter`, `Header`, and `$ref` identifiers
+
+Identifier anchors use Unicode-aware identifier boundaries: alphanumeric
+characters and `_`. Non-ASCII non-whitespace characters (combining marks,
+zero-width joiners, and similar) are treated as identifier characters
+fail-closed, so a disguised boundary cannot expose an identifier.
+
+Matching is applied in three places:
+
+1. **Code outside string literals:** `<ident>` bounded on both sides by
+   non-identifier characters, for example a Rust struct field, JSON macro key,
+   Python variable, or parameter name. Identifiers mentioned only inside
+   ordinary strings (`error!("id")`, log text) never anchor.
+2. **Explicit serialization rename:** `rename = "<name>"` inside a preserved
+   Rust `#[serde(...)]` attribute region. Other serde keys such as
+   `alias = "rename = ..."` are skipped, and only the exact `rename` key
+   counts.
+3. **Dictionary/JSON key strings:** a quoted string literal whose entire
+   content is exactly `<name>` in key position (`"<name>"` or `'<name>'`
+   followed by optional whitespace and `:`). This covers Python dict literals
+   and JSON macros.
+
+For schema elements, the identifier is derived from the canonical pointer:
+the schema name for the declaration, each property name, and for array item
+schemas the nearest property/schema/header/response/parameter/security-scheme
+token while walking back over trailing `/items` markers. For a route
+request-body `$ref`, the identifier is the referenced schema name at the
+extraction site. For a route `schema_ref` response, the reference is carried
+on the status element, whose citation is anchored as a status code. Inline
+request-body fields are anchored individually.
+
+#### `StatusCode`
+
+Numeric literals, adapter status symbols, and implicit-OK markers only match
+**outside string literals**:
+
+- **`200`:** accepts the explicit numeric literal `200` (including bounded
+  numeric literals and Rust integer suffixes), an adapter status symbol for
+  `200` such as `StatusCode::OK` or `HTTPStatus.OK`, **or** any adapter
+  `implicit_ok_marker`.
+- **Non-`200` (`201`, `204`, `400`, `401`, `404`, `422`, and so on):** must
+  match the numeric literal or an adapter-declared status symbol for that
+  exact code. Implicit-OK markers are never accepted for non-200 codes.
+
+Adapter symbol spellings are listed in [Adapters](./adapters.mdx). A
+`default` or `NXX` response status key has no stable code anchor and is
+verified for rules 1-4 only; exact status codes anchor normally. An inline
+request-body element is likewise verified for rules 1-4 only because its
+inline fields carry the individual anchors.
+
+#### `Security`
+
+The span must contain an auth guard token outside string literals:
+`requires_auth`, `middleware`, `authenticate`, `auth_guard`, `check_auth`, or
+`verify_auth`, or any identifier token starting with `require_` (for example
+`require_write_gate`). Ordinary log or error strings mentioning these words
+never anchor.
+
+#### `Description` parent gating
+
+Descriptions are uncited annotations. They are admitted only with
+`Evidence::Inferred` when their parent pointer passed verification (the parent
+is the pointer with its last reference token removed). If the parent was
+dropped, the description is dropped with `anchorMismatch`; earlier rule
+failures keep priority. The parent gate applies regardless of source kind,
+including deterministic static.
+
+## Drop accounting and retry loop
+
+Every submitted fragment proposes a set of elements; each is either kept or
+dropped. The invariant is:
+
+```text
+proposed = kept + dropped
+```
+
+`proposed.length = kept.length + dropped.length` is `accounting_conservation`
+in `formal/NascaProofs/Citation.lean`. Kept elements are stored in the
+verified fragment's `evidence_json` and counted in `kept_element_count`;
+dropped elements are appended to the append-only `drops` table in
+`.nasca/state.db`:
+
+| Column | Contents |
+|---|---|
+| `id` | Auto-assigned row id. |
+| `task_id` | Canonical task id (`schema:...` or `route:...`). |
+| `element_kind` | Model spelling: `operation`, `param`, `requestField`, `responseField`, `statusCode`, `header`, `security`, `description`. |
+| `pointer` | Canonical RFC 6901 pointer of the dropped element. |
+| `drop_reason` | One of the five exact spellings below. |
+| `citation_json` | Submitted citation JSON, or `null` when uncited. |
+| `created_at` | Fixed-width UTC timestamp. |
+
+Triggers reject updates and deletes on `drops`, so the trail is append-only.
+
+`DropReason` spellings, in first-failing-check order:
+
+| Spelling | Meaning |
+|---|---|
+| `fileMissing` | Rules 1 failure: missing/dangling file, escaping symlink, absolute path, `..`, non-regular file, or uncited non-description element. |
+| `rangeInvalid` | `start_line`/`end_line` out of bounds or reversed. |
+| `spanTooWide` | `end_line - start_line > 15`. |
+| `snippetMismatch` | Normalized snippet differs from the cited lines. |
+| `anchorMismatch` | Comment-stripped text failed the element anchor, or a description's parent failed. |
+
+`SubmitResult` returns `proposed`, `kept`, `dropped`, `kept_elements`, and
+`drops[]` immediately. `nasca report` computes `drop_rate` from the same
+accounting: `dropped` is all drop rows, `kept` is the sum of kept element
+counts, `proposed = kept + dropped`, `rate` holds integer `numerator`,
+`denominator`, and `basis_points` rounded half-up (zero when the denominator is
+zero, never a floating-point NaN), plus sorted `by_element_kind` and
+`by_drop_reason` maps.
+
+### Drop-heavy submissions stay claimed
+
+When `dropped > 0`, `submit` still stores the partial verified fragment and its
+drops in one transaction, but it does **not** mark the task `done`. The task
+stays `claimed` under the same `claim_id` and lease, and
+`SubmitResult.task_status` is `"claimed"`.
+
+The retry loop is:
+
+1. Read the returned `drops[]` (exact pointer, element kind, reason,
+   citation).
+2. Re-read the real source and correct the citations or elements.
+3. Resubmit the corrected fragment with the **same** `claim_id`.
+
+No fresh `nasca next` is needed; because the task is still claimed, another
+claim cannot take it, and submitting with a different or expired claim id fails
+with `task_not_claimed`. If the agent dies mid-retry, ordinary stale-lease
+reclaim returns the task to `pending` for the next claimer. Only a clean
+submission (`dropped == 0`) marks the task `done` (`task_status: "done"`).
+
+Assembling a workspace that still holds partial fragments is safe: stored
+drafts are pruned to their kept pointer set, so dropped elements never reach
+`openapi.yaml` or `evidence.json`. A route whose operation or every response
+was dropped is omitted; a schema whose declaration was dropped is omitted
+(and excluded from the verified `$ref` schema index); a request body whose
+inline fields were all dropped is omitted. Dropped parameters are compacted
+and surviving route parameter evidence pointers are remapped to their new
+indices. A submission for a requeued target updates the canonical fragment
+row under its canonical task id while completing the claimed requeue row.
+
+## `evidence.json` sidecar
+
+`nasca assemble` writes `openapi.yaml` and `evidence.json` atomically as a
+pair. By default `openapi.yaml` stays clean; `--inline-evidence` additionally
+attaches the same entry as `x-evidence` extensions on emitted objects. The
+sidecar shape is:
+
+```json
+{
+  "openapi": "3.1.0",
+  "elements": {
+    "/components/schemas/RunSummary": {
+      "evidence": "static",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 5,
+        "end_line": 5
+      }
+    },
+    "/components/schemas/RunSummary/properties/id": {
+      "evidence": "observed:2",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 6,
+        "end_line": 6
+      }
+    },
+    "/components/schemas/RunSummary/description": {
+      "evidence": "inferred"
+    }
+  }
+}
+```
+
+- `elements` is a map keyed by canonical pointer, sorted lexicographically.
+- `evidence` uses the exact grade spellings `inferred`, `cited`, `static`, or
+  `observed:<count>`.
+- `citation` is present when the element carries provenance and holds only
+  `file`, `start_line`, and `end_line`; the source snippet is intentionally
+  omitted from the sidecar.
+- Every emitted element gets an entry: schema declarations, properties, nested
+  fields, array items, descriptions, operations, parameters, request bodies,
+  responses/status codes, headers, security requirements, and lifted security
+  schemes. Inferred descriptions are emitted only because their parent was
+  emitted.
+- Probe upgrades replace the grade while keeping the original citation.
+
+### Canonical pointer scheme
+
+`src/io/pointer.rs` defines the one RFC 6901 spelling shared by submission,
+assembly, and probes. Every reference token escapes `~` as `~0` and `/` as
+`~1`.
+
+- **Schemas:** `/components/schemas/{name}` for the declaration;
+  `/components/schemas/{name}/description`; properties at
+  `/components/schemas/{name}/properties/{property}`; nested object fields
+  append `/properties/{property}`; array items append `/items`.
+- **Security schemes:** `/components/securitySchemes/{name}` for lifted scheme
+  components.
+- **Routes:** `/paths/{METHOD} {path}`, where `METHOD /path` is one escaped
+  operation token. For example `POST /api/runs` becomes
+  `/paths/POST ~1api~1runs`. Sub-pointers append `/parameters/{index}`,
+  `/requestBody`, `/responses/{status}`,
+  `/responses/{status}/headers/{header}`, `/security`, `/summary`, and
+  `/description`. Inline request/response object fields extend beneath
+  `/requestBody` or `/responses/{status}` with `/properties/{property}` (plus
+  nested `/properties/...` and `/items`), and nested header fields extend
+  `/responses/{status}/headers/{header}` the same way.
+- **Static fallback:** the axum `.fallback(...)` catch-all is reported under
+  the literal path `/*` with transport `static_fallback`. That is a Nasca
+  convention, not OpenAPI path templating, so its operation pointer is
+  `/paths/GET ~1*`.
+
+`pointer_id` is FNV-1a over the canonical spelling. Because a 64-bit hash is
+not collision-free, callers that map pointer strings to `u64` keep a
+bidirectional `PointerRegistry` and reject a collision between two distinct
+spellings (`PointerError::Collision`) rather than silently merging elements.
+The full pointer contract is in the
+[implementation plan](./implementation.md), section 5, and
+`src/io/pointer.rs`.
+
+## Worked examples
+
+### A passing citation
+
+Given `src/server.rs`:
+
+```rust
+pub struct RunSummary {
+    pub id: String,
+    pub seed: u64,
+}
+```
+
+where `pub struct RunSummary {` is line 5, `    pub id: String,` is line 6,
+and `    pub seed: u64,` is line 7, this schema fragment passes every
+element:
+
+```json
+{
+  "kind": "schema",
+  "task_id": "schema:RunSummary",
+  "name": "RunSummary",
+  "source_kind": "deterministic_static",
+  "citation": {
+    "file": "src/server.rs",
+    "start_line": 5,
+    "end_line": 5,
+    "snippet": "pub struct RunSummary {"
+  },
+  "description": "Summary metadata for a run.",
+  "properties": {
+    "id": {
+      "schema_type": "string",
+      "required": true,
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 6,
+        "end_line": 6,
+        "snippet": "    pub id: String,"
+      }
+    },
+    "seed": {
+      "schema_type": "integer",
+      "required": true,
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 7,
+        "end_line": 7,
+        "snippet": "    pub seed: u64,"
+      }
+    }
+  }
+}
+```
+
+Rules 1-4 pass for the declaration and both properties (relative regular file,
+one-line range within the cap, exact normalized snippet). Rule 5 anchors the
+declaration on identifier `RunSummary` and each property on `id` and `seed`
+outside strings. The description is uncited, its parent pointer
+`/components/schemas/RunSummary` verified, and it is kept as `inferred`. The
+result is `kept: 4`, `dropped: 0`, and `task_status: "done"`.
+
+### Comment-only citation rejection
+
+Given `src/schema.rs`:
+
+```rust
+// pub nickname: String,
+pub struct Profile {
+    pub id: u64,
+}
+```
+
+a property `nickname` citing line 1 with snippet
+`// pub nickname: String,` passes rules 1-4: the file is confined, the range is
+valid, the snippet matches line 1 verbatim, and the span is short. Rule 4 then
+strips the line at its leading `//`, leaving an empty string, so the
+identifier `nickname` does not appear in code and rule 5 returns
+`anchorMismatch` (not `snippetMismatch`). The property is dropped, the partial
+fragment stays stored, and `task_status` stays `"claimed"` under the same
+`claim_id`. The fix is to cite the real declaration or serialization line
+(for example a `nickname` field or a `"nickname":` dict key) and resubmit
+under that same `claim_id`.
+
+### `rename_all` wire-name caveat
+
+The `rust-axum` schema scanner honors `#[serde(rename_all = "...")]` and keys
+discovered `property_spans` by the effective wire name. The citation gate,
+however, anchors identifiers on code tokens, explicit
+`#[serde(rename = "<name>")]` attributes, and quoted dict keys; it does not
+derive camelCase or other `rename_all` wire names from a container attribute.
+For example, with:
+
+```rust
+#[serde(rename_all = "camelCase")]
+pub struct RunSummary {
+    pub run_id: String,
+}
+```
+
+the wire property is `runId`. A draft property named `runId` citing the struct
+or `run_id` field fails with `anchorMismatch` because the source contains
+`run_id` and the container attribute `rename_all`, not an explicit
+`rename = "runId"` attribute or quoted key. A property named `run_id` anchors
+on the field but describes the wrong wire name, while an explicit
+`#[serde(rename = "runId")]` line anchors `runId` correctly. Surfacing typed
+serde property metadata and anchoring `rename_all` wire names remain tracked
+as the open T3.10 gap in [the task index](./tasks.md); the adapter discovery
+and internal metadata portions already exist.
+
+## Related pages
+
+- [Quickstart](./quickstart.mdx)
+- [Adapters](./adapters.mdx)
+- [Probing](./probing.mdx)
+- [CLI and MCP reference](./cli-and-mcp.mdx)
+- [Nasca Hearts Lean](./nasca-hearts-lean.mdx)
+- [README](../README.md)
+- [Implementation blueprint](./implementation.md)
+- [Formal models and theorem table](../formal/README.md)
+- [Kindread benchmark](./benchmarks/kindread.mdx) and
+  [Home Assistant benchmark](./benchmarks/home-assistant.mdx)

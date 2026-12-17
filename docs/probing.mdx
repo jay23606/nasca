@@ -1,0 +1,527 @@
+---
+title: "Live Probing"
+description: "Probe plan TOML schema, localhost safety lock, environment-only auth expansion, ordered execution and variable capture, verdict reconciliation, sanitization, and persistence."
+---
+
+# Live Probing
+
+`nasca probe` executes an explicit TOML probe plan against a running server,
+verifies drafted elements against live responses, upgrades only confirmed
+evidence to `observed:N`, and enqueues sanitized requeue tasks for mismatches.
+Probing is opt-in and never drafts new spec elements: it reconciles existing
+kept, pruned verified fragments only.
+
+This page documents the implemented plan format, safety lock, execution and
+reconciliation semantics, and persistence. For the command flags and payload
+shapes, see the [CLI and MCP reference](./cli-and-mcp.mdx). For the
+blueprint, see the [implementation plan](./implementation.md), section 9.
+
+## Probe plan TOML schema
+
+The plan parser (`src/io/probe_runner.rs`) rejects unknown fields at every
+level (`base_url`, `[auth]`, and each `[[steps]]` entry), so typos fail early.
+
+Top-level fields:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `base_url` | yes | Absolute `http` or `https` origin (empty path or `/` only); validated against the localhost policy. |
+| `[auth]` | no | Optional header table with both `header` and `value`. `value` must be a template referencing at least one `${ENV_VAR}`. |
+| `[[steps]]` | yes | At least one ordered step table. |
+
+Step fields:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `name` | yes | Unique non-empty trimmed name with no control characters. |
+| `method` | yes | Case-insensitive standard HTTP method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, `TRACE`, `CONNECT` (canonicalized uppercase). |
+| `path` | yes | Must start with a single `/`, not `//`, contain no `\`, whitespace, or control characters; may include a query string; may contain `{{var}}` placeholders. |
+| `headers` | no | Map of extra request headers (valid HTTP token names, values with no control characters); values may contain `{{var}}` placeholders. |
+| `json` | no | JSON request body value; string values may contain `{{var}}` placeholders (object keys may not contain placeholder braces). Mutually exclusive with `body`. |
+| `body` | no | Raw UTF-8 request body string; may contain `{{var}}` placeholders. Mutually exclusive with `json`. |
+| `expect_status` | no | Non-empty array of status codes in `100..=599`; defaults to `[200]`. |
+| `save` | no | Map of variable name (identifier `[A-Za-z_][A-Za-z0-9_]*`) to JSON path (`$.field`, dotted fields, optional `[index]` segments). Captured from the response JSON. |
+
+A full annotated plan using headers, JSON and raw bodies, status expectations,
+and variable chaining:
+
+```toml
+base_url = "http://127.0.0.1:8080"
+# Non-localhost hosts are refused unless BOTH --allow-remote and
+# --confirm-remote are passed (or the corresponding policy is set by App/MCP).
+
+[auth]
+# Auth header values are environment-variable templates only; hardcoded
+# secrets are rejected. The plan stores only this template, never a value.
+header = "Authorization"
+value = "Bearer ${NASCA_PROBE_TOKEN}"
+
+[[steps]]
+name = "create-run"
+method = "POST"
+path = "/api/runs"
+# Extra headers are optional; placeholder values are substituted at run time.
+headers = { "X-Trace" = "nasca-probe" }
+# Object body: Content-Type: application/json is added automatically unless
+# a step header already sets it.
+json = { seed = 42, dry_run = true }
+expect_status = [200, 201]
+# Save variables from response JSON. Only earlier-step variables may be used
+# in later templates.
+save = { run_id = "$.id", first_item = "$.items[0].id" }
+
+[[steps]]
+name = "get-run-config"
+method = "GET"
+path = "/api/runs/{{run_id}}/config"
+# Header values and paths support {{var}}; path values are percent-encoded as
+# one segment.
+headers = { "X-Run-Id" = "{{run_id}}" }
+expect_status = [200]
+
+[[steps]]
+name = "update-run"
+method = "PUT"
+path = "/api/runs/{{run_id}}"
+# Raw body (mutually exclusive with json); header supplies content type.
+headers = { "Content-Type" = "application/json" }
+body = '{"note":"updated by probe"}'
+expect_status = [200, 204]
+
+[[steps]]
+name = "delete-run"
+method = "DELETE"
+path = "/api/runs/{{run_id}}"
+expect_status = [200, 204]
+```
+
+Notes on the grammar:
+
+- `{{var}}` placeholders are validated at parse time against only the
+  variables saved by **earlier** steps. A step's own `save` variables become
+  available only after its response is processed. Stray `}}`, unclosed `{{`,
+  and invalid placeholder names are rejected.
+- Save JSON paths must start with `$.` and name at least one field. Fields are
+  separated by `.` and may be followed by non-negative decimal `[index]`
+  segments, for example `$.items[0].id`. A field may not contain control
+  characters, whitespace, or `]`. The grammar cannot index a top-level array
+  (`$[0]` is rejected because a field must follow `$.`).
+- JSON bodies substitute placeholders in string values only; JSON object keys
+  containing `{{` or `}}` are rejected. Placeholder values in raw bodies and
+  headers are substituted as raw text (strings use unquoted contents; other
+  JSON values use compact JSON).
+- A `json` step gets `Content-Type: application/json` unless it supplies a
+  `Content-Type` header (case-insensitive check). A `body` step sends raw
+  UTF-8 bytes with no implicit content type. Bodies are sent as given even on
+  `GET`/`HEAD` when explicitly configured.
+- Methods are canonicalized uppercase; `expect_status` values are integers in
+  the valid HTTP range and the array must not be empty.
+
+## Localhost safety lock
+
+The default policy is localhost-only (`BaseUrlPolicy::LOCAL_ONLY`):
+
+- **Allowed hosts by default:** exactly `127.0.0.1`, `localhost` (domain
+  compared case-insensitively), and IPv6 loopback `::1` written as `[::1]` in
+  a URL. Other loopback-looking addresses such as `127.0.0.2` are not
+  special-cased and count as remote.
+- **Remote hosts:** any other host is refused with `RemoteNotAllowed` unless
+  `allow_remote` is set; with `allow_remote` but not `confirm_remote`, it is
+  refused with `RemoteConfirmationRequired`. Both
+  `--allow-remote` and `--confirm-remote` (or both policy flags through
+  `App`/MCP) are required.
+- **`base_url` validation** (`validate_base_url`):
+  - non-empty, no surrounding whitespace, no whitespace or control characters
+    anywhere, and no backslash;
+  - parseable URL with scheme `http` or `https` only;
+  - no embedded username or password (use `[auth]` with `${ENV_VAR}`);
+  - no query string and no fragment;
+  - origin only: the path must be empty or `/`. A path such as `/base` is
+    rejected with `InvalidBaseUrl`, so step paths are always joined at the
+    origin root instead of silently discarding a base path;
+  - a host must be present.
+- **Enforcement boundaries:** all plan constructors
+  (`ProbePlan::new`, `from_toml_str`, `from_toml_str_with_policy`,
+  `from_path`, `from_path_with_policy`) validate `base_url` against the
+  supplied policy and retain that policy on the plan. `run_plan` revalidates
+  `base_url` against the stored policy before sending any request; `App::probe`
+  also validates against the caller's policy. A manually assembled or stale
+  plan targeting a remote host without the required policy is refused with
+  `InvalidBaseUrl`.
+- **Path and origin checks at run time:** step paths reject `//` and `\` at
+  parse and run time, and the rendered path must start with `/`, contain no
+  whitespace or control characters, and contain no `\`. After URL joining,
+  the runner checks that the resolved origin equals the base origin and that
+  no resolved credentials exist; any change fails with `OriginChanged`.
+  Placeholder values are percent-encoded as a single path segment, and values
+  equal to `.` or `..` or containing `\` are rejected as `UnsafePathValue`.
+
+## Auth: environment-variable expansion only
+
+The optional `[auth]` table has both `header` and `value`; supplying only one
+is `InvalidAuth`. The header name must be a valid HTTP token.
+
+`value` is parsed as a template (`parse_env_template`):
+
+- Only `${NAME}` placeholders are allowed, where `NAME` is a valid identifier
+  (`[A-Za-z_][A-Za-z0-9_]*`).
+- The value must reference at least one environment variable; a completely
+  literal value such as `Bearer hardcoded-token` is rejected.
+- A literal `$` outside a valid `${...}` placeholder is rejected; unclosed
+  placeholders, empty values, invalid names, and control characters are
+  rejected.
+- Literal prefixes/suffixes are allowed around placeholders, for example
+  `Bearer ${NASCA_PROBE_TOKEN}`.
+- Parsing stores only the raw template. Secrets are never resolved during
+  parse, logged, serialized, or placed in error messages.
+
+Expansion happens at run time through an injected environment lookup (the
+CLI and MCP use `std::env::var`; tests can inject a deterministic lookup):
+
+- A missing environment variable fails preflight with `MissingEnvVar`
+  naming only the variable.
+- An expanded value containing control characters (or otherwise invalid
+  header value) fails preflight with `InvalidAuthHeader`, never echoing the
+  value.
+- `[auth]` is sent on every authenticated request unless a step supplies a
+  header with the same name (case-insensitive), which overrides it. A step
+  can therefore intentionally replace or omit the auth header.
+
+## Execution semantics
+
+`ProbeRunner` executes the plan as follows:
+
+- **Preflight:** the base URL is revalidated against the plan's stored
+  policy; the plan must have at least one step; `[auth]` is expanded. A
+  preflight failure returns an error before any HTTP request. After preflight
+  succeeds, each step runs and records its own `StepOutcome`; later steps still
+  run even if an earlier step records a step error.
+- **Ordering:** steps run strictly in order. Status mismatches are not step
+  errors: they set `status_matched = false` and the response is still parsed
+  and saved as available. If a step's `save` cannot be captured (response is
+  not valid JSON, is empty, or a JSON path is missing), the step records an
+  error and publishes none of that step's captured variables; dependent later
+  steps fail with `UnresolvedPlaceholder`.
+- **Variable capture:** response JSON is parsed from the response body. Each
+  `save` entry resolves its parsed JSON path; captured values may be strings,
+  numbers, booleans, objects, arrays, or null. Only values from earlier steps
+  are visible to a step's request templates.
+- **Path substitution:** placeholder values in `path` are percent-encoded as
+  one path segment over UTF-8 bytes; only ASCII alphanumerics, `-`, `_`, `.`,
+  and `~` stay literal, and every other byte becomes `%XX` uppercase. Values
+  `.` and `..`, or containing `\`, are rejected before joining. The joined URL
+  must have the same origin as `base_url`. Step paths may include a query
+  string; route matching for reconciliation strips the query before
+  canonicalization.
+- **Headers/body/JSON substitution:** header values substitute raw text and
+  reject control characters after substitution; raw body text substitutes raw
+  text; JSON string values substitute before JSON serialization, so quotes and
+  newlines in variable values are escaped correctly. JSON object keys may not
+  contain placeholder braces.
+- **Redirects disabled:** the HTTP agent sets `max_redirects(0)` and treats
+  redirects as non-error status responses. A 3xx response is recorded as the
+  step status; its `Location` is never followed, and it matches only if listed
+  in `expect_status`.
+- **Timeouts and size cap:** each HTTP exchange has an end-to-end timeout
+  (`DEFAULT_PROBE_TIMEOUT` is 10 seconds; CLI/MCP `--timeout-secs` configures
+  it with a minimum of 1). Global, connect, and per-read timeouts use that
+  value. The response body is capped at `DEFAULT_MAX_RESPONSE_SIZE`, 1 MiB
+  (`RunOptions::max_response_size`); exceeding it fails the step with
+  `ResponseTooLarge`. Non-UTF-8 or non-JSON bodies do not fail a step unless a
+  `save` requires JSON.
+- **Unauthenticated check is opt-in:** with
+  `--check-unauthenticated` (`RunOptions::check_unauthenticated`) and a
+  configured `[auth]`, each step first sends the same request without the auth
+  header (removing any step header with that name case-insensitively) and
+  records only its status in `unauthenticated_status`; transport failures for
+  this probe are ignored. Because it sends a duplicate request for every step,
+  including mutating verbs such as `POST`/`DELETE`, it is off by default and
+  can double side effects. Use it only against throwaway instances or safe
+  read endpoints.
+
+## Reconciliation
+
+After HTTP execution, `App::probe` fits stored verified fragments and runs
+`reconcile_run` against the runtime outcomes. Reconciliation is pure over its
+inputs (the core decision functions in `src/core/probe.rs` mirror
+`formal/NascaProofs/Probe.lean`).
+
+### Target matching
+
+Each plan step is matched to stored routes by **method plus canonicalized path
+template only** (`ProbeTarget::matches_route`), never by step name:
+
+- `{{var}}` placeholders in the step template collapse to `{}`, then the
+  shared route canonicalization collapses `{name}`, `:name`, and `<name>`
+  placeholders to `{}`; the comparison is against the route's canonical path.
+- A trailing `?query` on the step template is stripped before matching, so
+  `/api/items?limit=1` matches `/api/items`, and
+  `/api/runs/{{run_id}}/config` matches `/api/runs/{id}/config`.
+- A step with no matching stored route is counted as `skipped` and produces
+  no updates or requeues. Step errors and steps with no HTTP response are
+  also skipped.
+
+### Verdicts and evidence
+
+The five verdicts are `confirmed`, `typeMismatch`, `missingRequired`,
+`undocumentedField`, and `unexpectedStatus`. Classification order in
+`verdict_of` is: an unexpected status dominates; then an undocumented field
+present in the response; then required presence; then primitive type
+equality. `integer`/`int` and `number`/`number` remain distinct JSON primitive
+tags, so a JSON integer observed against a drafted `number` is `typeMismatch`
+(no numeric coercion).
+
+- **`confirmed`:** increments `observed`: an existing `observed n` becomes
+  `observed(n+1)` and every other grade becomes `observed:1`. Confirmation
+  never requeues. An absent documented optional field is `confirmed` (absence
+  is consistent with the draft) and still counts as a successful live check.
+- **`typeMismatch`, `missingRequired`, `undocumentedField`, `unexpectedStatus`:**
+  never upgrade evidence to `observed`; each emits a requeue observation.
+  Earlier existing grades are left unchanged.
+- **Unexpected status:** when the concrete status is not in the step's
+  `expect_status`, the **operation** pointer is requeued with verdict
+  `unexpectedStatus`, `element_kind: "operation"`, expected statuses joined by
+  commas, observed status, the real HTTP status, and sanitized response JSON.
+  Nothing on the operation is upgraded.
+- **Status matched but no response draft:** when the step status matches but
+  the route fragment has no matching response key (exact status, then `NXX`
+  range key, then `default`), the response status pointer is requeued as
+  `undocumentedField` (`element_kind: "statusCode"`); no phantom status update
+  is emitted.
+
+### `$ref` upgrades and element kinds
+
+Reconciliation updates the **existing** element at the canonical pointer; it
+never appends new elements.
+
+- **Status elements:** a matched response status pointer
+  `/paths/.../responses/<matched key>` is confirmed with the drafted
+  citation when the body reaches field reconciliation or when the route is
+  verified on status/headers only.
+- **Shared schema `$ref` properties:** when a response uses `schema_ref`, the
+  target schema is looked up in the verified schema fragment map. Its
+  properties are reconciled at
+  `/components/schemas/<Name>/properties/<property>` with owning task
+  `schema:<Name>`, default grade `static` (for a shared deterministic schema),
+  and element kind `requestField` (matching the schema fragment's kept-record
+  convention). Confirmed fields upgrade the shared schema itself through the
+  `$ref`, and its original `file:line` citation is preserved unchanged.
+- **Inline response properties:** when a response uses inline `properties`,
+  fields reconcile at `/paths/.../responses/<status>/properties/<property>`
+  with the route task id, default grade `cited`, and element kind
+  `responseField`. Each field keeps its own citation.
+- **Nested objects and arrays:** object fields recurse into nested
+  `/properties/<property>` pointers. For an array property with an `items`
+  schema, reconciliation inspects only the **first** element and only when a
+  non-empty array was actually observed; a confirmed item upgrades
+  `/items` and recurses into its nested object properties. An absent or empty
+  array skips `/items` entirely: no confirm and no requeue for the item schema.
+- **Headers and parameters:** the probe reconciler confirms response statuses,
+  response fields, array items, and the security element described below; it
+  does not reconcile parameters or response headers. Updates target only
+  pointers present in the stored kept evidence.
+- **Duplicate confirmations in one run:** a working evidence map seeded from
+  existing grades accumulates repeated confirmations of the same pointer (for
+  example two steps reaching the same shared schema property), producing one
+  final update per pointer with the cumulative count (for example `observed:2`,
+  or existing `observed:1` becomes `observed:3`).
+- **Accumulation across runs:** the stored fragment's existing kept grades
+  seed the working map, so each subsequent successful probe run increments
+  the current count instead of resetting it.
+- **Concurrency:** HTTP execution happens before the persistence transaction.
+  Inside the SQLite `IMMEDIATE` transaction, the fixture is rebuilt from the
+  latest committed `verified_fragments` rows, reconciliation runs against
+  that evidence, and updates are written. Concurrent probe runs therefore
+  serialize at the write transaction and increment from the latest committed
+  counts rather than overwriting a stale pre-HTTP snapshot.
+
+### Content-Type and non-JSON routes
+
+Media types are normalized by stripping parameters after `;`, trimming, and
+lowercasing. A media type is **JSON** when it is exactly `application/json`
+or ends with `+json` (for example `application/vnd.api+json`). Two media
+types are compatible when their normalized forms are equal or both are JSON.
+
+A route is treated as **non-JSON** when:
+
+- its transport is not `http` (`sse`, `websocket`, or `static_fallback`), or
+- the drafted response `content_type` is present and not JSON, or
+- the observed response `Content-Type` is present and not JSON.
+
+For non-JSON routes (for example SSE `text/event-stream`, WebSocket upgrades,
+binary `image/jpeg` camera proxies, or static fallback), verification uses
+only the HTTP status and `Content-Type` header; parsed JSON is ignored even if
+the runner happened to parse a body:
+
+- When both draft and observed content types are present and incompatible, the
+  matched response status pointer is requeued with verdict `typeMismatch`,
+  expected draft content type, observed content type, and no status update.
+- When content types agree or either is absent, the status element is
+  confirmed only. No field reconciliation runs.
+
+For JSON routes:
+
+- A response with no parsed JSON (empty or invalid JSON) while the draft
+  expects a body (`schema_ref`, inline properties, or an observed JSON
+  content type) requeues the matched `/responses/<key>` pointer as
+  `typeMismatch` with expected `json` and observed `invalid-json`, with no
+  status update. When no body is expected, the status is confirmed.
+- A non-object JSON body requeues the `/responses/<key>` pointer as
+  `typeMismatch` with expected `object` and no status update.
+- A dangling `schema_ref` (schema not present in the verified fragment map)
+  requeues the `/responses/<key>` pointer as `undocumentedField` with expected
+  the schema name and no status update.
+- A valid JSON object confirms the status and reconciles fields against the
+  referenced shared schema or inline properties.
+
+### Security verification
+
+When `[auth]` is configured and `--check-unauthenticated` produced an
+`unauthenticated_status` for a route that drafted a `security` requirement:
+
+- `401` or `403` confirms `/paths/.../security` (`element_kind: "security"`),
+  upgrading its evidence and preserving the drafted security citation.
+- Any other unauthenticated status requeues `/paths/.../security` with verdict
+  `unexpectedStatus`, expected `401,403`, observed status, `http_status` set
+  to that unauthenticated status, and no response JSON.
+- If the route has no drafted `security`, or the optional check was not run,
+  no security update or requeue is produced.
+
+## Sanitization and requeue payloads
+
+Probe summaries are always sanitized: `ProbeRunResult` serializes and debugs
+only its `ProbeRunSummary`, which contains `base_url`, `auth_configured`,
+sanitized `StepSummary` entries (name, method, original path template, status,
+`status_matched`, expected statuses, unauthenticated status, **names** of
+saved variables, whether response JSON was present, observed content type,
+and structured error), `all_statuses_matched`, and `has_errors`. It never
+contains expanded auth header values, response bodies, saved variable values,
+or the resolved path (which may embed saved values). Error messages likewise
+never include auth values.
+
+Mismatch requeue payloads carry a sanitized response JSON excerpt
+(`sanitize_response_json`):
+
+- Secret-looking field names at any depth are replaced with `"[redacted]"`.
+  The check normalizes keys by removing non-ASCII-alphanumeric separators and
+  lowercasing, matching exact names including `token`, `tokens`, `password`,
+  `passwd`, `secret`, `secrets`, `authorization`, `auth`, `apikey`, `apikeys`,
+  `accesskey`, `accesskeys`, `credentials`, `credential`, `accesstoken`,
+  `refreshtoken`, `sessionid`, `session`, `privatekey`, `cookie`, `setcookie`,
+  `jwt`, `passphrase`, and `bearer`, and also any key ending in `token`,
+  `password`, `secret`, `apikey`, `accesskey`, `privatekey`, or `secretkey`.
+- Strings longer than 256 characters are truncated and suffixed with
+  `…[truncated]`.
+- Arrays keep at most 8 elements; objects keep at most 32 entries
+  (deterministically, since the build uses `serde_json`'s default ordered map
+  without the `preserve_order` feature); nesting deeper than 6 levels is
+  replaced with `"[depth-limit]"`.
+
+Requeue entries are deduplicated by `(task_id, pointer, verdict)` keeping the
+first witness's `http_status` and `response_json`; within the app, all
+mismatches for a target fold into one `requeue:<target_key>` task with the
+first witness's payload. A probe requeue payload includes:
+
+- `task_id` = `requeue:<target_key>`, `target_key`, and `reason` = the verdict
+  spelling (`typeMismatch`, `missingRequired`, `undocumentedField`, or
+  `unexpectedStatus`);
+- optional `pointer`, `element_kind`, `expected`, `observed`,
+  `http_status`, and sanitized `response_json` string;
+- `canonical_task_id` (owning `route:...` or `schema:...` task) and
+  `canonical_kind` (`route` or `schema`);
+- copied canonical task `source_spans` and `schema_index`, plus
+  `source_kind` for schema tasks when the canonical task row resolves.
+
+## Persistence, evidence updates, and requeue reopening
+
+Plan load/validation failures (including a remote host refused by the
+localhost lock, malformed TOML, unknown fields, or invalid steps) return
+`probe_error` and write no `probe_runs` row because no validated plan exists.
+
+Stored verified fragments are validated and pruned to their kept pointer
+sets **before** any HTTP request. A malformed stored row fails fast with
+`invalid_stored_fragment`, sends no live traffic, and writes no `probe_runs`
+row. Dropped elements are excluded from the pruned fixture, so they can never
+be reconciled or upgraded.
+
+On preflight failure after plan acceptance (for example a missing `${VAR}` or
+an invalid expanded auth header), the app persists a finished `probe_runs` row
+whose sanitized `summary_json` contains the structured error, then returns
+`probe_run_error`. On an executed run, persistence happens atomically in one
+SQLite transaction with `probe_runs`, evidence updates, and requeues:
+
+1. **`probe_runs`:** one row per run with `id`, `base_url`, `started_at`,
+   finished `finished_at`, and sanitized `summary_json`. Failed preflight rows
+   are marked finished with the failure summary. `nasca report` reads these
+   rows into `probes` counts (`runs`, `finished`, `unfinished`, and per-run
+   entries with parsed `summary_json`).
+2. **Evidence updates:** only existing kept records are updated in place.
+   Each update finds its `(task_id, pointer)` record in the fragment's
+   `evidence_json` and rewrites **only** the evidence grade; citation, element
+   kind, and record ordering are preserved. Missing fragment rows or pointers
+   are skipped and counted in `updates_skipped`; no new pointer is ever
+   appended. Route parameter pointers use the same compaction remap as the
+   pruned draft, with the inverse remap applied to stored rows on write-back.
+3. **Requeue tasks:** one row per unique `requeue:<target_key>`. When multiple
+   mismatches share a target, the first witness's payload is kept and later
+   mismatches fold into that single task. Existing terminal (`done` or
+   `excluded`) requeue rows are reopened to `pending` with `claim_id` and
+   `claimed_at` cleared; existing pending or claimed rows preserve their
+   status and lease. The requeue task carries the canonical source spans,
+   schema index, and schema `source_kind` when the canonical task row exists,
+   so the agent can claim and resubmit a corrected fragment (the submission
+   completes the requeue lease while updating the canonical fragment row).
+
+`nasca probe` exits `0` even when steps mismatch, step errors are recorded, or
+requeues are enqueued; mismatches are structured result data, not runtime
+failures. Plan/validation and preflight failures exit `1` (and become MCP tool
+errors) with the shared structured error envelope.
+
+## Safety rules
+
+Live probing sends real HTTP requests. Treat it as an explicit, controlled
+activity:
+
+- **Localhost by default; never production.** Keep `base_url` on
+  `127.0.0.1`, `localhost`, or `[::1]`. Remote probing requires both
+  `--allow-remote` and `--confirm-remote` and should still never target a
+  production system. Prefer a local, disposable instance.
+- **Use throwaway data and credentials.** Point the server at a throwaway
+  database (for example a temporary SQLite file) and create short-lived,
+  test-only credentials. Never commit tokens or write them into
+  `nasca.probe.toml`; reference them only through `${ENV_VAR}` and keep them in
+  a `0600` environment file or your shell environment. Remove temporary
+  credentials and data after the run.
+- **Prefer scoped, known plans.** Plan only the steps you intend; remember
+  that mismatches and step errors still execute subsequent steps, and
+  `--check-unauthenticated` duplicates every request including mutating verbs.
+  Use read-only endpoints where possible and include cleanup steps with saved
+  IDs (as in the Kindread CRUD lifecycle) when testing writes.
+- **Never widen the lock casually.** Passing both remote flags is an explicit
+  decision, not a convenience; the runner still rechecks the resolved origin
+  after joining every path.
+- **Inspect sanitized output.** Summaries and errors omit auth values,
+  response bodies, saved variable values, and resolved paths; requeue response
+  excerpts are redacted and truncated, but still treat workspace state as
+  sensitive when sharing it.
+
+For complete measured probe plans, boot procedures, steps, requeues, evidence
+mixes, and caveats, see the benchmark reports rather than duplicating their
+scorecards here:
+
+- [Kindread benchmark](./benchmarks/kindread.mdx), **Probing (T6.2)** section.
+- [Home Assistant benchmark](./benchmarks/home-assistant.mdx), **Probing
+  (T6.6)** section.
+
+## Related pages
+
+- [Evidence and Citations](./evidence-and-citations.mdx)
+- [Adapters](./adapters.mdx)
+- [Quickstart](./quickstart.mdx)
+- [CLI and MCP reference](./cli-and-mcp.mdx)
+- [Nasca Hearts Lean](./nasca-hearts-lean.mdx)
+- [README](../README.md)
+- [Implementation blueprint](./implementation.md)
+- [Formal models and theorem table](../formal/README.md)
+- [Kindread benchmark](./benchmarks/kindread.mdx) and
+  [Home Assistant benchmark](./benchmarks/home-assistant.mdx)

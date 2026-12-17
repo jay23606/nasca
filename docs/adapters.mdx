@@ -1,0 +1,588 @@
+---
+title: "Framework Adapters"
+description: "The FrameworkAdapter trait, registry and detection, glob includes, discovery merge semantics, the built-in rust-axum and python-ha adapters, fallback register-route, and how to write a new adapter."
+---
+
+# Framework Adapters
+
+Nasca separates framework-specific static scanning (`src/adapters/`) from the
+pure, Lean-verified core (`src/core/`). Adapters deterministically discover
+Phase 1.5 shared schemas, Phase 2 routes, and deliberate route exclusions.
+They never verify evidence and never emit `observed` evidence; trust isolation
+is enforced by construction and proved in `formal/NascaProofs/Discovery.lean`.
+
+This page covers the adapter contract, glob scoping, registry merge semantics,
+the two built-in adapters, the citation-gated fallback route, and how to add
+a new adapter. For evidence grades and the citation gate, see
+[Evidence and Citations](./evidence-and-citations.mdx); for the blueprint, see
+the [implementation plan](./implementation.md).
+
+## `FrameworkAdapter` trait
+
+```rust
+pub trait FrameworkAdapter: Send + Sync {
+    /// Stable adapter identifier (e.g. "rust-axum", "python-ha").
+    fn id(&self) -> &'static str;
+
+    /// Cheap auto-detection on a target repository.
+    fn detect(&self, repo: &Path) -> bool;
+
+    /// Deterministically discover Phase 1.5 shared schemas and Phase 2 routes.
+    fn discover(
+        &self,
+        repo: &Path,
+        includes: &[GlobPattern],
+    ) -> Result<AdapterDiscovery, AdapterError>;
+
+    /// Framework symbol spellings accepted for HTTP status `code` — including
+    /// `200` (e.g. `StatusCode::OK`, `HTTPStatus.OK`), since the rule-5 anchor
+    /// check consults these symbols for every status code while
+    /// `implicit_ok_markers` is only consulted for `200`.
+    fn status_symbols(&self, code: u16) -> &'static [&'static str];
+
+    /// Return-expression markers that justify an implicit 200 OK citation.
+    fn implicit_ok_markers(&self) -> &'static [&'static str];
+}
+```
+
+The trait is object-safe; the registry stores `Box<dyn FrameworkAdapter>`.
+
+Discovery returns `AdapterDiscovery`:
+
+```rust
+pub struct AdapterDiscovery {
+    pub routes: Vec<AdapterRoute>,
+    pub schemas: Vec<AdapterSchema>,
+    pub exclusions: Vec<AdapterExclusion>,
+}
+```
+
+- `AdapterRoute` carries `method`, raw `path`, `transport`,
+  `discovery_source` (`AdapterStatic` for adapters), `operation_citation`,
+  `handler_citation`, `nearby_schema_spans` (map of schema name to citation),
+  optional `security` (`SecurityHint` with `requires_auth`), and optional
+  `view_name`. Its canonical `task_id` is `route:<METHOD> <path>`.
+- `AdapterSchema` carries `name`, `source_kind` (`deterministic_static` for
+  adapter-derived schemas), `discovery_source`, `declaration_span`, and
+  `property_spans` keyed by property name. Its `task_id` is `schema:<name>`.
+- `AdapterExclusion` carries `method`, raw `path`, and a stable
+  machine-readable `reason`. Exclusions become stored task rows with id
+  `exclude:<METHOD> <path>`, `kind = requeue`, and `status = excluded`; they
+  are counted under route coverage, never claimed by `nasca next`, and never
+  treated as hygiene requeue work.
+- `AdapterError` is a string error type. An adapter failure aborts the whole
+  registry discovery with a message naming the adapter.
+
+## Registry and detection
+
+`AdapterRegistry::with_builtin_adapters()` registers the built-in v1 adapters
+in deterministic order:
+
+1. `rust-axum` (`RustAxumAdapter`)
+2. `python-ha` (`PythonHaAdapter`)
+
+`register` rejects a duplicate adapter id. `adapter_ids` and `detect_all(repo)`
+return ids in registration order; `detect_all` is what `nasca init` records as
+the detected adapters. `discover(repo, includes)` runs only adapters whose
+`detect(repo)` returns true, validates every emitted route and exclusion path
+(non-empty, starting with `/`, no whitespace or control characters), and
+merges the results as described below. A bad path or adapter error aborts the
+whole discovery.
+
+### Anchor-rule union
+
+`AdapterRegistry::detected_anchor_rules(repo)` folds the rule-5 anchor tables
+of **detecting** adapters into one `CombinedAnchorRules` policy:
+
+- `status_symbols(code)` unions each detecting adapter's spellings for every
+  code in `100..=599`, in registration order, removing duplicates while
+  preserving first occurrence.
+- `implicit_ok_markers` concatenates each detecting adapter's markers in
+  registration order, also deduplicated.
+- An empty registry, or a repository no adapter detects, yields empty rules:
+  no status symbols and no implicit-200 markers. The citation gate then fails
+  closed for framework-symbol anchors; explicit numeric status literals still
+  anchor.
+
+`nasca submit` and `nasca register-route` use these detected rules for the
+repository. A supported framework therefore contributes its symbol
+vocabulary, while an unsupported repository gets no guessed vocabulary.
+
+## Glob include semantics
+
+`--include GLOB` (CLI) / `include` (MCP) restrict adapter scanning to matching
+repo-relative files. Patterns are parsed into `GlobPattern` values; an empty
+or whitespace-only pattern, a pattern containing a control character, or a
+pattern whose brace expansion exceeds the cap fails with
+`invalid_glob_pattern`. An empty include list scans the whole traversed tree.
+
+Pattern syntax (`src/adapters/glob.rs`):
+
+| Syntax | Meaning |
+|---|---|
+| `**` | As a full path segment, matches zero or more path segments. `homeassistant/components/api/**` matches every file under that directory as well as the directory path itself; `a/**/b` matches `a/b`. |
+| `*` | Matches any run of characters within one segment and never crosses `/`. |
+| `?` | Matches exactly one character within a segment. |
+| `[abc]`, `[a-z]`, `[!a-z]`, `[^a-z]` | One character from a class or negated class. An unterminated `[` is a literal `[`. |
+| `{a,b,c}` | Expands alternatives, including nested groups such as `a/{b,c/{d,e}}/f.py`. A single-alternative group `{a}` expands to `a`; an unmatched `{` is literal. |
+| `\` | Escapes the next pattern character; backslashes are kept in patterns for escaping. |
+
+Normalization and caps:
+
+- Repo-relative paths use `/`. A `\` in a path is treated as `/`.
+- Leading `./`, `/./`, leading `/`, trailing `/`, and interior `.` segments
+  are ignored/stripped in loops, so `/./src/**` matches `src/a.rs`.
+- Matching is case-sensitive.
+- An empty pattern or empty path never matches.
+- Brace expansion is capped at `MAX_BRACE_EXPANSIONS = 1024` concrete
+  alternatives. A pattern that would expand further fails closed: `glob`
+  matching returns no match, and CLI/MCP validation rejects it as an invalid
+  pattern.
+
+Adapter traversal also skips hidden names (leading `.`) and dependency/build
+directories: `target`, `vendor`, and `node_modules` for both adapters;
+`python-ha` additionally skips `__pycache__` and `.venv`. Include globs are
+applied to the resulting file list.
+
+## Discovery merge semantics
+
+Canonical route identity is `(Method, Path)`. Raw paths are normalized by
+`canonical_route_path` before hashing:
+
+- Simple-identifier placeholder segments `{name}`, `:name`, and `<name>` where
+  the identifier matches `[A-Za-z_][A-Za-z0-9_]*` collapse to `{}`.
+- Empty segments (leading, trailing, doubled slashes) are dropped; the root
+  stays `/`.
+- Constrained, wildcard, or non-simple spellings such as `{*rest}`,
+  `{id:[0-9]+}`, `<int:id>`, or `{1id}` stay literal and remain distinct
+  route identities.
+- `route_path_identity` is FNV-1a over the canonical path string; the pure
+  model treats this identity as an opaque natural number.
+
+The pure core `merge_discovered` (`src/core/discovery.rs`, mirroring
+`formal/NascaProofs/Discovery.lean`) enforces:
+
+- **One canonical route per `(Method, Path)`:** duplicate claims never double
+  count. `merge_no_double_count` proves uniqueness of keys in the merged table.
+- **Adapter-static precedence:** `AdapterStatic` outranks `AgentRegistered`
+  for the same key (`adapter_static_precedence`). An agent may not override or
+  register over a deterministic adapter route. `agent_registered_when_no_static`
+  covers keys that only the agent registered.
+- **Order independence:** merging is commutative across claim order
+  (`merge_order_independent`, backed by `mergeCandidates_perm` and
+  `insertSorted_comm`). Tie-breaking between claims with the same key, source,
+  and transport is deterministic.
+- **Transport tie-break:** for the same key and source, transport rank is
+  `Http` (0), `Sse` (1), `Websocket` (2), then `StaticFallback` (3).
+- **Deterministic key order:** merged routes are sorted by method rank (`GET`,
+  `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) and then path identity.
+- **Trust isolation:** discovery derives evidence from the source alone:
+  `AdapterStatic` maps to `Static`, `AgentRegistered` maps to `Cited`, every
+  emitted route has gate status `Pending`, and no adapter can produce
+  `Observed` evidence (`trust_isolation`).
+
+The registry adds two deterministic deduplication rules on top of the core
+merge:
+
+- Schemas are deduplicated by name; the first adapter in registration order
+  wins.
+- Exclusions are deduplicated by canonical route key; the first adapter in
+  registration order wins.
+
+For each merged route, the attached full `AdapterRoute` is the first claim in
+registration order whose canonical key, discovery source, and transport match
+the core merge winner; the core merge first chooses the winning transport.
+These rules are mirrored in `formal/NascaProofs/Discovery.lean` and replayed
+through the committed `formal/oracle/Discovery.json` vectors by
+`cargo test --lib formal_oracle`; see [Nasca Hearts Lean](./nasca-hearts-lean.mdx).
+
+## `rust-axum` adapter
+
+`RustAxumAdapter` (`src/adapters/rust_axum.rs`) scans Rust `axum` routers and
+`serde` types. It is the primary adapter for Kindread.
+
+### Detection
+
+`detect` returns true when a bounded walk over the repository finds either:
+
+- a `Cargo.toml` declaring an `axum` dependency (including workspace,
+  dev-, or build-dependencies, or an `axum.<feature>` key), or
+- a `.rs` file that imports/uses `axum` (`axum::`, `use axum`), or contains a
+  `Router::new` code path together with `.route(`.
+
+Detection is bounded to skip hidden directories and `target`, `vendor`,
+`node_modules`; it inspects at most 256 files, depth 8, and only files up to
+1 MB.
+
+### Route and transport discovery
+
+The scanner is a balanced-token scanner over `.rs` files (sorted by
+repo-relative path). It skips string literals, char literals, comments, and
+`macro_rules!` template token trees. It recognizes:
+
+- **`.route(path, method_router)`** in single-line, multiline, and chained
+  forms, for example
+  `.route("/api/operator/presets/{name}", delete(delete_operator_preset))` and
+  `get(get_runs).post(post_run)`. The path is the first string-literal argument
+  and must be a valid route path. Top-level method calls are `get`, `post`,
+  `put`, `patch`, `delete`, `head`, and `options`. A method handler is resolved
+  by function name (same-file definition first, then first collected definition)
+  or treated as inline code for closures, `move`/`async` handlers, or inline
+  expressions. Unknown handlers fall back to `http` with the operation
+  citation as the handler citation.
+- **`.fallback(...)` and `.fallback_service(...)`:** emit one canonical
+  `GET /*` route with transport `static_fallback`. The operation citation must
+  anchor the balanced fallback declaration; if it cannot, the route becomes an
+  exclusion with reason `operation_citation_exceeds_span_cap`.
+- **`.merge(...)`:** the scanner keeps scanning inside the merged router
+  expression, so inline `Router::new().route(...)` arguments are found.
+  Routes in separately defined merged routers are found by their own file
+  scans and deduplicated by canonical route key; there is no cross-file
+  expansion of a router variable.
+- **`.route_service(...)`:** excluded with `GET <path>` and reason
+  `route_service`.
+- **Unsupported method routers:** a `.route` whose router argument is a
+  `let`-bound method-router variable produces one exclusion per bound method
+  with reason `method_router_variable`; any other unresolved method-router
+  expression produces a `GET <path>` exclusion with reason
+  `unresolved_method_router`.
+- **Hashed raw-string paths** (`r#"..."#` and friends) are excluded with
+  reason `operation_anchor_unavailable`, because the fail-closed comment
+  stripper truncates them and they cannot anchor.
+- **Over-cap declarations:** if no citation window of at most 16 lines
+  (line difference at most 15) around the `.route(...)` declaration passes the
+  operation anchor, the route is excluded with reason
+  `operation_citation_exceeds_span_cap`.
+
+Duplicate discovered routes are deduplicated by canonical route key in sorted
+file order (first wins). Exclusions are likewise deduplicated by canonical key.
+
+Transport classification uses the resolved handler definition or inline
+handler code, never the route path alone:
+
+- `Sse` or a `text/event-stream` code occurrence classifies `sse`.
+- `WebSocketUpgrade`, `WebSocket`, or an `extract::ws` code path classifies
+  `websocket`.
+- Fallback routes are `static_fallback`.
+- Everything else is `http`. In particular, `application/x-ndjson` is not
+  treated as SSE and stays `http`.
+
+### `serde` schema discovery
+
+Phase 1.5 schema discovery scans `#[derive(...)]` items whose derive list
+includes `Serialize` or `Deserialize` (including `cfg_attr` forms). It records
+`#[serde(...)]` container and field attributes: `rename`, `rename_all`,
+`rename_all_fields`, `default`, `skip`, `skip_serializing_if`,
+`flatten`, `tag`, `content`, and `untagged`, including directional forms such
+as `rename(serialize = "...", deserialize = "...")`. Directional spellings
+deterministically pick the `serialize` spelling, falling back to
+`deserialize`; the schema serves both directions.
+
+Type mapping summary:
+
+- `String`, `&str`, `char`, `Cow<_, str>`, `Uuid`, `PathBuf`, date/time types
+  map to `string`.
+- Integer types (`u8`..`u128`, `usize`, `i8`..`i128`, `isize`) map to
+  `integer`; floats map to `number`; `bool` maps to `boolean`.
+- `Vec<T>`, slices, arrays, sets, and tuples map to `array` (tuple element
+  types are retained internally and the contract records the first).
+- Maps, `serde_json::Value`, and `serde_json::Map` map to `object`;
+  `std::time::Duration` maps to `object` (`secs`/`nanos`).
+- `()` and `PhantomData<T>` map to `null`.
+- `Option<T>` unwraps to `T` with `required = false`.
+- Other named types map to `object` with the type name retained as a
+  `$ref`-like target internally.
+
+Additional rules:
+
+- Tuple structs and `#[serde(transparent)]` structs project their single inner
+  type transparently; multi-field tuple structs project one property per
+  element.
+- A field is `required` only when it is not `Option`, has no
+  `#[serde(default)]` (field or container), and has no `skip_serializing_if`
+  or directional skip. Optional-in-either-direction fields are treated as
+  optional because one shared schema is used for requests and responses.
+- `#[serde(flatten)]` is resolved in a second pass over all scanned files. If
+  the flattened type is a serde schema discovered in the same run, its
+  properties are inlined with their own exact citations, transitively, with
+  cycles cut. External shapes such as `serde_json::Value`, maps, or types from
+  other crates contribute no named fields; this is a documented static
+  discovery limitation.
+- Enums are projected into the same property map: unit variants as `string`,
+  newtype variants with the inner mapping, tuple variants as `array`, and
+  struct variants as `object` (a discriminator inventory). Tagged enums add
+  `tag` (required string) and, for adjacent tagging, `content`; internally
+  tagged enums inline struct-variant fields; untagged enums fall back to the
+  Rust variant name.
+- Macro invocation token trees (`quote!`, `json!`, and similar) are skipped so
+  they cannot produce phantom schemas. A documented allowlist of item-defining
+  macros (`cfg_if`, `pin_project`, `pin_project_lite`, `paste`, `bitflags`)
+  is transparent: their brace bodies are scanned for real items.
+- Schemas are deduplicated by name in sorted file order (first wins) and
+  sorted by name. `property_spans` is keyed by the effective wire name and
+  each span is the exact field declaration window (within the citation cap).
+
+**Tracked T3.10 gap:** typed serde property metadata (for example the
+internal `SchemaType` mapping) is not yet surfaced on `AdapterSchema`, and
+the citation gate does not anchor wire names derived only from container
+`rename_all`; explicit `#[serde(rename = "...")]` attributes do anchor. See
+[Evidence and Citations](./evidence-and-citations.mdx) and the status note
+in [the task index](./tasks.md).
+
+### Status symbols and implicit-OK markers
+
+`status_symbols(code)` returns `StatusCode::<NAME>` for:
+
+```text
+200 OK               201 CREATED          202 ACCEPTED
+204 NO_CONTENT       206 PARTIAL_CONTENT  301 MOVED_PERMANENTLY
+302 FOUND            304 NOT_MODIFIED     307 TEMPORARY_REDIRECT
+308 PERMANENT_REDIRECT
+400 BAD_REQUEST      401 UNAUTHORIZED     402 PAYMENT_REQUIRED
+403 FORBIDDEN        404 NOT_FOUND        405 METHOD_NOT_ALLOWED
+406 NOT_ACCEPTABLE   408 REQUEST_TIMEOUT  409 CONFLICT
+410 GONE             411 LENGTH_REQUIRED  412 PRECONDITION_FAILED
+413 PAYLOAD_TOO_LARGE 414 URI_TOO_LONG    415 UNSUPPORTED_MEDIA_TYPE
+416 RANGE_NOT_SATISFIABLE 418 IM_A_TEAPOT 422 UNPROCESSABLE_ENTITY
+423 LOCKED           425 TOO_EARLY        426 UPGRADE_REQUIRED
+428 PRECONDITION_REQUIRED 429 TOO_MANY_REQUESTS
+431 REQUEST_HEADER_FIELDS_TOO_LARGE 451 UNAVAILABLE_FOR_LEGAL_REASONS
+500 INTERNAL_SERVER_ERROR 501 NOT_IMPLEMENTED 502 BAD_GATEWAY
+503 SERVICE_UNAVAILABLE 504 GATEWAY_TIMEOUT 505 HTTP_VERSION_NOT_SUPPORTED
+507 INSUFFICIENT_STORAGE 511 NETWORK_AUTHENTICATION_REQUIRED
+```
+
+`implicit_ok_markers()` returns `Json(`, `IntoResponse`, and
+`(StatusCode::OK`. They are consulted only for status `200`; non-200 codes
+require an explicit numeric literal or a `StatusCode::...` symbol.
+
+## `python-ha` adapter
+
+`PythonHaAdapter` (`src/adapters/python_ha.rs`) scans Home Assistant
+`HomeAssistantView` and `aiohttp` route declarations in `--include`-scoped
+`.py` files.
+
+### Detection
+
+`detect` returns true when the bounded walk finds:
+
+- a directory named `homeassistant` containing a `components` directory, or
+- a `.py` file that imports both `homeassistant` and `aiohttp`, or
+- a hint file (`setup.cfg`, `pyproject.toml`, `setup.py`, or
+  `requirements*.txt`) whose content mentions `homeassistant`.
+
+The walk uses the same bounds (256 files, depth 8, 1 MB per file) and skips
+hidden names plus `target`, `node_modules`, `vendor`, `__pycache__`, and
+`.venv`.
+
+### View discovery
+
+Included `.py` files are parsed into a global class index. Views are classes
+whose base chain (last dotted base component) reaches `HomeAssistantView`,
+`HomeAssistantWebSocketView`, or `HomeAssistantWebSocket`; base resolution is
+global across included files (same-file bases win over same-named classes
+elsewhere), bounded to depth 64. Subclasses inherit `url`, `extra_urls`,
+`requires_auth`, methods, and websocket membership when they do not declare
+them locally. Indentation is compared in columns with tabs expanded to
+Python's 8-column stops.
+
+Route declarations:
+
+- **`url = "..."`:** single, double, or raw string literal, or one parenthesized
+  multiline literal. Each static URL produces one route per declared HTTP
+  method.
+- **`extra_urls = [...]` or `extra_urls = (...)`:** multiline lists/tuples are
+  split on top-level commas. An entry is accepted only when it is exactly
+  static string literal(s) (implicit string concatenation is joined).
+  Expressions such as `PREFIX + "/x"`, f-strings, and conditional expressions
+  are dynamic; the bracket must directly follow `=`.
+- **Methods:** `def`/`async def` handlers for `get`, `post`, `put`, `patch`,
+  `delete`, `head`, `options`, including multiline signatures. A `websocket`
+  handler maps to a GET upgrade handler; because the Python operation anchor
+  requires a `def get(` definition, a websocket-only handler without `get` is
+  excluded rather than emitted.
+- **`requires_auth = False/True`:** optional; defaults to `True`. It is
+  surfaced as a discovery-time `SecurityHint { requires_auth }` on the route,
+  task payload, and claim. No citation is fabricated for a security draft;
+  the verified `SecurityDraft` is still drafted and gated during submission.
+- **`name = "..."`:** optional view name surfaced as `view_name` on
+  `AdapterRoute`, route task payload, and claim.
+
+Transport classification uses base-class, path, and handler evidence only
+(never the class name):
+
+- A path containing `camera_proxy` (for example `/api/camera_proxy/...`) is
+  binary image/media output over ordinary HTTP, so it stays `http`, never
+  SSE or websocket.
+- A `HomeAssistantWebSocketView`/`HomeAssistantWebSocket` base, the exact
+  `/api/websocket` path, or a `websocket` handler classifies `websocket`.
+- Otherwise the route is `http`; SSE is not classified by this adapter.
+
+Citation windows: for each `(method, path)`, the adapter picks the smallest
+deterministic window among the class header, URL/`extra_urls` declaration,
+and handler signature (lines differ by at most 15) that passes the Python
+operation anchor. The handler citation is the handler definition through the
+end of its signature (the opening colon). Views whose path and handler cannot
+share a cited span fail closed as exclusions:
+
+- `missing_url`: `GET /*` for a view with no `url`.
+- `dynamic_url`: declared method on `/<dynamic-url>` for a computed/f-string
+  `url` or a dynamic `extra_urls` entry.
+- `missing_methods`: `GET <url>` for a view with a URL but no HTTP methods.
+- `invalid_url`: `/*` for a URL that is not a valid route path.
+- `operation_citation_exceeds_span_cap` when no window of at most 16 lines can
+  contain both path and handler.
+- `operation_anchor_unavailable` for other anchor failures and when the path
+  and handler are inherited from different files (no single span can anchor
+  both).
+- `handler_citation_exceeds_span_cap` when the handler signature exceeds the
+  span cap.
+
+Exclusion paths are validated before being reported, and a discovered route
+wins over an exclusion with the same canonical key. Routes are deduplicated
+by canonical key.
+
+### Schema discovery
+
+Included `.py` files are scanned deterministically for:
+
+- **`TypedDict`** classes (`typing.TypedDict`, `typing_extensions.TypedDict`,
+  `total=True/False`, generic bases such as `Generic[T]`, and inheritance
+  from another discovered `TypedDict`), including `Required`/`NotRequired`
+  annotations overriding total requiredness.
+- **`@dataclass` / `@dataclass(...)`** classes with annotated fields and
+  plain defaults or `field(default=...)` / `field(default_factory=...)`.
+  A field is required when it has no default.
+- **`vol.Schema({...})`** helper definitions assigned to a variable or
+  returned from a named function, with literal, `vol.Required`, and
+  `vol.Optional` keys and voluptuous validator type mapping.
+
+Schemas are deduplicated by name (first in deterministic file/line order
+wins) and sorted by name. Each schema carries an exact declaration citation
+and one property citation per field/key, clamped to the 16-line citation cap
+while keeping the field name/key inside the span. The current `AdapterSchema`
+contract carries only spans; parsed Python type metadata is internal and not
+yet surfaced.
+
+### Status symbols and implicit-OK markers
+
+`status_symbols(code)` returns `HTTPStatus.<NAME>` for:
+
+```text
+200 OK               201 CREATED          202 ACCEPTED
+204 NO_CONTENT       400 BAD_REQUEST      401 UNAUTHORIZED
+403 FORBIDDEN        404 NOT_FOUND        405 METHOD_NOT_ALLOWED
+409 CONFLICT         422 UNPROCESSABLE_ENTITY 429 TOO_MANY_REQUESTS
+500 INTERNAL_SERVER_ERROR 502 BAD_GATEWAY 503 SERVICE_UNAVAILABLE
+504 GATEWAY_TIMEOUT
+```
+
+Only the `HTTPStatus.X` spelling is emitted; `http.HTTPStatus.X` and
+Django-style `status.HTTP_404_NOT_FOUND` are not, though numeric literals
+still anchor those codes.
+
+`implicit_ok_markers()` returns `self.json(`, `self.json_message(`, and
+`web.Response(`. They are consulted only for status `200`.
+
+## Fallback `register-route`
+
+The citation-gated fallback (`nasca register-route` or MCP
+`nasca_register_route`) is always available for unsupported frameworks
+(Express, Next.js, FastAPI, Rails, Go, and others) and dynamically computed
+routes. It does not use a framework adapter; it registers one route after the
+citation gate and conflict checks pass. See the
+[CLI and MCP reference](./cli-and-mcp.mdx) for flags and payloads.
+
+Behavior:
+
+- **Validation:** method is parsed case-insensitively among the canonical
+  standard methods; path must be a valid route path (starts with `/`, no
+  whitespace/control characters); transport defaults to `http` and accepts
+  `http`, `sse`, `websocket`, and `static-fallback` (alias `static_fallback`,
+  serialized as `static_fallback`).
+- **Citation gate:** the operation citation passes the full rule-5 gate with
+  an `Operation` anchor for `METHOD /path`. The optional handler citation (its
+  four flags must be supplied together) is checked for citation rules 1-4
+  only; it carries handler context and does not anchor structure.
+- **Conflict checks before citation verification:** existing routes are the
+  merge of (a) a fresh built-in adapter discovery pass over the whole
+  repository, ignoring include globs, and (b) all stored `route` task
+  candidates. The core discovery merge applies `adapter_static` precedence.
+  - An identical canonical route already discovered deterministically is
+    refused with `OverridesDeterministicRoute`, including its transport.
+  - An identical canonical route already registered by the agent is refused
+    with `DuplicateAgentRegisteredRoute`; re-registration is an error, not an
+    idempotent upsert, and leaves the existing task untouched.
+- **Failure atomicity:** invalid method/path, citation failure, override
+  refusal, or duplicate refusal returns a structured `register_route_error`
+  containing the exact drop reason/failure (or conflict); nothing is
+  enqueued. Invalid path/method/citation errors from the fallback module are
+  mapped into that error.
+- **Success:** the route is enqueued as a pending `route` task with
+  `discovery_source = agent_registered`, the verified operation and optional
+  handler citations as source spans, the current verified schema index, and
+  canonical task id `route:<METHOD> <path>`. The `RegisterRouteResult`
+  reports `discovery_source` `"agent_registered"` and status `"pending"`.
+
+The fallback's trust position mirrors `Discovery.lean`: it can only produce
+an `agent_registered` claim graded `cited` with gate status `pending`, and it
+can never override a deterministic adapter route or emit `observed` evidence.
+
+## Writing a new adapter
+
+1. **Implement the trait.** Add a type implementing all five methods of
+   `FrameworkAdapter` with a stable, unique `id` (`&'static str`). Return
+   `AdapterDiscovery` with routes, schemas, and exclusions; return
+   `AdapterError` on unrecoverable scan failure. Keep discovery deterministic
+   (sorted files, first-wins dedupe) and pure of network or model calls.
+2. **Register it in `AdapterRegistry::with_builtin_adapters`.** `App` builds a
+   fresh built-in registry for `init`, `discover`, `submit`, and
+   `register-route`; adding the adapter there makes it part of detection,
+   discovery, and the detected anchor-rule union. Duplicate ids are rejected
+   by `register`.
+3. **Supply rule-5 anchor tables.** Implement `status_symbols(code)` for the
+   framework's status spellings (include `200` as well as non-200 codes; return
+   `&'static [&'static str]` slices) and `implicit_ok_markers()` for return
+   expressions that justify an implicit 200. Markers are consulted only for
+   status `200`. The registry unions these across detecting adapters; if no
+   adapter detects a repository, the policy is empty and fails closed for
+   symbols/markers.
+4. **Keep `detect` cheap and bounded.** Probe manifests, hint files, or a small
+   bounded file walk rather than parsing the whole repository. Skip hidden and
+   build/dependency directories, and bound depth, file count, and file size
+   (the built-in adapters use 256 files, depth 8, 1 MB).
+5. **Produce exact citations within the cap.** Use a line map (the built-in
+   `rust_axum::LineMap` style) to cite exact 1-based inclusive source lines.
+   `Citation.snippet` must be the verbatim source lines. Every span must
+   satisfy `end_line - start_line <= 15` (at most 16 consecutive lines), and
+   operation citations must actually pass the operation anchor inside that
+   window; choose the smallest deterministic window that both fits and
+   anchors. Citations must be repo-relative paths to real files inside the
+   repository.
+6. **Fail closed on unsupported forms.** Emit an `AdapterExclusion` with a
+   stable reason for route forms that cannot be parsed or anchored within the
+   span cap (for example service routes, unresolved method routers, dynamic
+   URLs, or cross-file inherited handlers) rather than fabricating a citation
+   or silently dropping the route. Validate every emitted route/exclusion path
+   as a valid route path; the registry rejects invalid paths.
+7. **Respect include globs.** Walk only files whose repo-relative path matches
+   an `--include` pattern when patterns are supplied; an empty include list
+   scans the traversed tree.
+8. **Never emit evidence or verified status.** Adapters emit claims with
+   `discovery_source = AdapterStatic` and schemas with
+   `source_kind = DeterministicStatic` only when truly adapter-derived. The
+   citation gate, probes, and assembly remain the only paths to verified
+   citations and `observed` evidence.
+
+## Related pages
+
+- [Evidence and Citations](./evidence-and-citations.mdx)
+- [Probing](./probing.mdx)
+- [Quickstart](./quickstart.mdx)
+- [CLI and MCP reference](./cli-and-mcp.mdx)
+- [Nasca Hearts Lean](./nasca-hearts-lean.mdx)
+- [README](../README.md)
+- [Implementation blueprint](./implementation.md)
+- [Formal models and theorem table](../formal/README.md)
+- [Kindread benchmark](./benchmarks/kindread.mdx) and
+  [Home Assistant benchmark](./benchmarks/home-assistant.mdx)
