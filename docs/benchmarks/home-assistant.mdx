@@ -1,17 +1,19 @@
 ---
-title: "Home Assistant Benchmark (T6.5)"
-description: "Measured Nasca scoped discovery, MCP drafting, citation-gate, and assembly results against the Home Assistant core REST API (HomeAssistantView components)."
+title: "Home Assistant Benchmark (T6.5–T6.6)"
+description: "Measured Nasca scoped discovery, MCP drafting, citation-gate, assembly, and live-probe results against the Home Assistant core REST API (HomeAssistantView components)."
 ---
 
-# Home Assistant Benchmark (T6.5)
+# Home Assistant Benchmark (T6.5–T6.6)
 
 Measured scoped run of Nasca against `home-assistant/core`:
 
 `discover -> next -> draft/submit schema and route fragments -> assemble -> report`
 
 on the eight component directories named in issue #70. Every number on this
-page comes from the single run described below; nothing is estimated and no
-live Home Assistant instance was started or probed.
+page comes from the runs described below; nothing is estimated. The T6.5
+discovery/drafting run did not start or probe a live instance; the T6.6
+[live probing](#live-probing-t66) section records the subsequent local
+Home Assistant Core probe run against the same bench copy.
 
 ## Method
 
@@ -342,7 +344,8 @@ parameters.
 ## Spot-check against Home Assistant REST API docs
 
 Fetched `https://developers.home-assistant.io/docs/api/rest/` on 2026-12-17
-(network available). Light spot-check only; full spot-check is T6.6.
+(network available), and re-fetched the same page during T6.6. T6.5 was a
+light docs-only spot-check; the live extension follows the table below.
 
 | Operation | Agreement | Disagreement / note |
 |---|---|---|
@@ -351,6 +354,320 @@ Fetched `https://developers.home-assistant.io/docs/api/rest/` on 2026-12-17
 | `GET /api/history/period/{datetime}` | Path/method (`{datetime}` in code vs `<timestamp>` in docs), optional timestamp path parameter on the base route, `end_time`, `significant_changes_only`, `minimal_response`, and `no_attributes` query params, `200`/`400`, and bearer security agree. | Required `filter_entity_id` and optional `skip_initial_state` query params were dropped (`anchorMismatch`) and omitted; docs says `filter_entity_id` is required, so the final operation is missing two documented query parameters. |
 | `POST /api/config/core/check_config` | Method/path, admin auth (cited `@require_admin`), and `200` JSON fields `result`, `errors`, `warnings` agree with docs (`result` valid/invalid, errors/warnings text). | Schema types `errors`/`warnings` are `string` and `required: true`; nullable values (`null` in docs) and non-200 statuses (`401`/`403`/`500`) are not represented. |
 | `GET /api/calendars/{entity_id}` | Method/path, path `entity_id`, required `start` and `end` query params, bearer security, `200` with `$ref CalendarEvent`, and `400`/`500` agree with docs (`GET /api/calendars/<entity_id>?start=&end=`). | Response is actually a list of calendar event dicts; the fragment references the item schema `CalendarEvent` directly because route responses in the `DraftFragment` contract have no array wrapper. |
+
+### T6.6 live spot-check extension
+
+Live responses came from the local `demo:` instance on `127.0.0.1:8132`
+(see [Live probing](#live-probing-t66) for the boot and probe method). The
+original five T6.5 rows are repeated here with what the live run actually
+showed, followed by three additional probed endpoints.
+
+| Operation | Live agreement | Live disagreement / finding |
+|---|---|---|
+| `GET /api/states/{entity_id}` | `GET /api/states/calendar.calendar_1` returned `200` with the documented state-object keys (`entity_id`, `state`, `attributes`, `last_changed`, `last_reported`, `last_updated`, `context`). `GET /api/states/RUNNING` returned `404` with `{"message":"Entity not found."}`; path, method, bearer security, and both statuses agree with docs. | Drafted `200` and `404` responses have empty schemas. The probe confirmed both status elements (`observed:1`) but recorded 7 `undocumentedField` mismatches for the `200` object's keys (first witness pointer `/responses/200/properties/attributes`) and 1 for the `404` `message` field (folded into the same route requeue task), matching T6.5's no-schema prediction. |
+| `POST /api/services/{domain}/{service}` | Manual live call `POST /api/services/light/turn_on` with `{"entity_id":"light.bed_light"}` returned `200` and a JSON array of changed state objects, matching docs ("Returns the list of states that changed"). | Not in the probe plan because the plan had no saved `domain`/`service` path variables; remains unobserved/cited. Confirmed disagreements from T6.5: `return_response` query parameter still absent from the draft, request body unmodelled, and `200` is untyped JSON rather than the documented changed-states array or `changed_states`/`service_response` object form. |
+| `GET /api/history/period/{datetime}` | Both `/api/history/period?filter_entity_id=calendar.calendar_1` and `/api/history/period/{{start_time}}?filter_entity_id=calendar.calendar_1&minimal_response` returned `200` (`start_time` was saved from the state object's `last_changed`). The path timestamp was percent-encoded (`2026-12-17T03%3A27%3A38.102869%2B00%3A00`) and worked; response was a list of per-entity state lists (`[[...]]`) exactly as docs describe; `minimal_response` worked. | Both HTTP routes were probed and both enqueued `typeMismatch` (`expected object`, `observed array`) because the drafted `200` media schema is an empty JSON object. Additional disagreements from T6.5 remain: required `filter_entity_id` and optional `skip_initial_state` are absent from the final operations. |
+| `POST /api/config/core/check_config` | Live response was `200 {"result":"valid","errors":null,"warnings":null}`. Docs agrees: `result` is `valid`/`invalid` and `errors`/`warnings` are text or `null`. Status `200` and `result` confirmed (`observed:1`). | Drafted schema types `errors` and `warnings` as required `string`; the live `null`s produced 2 `typeMismatch` mismatches (requeue task first witness pointer `/responses/200/properties/errors`). T6.5's note that non-200 statuses and nullability are unrepresented is confirmed live. |
+| `GET /api/calendars/{entity_id}` | `GET /api/calendars/calendar.calendar_1?start=2026-12-17T00:00:00Z&end=2026-12-24T00:00:00Z` returned `200` with the required `start`/`end` query parameters accepted; path, query params, bearer security, and `200` agree. | Response is a JSON array of event objects, not a single `CalendarEvent` object; the probe enqueued `typeMismatch` (`expected object`, `observed array`). Live `start`/`end` values are objects (`{"dateTime":"..."}`), while drafted `CalendarEvent.start`/`end` are `string`; nullable fields (`uid`, `recurrence_id`, `rrule`, `status`) are present as `null`. |
+| `GET /api/calendars` | Returned `200 [{"name":"Calendar 1","entity_id":"calendar.calendar_1"},{"name":"Calendar 2","entity_id":"calendar.calendar_2"}]`, matching docs and the drafted inline fields. | Drafted `200` schema is a single `object`; live body is an array, so the probe enqueued `typeMismatch` (`expected object`, `observed array`). |
+| `GET /api/config/config_entries/entry` | Returned `200` with an array of loaded config-entry objects (demo, sun, etc., including `entry_id`, `domain`, `state`). Not on the REST docs page; status and JSON agree with the handler. | Drafted `200` schema is empty untyped JSON; the array body enqueued `typeMismatch` (`expected object`, `observed array`). The documented-by-handler `type` query parameter is still absent after the T6.5 anchor drop. |
+| `GET /api/config/config_entries/flow_handlers` | Returned `200` with an array of flow handler name strings. Not on the REST docs page; status and JSON agree with the handler. | Drafted `200` schema is empty untyped JSON; array body enqueued `typeMismatch` (`expected object`, `observed array`). The `type` query parameter is still absent after the T6.5 anchor drop. |
+
+## Live probing (T6.6)
+
+Measured live probe run on a local Home Assistant Core instance (SQLite
+recorder + built-in `demo:` integration) against the T6.5 bench copy. No boot
+blocker prevented a full HA boot; the run executed all 10 planned steps with
+matching expected statuses and no step errors.
+
+### Boot, auth, and config
+
+- **Source:** fresh shallow clone of `home-assistant/core` at the same commit
+  `974e452dfbf6fea1a497b79173a9abb4c988dcf7` into `/tmp/opencode/ha-full`
+  (362 MB). The T6.5 sparse clone had only the eight scoped component
+  directories plus `homeassistant/helpers`, so it could not import core
+  bootstrap; the sparse clone stayed untouched for Nasca probing while the
+  full clone supplied Python imports.
+- **Python/deps:** system `/usr/bin/python3` was **3.14.10**, satisfying
+  `pyproject.toml` `requires-python = ">=3.14.2"`. Created a throwaway venv
+  and installed `requirements.txt` with uv:
+
+  ```bash
+  uv venv --python /usr/bin/python3 /tmp/opencode/ha-venv
+  uv pip install --python /tmp/opencode/ha-venv/bin/python \
+    -r /tmp/opencode/ha-full/requirements.txt
+  ```
+
+- **Config:** `/tmp/opencode/ha-config/configuration.yaml`:
+
+  ```yaml
+  homeassistant:
+    name: calendar.calendar_1
+    unit_system: metric
+    time_zone: UTC
+
+  http:
+    server_host: 127.0.0.1
+    server_port: 8132
+
+  config:
+  api:
+  demo:
+  history:
+  onboarding:
+
+  recorder:
+    db_url: sqlite:////tmp/opencode/ha-config/home-assistant_v2.db
+  ```
+
+  `homeassistant.name` was initially `Nasca Bench`; it was set to the existing
+  demo entity id `calendar.calendar_1` so the probe-plan bootstrap step could
+  read a real entity-id string from the object-rooted `GET /api/config`
+  response. See **Probe plan limitations** below.
+
+- **Boot:** bounded process with `PYTHONPATH` pointing at the clone (no
+  editable install needed):
+
+  ```bash
+  cd /tmp/opencode/ha-full
+  timeout 1800 env PYTHONPATH=/tmp/opencode/ha-full \
+    /tmp/opencode/ha-venv/bin/python -m homeassistant \
+    -c /tmp/opencode/ha-config
+  ```
+
+  First boot took about 45 s to serve `127.0.0.1:8132` (demo entities loaded,
+  SQLite recorder DB created); later restarts served within ~1 s. Readiness
+  was an authenticated `GET /api/config` returning `200`.
+- **Auth token:** onboarding `POST /api/onboarding/users` created the local
+  owner user (auth credential + admin user) and then failed with
+  `KeyError: 'component.onboarding.area.living_room'` because generated
+  onboarding translations are absent in the git checkout. A one-off Python
+  script using Home Assistant's `auth_manager_from_config` then created a
+  `TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN` refresh token (30-day lifespan) for
+  that user, persisted it to `.storage/auth`, and wrote the bearer token to
+  `/tmp/opencode/ha-env.sh` with mode `0600`. The token was sourced only into
+  the `HA_TOKEN` environment variable for `nasca probe`; it was never printed,
+  committed, or written to this repo, and the env file was removed after the
+  run.
+
+### Probe plan
+
+Plan written to `/tmp/opencode/home-assistant-core/nasca.probe.toml` (bench
+copy only; auth is an env template, no secret in the plan). It targets the
+low-risk read endpoints plus the safe admin config check. The only manual
+live write was a separate curl call to `POST /api/services/light/turn_on` on
+the demo bed light for the T6.6 spot-check; the plan itself contains no
+mutating steps.
+
+```toml
+base_url = "http://127.0.0.1:8132"
+
+[auth]
+header = "Authorization"
+value = "Bearer ${HA_TOKEN}"
+
+[[steps]]
+name = "bootstrap-config"
+method = "GET"
+path = "/api/config"
+expect_status = [200]
+save = { entity_id = "$.location_name", missing_entity = "$.state" }
+
+[[steps]]
+name = "get-state"
+method = "GET"
+path = "/api/states/{{entity_id}}"
+expect_status = [200]
+save = { state_value = "$.state", start_time = "$.last_changed" }
+
+[[steps]]
+name = "get-state-missing"
+method = "GET"
+path = "/api/states/{{missing_entity}}"
+expect_status = [404]
+
+[[steps]]
+name = "get-history"
+method = "GET"
+path = "/api/history/period?filter_entity_id={{entity_id}}"
+expect_status = [200]
+
+[[steps]]
+name = "get-history-start"
+method = "GET"
+path = "/api/history/period/{{start_time}}?filter_entity_id={{entity_id}}&minimal_response"
+expect_status = [200]
+
+[[steps]]
+name = "list-calendars"
+method = "GET"
+path = "/api/calendars"
+expect_status = [200]
+
+[[steps]]
+name = "get-calendar-events"
+method = "GET"
+path = "/api/calendars/{{entity_id}}?start=2026-12-17T00:00:00Z&end=2026-12-24T00:00:00Z"
+expect_status = [200]
+
+[[steps]]
+name = "list-config-entries"
+method = "GET"
+path = "/api/config/config_entries/entry"
+expect_status = [200]
+
+[[steps]]
+name = "list-flow-handlers"
+method = "GET"
+path = "/api/config/config_entries/flow_handlers"
+expect_status = [200]
+
+[[steps]]
+name = "check-config"
+method = "POST"
+path = "/api/config/core/check_config"
+expect_status = [200]
+```
+
+Command (with `HA_TOKEN` sourced from the 0600 env file; no token in argv):
+
+```bash
+./target/debug/nasca --repo /tmp/opencode/home-assistant-core \
+  --json probe --config nasca.probe.toml
+```
+
+### Probe steps and outcomes
+
+`probe_run_id: 1`, `all_statuses_matched: true`, `has_errors: false`;
+`confirmed: 4`, `mismatched: 16`, `skipped: 1`, `updates_applied: 4`,
+`updates_skipped: 0`, `requeues_enqueued: 8`.
+
+| Step | Method + path template | Status (expected) | Saved vars | Reconciliation outcome |
+|---|---|---|---|---|
+| `bootstrap-config` | `GET /api/config` | `200` (`200`) | `entity_id`, `missing_entity` | skipped: no stored route target (`/api/config` was a `dynamic_url` exclusion); used only to capture vars |
+| `get-state` | `GET /api/states/{{entity_id}}` | `200` (`200`) | `state_value`, `start_time` | status `200` confirmed (`observed:1`); 7 `undocumentedField` mismatches on the state object's keys; first witness `attributes` |
+| `get-state-missing` | `GET /api/states/{{missing_entity}}` | `404` (`404`) | — | status `404` confirmed (`observed:1`); 1 `undocumentedField` mismatch (`message`) folded into the same route's requeue task |
+| `get-history` | `GET /api/history/period?filter_entity_id={{entity_id}}` | `200` (`200`) | — | 1 `typeMismatch` (`expected object`, `observed array`); requeued |
+| `get-history-start` | `GET /api/history/period/{{start_time}}?filter_entity_id={{entity_id}}&minimal_response` | `200` (`200`) | — | 1 `typeMismatch` (`expected object`, `observed array`); requeued |
+| `list-calendars` | `GET /api/calendars` | `200` (`200`) | — | 1 `typeMismatch` (`expected object`, `observed array`); requeued |
+| `get-calendar-events` | `GET /api/calendars/{{entity_id}}?start=...&end=...` | `200` (`200`) | — | 1 `typeMismatch` (`expected object`, `observed array`); requeued |
+| `list-config-entries` | `GET /api/config/config_entries/entry` | `200` (`200`) | — | 1 `typeMismatch` (`expected object`, `observed array`); requeued |
+| `list-flow-handlers` | `GET /api/config/config_entries/flow_handlers` | `200` (`200`) | — | 1 `typeMismatch` (`expected object`, `observed array`); requeued |
+| `check-config` | `POST /api/config/core/check_config` | `200` (`200`) | — | status `200` and `result` field confirmed (`observed:1` each); `errors` and `warnings` `null` vs drafted `string` = 2 `typeMismatch` mismatches; first witness `errors` |
+
+All 9 matched steps returned their expected status (`8` distinct drafted routes
+across `9` reconciled steps; `get-state`/`get-state-missing` share
+`GET /api/states/{entity_id}`, and `bootstrap-config` was skipped).
+
+### Requeues after the probe
+
+The probe enqueued **8** pending requeue tasks (one per unique target key,
+carrying sanitized response excerpts; when one target had multiple mismatches
+the first witness was kept):
+
+| Target key | Requeue reason | First-witness pointer | HTTP | Expected → observed | Sanitized excerpt (truncated) |
+|---|---|---|---|---|---|
+| `GET /api/calendars` | `typeMismatch` | `/paths/GET ~1api~1calendars/responses/200` | `200` | `object` → `array` | `[{"entity_id":"calendar.calendar_1","name":"Calendar 1"},{"entity_id":"calendar.calendar_2","name":"Calendar 2"}]` |
+| `GET /api/calendars/{entity_id}` | `typeMismatch` | `/paths/GET ~1api~1calendars~1{entity_id}/responses/200` | `200` | `object` → `array` | `[{"description":"Future Description","end":{"dateTime":"2026-12-17T..."},"start":{"dateTime":"..."},...}]` |
+| `GET /api/config/config_entries/entry` | `typeMismatch` | `/paths/GET ~1api~1config~1config_entries~1entry/responses/200` | `200` | `object` → `array` | `[{"created_at":1797478057.963398,"domain":"demo","entry_id":"01MA10...","state":"loaded",...}]` |
+| `GET /api/config/config_entries/flow_handlers` | `typeMismatch` | `/paths/GET ~1api~1config~1config_entries~1flow_handlers/responses/200` | `200` | `object` → `array` | `["oralb","vitesy","fumis","google_translate",...]` |
+| `GET /api/history/period` | `typeMismatch` | `/paths/GET ~1api~1history~1period/responses/200` | `200` | `object` → `array` | `[[{"attributes":{...},"entity_id":"calendar.calendar_1","state":"off",...},...]]` |
+| `GET /api/history/period/{datetime}` | `typeMismatch` | `/paths/GET ~1api~1history~1period~1{datetime}/responses/200` | `200` | `object` → `array` | `[[{"attributes":{...},"entity_id":"calendar.calendar_1","state":"off",...}]]` |
+| `GET /api/states/{entity_id}` | `undocumentedField` | `/paths/GET ~1api~1states~1{entity_id}/responses/200/properties/attributes` | `200` | `null` → `object` | `{"attributes":{"all_day":false,"friendly_name":"Calendar 1",...},"context":{...},"entity_id":"calendar.calendar_1",...}` |
+| `POST /api/config/core/check_config` | `typeMismatch` | `/paths/POST ~1api~1config~1core~1check_config/responses/200/properties/errors` | `200` | `string` → `null` | `{"errors":null,"result":"valid","warnings":null}` |
+
+After the probe (before `nasca check`), the report showed:
+
+```json
+"evidence_mix": { "total": 178, "static": 92, "cited": 69, "inferred": 13, "observed": 4 },
+"hygiene": {
+  "requeue_tasks": 8,
+  "pending": 8,
+  "by_reason": { "typeMismatch": 7, "undocumentedField": 1 }
+},
+"probes": { "runs": 1, "finished": 1, "unfinished": 0 }
+```
+
+### Evidence mix before and after
+
+| Run | `static` | `cited` | `inferred` | `observed` | Report total |
+|---|---:|---:|---:|---:|---:|
+| T6.5 baseline (before probe) | 92 | 73 | 13 | 0 | 178 |
+| After T6.6 probe | 92 | 69 | 13 | 4 | 178 |
+
+The same four cited elements moved to `observed:1` in
+`verified_fragments.evidence_json` with their original `file:line` citations
+preserved:
+
+| Pointer | Evidence | Preserved citation |
+|---|---|---|
+| `/paths/GET ~1api~1states~1{entity_id}/responses/200` | `observed:1` | `homeassistant/components/api/__init__.py:255-258` |
+| `/paths/GET ~1api~1states~1{entity_id}/responses/404` | `observed:1` | `homeassistant/components/api/__init__.py:259-259` |
+| `/paths/POST ~1api~1config~1core~1check_config/responses/200` | `observed:1` | `homeassistant/components/config/core.py:41-41` |
+| `/paths/POST ~1api~1config~1core~1check_config/responses/200/properties/result` | `observed:1` | `homeassistant/components/config/core.py:43-43` |
+
+Re-running `nasca assemble` after the probe succeeded with default sidecar
+mode: `openapi.yaml` stayed at **13,558 bytes / 574 lines** (SHA-256
+`21dd03446c80b198e57d209665cbbda004d1af2f509819dcadfa5d272cd047f7`), and
+`evidence.json` grew from **41,032** to **41,052 bytes** (1,372 lines; SHA-256
+`24e56236b7856dc9d82f6f4f1586ef928a6655ca7da4a33c0d082ed963baac62`). Its
+179 map elements are 92 `static`, 70 `cited`, 13 `inferred`, and 4
+`observed:1` (the report total of 178 excludes the extra cited security-scheme
+element).
+
+### `nasca check` hygiene on the T6.5 spec
+
+Run on the post-probe assembled spec with `vimanam` 2.7.1 from main:
+
+```bash
+./target/debug/nasca --repo /tmp/opencode/home-assistant-core \
+  --json check --vimanam /home/nryn/work/vimanam/target/debug/vimanam
+```
+
+Result: `status.state: "ready"`, `version: "2.7.1"`, spec SHA-256
+`21dd03446c80b198e57d209665cbbda004d1af2f509819dcadfa5d272cd047f7`,
+**24 findings** across 7 routes and 17 schemas, `requeues_enqueued: 24`:
+
+| Finding kind | Count | Targets |
+|---|---:|---|
+| `missing-response-schema` | 7 | 200 responses with empty schema on `DELETE /api/config/config_entries/entry/{entry_id}`, `GET /api/config/config_entries/entry`, `GET /api/config/config_entries/flow_handlers`, `GET /api/history/period`, `GET /api/history/period/{datetime}`, `GET /api/states/{entity_id}`, `POST /api/services/{domain}/{service}` |
+| `unused-component-schema` | 17 | every component schema except `CalendarEvent`: `CameraCapabilities`, `CameraEntityCapabilities`, `DynamicStreamSettings`, `HistoryLiveStream`, `LogbookConfig`, `LogbookLiveStream`, `LogbookRun`, `QueuedCalendarEvent`, `TimerInfo`, `Timespan`, `WebRTCAnswer`, `WebRTCCandidate`, `WebRTCClientConfiguration`, `WebRTCError`, `WebRTCMessage`, `WebRTCSession`, `_VoiceTimer` |
+
+After the check, the report shows `hygiene_findings: 24` with
+`by_hygiene_finding: {"missing-response-schema": 7, "unused-component-schema": 17}`
+and **27** pending requeue tasks (`missing-response-schema` 7, `typeMismatch`
+3, `unused-component-schema` 17). The 7 route-level `missing-response-schema`
+findings share `requeue:<target>` keys with five probe requeue tasks, so those
+rows' reason/pointer now reflect the check finding; the three probe
+`typeMismatch` tasks without a matching check finding (`GET /api/calendars`,
+`GET /api/calendars/{entity_id}`, `POST /api/config/core/check_config`) remain
+as recorded above.
+
+### Probe plan limitations and clean-up
+
+- **Parameterised route matching needs saved variables.** Step path templates
+  match stored route templates only when placeholders collapse to `{}`; a
+  literal concrete value (for example `/api/states/light.bed_light`) does not
+  match `/api/states/{entity_id}`. The plan `save` JSON-path grammar requires
+  `$.field...` and cannot index a top-level array, so array-rooted responses
+  (most HA list endpoints) cannot seed path variables. The bench config
+  therefore exposes an existing entity id through the object-rooted
+  `GET /api/config` response (`location_name = calendar.calendar_1`) for
+  `bootstrap-config` to save; this is a harness workaround, not a stand-in
+  server.
+- **Four drafted routes were not probed from the plan:** destructive
+  `DELETE /api/config/config_entries/entry/{entry_id}` and the two mutating
+  `POST` routes (`/api/config/config_entries/entry/{entry_id}/reload`,
+  `/api/events/{event_type}`) were skipped deliberately; `POST
+  /api/services/{domain}/{service}` was exercised only by the separate manual
+  curl spot-check above because the plan had no safe saved `domain`/`service`
+  variables for its two path segments. Security elements stayed `cited`
+  because `--check-unauthenticated` was not used.
+- **Token handling and cleanup:** only the `${HA_TOKEN}` template appears in
+  the plan; the token env file was `0600` under `/tmp` and deleted after the
+  probe, and no token, `.storage` auth file, or HA clone was added to the
+  nasca repository. The Home Assistant process was verified absent after the
+  run.
 
 ## Honest limits and caveats
 
@@ -398,7 +715,10 @@ Fetched `https://developers.home-assistant.io/docs/api/rest/` on 2026-12-17
 - **Schemas are static dataclass inventory.** The 18 discovered schemas are
   internal dataclasses from the scoped files, not a curated REST response
   model; only `CalendarEvent` is referenced by a route. No live probing was
-  run, so `observed` is 0 on every element.
+  run in T6.5; the T6.6 run observed 4 of 178 report elements (`observed:1` on
+  both `GET /api/states/{entity_id}` statuses, `POST
+  /api/config/core/check_config` status `200`, and its `result` field), leaving
+  the other 174 static/cited/inferred.
 
 ## Reproduction
 
