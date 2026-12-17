@@ -1,0 +1,438 @@
+---
+title: "Home Assistant Benchmark (T6.5)"
+description: "Measured Nasca scoped discovery, MCP drafting, citation-gate, and assembly results against the Home Assistant core REST API (HomeAssistantView components)."
+---
+
+# Home Assistant Benchmark (T6.5)
+
+Measured scoped run of Nasca against `home-assistant/core`:
+
+`discover -> next -> draft/submit schema and route fragments -> assemble -> report`
+
+on the eight component directories named in issue #70. Every number on this
+page comes from the single run described below; nothing is estimated and no
+live Home Assistant instance was started or probed.
+
+## Method
+
+- **Date:** 2026-12-17
+- **Nasca binary:** `nasca 0.1.0` (`./target/debug/nasca --version`), built
+  from `noemaforge/nasca` commit `219806a` with `cargo build --locked`.
+- **Source under test:** `home-assistant/core` at commit
+  `974e452dfbf6fea1a497b79173a9abb4c988dcf7`
+  (`2026-12-17T03:55:59+02:00`, "Add translation for ONVIF event entity event
+  type (#198689)").
+- **Clone method:** partial, sparse clone into `/tmp` only:
+
+  ```bash
+  git clone --depth 1 --filter=blob:none --sparse \
+    https://github.com/home-assistant/core /tmp/opencode/home-assistant-core
+  cd /tmp/opencode/home-assistant-core
+  git sparse-checkout set \
+    homeassistant/components/api \
+    homeassistant/components/history \
+    homeassistant/components/logbook \
+    homeassistant/components/config \
+    homeassistant/components/calendar \
+    homeassistant/components/camera \
+    homeassistant/components/intent \
+    homeassistant/components/search \
+    homeassistant/helpers
+  ```
+
+  The sparse checkout populated the eight scoped component directories plus
+  `homeassistant/helpers` (needed to cite the `HomeAssistantView`
+  `requires_auth = True` default at `homeassistant/helpers/http.py:139` and
+  the `json_message` `"message"` key at line 188). No file in the real
+  `/home/nryn/work/nasca` tree was changed by the scan. All `.nasca/state.db`,
+  `openapi.yaml`, and `evidence.json` artifacts were written inside
+  `/tmp/opencode/home-assistant-core`.
+- **Surface used:** the stdio MCP server
+  (`nasca mcp --repo /tmp/opencode/home-assistant-core`) driven over
+  newline-delimited JSON-RPC 2.0 (`initialize`, `notifications/initialized`,
+  `tools/call`). All state-changing steps used MCP tools:
+  `nasca_init`, `nasca_discover`, `nasca_next`, `nasca_submit`,
+  `nasca_assemble`, and `nasca_report`. The final scorecard was re-read with
+  the co-equal CLI `nasca --repo /tmp/opencode/home-assistant-core --json
+  report`; its JSON is identical to the MCP `nasca_report` structured content
+  and is quoted verbatim below.
+- **Discovery output:** adapters `["python-ha"]`; include globs
+  `["homeassistant/components/{api,history,logbook,config,calendar,camera,intent,search}/**"]`;
+  `routes_enqueued: 12`, `schemas_enqueued: 18`, `exclusions: 10`,
+  `tasks_total: 40`.
+- **Drafting approach:** the 18 schema tasks were drafted first from their
+  `declaration_span` / `property_spans`; the 12 route tasks were drafted from
+  `route_span`, `handler_span`, and the real handler/status/security lines in
+  the copy. Every route fragment was submitted with the claimed `claim_id`;
+  elements dropped by the gate were re-read against source and the corrected
+  fragment was resubmitted under the same `claim_id` (T5.4 drop-retry
+  semantics).
+
+### Scoping proof
+
+The full repository tree metadata lists **1,605** top-level integration
+directories under `homeassistant/components/` and **11,314** Python files under
+`homeassistant/` (11,017 of them in components other than the eight scoped
+ones). The include globs matched exactly the **63 `.py` files** in the eight
+scoped component directories below; discovery enqueued **40 tasks** (12 route,
+18 schema, 10 exclusion) and **all 12 route operation citations and all 18
+schema declaration citations live in those eight directories**. The only
+citations outside the eight directories are the two `homeassistant/helpers/http.py`
+base-view lines noted above. No unrelated integration produced a route,
+schema, or exclusion task.
+
+## Discovery
+
+| Component | `.py` files | View classes in files | Routes enqueued | Exclusions | Schemas enqueued |
+|---|---:|---:|---:|---:|---:|
+| `api` | 1 | 13 | 3 | 4 | 0 |
+| `history` | 5 | 1 | 2 | 0 | 1 |
+| `logbook` | 15 | 1 | 0 | 2 | 3 |
+| `config` | 17 | 17 | 5 | 0 | 0 |
+| `calendar` | 8 | 2 | 2 | 0 | 3 |
+| `camera` | 11 | 3 | 0 | 3 | 9 |
+| `intent` | 4 | 1 | 0 | 1 | 2 |
+| `search` | 2 | 0 | 0 | 0 | 0 |
+| **Total** | **63** | **38** | **12** | **10** | **18** |
+
+The `config` view-class count includes the six flow-manager subclasses whose
+base classes live in `homeassistant/helpers/data_entry_flow.py` and the
+`BaseEditConfigView` hierarchy in `config/view.py`; those classes are not all
+recognized as `HomeAssistantView` subclasses by the scanner (see **Missed
+views** below).
+
+## Route coverage
+
+Discovery produced **12 route tasks** and **10 exclusions** (`route_coverage.total:
+22`). All 12 discovered route tasks were drafted and marked `done` with zero
+remaining drops; **0 pending / 0 claimed**. All discovered routes are
+transport `http`.
+
+| Method + path | Operation citation | Transport | Status | Modelled response |
+|---|---|---|---|---|
+| `DELETE /api/config/config_entries/entry/{entry_id}` | `homeassistant/components/config/config_entries.py:104-107` | `http` | covered | `200` JSON, `404`; no schema |
+| `GET /api/calendars` | `homeassistant/components/calendar/__init__.py:286-296` | `http` | covered | `200` inline `{name, entity_id}` |
+| `GET /api/calendars/{entity_id}` | `homeassistant/components/calendar/__init__.py:231-241` | `http` | covered | `200` `$ref CalendarEvent`, `400`, `500` |
+| `GET /api/config/config_entries/entry` | `homeassistant/components/config/config_entries.py:83-86` | `http` | covered | `200` JSON; no schema |
+| `GET /api/config/config_entries/flow_handlers` | `homeassistant/components/config/config_entries.py:273-276` | `http` | covered | `200` JSON; no schema |
+| `GET /api/history/period` | `homeassistant/components/history/__init__.py:57-61` | `http` | covered | `200` JSON, `400`; no schema |
+| `GET /api/history/period/{datetime}` | `homeassistant/components/history/__init__.py:59-61` | `http` | covered | `200` JSON, `400`; no schema |
+| `GET /api/states/{entity_id}` | `homeassistant/components/api/__init__.py:243-247` | `http` | covered | `200` JSON, `404`; no schema |
+| `POST /api/config/config_entries/entry/{entry_id}/reload` | `homeassistant/components/config/config_entries.py:135-138` | `http` | covered | `200` inline `require_restart`, `403`, `404` |
+| `POST /api/config/core/check_config` | `homeassistant/components/config/core.py:30-34` | `http` | covered | `200` inline `result`/`errors`/`warnings` |
+| `POST /api/events/{event_type}` | `homeassistant/components/api/__init__.py:337-341` | `http` | covered | `200` inline `message`, `400` |
+| `POST /api/services/{domain}/{service}` | `homeassistant/components/api/__init__.py:387-390` | `http` | covered | `200` JSON, `400`, `500`; no schema |
+
+Security is drafted as the `bearer` scheme `homeAssistantToken` for all 12
+operations. The ten default-auth views cite `homeassistant/helpers/http.py:139`
+(`requires_auth = True`); the two `@require_admin` views
+(`POST /api/events/{event_type}`, `POST /api/config/core/check_config`) cite
+their `@require_admin` decorator line (`api/__init__.py:340`,
+`config/core.py:33`). No discovered route had an anchorable request body: the
+POST handlers read arbitrary raw JSON (`request.text()` / `json_loads`) or
+take no body.
+
+### Exclusions
+
+All 10 exclusions are recorded by the adapter in `state.db` and in the report:
+
+| Method + path | Reason | Count / source detail |
+|---|---|---|
+| `GET /<dynamic-url>` | `dynamic_url` | 1 row collapsing 9 API GET views whose `url = URL_*` is a `homeassistant.const` symbol: `APIStatusView` (`/api/`), `APICoreStateView` (`/api/core/state`), `APIEventStream` (`/api/stream`), `APIConfigView` (`/api/config`), `APIStatesView` (`/api/states`), `APIEventListenersView` (`/api/events`), `APIServicesView` (`/api/services`), `APIComponentsView` (`/api/components`), `APIErrorLog` (`/api/error_log`) |
+| `POST /<dynamic-url>` | `dynamic_url` | 1 row for `APITemplateView` (`URL_API_TEMPLATE` = `/api/template`), `homeassistant/components/api/__init__.py:515` |
+| `DELETE /api/states/{entity_id}` | `operation_citation_exceeds_span_cap` | `APIEntityStateView` url line 243 to `delete` line 313 |
+| `POST /api/states/{entity_id}` | `operation_citation_exceeds_span_cap` | `APIEntityStateView` url line 243 to `post` line 261 (18 lines apart) |
+| `GET /*` | `missing_url` | `CameraView` base class declares `get` but no class-level `url` (`camera/__init__.py:337`) |
+| `GET /api/camera_proxy/{entity_id}` | `operation_anchor_unavailable` | `CameraImageView` declares `url`, inherits `get` from `CameraView` (different declaring class; no single citation span) |
+| `GET /api/camera_proxy_stream/{entity_id}` | `operation_anchor_unavailable` | `CameraMjpegStream` declares `url`, inherits `get` from `CameraView` |
+| `GET /api/logbook` | `operation_anchor_unavailable` | `LogbookView` (`logbook/rest_api.py:35-53`): class/url/`extra_urls`/handler window cannot satisfy the operation anchor |
+| `GET /api/logbook/{datetime}` | `operation_anchor_unavailable` | Same `LogbookView` `extra_urls` entry (`rest_api.py:40`) |
+| `POST /api/intent/handle` | `operation_anchor_unavailable` | `IntentHandleView` (`intent/__init__.py:634-652`): multiline `@RequestDataValidator(...)` decorator between `url` and `post` splits the anchorable indentation block |
+
+### Missed views (not discovered)
+
+These are real `HomeAssistantView` / flow-manager views in the scoped files
+that discovery did not emit as route tasks (and mostly did not emit as
+exclusions, because the scanner did not recognize them as views):
+
+- **Constant-URL API views** — the 9 `GET` and 1 `POST` operations listed under
+  `dynamic_url` above are collapsed into two exclusion rows; their concrete
+  URLs come from `homeassistant/const.py` (`URL_API*` constants) and are not
+  resolved by the adapter.
+- **Config flow-manager views in `config/config_entries.py`** — six classes
+  inherit `FlowManagerIndexView` / `FlowManagerResourceView` from
+  `homeassistant/helpers/data_entry_flow.py`, which is outside the include
+  globs, so the adapter cannot resolve their base chain:
+  `ConfigManagerFlowIndexView` (`GET`/`POST /api/config/config_entries/flow`),
+  `ConfigManagerFlowResourceView` (`GET`/`POST
+  /api/config/config_entries/flow/{flow_id}`), `OptionManagerFlowIndexView`
+  (`POST /api/config/config_entries/options/flow`),
+  `OptionManagerFlowResourceView` (`GET`/`POST
+  /api/config/config_entries/options/flow/{flow_id}`),
+  `SubentryManagerFlowIndexView` (`POST
+  /api/config/config_entries/subentries/flow`), and
+  `SubentryManagerFlowResourceView` (`GET`/`POST
+  /api/config/config_entries/subentries/flow/{flow_id}`) — **10 operations**.
+- **Config edit views in `config/view.py` and subclasses** — `BaseEditConfigView`
+  uses a generic type parameter with a parenthesized bound
+  (`class BaseEditConfigView[_DataT: (...) ](`) and assigns `self.url = f...`
+  in `__init__`; it and `EditKeyBasedConfigView` / `EditIdBasedConfigView` /
+  `EditAutomationConfigView` / `EditSceneConfigView` / `EditScriptConfigView`
+  are not recognized (dynamic URL by construction).
+- **WebSocket API** — `GET /api/websocket` is defined in
+  `homeassistant/components/http/` (outside the include globs). WebSocket
+  command handlers in the scoped components (`history/websocket_api.py`,
+  `logbook/websocket_api.py`, `config_entries.py`, `calendar/__init__.py`,
+  `camera/__init__.py`) are `@websocket_api.websocket_command` functions, not
+  `HomeAssistantView` subclasses, so they are not discovered.
+- **`search`** — two `.py` files, zero `HomeAssistantView` classes, zero
+  routes.
+
+## Schema coverage
+
+| Metric | Count |
+|---|---:|
+| Schema tasks discovered (`source_kind: deterministic_static`) | 18 |
+| Schema tasks submitted and `done` | 18 |
+| Schema tasks left pending / claimed | 0 / 0 |
+| Schema fragment drops | 0 |
+| Static evidence elements kept from schemas | 92 (18 declarations + 74 properties) |
+| Distinct component schemas referenced by route `$ref`s | 1 (`CalendarEvent`) |
+| Route operations referencing those schemas | 1 |
+
+All 18 discovered schema tasks are `@dataclass` declarations (no `TypedDict`
+or `vol.Schema` helpers were discovered in the eight component directories).
+They are:
+
+- **history (1):** `HistoryLiveStream` (5 props)
+- **logbook (3):** `LogbookConfig` (3), `LogbookLiveStream` (5),
+  `LogbookRun` (10)
+- **calendar (3):** `CalendarEvent` (9), `QueuedCalendarEvent` (3),
+  `Timespan` (2)
+- **camera (9):** `CameraCapabilities` (2), `CameraEntityCapabilities` (1),
+  `DynamicStreamSettings` (2), `WebRTCAnswer` (1), `WebRTCCandidate` (1),
+  `WebRTCClientConfiguration` (2), `WebRTCError` (2), `WebRTCMessage` (0),
+  `WebRTCSession` (1)
+- **intent (2):** `TimerInfo` (18), `_VoiceTimer` (7)
+
+Only `CalendarEvent` is referenced by a drafted route (`GET
+/api/calendars/{entity_id}` `200`); the other 17 schemas are internal
+dataclasses discovered from the scoped files and are unreferenced by the 12
+discovered routes (a `nasca check` hygiene run was not part of T6.5).
+
+## Measured scorecard
+
+Verbatim `nasca report --json` output for the copy:
+
+```json
+{
+  "drop_rate": {
+    "by_drop_reason": {
+      "anchorMismatch": 7
+    },
+    "by_element_kind": {
+      "param": 7
+    },
+    "dropped": 7,
+    "kept": 178,
+    "proposed": 185,
+    "rate": {
+      "basis_points": 378,
+      "denominator": 185,
+      "numerator": 7
+    }
+  },
+  "evidence_mix": {
+    "cited": 73,
+    "inferred": 13,
+    "observed": 0,
+    "static": 92,
+    "total": 178
+  },
+  "hygiene": {
+    "by_hygiene_finding": {},
+    "by_reason": {},
+    "claimed": 0,
+    "done": 0,
+    "excluded": 0,
+    "hygiene_findings": 0,
+    "pending": 0,
+    "requeue_tasks": 0
+  },
+  "probes": {
+    "entries": [],
+    "finished": 0,
+    "runs": 0,
+    "unfinished": 0
+  },
+  "route_coverage": {
+    "claimed": 0,
+    "done": 12,
+    "excluded": 10,
+    "excluded_reasons": {
+      "dynamic_url": 2,
+      "missing_url": 1,
+      "operation_anchor_unavailable": 5,
+      "operation_citation_exceeds_span_cap": 2
+    },
+    "pending": 0,
+    "total": 22
+  }
+}
+```
+
+### Assembly
+
+`nasca_assemble` with default sidecar mode succeeded:
+
+- `paths: 12`, `operations: 12`, `schemas: 18`,
+  `evidence_elements: 179`.
+- `openapi.yaml`: **13,558 bytes** (574 lines); OpenAPI `"3.1.0"`.
+- `evidence.json`: **41,032 bytes** (1,372 lines).
+- `evidence.json` contains 179 map elements: 92 `static`, 74 `cited`, 13
+  `inferred`. The report's `evidence_mix.total` is 178 because it counts the
+  73 cited path elements and excludes the one additional cited
+  `/components/securitySchemes/homeAssistantToken` element present in
+  `evidence.json`.
+
+### Evidence mix
+
+| Grade | Elements | Share of report total (178) |
+|---|---:|---:|
+| `static` | 92 | 51.69% |
+| `cited` | 73 | 41.01% |
+| `inferred` | 13 | 7.30% |
+| `observed` | 0 | 0.00% |
+
+```text
+static     92 ██████████████████████████ 51.69%
+cited      73 █████████████████████ 41.01%
+inferred   13 ████                   7.30%
+observed    0                        0.00%
+```
+
+## Citation-gate drops
+
+Across all submission attempts (including the retry pass), the gate proposed
+**185** elements, kept **178**, and dropped **7** — a drop rate of
+**7 / 185 = 3.78% (378 basis points)**. All seven drops were `anchorMismatch`
+on `param` elements; there were no `fileMissing`, `rangeInvalid`, `spanTooWide`,
+or `snippetMismatch` drops.
+
+The dropped parameters are all query keys that appear in the handler only as
+string literals passed to `request.query.get("…")` / `request.query["…"]`,
+with no matching code identifier or dict-colon key in an anchorable span:
+
+| Task | Dropped parameters | What happened |
+|---|---|---|
+| `route:GET /api/config/config_entries/entry` | `type` (1) | Cited `request.query["type"]` at `config_entries.py:94`; anchor mismatch because the name is only a string literal. Removed on retry. |
+| `route:GET /api/history/period` | `filter_entity_id`, `skip_initial_state` (2) | Cited `history/__init__.py:71` and `:109`; both names appear only inside string literals. Removed on retry. |
+| `route:GET /api/config/config_entries/flow_handlers` | `type` (1) | Cited `config_entries.py:281`; string literal only. Removed on retry. |
+| `route:GET /api/history/period/{datetime}` | `filter_entity_id`, `skip_initial_state` (2) | Same handler lines as above. Removed on retry. |
+| `route:POST /api/services/{domain}/{service}` | `return_response` (1) | Cited `api/__init__.py:410`; key appears only as a string literal (the `return_response` keyword argument is >15 lines later at line 454). Removed on retry. |
+
+Every dropped task stayed `claimed` under the same `claim_id`; the corrected
+fragment (with those unanchorable query parameters omitted) was resubmitted
+with the same `claim_id` and accepted with zero drops, marking the five tasks
+`done`. The surviving parameter citations are genuine code identifiers, e.g.
+`domain = request.query["domain"]` for `domain`, `start`/`end` local variables
+for calendar query parameters, and handler signature parameters for path
+parameters.
+
+## Spot-check against Home Assistant REST API docs
+
+Fetched `https://developers.home-assistant.io/docs/api/rest/` on 2026-12-17
+(network available). Light spot-check only; full spot-check is T6.6.
+
+| Operation | Agreement | Disagreement / note |
+|---|---|---|
+| `GET /api/states/{entity_id}` | Path/method, `entity_id` path param, `401`-style bearer security, `200` JSON response, and `404` response agree with docs (`404` if entity missing). | Docs example shows the full state object (`entity_id`, `state`, `attributes`, `last_changed`, `last_reported`, `last_updated`, `context`); drafted `200` response has no schema because the handler returns `state.as_dict_json` with no local struct/schema discovered. |
+| `POST /api/services/{domain}/{service}` | Path/method, path params, `200`/`400`/`500`, and bearer security agree; docs confirms body is action data and `400` is returned for `return_response` misuse. | `return_response` query param was dropped (`anchorMismatch`) and removed from the final fragment; request body is not modelled (raw `json_loads(body)`, arbitrary action data); `200` response is modelled as untyped JSON rather than the `changed_states`/`service_response` union. |
+| `GET /api/history/period/{datetime}` | Path/method (`{datetime}` in code vs `<timestamp>` in docs), optional timestamp path parameter on the base route, `end_time`, `significant_changes_only`, `minimal_response`, and `no_attributes` query params, `200`/`400`, and bearer security agree. | Required `filter_entity_id` and optional `skip_initial_state` query params were dropped (`anchorMismatch`) and omitted; docs says `filter_entity_id` is required, so the final operation is missing two documented query parameters. |
+| `POST /api/config/core/check_config` | Method/path, admin auth (cited `@require_admin`), and `200` JSON fields `result`, `errors`, `warnings` agree with docs (`result` valid/invalid, errors/warnings text). | Schema types `errors`/`warnings` are `string` and `required: true`; nullable values (`null` in docs) and non-200 statuses (`401`/`403`/`500`) are not represented. |
+| `GET /api/calendars/{entity_id}` | Method/path, path `entity_id`, required `start` and `end` query params, bearer security, `200` with `$ref CalendarEvent`, and `400`/`500` agree with docs (`GET /api/calendars/<entity_id>?start=&end=`). | Response is actually a list of calendar event dicts; the fragment references the item schema `CalendarEvent` directly because route responses in the `DraftFragment` contract have no array wrapper. |
+
+## Honest limits and caveats
+
+- **Constant-URL views are not resolved.** Home Assistant's core API classes
+  assign `url = URL_API_*` constants imported from `homeassistant.const`; the
+  adapter treats non-literal `url` values as `dynamic_url`, collapsing 10
+  documented core operations (`/api/`, `/api/config`, `/api/core/state`,
+  `/api/states`, `/api/events`, `/api/services`, `/api/components`,
+  `/api/stream`, `/api/error_log`, `/api/template`) into two exclusion rows.
+- **Helper-based views fall outside the include scope.** The `FlowManager*`
+  base views live in `homeassistant/helpers/data_entry_flow.py`, which was not
+  included in the discovery globs; their config/option/subentry subclasses in
+  `config/config_entries.py` therefore resolve no `HomeAssistantView` base
+  chain and are missed (10 operations). The generic `BaseEditConfigView`
+  header also is not parsed as a view.
+- **Span-cap and anchor exclusions.** `APIEntityStateView` `POST`/`DELETE
+  /api/states/{entity_id}` exceed the 15-line operation citation cap;
+  `LogbookView`, `IntentHandleView`, and the inherited `CameraView` handlers
+  fail the operation anchor (5 `operation_anchor_unavailable` exclusions).
+  `CameraView` itself has no `url` (`missing_url` exclusion `GET /*`).
+- **String-literal query keys are not anchorable.** The Python identifier
+  anchor accepts code identifiers and `"name":` dict keys, not
+  `request.query.get("name")` string accesses. Seven query parameters were
+  dropped for this reason; `filter_entity_id` (required by the docs),
+  `skip_initial_state`, `type`, and `return_response` remain absent from the
+  assembled spec. `end_time` was anchorable only because a <=16-line span
+  also contains the `end_time` local variable assignment.
+- **Raw JSON POST bodies are unmodelled.** `POST /api/events/{event_type}`
+  and `POST /api/services/{domain}/{service}` parse arbitrary JSON without a
+  field schema in the handler, so no `requestBody` was drafted (no schema
+  could be cited without inventing fields).
+- **Array responses.** `GET /api/calendars` models inline item fields
+  (`name`, `entity_id`) and `GET /api/calendars/{entity_id}` references
+  `CalendarEvent` directly; the fragment contract's responses have no array
+  wrapper, so list-vs-item cardinality is not expressed.
+- **WebSocket API is out of scope.** `/api/websocket` lives in
+  `homeassistant/components/http/` and component WebSocket commands are
+  decorated functions, not `HomeAssistantView` subclasses.
+- **Auth model is simplified.** Every `requires_auth = True` view gets the
+  same `bearer` scheme `homeAssistantToken`; `@require_admin` is reflected
+  only in the citation, not as a distinct permission requirement, and global
+  `401`/`403` wrapper responses are not emitted because handlers do not cite
+  `HTTPStatus.UNAUTHORIZED`/`FORBIDDEN` status symbols (except the one explicit
+  `403` in the reload handler).
+- **Schemas are static dataclass inventory.** The 18 discovered schemas are
+  internal dataclasses from the scoped files, not a curated REST response
+  model; only `CalendarEvent` is referenced by a route. No live probing was
+  run, so `observed` is 0 on every element.
+
+## Reproduction
+
+```bash
+# 1. Build Nasca and record its version
+cd /home/nryn/work/nasca
+cargo build --locked
+./target/debug/nasca --version    # nasca 0.1.0
+
+# 2. Sparse clone home-assistant/core under /tmp only
+git clone --depth 1 --filter=blob:none --sparse \
+  https://github.com/home-assistant/core /tmp/opencode/home-assistant-core
+cd /tmp/opencode/home-assistant-core
+git sparse-checkout set \
+  homeassistant/components/api homeassistant/components/history \
+  homeassistant/components/logbook homeassistant/components/config \
+  homeassistant/components/calendar homeassistant/components/camera \
+  homeassistant/components/intent homeassistant/components/search \
+  homeassistant/helpers
+
+# 3. Drive the stdio MCP server (NDJSON JSON-RPC 2.0)
+/home/nryn/work/nasca/target/debug/nasca mcp \
+  --repo /tmp/opencode/home-assistant-core
+#   initialize -> tools/call:
+#   nasca_init {}, nasca_discover {"include":["homeassistant/components/{api,history,logbook,config,calendar,camera,intent,search}/**"]},
+#   nasca_next / nasca_submit (schema tasks first, then route tasks; retry drops with same claim_id),
+#   nasca_assemble {}, nasca_report {}
+
+# 4. Re-read the scorecard with the co-equal CLI
+/home/nryn/work/nasca/target/debug/nasca \
+  --repo /tmp/opencode/home-assistant-core --json report
+```
+
+The isolated copy `/tmp/opencode/home-assistant-core` (including
+`.nasca/state.db`, `openapi.yaml`, and `evidence.json`) was left in place for
+inspection; the real `/home/nryn/work/nasca` tree contains only this document
+change.
