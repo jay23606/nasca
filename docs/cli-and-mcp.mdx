@@ -1,0 +1,910 @@
+---
+title: "CLI and MCP Reference"
+description: "Command-line flags, JSON payload shapes, exit codes, MCP tools and prompts, workspace lifecycle, and Vimanam configuration for Nasca."
+---
+
+# CLI and MCP Reference
+
+Nasca has two co-equal surfaces over the same application service layer
+(`src/app.rs`): the `nasca` command line and the `nasca mcp` stdio server.
+Both delegate to the same operations and emit the same structured payloads, so
+the JSON from `nasca <command> --json` matches `structuredContent` from the
+corresponding MCP tool.
+
+For a guided first run, start with the [Quickstart](./quickstart.mdx).
+
+## Global flags and exit codes
+
+Every subcommand accepts these global flags before or after the subcommand
+name:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--repo PATH` | `.` | Repository root. `init` and `discover` also accept an optional positional `REPO`, which takes precedence over `--repo` when both are supplied. |
+| `--json` | off | Emit machine-readable pretty JSON on stdout for success results. |
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| `0` | Success, including clean degradation from `nasca check` and probe mismatch results from `nasca probe`. |
+| `1` | Runtime or application error (`AppError` or CLI I/O failure). Human mode prints `nasca: <message>` to stderr; with `--json`, stdout stays empty and stderr receives one JSON object. |
+| `2` | Clap usage/validation error: unknown flag or subcommand, missing required argument, invalid `--kind`, `--batch` below 1, `--timeout-secs` below 1, invalid `--transport`, partial handler citation flags, and so on. |
+
+The JSON error envelope on stderr (CLI) and in MCP tool errors is:
+
+```json
+{
+  "error": {
+    "code": "<kind>",
+    "message": "<message>"
+  }
+}
+```
+
+With `--json`, usage errors use the code `usage_error` alongside exit code
+`2`; runtime errors use the stable snake_case codes mapped from `AppError`:
+`store_error`, `io_error`, `json_error`, `payload_error`, `adapter_error`,
+`invalid_glob_pattern`, `workspace_not_open`, `emit_error`, `citation_error`,
+`task_not_found`, `task_not_claimed`, `source_kind_mismatch`,
+`invalid_stored_fragment`, `register_route_error`, `probe_error`,
+`probe_run_error`, and `check_error`. The `mcp` entrypoint maps transport
+startup failures to `mcp_error`. Error messages never echo submitted fragment
+payloads or environment secrets.
+
+## Subcommands
+
+### `nasca init [REPO]`
+
+Initialize or refresh the workspace at `REPO` (or `--repo`, or `.`).
+
+**Behavior:** creates `.nasca/state.db` and pins the canonical repository root,
+current git commit (empty string when not a git repository or `git` is
+unavailable), detected adapter ids, and a creation timestamp. Re-running `init`
+is idempotent: it updates metadata in place, preserves the original
+`created_at`, and does not touch tasks or verified fragments.
+
+**Human output:**
+
+```text
+initialized workspace at /path/to/repo
+  database: /path/to/repo/.nasca/state.db
+  git commit: <sha-or-(none)>
+  adapters: rust-axum
+  created at: 2026-12-17T04:00:21Z
+```
+
+**`--json` payload (`InitResult`):**
+
+```json
+{
+  "repo_root": "/path/to/repo",
+  "workspace_path": "/path/to/repo/.nasca/state.db",
+  "git_commit": "",
+  "adapters": ["rust-axum"],
+  "created_at": "2026-12-17T04:00:21Z"
+}
+```
+
+Fields: `repo_root`, `workspace_path`, `git_commit`, `adapters` (array of
+adapter ids), `created_at`.
+
+### `nasca discover [REPO] [--include GLOB]...`
+
+Run the built-in framework adapters and enqueue Phase 1.5 schema tasks, Phase
+2 route tasks, and exclusions.
+
+**Flags:** `--include GLOB` is repeatable and restricts scanning to matching
+files. An empty, control-character, or over-expanded glob pattern fails with
+`invalid_glob_pattern` (exit `1`). Discovery is idempotent: existing task rows
+keep their status and lease when re-discovered. Excluded routes are stored as
+`requeue` tasks with status `excluded` and id `exclude:METHOD /path`.
+
+**Human output:**
+
+```text
+adapters: rust-axum
+schemas enqueued: 1
+routes enqueued: 1
+exclusions: 1
+tasks total: 3
+```
+
+**`--json` payload (`DiscoverSummary`):**
+
+```json
+{
+  "adapters_used": ["rust-axum"],
+  "schemas_enqueued": 1,
+  "routes_enqueued": 1,
+  "exclusions": 1,
+  "tasks_total": 3
+}
+```
+
+Fields: `adapters_used`, `schemas_enqueued`, `routes_enqueued`, `exclusions`,
+`tasks_total` (total task rows in the workspace after discovery, including
+exclusions).
+
+### `nasca next [--kind schema|route|requeue] [--batch N]`
+
+Lease the next batch of pending tasks with self-contained source spans and the
+verified `$ref` schema index.
+
+**Flags:** `--kind` optionally filters to `schema`, `route`, or `requeue`. With
+no `--kind`, claiming follows strict priority waves: schema tasks first, then
+route tasks, then requeue tasks, returning the first non-empty wave. `--batch`
+defaults to `1` and must be at least `1` (otherwise exit `2`). Each claim
+carries a lease TTL (`lease_ttl_secs: 300` in current workspaces) so stale
+claims can be reclaimed. A malformed stored task payload returns
+`payload_error` after the whole batch is released back to `pending`.
+
+**Human output:**
+
+```text
+claim id: claim-...
+claimed tasks: 1
+  - schema RunSummary (schema:RunSummary)
+remaining: schema=0 route=1 requeue=0 total=1
+```
+
+**`--json` payload (`NextBatch`, trimmed):**
+
+```json
+{
+  "claim_id": "claim-...",
+  "tasks": [
+    {
+      "task_id": "schema:RunSummary",
+      "kind": "schema",
+      "target_key": "RunSummary",
+      "transport": null,
+      "discovery_source": "adapter_static",
+      "source_kind": "deterministic_static",
+      "claim_id": "claim-...",
+      "claimed_at": "2026-12-17T04:00:27Z",
+      "lease_ttl_secs": 300,
+      "source_spans": {
+        "declaration_span": {
+          "file": "src/server.rs",
+          "start_line": 4,
+          "end_line": 5,
+          "snippet": "#[derive(Debug, Serialize)]\npub struct RunSummary {"
+        },
+        "property_spans": {
+          "id": {
+            "file": "src/server.rs",
+            "start_line": 6,
+            "end_line": 6,
+            "snippet": "    pub id: String,"
+          },
+          "seed": {
+            "file": "src/server.rs",
+            "start_line": 7,
+            "end_line": 7,
+            "snippet": "    pub seed: u64,"
+          }
+        }
+      },
+      "schema_index": []
+    }
+  ],
+  "remaining_counts": {
+    "schema": 0,
+    "route": 1,
+    "requeue": 0,
+    "total": 1
+  }
+}
+```
+
+**Field shapes:**
+
+- `NextBatch`: `claim_id`, `tasks` (array of claim payloads),
+  `remaining_counts` (`schema`, `route`, `requeue`, `total` pending counts
+  after this claim).
+- `ClaimPayload`: `task_id`, `kind` (`schema`, `route`, or `requeue`),
+  `target_key` (schema name or `METHOD /path`), `transport` (nullable),
+  `discovery_source` (e.g. `adapter_static`, `agent_registered`),
+  `source_kind` (present on schema tasks: `deterministic_static` or
+  `llm_draft`), `claim_id`, `claimed_at`, `lease_ttl_secs`, optional
+  `security`, optional `view_name`, optional `requeue` (full `RequeuePayload`
+  for requeue tasks), `canonical_task_id`, `canonical_kind`, `source_spans`,
+  and `schema_index`.
+- `source_spans`: `route_span`, `handler_span`, `declaration_span`,
+  `property_spans` (map keyed by property name), and `nearby_schema_spans`
+  (map keyed by schema name); absent span groups are omitted. Every span is a
+  citation object with `file`, `start_line`, `end_line`, and `snippet`.
+- `schema_index`: entries with `name`, optional `task_id`, optional
+  `citation`, and optional `source_kind`. It lists verified component schemas
+  available for `$ref` resolution.
+- Optional fields marked above are omitted when absent, except `transport`
+  which serializes as `null` when not applicable.
+
+### `nasca submit <FILE|-> --claim-id ID`
+
+Verify citations for a `DraftFragment` JSON payload and store kept elements.
+
+**Arg/flags:** `FILE` is a path to the fragment JSON, or `-` to read it from
+stdin. `--claim-id ID` is required; use the claim id from `nasca next`.
+Malformed JSON returns `json_error`; a JSON document that fails the fragment
+contract returns `payload_error`; an unknown task returns `task_not_found`; a
+task not currently claimed under `ID` returns `task_not_claimed`; a schema
+fragment whose `source_kind` disagrees with the claimed task returns
+`source_kind_mismatch`. Unreadable input files return `io_error`.
+
+**Citation gate behavior:** the gate verifies repo confinement, line-range
+validity, the 15-line span cap, verbatim snippet matching, comment stripping,
+and element anchors. Every proposed element is either kept or dropped, with
+conservation `proposed == kept + dropped`. Drop reasons are exact spellings:
+`fileMissing`, `rangeInvalid`, `spanTooWide`, `snippetMismatch`, and
+`anchorMismatch`.
+
+**Task status after submit:** `task_status` is `done` when `dropped == 0`. When
+`dropped > 0`, `task_status` is `claimed`: the partial verified fragment and
+drops were still stored, and the task remains claimed under the same
+`claim_id` lease so the corrected fragment can be resubmitted with the same
+`--claim-id` and no new `next` call.
+
+**Human output:**
+
+```text
+task: schema:RunSummary
+claim id: claim-...
+kind: schema
+target: RunSummary
+proposed: 4
+kept: 4
+dropped: 0
+task status: done
+```
+
+When `task_status` is `claimed`, human output also prints a note explaining
+the same-claim resubmit, followed by one line per drop such as
+`dropped <element_kind> <pointer>: <drop_reason>`.
+
+**`--json` payload (`SubmitResult`, trimmed; `kept_elements` shows one of
+four entries):**
+
+```json
+{
+  "task_id": "schema:RunSummary",
+  "claim_id": "claim-...",
+  "kind": "schema",
+  "target_key": "RunSummary",
+  "proposed": 4,
+  "kept": 4,
+  "dropped": 0,
+  "task_status": "done",
+  "kept_elements": [
+    {
+      "pointer": "/components/schemas/RunSummary",
+      "element_kind": "requestField",
+      "evidence": "static",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 5,
+        "end_line": 5,
+        "snippet": "pub struct RunSummary {"
+      }
+    }
+  ],
+  "drops": []
+}
+```
+
+Fields: `task_id`, `claim_id`, `kind` (`schema` or `route`), `target_key`,
+`proposed`, `kept`, `dropped`, `task_status` (`done` or `claimed`),
+`kept_elements` (each with `pointer`, `element_kind`, `evidence` spelling such
+as `static`, `cited`, `inferred`, or `observed:N`, and optional `citation`),
+and `drops` (each with `pointer`, `element_kind`, `drop_reason`, and optional
+`citation`).
+
+### `nasca assemble [--inline-evidence]`
+
+Emit OpenAPI `3.1.0` `openapi.yaml` plus the `evidence.json` sidecar from all
+verified fragments.
+
+**Flags:** `--inline-evidence` attaches `x-evidence` extensions directly in
+`openapi.yaml`. Without it, `openapi.yaml` stays clean and `evidence.json`
+still carries the pointer-to-evidence mapping. An empty workspace still writes
+valid files with empty `paths` and `components`. Assembly is the sole emitter;
+it can fail with `emit_error` on invalid emission conditions such as a
+dangling `$ref` or duplicate schema/operation.
+
+**Human output:**
+
+```text
+openapi: /path/to/repo/openapi.yaml
+evidence: /path/to/repo/evidence.json
+paths: 0
+routes: 0
+schemas: 1
+evidence elements: 4
+```
+
+The human `routes:` line prints the emitted operation count
+(`counts.operations`).
+
+**`--json` payload (`AssembleResult`, with `yaml` and `evidence_json`
+truncated here):**
+
+```json
+{
+  "openapi_path": "/path/to/repo/openapi.yaml",
+  "evidence_path": "/path/to/repo/evidence.json",
+  "yaml": "openapi: \"3.1.0\"\n...",
+  "evidence_json": "{\n  \"openapi\": \"3.1.0\",\n  ...",
+  "paths": 0,
+  "routes": 0,
+  "schemas": 1,
+  "counts": {
+    "paths": 0,
+    "operations": 0,
+    "schemas": 1,
+    "evidence_elements": 4
+  }
+}
+```
+
+Fields: `openapi_path`, `evidence_path`, `yaml` (full rendered YAML, identical
+to the written file), `evidence_json` (full rendered sidecar JSON), top-level
+`paths`, `routes`, `schemas`, and `counts` with `paths`, `operations`,
+`schemas`, `evidence_elements`.
+
+### `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
+
+Register a citation-gated fallback route that deterministic adapters missed
+or could not discover statically.
+
+**Required flags:** `--method METHOD` (case-insensitive, canonicalized
+uppercase), `--path PATH` (must start with `/`), `--file FILE` (repo-relative),
+`--start-line N` (1-based first line), `--end-line N` (1-based inclusive last
+line), `--snippet SNIPPET` (verbatim source text at the cited lines).
+
+**Optional flags:**
+
+- `--handler-file FILE`, `--handler-start-line N`, `--handler-end-line N`,
+  `--handler-snippet SNIPPET` must all be supplied together; omitting some is
+  a usage error (exit `2`). The handler citation is checked for citation rules
+  1-4 only.
+- `--transport TRANSPORT` defaults to `http` and accepts `http`, `sse`,
+  `websocket`, or `static-fallback` (alias `static_fallback`). JSON output
+  serializes the transport as `static_fallback`.
+
+**Behavior:** the operation citation is verified with the full citation gate
+anchored on `METHOD /path`. Route conflicts are checked against a fresh
+built-in adapter discovery pass and stored route tasks: an identical
+deterministic adapter route is refused, and an identical prior
+`agent_registered` route is refused as a duplicate rather than treated as an
+upsert. Any failure returns `register_route_error` (exit `1`) with the exact
+drop/failure reason and enqueues nothing. On success the route is enqueued as
+a pending `route` task with `discovery_source` `agent_registered`, the
+verified citations as source spans, and the current verified schema index.
+
+**Human output:**
+
+```text
+registered route: GET /api/notes
+  task: route:GET /api/notes
+  transport: http
+  discovery source: agent_registered
+  status: pending
+  citation: src/routes.rs:7-7
+```
+
+**`--json` payload (`RegisterRouteResult`, trimmed):**
+
+```json
+{
+  "task_id": "route:GET /api/notes",
+  "method": "GET",
+  "path": "/api/notes",
+  "transport": "http",
+  "operation_citation": {
+    "file": "src/routes.rs",
+    "start_line": 7,
+    "end_line": 7,
+    "snippet": "    router.route(\"/api/notes\", get(list_notes));"
+  },
+  "discovery_source": "agent_registered",
+  "status": "pending"
+}
+```
+
+Fields: `task_id`, uppercase `method`, `path`, `transport`,
+`operation_citation`, optional `handler_citation` (omitted when absent),
+`discovery_source` (always `agent_registered`), and `status` (always
+`pending` on success).
+
+### `nasca report`
+
+Print the deterministic workspace scorecard from `.nasca/state.db`. It reads
+the store only and has no subcommand-specific flags beyond the global
+`--repo` and `--json`.
+
+**Human output:**
+
+```text
+route coverage: total=2 done=0 pending=1 claimed=0 excluded=1
+  excluded reasons: route_service=1
+drop rate: dropped=0 kept=4 proposed=4 (0 bp)
+  by element kind: (none)
+  by drop reason: (none)
+evidence mix: total=4 static=3 cited=0 inferred=1 observed=0
+hygiene: requeue=0 pending=0 claimed=0 done=0 excluded=0 findings=0
+  by reason: (none)
+  by hygiene finding: (none)
+probes: runs=0 finished=0 unfinished=0
+```
+
+**`--json` payload (`Report`):**
+
+```json
+{
+  "route_coverage": {
+    "total": 2,
+    "done": 0,
+    "pending": 1,
+    "claimed": 0,
+    "excluded": 1,
+    "excluded_reasons": { "route_service": 1 }
+  },
+  "drop_rate": {
+    "dropped": 0,
+    "kept": 4,
+    "proposed": 4,
+    "rate": { "numerator": 0, "denominator": 4, "basis_points": 0 },
+    "by_element_kind": {},
+    "by_drop_reason": {}
+  },
+  "evidence_mix": {
+    "total": 4,
+    "static": 3,
+    "cited": 0,
+    "inferred": 1,
+    "observed": 0
+  },
+  "hygiene": {
+    "requeue_tasks": 0,
+    "pending": 0,
+    "claimed": 0,
+    "done": 0,
+    "excluded": 0,
+    "by_reason": {},
+    "hygiene_findings": 0,
+    "by_hygiene_finding": {}
+  },
+  "probes": {
+    "runs": 0,
+    "finished": 0,
+    "unfinished": 0,
+    "entries": []
+  }
+}
+```
+
+**Section semantics:**
+
+- `route_coverage`: `done`, `pending`, `claimed`, and `excluded` route task
+  counts plus adapter exclusions, with `total = done + pending + claimed +
+  excluded`. `excluded_reasons` maps parsed exclusion payload reasons
+  (`unknown` when absent). Adapter route exclusions are stored as `requeue`
+  tasks with status `excluded` and id `exclude:METHOD /path`.
+- `drop_rate`: `dropped` is the append-only drop count; `kept` is the sum of
+  verified fragment kept-element counts; `proposed = kept + dropped`. `rate`
+  is an exact integer ratio `numerator`/`denominator` with `basis_points`
+  rounded half-up, or `0` when the denominator is zero (no floating point).
+  `by_element_kind` and `by_drop_reason` are sorted maps.
+- `evidence_mix`: counts kept elements parsed from every verified fragment's
+  evidence record: `total`, `static`, `cited`, `inferred`, and `observed`
+  (any probe count).
+- `hygiene`: counts every non-adapter-exclusion `requeue` task row by status
+  (`requeue_tasks`, `pending`, `claimed`, `done`, `excluded`), plus sorted
+  `by_reason` counts and `hygiene_findings` / `by_hygiene_finding` for
+  requeue payloads carrying a Vimanam finding code. Adapter route exclusions
+  are counted under `route_coverage`, not `hygiene`.
+- `probes`: `runs` split into `finished` and `unfinished`, plus `entries` in
+  store-id order with optional `id`, `base_url`, `started_at`, optional
+  `finished_at`, and optional parsed `summary` (malformed stored JSON is
+  preserved as a string).
+
+### `nasca probe [--config PATH] [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`
+
+Execute a live probe plan, upgrade kept evidence, and enqueue requeue tasks
+for mismatches.
+
+**Flags:**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--config PATH` | `nasca.probe.toml` | Probe plan TOML path; relative paths resolve against the repository root, absolute paths are accepted. |
+| `--allow-remote` | off | Permit a remote `base_url` host; must be paired with `--confirm-remote`. |
+| `--confirm-remote` | off | Explicitly confirm remote probing; must be paired with `--allow-remote`. |
+| `--check-unauthenticated` | off | Also send an unauthenticated copy of each step to verify security guards. |
+| `--timeout-secs N` | `10` | Per-exchange timeout in seconds; must be an integer at least 1 (otherwise exit `2`). |
+
+**Plan shape:** a minimal TOML plan has `base_url` and one or more `[[steps]]`
+tables with `name`, `method`, `path`, and optional `headers`, `body`, `json`,
+`expect_status` (defaults to `[200]`), and `save` (JSON path capture). An
+optional `[auth]` table has `header` and a `value` template referencing at
+least one `${ENV_VAR}`; hardcoded secret values are rejected, and values are
+expanded from environment variables at run time. Unknown fields are rejected.
+`base_url` must be an origin with no path component other than empty or `/`.
+Placeholders `{{var}}` reference variables saved by earlier steps.
+
+```toml
+base_url = "http://127.0.0.1:8080"
+
+[auth]
+header = "Authorization"
+value = "Bearer ${NASCA_PROBE_TOKEN}"
+
+[[steps]]
+name = "get-runs"
+method = "GET"
+path = "/api/runs"
+expect_status = [200]
+```
+
+**Safety and failure semantics:** only `127.0.0.1`, `localhost`, and `[::1]`
+are allowed by default; remote hosts require both `--allow-remote` and
+`--confirm-remote`. Plan load/validation failures, including remote refusal,
+return `probe_error` and write no `probe_runs` row. Preflight failures after
+plan acceptance (for example a missing `[auth]` environment variable or
+invalid expanded header) persist a finished `probe_runs` row whose sanitized
+summary carries the structured error and return `probe_run_error`. Both are
+runtime failures (exit `1` under CLI, `isError: true` under MCP). A validated
+run executes only kept, pruned verified fragments; steps match stored routes
+by method plus canonical path template; confirmed elements upgrade existing
+kept evidence in place to `observed:N`; mismatches enqueue one requeue task per
+unique target and never set `observed`. Output is sanitized: no expanded auth
+values, response bodies, or saved variable values appear in summaries or
+errors. `nasca probe` exits `0` even when steps mismatch or requeues are
+enqueued; mismatches are structured result data.
+
+**Human output:**
+
+```text
+probe run: 1
+base url: http://127.0.0.1:9
+steps: 1
+  - get-runs: GET /api/runs -> error: ... (unmatched)
+confirmed: 0
+mismatched: 0
+skipped: 1
+updates: applied=0 skipped=0
+requeues enqueued: 0
+```
+
+**`--json` payload (`ProbeAppResult`, trimmed to one step):**
+
+```json
+{
+  "probe_run_id": 1,
+  "steps": [
+    {
+      "name": "get-runs",
+      "method": "GET",
+      "path_template": "/api/runs",
+      "status": null,
+      "status_matched": false,
+      "expected_status": [200],
+      "unauthenticated_status": null,
+      "saved_variables": [],
+      "response_json_present": false,
+      "response_content_type": null,
+      "error": {
+        "kind": "http",
+        "step": "get-runs",
+        "source": "io: Connection refused (os error 111)"
+      }
+    }
+  ],
+  "confirmed": 0,
+  "mismatched": 0,
+  "skipped": 1,
+  "updates_applied": 0,
+  "updates_skipped": 0,
+  "requeues_enqueued": 0,
+  "base_url": "http://127.0.0.1:9"
+}
+```
+
+Fields: `probe_run_id`, `steps` (each with `name`, `method`, `path_template`,
+nullable `status`, `status_matched`, `expected_status`,
+`unauthenticated_status`, sorted `saved_variables` names without values,
+`response_json_present`, `response_content_type`, and nullable structured
+`error`), `confirmed`, `mismatched`, `skipped`, `updates_applied`,
+`updates_skipped`, `requeues_enqueued`, and `base_url`.
+
+### `nasca check [--spec PATH] [--vimanam PATH]`
+
+Run the configured external Vimanam `surface` hygiene check and enqueue
+requeue tasks for findings.
+
+**Flags:**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--spec PATH` | assembled `openapi.yaml` under the repo root | Spec file to check; relative paths resolve against the repository root unless absolute. When no explicit spec is given and `<repo>/openapi.yaml` is missing, `check` assembles it first (emitting `openapi.yaml` and `evidence.json`). An explicit missing spec is `io_error`. |
+| `--vimanam PATH` | `NASCA_VIMANAM_BIN`, then `vimanam` on `PATH` | Path or name of the `vimanam` CLI binary. See [Vimanam configuration](#vimanam-configuration). |
+
+**Behavior:** invokes the selected binary's `surface <spec>` expecting
+Contract v2 JSON (`schema_version == 2`, `contract.format == "openapi"`), with
+a 30 second default per-invocation timeout. A missing or incompatible binary
+(no functional `surface` subcommand) returns a successful degraded result
+(exit `0`, zero findings and requeues, warning text); a `surface` execution,
+Contract JSON, or parse failure returns `check_error` (exit `1`). Findings are
+sorted and deduplicated by `(kind, task_id, pointer)` for four kinds:
+`missing-operation-description`, `unresolved-ref`, `missing-response-schema`,
+and `unused-component-schema`. One `requeue:<target_key>` task is written per
+distinct affected canonical route/schema task; existing terminal requeue rows
+reopen to `pending`, while pending/claimed rows keep status and lease.
+
+**Human output:**
+
+```text
+vimanam: 2.7.0
+status: ready
+spec: /path/to/repo/openapi.yaml
+file sha256: <sha256>
+findings: 2
+  missing-operation-description: 1
+  unused-component-schema: 1
+requeues enqueued: 2
+```
+
+A degraded run prints `status: degraded`, a `warning:` line with the reason,
+the spec path, `findings: 0`, and `requeues enqueued: 0`.
+
+**`--json` payload (`CheckResult`, ready example trimmed to one finding):**
+
+```json
+{
+  "status": { "state": "ready" },
+  "version": "2.7.0",
+  "findings": [
+    {
+      "kind": "missing-operation-description",
+      "task_id": "route:GET /api/runs",
+      "target_key": "GET /api/runs",
+      "pointer": "/paths/GET ~1api~1runs",
+      "element_kind": "operation",
+      "detail": "operation GET /api/runs has neither summary nor description",
+      "dedup_key": "missing-operation-description|route:GET /api/runs|/paths/GET ~1api~1runs",
+      "expected": "non-empty summary or description",
+      "observed": "missing"
+    }
+  ],
+  "requeues_enqueued": 2,
+  "spec_path": "/path/to/repo/openapi.yaml",
+  "file_sha256": "cli-stub-sha"
+}
+```
+
+Fields: `status` (`{ "state": "ready" }` or
+`{ "state": "degraded", "reason": "..." }`), nullable `version`, `findings`
+(each with `kind`, `task_id`, `target_key`, `pointer`, `element_kind`,
+`detail`, `dedup_key`, and optional `expected` / `observed`), `requeues_enqueued`,
+`spec_path`, and nullable `file_sha256`.
+
+A degraded result looks like:
+
+```json
+{
+  "status": {
+    "state": "degraded",
+    "reason": "vimanam binary was not found on PATH; install vimanam with the `surface` subcommand, pass --vimanam PATH, or set NASCA_VIMANAM_BIN (hygiene check skipped)"
+  },
+  "version": null,
+  "findings": [],
+  "requeues_enqueued": 0,
+  "spec_path": "/path/to/repo/openapi.yaml",
+  "file_sha256": null
+}
+```
+
+### `nasca mcp [--repo PATH]`
+
+Serve the Nasca MCP tools and the `nasca_spec_repo` prompt over stdio using
+newline-delimited JSON-RPC 2.0. The repository root comes from the global
+`--repo PATH` flag (default `.`). There are no MCP-specific CLI flags. Stdout
+carries protocol frames only; logs and startup errors go to stderr. The server
+runs until the client closes stdin. See [MCP server](#mcp-server).
+
+## MCP server
+
+### Transport and framing
+
+`nasca mcp --repo PATH` serves `rmcp` over stdio using newline-delimited
+JSON-RPC 2.0: one JSON object per line, with no LSP-style `Content-Length`
+headers. There is no daemon, listening socket, or auth surface.
+
+The `initialize` response advertises both `tools` and `prompts` capabilities.
+`serverInfo` reports `name: "nasca"` and the crate package `version`
+(currently `0.1.0`), and the server instructions tell clients to call
+`nasca_init` before other tools and to use the `nasca_spec_repo` prompt for
+the guided workflow. Every tool exposes an object `inputSchema`.
+
+### Workspace lifecycle and concurrency
+
+- **MCP requires explicit initialization.** `nasca_init` is the initialization
+  entrypoint and calls `App::init` on the configured repository root or on an
+  optional `repo` argument. `repo` must be a relative path confined to the
+  configured root: absolute paths, `..` traversal, and escaping symlinks are
+  rejected with `invalid_arguments`. Nested relative paths are allowed and
+  initialize a workspace below the configured root, but every other tool
+  always opens the configured root, so a nested `repo` creates a separate
+  workspace that other tools do not target.
+- **Other tools open an existing workspace only.** `nasca_discover`,
+  `nasca_next`, `nasca_register_route`, `nasca_submit`, `nasca_assemble`,
+  `nasca_check`, `nasca_probe`, and `nasca_report` call `App::open` against
+  the existing `.nasca/state.db`. When the workspace is missing, they return
+  a structured `workspace_not_initialized` tool error telling the caller to
+  run `nasca_init`; they do not auto-initialize.
+- **CLI difference:** CLI subcommands other than `nasca init` call
+  `App::open` through `Store::open_workspace`, which creates `.nasca/state.db`
+  and its schema on demand without a pinned `meta` row. Only `nasca init` pins
+  workspace metadata. The MCP path instead requires an existing workspace file
+  until `nasca_init` runs.
+- **Concurrency:** the server does not hold a long-lived `App`; each tool call
+  opens a fresh connection against `.nasca/state.db` (SQLite WAL plus busy
+  timeout). Concurrent tool calls are safe, matching parallel CLI invocations
+  and parallel subagents.
+
+### MCP tool results and errors
+
+Success results place the exact CLI `--json` payload in `structuredContent`
+and render the same value as compact JSON in `content[0].text`, with
+`isError: false`.
+
+Failures never crash or tear down the server. Malformed tool arguments,
+missing workspaces, and application failures return a tool-level MCP error
+with `isError: true`; both `structuredContent` and `content[0].text` carry the
+shared envelope:
+
+```json
+{
+  "error": {
+    "code": "<kind>",
+    "message": "<message>"
+  }
+}
+```
+
+Malformed or invalid arguments use the code `invalid_arguments`; a missing
+workspace uses `workspace_not_initialized`; application errors use the same
+snake_case codes as CLI `--json` (for example `io_error`, `payload_error`,
+`task_not_claimed`, `register_route_error`, `probe_error`, `probe_run_error`,
+`check_error`). Unknown tool names and malformed JSON-RPC requests remain
+protocol-level errors (`invalidParams`, JSON-RPC code `-32602`), not tool
+errors.
+
+### Tools
+
+All nine tools are wired to the real application service layer, including
+`nasca_check` (which runs the real `vimanam surface` hygiene check and
+degrades cleanly for a missing or incompatible binary) and `nasca_probe`
+(which executes the configured probe plan). Each tool's success payload is the
+same payload as the corresponding CLI `--json` result.
+
+| Tool | Arguments (all optional unless marked) | Success payload | Notes |
+|---|---|---|---|
+| `nasca_init` | `repo` string (must be a relative path inside the configured root) | `InitResult` | Explicit workspace initialization; calls `App::init` on the configured root by default. |
+| `nasca_discover` | `include` array of strings | `DiscoverSummary` | Empty array scans the whole repository; same glob semantics as `nasca discover --include`. |
+| `nasca_next` | `kind` (`schema`, `route`, or `requeue`), `batch` integer default `1` | `NextBatch` | Schema tasks are claimed before routes unless `kind` filters; `batch: 0` returns `invalid_arguments`. |
+| `nasca_register_route` | Required: `method`, `path`, `file`, `start_line`, `end_line`, `snippet`. Optional: `handler_file`, `handler_start_line`, `handler_end_line`, `handler_snippet` (all four together), `transport` (`http`, `sse`, `websocket`, `static_fallback`; alias `static-fallback`) | `RegisterRouteResult` | Same citation gate and duplicate/override checks as the CLI; partial handler citation fields or non-positive line values return `invalid_arguments`. |
+| `nasca_submit` | Required: `claim_id` string, `fragment` (DraftFragment JSON object or a string containing the fragment JSON) | `SubmitResult` | Non-object/non-string `fragment` returns `invalid_arguments`; drops keep the task claimed under `claim_id` with `task_status: "claimed"`. |
+| `nasca_assemble` | `inline_evidence` boolean default `false` | `AssembleResult` | Writes `openapi.yaml` and `evidence.json` under the configured repository root. |
+| `nasca_check` | `spec` string, `vimanam` string, `timeout_secs` integer at least `1` | `CheckResult` | Runs the real external `vimanam surface` check; empty `spec`/`vimanam` or zero `timeout_secs` returns `invalid_arguments`. Missing/incompatible binary returns a successful `degraded` result with zero requeues. |
+| `nasca_probe` | `config` string default `nasca.probe.toml`, `allow_remote` boolean, `confirm_remote` boolean, `check_unauthenticated` boolean, `timeout_secs` integer at least `1` | `ProbeAppResult` | Default config resolves against the configured repository root; empty `config` or zero `timeout_secs` returns `invalid_arguments`. Remote refusal is `probe_error`; missing auth env is `probe_run_error`. |
+| `nasca_report` | none | `Report` | Reads the deterministic scorecard from the workspace store. |
+
+### Prompt `nasca_spec_repo`
+
+The server advertises the `prompts` capability. `prompts/list` returns one
+built-in prompt, `nasca_spec_repo`, whose description walks an agent from
+`nasca_init` and `nasca_discover` through `nasca_next`, drafting typed
+`DraftFragment` JSON from `source_spans`, `nasca_submit` and drop-retry loops,
+fallback `nasca_register_route`, `nasca_assemble`, `nasca_report`, and
+optional `nasca_check` and `nasca_probe`.
+
+**Arguments:** two optional string arguments, both `required: false`:
+
+- `include`: comma- or whitespace-separated include globs forwarded to
+  `nasca_discover` (for example `src/api/**,src/routes/**`). Commas inside
+  brace groups are preserved so brace globs such as
+  `homeassistant/components/{api,history}/**` stay intact. Empty or
+  glob-less input is rejected.
+- `max_tasks`: positive integer cap (passed as a string, at least `1`) on how
+  many task fragments to draft and submit in one run; omit to process pending
+  tasks until none remain.
+
+Malformed prompt arguments (non-string values, empty `include`, non-positive
+or non-integer `max_tasks`, unknown keys) and unknown prompt names return
+protocol `invalidParams` errors (code `-32602`). `prompts/get` returns one
+`user` `PromptMessage` with self-contained guidance, exact `include` call
+rendering when supplied, citation rules, and a note that downstream
+`vimanam openapi.yaml --output-mode skill`, `vimanam diff`, and
+`vimanam history` are external CLI commands rather than Nasca MCP tools. The
+prompt carries no hidden workflow state; every action delegates to the tools
+above.
+
+Example `prompts/get` arguments:
+
+```json
+{
+  "name": "nasca_spec_repo",
+  "arguments": {
+    "include": "src/api/**,src/routes/**",
+    "max_tasks": "3"
+  }
+}
+```
+
+## Vimanam configuration
+
+Vimanam is an external, configurable binary, not a Rust crate dependency.
+Nasca never hardcodes a binary path or required version.
+
+**Binary selection precedence:**
+
+1. Explicit option: CLI `--vimanam PATH`, MCP `vimanam` argument, or
+   `VimanamOptions.binary`.
+2. `NASCA_VIMANAM_BIN` environment variable.
+3. `vimanam` resolved through `PATH`.
+
+`VimanamOptions::default()` (used by CLI and MCP when no explicit binary is
+given, and by `App::check_default`) applies the environment-variable and
+`PATH` fallback. Paths such as `/path/to/vimanam` in this documentation and
+the benchmark reports are illustrative examples of an explicit selection, not
+a required project path.
+
+**Runtime version and capability probe:** version is parsed dynamically from
+the selected binary's `--version` output and only reported; it never gates
+readiness. Capability gating is behavioral: `surface --help` must exit `0` and
+its combined output must be empty or mention `surface` (a stale legacy
+top-level help without a functional `surface` subcommand is rejected). Once
+ready, Nasca runs `<binary> surface <spec>` (no user-controlled extra
+arguments) and expects single-spec Contract v2 JSON with `schema_version == 2`
+and `contract.format == "openapi"`. Every invocation has a 30 second default
+timeout (MCP `nasca_check` can override it with `timeout_secs`). On Unix each
+child runs in its own process group and a timeout kills the entire group;
+`surface` stdout is capped at 16 MiB, and stderr excerpts are bounded and
+sanitized.
+
+**Degraded behavior:** probe outcomes are `Ready { version }`, `Missing`,
+`TooOld { version }`, or `SurfaceUnavailable { version, reason }`. A
+`Missing`, `TooOld`, or `SurfaceUnavailable` binary degrades cleanly:
+`CheckResult.status` is `Degraded { reason }`, findings are empty,
+`requeues_enqueued` is zero, `file_sha256` is null, the CLI/MCP reports a
+clear warning and exits successfully (exit `0` or `isError: false`), and
+standalone `assemble`, `probe`, and `report` remain unblocked. Only a failed
+`surface` execution or invalid/unsupported JSON is an error (`check_error`).
+
+**Downstream deliverables:** the same configured binary can run Vimanam CLI
+commands directly. These are external commands, not Nasca CLI subcommands or
+MCP tools:
+
+```bash
+vimanam openapi.yaml --output-mode skill -o ./skill-out
+vimanam diff old.yaml new.yaml
+vimanam diff --from-ref OLD --to-ref NEW --spec openapi.yaml
+vimanam history --from-ref OLD --to-ref NEW --spec openapi.yaml
+```
+
+The last two are the Vimanam 2.7.x Git-ref forms. `--fail-on-breaking` exits
+`3` on breaking changes, `--accept FILE` (or `.vimanam/accept.toml`) accepts
+known changes, and `--refs commits` walks commits touching the spec rather
+than the default tag timeline. Nasca remains useful standalone without any
+Vimanam binary installed.
+
+## Related pages
+
+- [Quickstart](./quickstart.mdx)
+- [README](../README.md)
+- [Implementation blueprint](./implementation.md)
+- [Kindread benchmark](./benchmarks/kindread.mdx) and
+  [Home Assistant benchmark](./benchmarks/home-assistant.mdx)
+- [Formal verification](../formal/README.md)

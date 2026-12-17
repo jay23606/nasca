@@ -1600,8 +1600,10 @@ pub struct EvidenceMix {
 
 /// Hygiene and requeue-task section of [`Report`].
 ///
-/// Counts every `requeue` task row (including route exclusions stored as
-/// `requeue` rows) by status, reason, and vimanam hygiene finding code.
+/// Counts `requeue` task rows by status, reason, and vimanam hygiene
+/// finding code, excluding adapter route exclusions (stored as
+/// `kind = requeue`, `status = excluded`, id `exclude:*`), which are
+/// counted only under route coverage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HygieneStats {
     /// Total `requeue` task rows.

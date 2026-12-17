@@ -532,7 +532,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
     `by_element_kind` / `by_drop_reason` breakdowns.
   - `evidence_mix`: counts of `static`/`cited`/`inferred`/`observed` grades parsed from
     kept elements in every `verified_fragments.evidence_json`, plus `total`.
-  - `hygiene`: counts of non-exclusion `requeue` task rows by status, sorted
+  - `hygiene`: counts of `requeue` task rows by status (excluding adapter route-exclusion rows, which are counted only under route coverage), sorted
     `by_reason` and `by_hygiene_finding` maps, and `hygiene_findings` (payloads
     carrying a vimanam finding code). Adapter route exclusions (`exclude:*`,
     `status = excluded`) are counted only under `route_coverage.excluded`, never

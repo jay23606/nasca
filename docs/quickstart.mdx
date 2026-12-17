@@ -1,0 +1,271 @@
+---
+title: "Quickstart"
+description: "Install Nasca from source and turn a small axum fixture into a citation-backed OpenAPI 3.1.0 spec and evidence.json sidecar end to end."
+---
+
+# Quickstart
+
+**Nasca draws the lines on the ground; Vimanam flies over them.**
+
+This page walks a fresh checkout through the complete workflow:
+`init -> discover -> next -> submit -> assemble -> report`. The example uses a
+tiny Rust `axum` fixture whose `RunSummary` schema fragment is verified end to
+end, with every element citing a real `file:line` in the repository.
+
+## Build from source
+
+Nasca is a single Rust binary named `nasca` (version `0.1.0`, Rust `1.96+`,
+edition 2024). It is not published on crates.io yet, so build from source:
+
+```bash
+git clone https://github.com/noemaforge/nasca
+cd nasca
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+nasca --version   # nasca 0.1.0
+```
+
+`cargo install --path .` works too. The binary makes zero LLM calls and needs
+no API key; your coding agent (or you) supplies typed `DraftFragment` JSON,
+while Nasca verifies citations and emits OpenAPI 3.1.0 itself.
+
+## Create a tiny example repository
+
+Create a repository with the two files below (or use your own repository and
+copy the real `file:line` spans from the task Nasca returns). The fixture is
+small enough that the citations in the next section can be read by eye:
+
+```toml
+# Cargo.toml
+[package]
+name = "fixture"
+
+[dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+```
+
+```rust
+// src/server.rs
+use axum::{Router, routing::get, Json};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct RunSummary {
+    pub id: String,
+    pub seed: u64,
+}
+
+pub fn build() -> Router {
+    Router::new().route("/api/runs", get(get_runs))
+}
+
+async fn get_runs() -> Json<RunSummary> {
+    let summary = RunSummary { id: "run".to_owned(), seed: 7 };
+    Json(summary)
+}
+```
+
+Line 5 is `pub struct RunSummary {`, line 6 is `pub id: String,`, and line 7
+is `pub seed: u64,`.
+
+## Initialize, discover, and claim a task
+
+From the root of the repository you want to spec:
+
+```bash
+nasca init
+nasca discover
+nasca next --kind schema --batch 1
+```
+
+- `nasca init` creates `.nasca/state.db` and pins the canonical repository
+  root, current git commit, and detected adapters.
+- `nasca discover` runs the built-in adapters (`rust-axum`, `python-ha`) and
+  enqueues schema tasks, route tasks, and route exclusions.
+- `nasca next` leases pending tasks and prints a claim id. Tasks are claimed
+  schema-first; `--kind route` or `--kind requeue` filters to another kind, and
+  `--batch N` claims more than one task. Add `--json` to any command for
+  machine-readable output.
+
+For this fixture, `nasca next --kind schema --batch 1` claims
+`schema:RunSummary` and prints a `claim id:` line:
+
+```text
+claim id: claim-...
+claimed tasks: 1
+  - schema RunSummary (schema:RunSummary)
+remaining: schema=0 route=1 requeue=0 total=1
+```
+
+Copy that printed claim id into `CLAIM_ID` for the next step. With `--json`,
+the claim also includes self-contained `source_spans` (declaration and
+property spans with verbatim snippets) and the verified `$ref` `schema_index`.
+In a real repository, take the exact file, lines, and snippet from those
+spans. For agents, the same claim tells you the required `source_kind` for
+schema tasks and which verified schemas can be referenced.
+
+## Draft and submit a schema fragment
+
+Have an agent draft a typed `DraftFragment` JSON payload (schema or route,
+never raw OpenAPI YAML). For the fixture above, this minimal schema fragment
+passes the citation gate end to end:
+
+```json
+{
+  "kind": "schema",
+  "task_id": "schema:RunSummary",
+  "name": "RunSummary",
+  "source_kind": "deterministic_static",
+  "citation": {
+    "file": "src/server.rs",
+    "start_line": 5,
+    "end_line": 5,
+    "snippet": "pub struct RunSummary {"
+  },
+  "description": "Summary metadata for a run.",
+  "properties": {
+    "id": {
+      "schema_type": "string",
+      "required": true,
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 6,
+        "end_line": 6,
+        "snippet": "    pub id: String,"
+      }
+    },
+    "seed": {
+      "schema_type": "integer",
+      "required": true,
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 7,
+        "end_line": 7,
+        "snippet": "    pub seed: u64,"
+      }
+    }
+  }
+}
+```
+
+Save it as `fragment.json` and submit it. Use `-` as the file argument to read
+the fragment from stdin:
+
+```bash
+nasca submit fragment.json --claim-id "$CLAIM_ID"
+```
+
+A clean submission marks the task `done` and reports `proposed: 4`,
+`kept: 4`, `dropped: 0` (the schema declaration, two properties, and the
+inferred description). If `submit` reports drops, the task stays claimed under
+the same `claim_id`: fix the dropped citations against the real source and
+resubmit with that same `--claim-id`. No new `nasca next` is needed. A
+drop-heavy submission still stores the kept elements and records the drops, so
+`proposed = kept + dropped` is always accounted for.
+
+## Assemble and report
+
+```bash
+nasca assemble
+nasca report
+```
+
+- `nasca assemble` is the sole emitter. It writes an OpenAPI `3.1.0`
+  `openapi.yaml` plus an `evidence.json` sidecar mapping canonical JSON
+  Pointers to `static`, `cited`, `observed:N`, or `inferred` grades. Pass
+  `--inline-evidence` to attach `x-evidence` extensions in `openapi.yaml` as
+  well. In this schema-only example the assembled document has one component
+  schema (`RunSummary`) and four evidence elements.
+- `nasca report` reads the workspace database only and prints deterministic
+  route coverage, drop rate, evidence mix, hygiene/requeue statistics, and
+  probe-run totals. After the schema submission, the fixture report shows four
+  kept elements (`static: 3`, `inferred: 1`) and one pending route task for
+  `GET /api/runs`, with one excluded route registered via `.route_service`.
+
+When you run the flow without `--kind`, schema tasks are claimed before route
+tasks, so finish shared component schemas before marking route responses with
+`schema_ref` references to them. Route tasks follow the same
+claim, read `source_spans`, draft, submit cycle. For a missed or dynamic
+route, use `nasca register-route` (or MCP `nasca_register_route`) with a
+citation-gated operation registration.
+
+## Optional verification one-liners
+
+```bash
+nasca check                      # runs vimanam surface; degrades cleanly if unavailable
+nasca check --vimanam /path/to/vimanam
+NASCA_VIMANAM_BIN=/path/to/vimanam nasca check
+nasca probe --config nasca.probe.toml
+```
+
+`nasca check` runs the external Vimanam `surface` hygiene check against
+`openapi.yaml` (assembled on demand when missing) and enqueues requeue tasks
+for findings. It never hardcodes a binary path or version: selection is
+explicit `--vimanam PATH`, then `NASCA_VIMANAM_BIN`, then `vimanam` on `PATH`.
+Capability is probed at runtime; if no compatible binary is found, `check`
+exits successfully with a degraded warning and zero requeues. The paths above
+are illustrative placeholders, not a project requirement.
+
+`nasca probe` executes an explicit TOML probe plan, upgrades confirmed kept
+evidence to `observed:N`, and enqueues requeues for mismatches. Localhost
+(`127.0.0.1`, `localhost`, `[::1]`) is allowed by default; a remote host
+requires both `--allow-remote` and `--confirm-remote`. A minimal plan looks
+like:
+
+```toml
+base_url = "http://127.0.0.1:8080"
+
+[[steps]]
+name = "get-runs"
+method = "GET"
+path = "/api/runs"
+expect_status = [200]
+```
+
+Mismatches are structured result data, so `nasca probe` still exits `0` when
+steps mismatch or requeues are enqueued; plan-validation and preflight errors
+exit `1`.
+
+## Use Nasca from an MCP agent
+
+The same workflow is available over stdio MCP, so Nexus agents can draft
+fragments without shelling out. Configure a generic MCP server entry:
+
+```json
+{
+  "mcpServers": {
+    "nasca": {
+      "command": "nasca",
+      "args": ["mcp", "--repo", "."]
+    }
+  }
+}
+```
+
+The server exposes nine `nasca_*` tools plus the `nasca_spec_repo` prompt and
+returns the same JSON payloads as `nasca --json`. See the
+[CLI and MCP reference](./cli-and-mcp.mdx) for every flag, payload shape,
+the MCP tool table and prompt arguments, workspace lifecycle, and the Vimanam
+configuration rules.
+
+## Next steps
+
+- [CLI and MCP reference](./cli-and-mcp.mdx) — all ten subcommands, error
+  envelopes, MCP tools and prompt, Vimanam selection.
+- [README](../README.md) — overview, evidence grades, and live scorecards.
+- [Kindread benchmark](./benchmarks/kindread.mdx) and
+  [Home Assistant benchmark](./benchmarks/home-assistant.mdx) — measured
+  end-to-end runs on real repositories, from discovery through probing,
+  hygiene checks, and downstream skill-tree/diff commands.
+- [Implementation blueprint](./implementation.md) — architecture, citation
+  gate rules, SQLite state schema, probe plan rules, and CLI/MCP design.
+- [Formal verification](../formal/README.md) — Lean 4 proofs mirroring the
+  pure Rust core, with the committed differential oracle replayed by
+  `cargo test --lib formal_oracle`.
+- [Nasca skill wrapper](../skills/nasca/SKILL.md) — the thin skill that points
+  an MCP agent at `nasca mcp --repo .` and the guided workflow.
+
+Dedicated pages on evidence grades and citations, framework adapters, and
+live probing are planned for the next documentation pass; until they land,
+the README and implementation blueprint cover those topics in detail.
