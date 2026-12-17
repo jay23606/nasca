@@ -22,8 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - cargo-dist release workflow: tagged releases after 0.1.0 attach archives for
   macOS (aarch64, x86_64), Linux (aarch64, x86_64), and Windows (x86_64), with
   SHA-256 checksums and shell/PowerShell installers. The workflow is set up
-  to publish the Homebrew formula to `noemaforge/homebrew-tap` once a
-  `HOMEBREW_TAP_TOKEN` repository secret is configured. The release plan
+  to publish the Homebrew formula to `noemaforge/homebrew-tap`; the
+  `HOMEBREW_TAP_TOKEN` is an organization secret shared with public repos. The release plan
   refuses to run unless
   the tagged commit has a green `CI` run on `main`.
 

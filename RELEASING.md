@@ -18,7 +18,9 @@ Two paths exist today:
       (it is published at `https://vimanam.dev/nasca/release-notes/vX-Y-Z/`).
 - [ ] `main` is up to date with `origin/main`, and the previous release's CI
       was green on the commit you are about to tag.
-- [ ] The `HOMEBREW_TAP_TOKEN` repository secret exists (see below).
+- [ ] `HOMEBREW_TAP_TOKEN` is available to this repo: the Noema org secret is
+      granted to all public repositories, so no repo-level secret is needed
+      (see below).
 
 ### 1. Verify
 
@@ -69,22 +71,24 @@ below), so a version can never reach crates.io without a human deciding to.
 > dist command, so the tagged commit must have a successful full `CI` run on
 > `main` (all four jobs: stable tests, MSRV, Lean checks, packaged crate).
 
-### Required repository secret
+### Required token
 
-The Homebrew publish job authenticates with `HOMEBREW_TAP_TOKEN`:
+The Homebrew publish job authenticates with `HOMEBREW_TAP_TOKEN`. The Noema
+organization stores it as an organization secret shared with all public
+repositories, so `noemaforge/nasca` (public) inherits it automatically and no
+repository-level secret is needed. `gh secret list -R noemaforge/nasca` lists
+only repository-level secrets and will look empty; check the organization
+settings instead.
 
-```bash
-gh secret list -R noemaforge/nasca   # empty today: the secret is NOT set
-```
-
-Create a token with write access to `noemaforge/homebrew-tap` (a fine-grained
-PAT scoped to that repository, or a classic PAT with `repo`), then:
+If the org secret is ever removed, create a token with write access to
+`noemaforge/homebrew-tap` (a fine-grained PAT scoped to that repository, or a
+classic PAT with `repo`) and set it at the org level (preferred) or:
 
 ```bash
 gh secret set HOMEBREW_TAP_TOKEN -R noemaforge/nasca
 ```
 
-Without the secret the build and GitHub release still succeed, but
+Without the token the build and GitHub release still succeed, but
 `publish-homebrew-formula` fails, the `announce` job is skipped, and the tap
 keeps the old formula.
 
