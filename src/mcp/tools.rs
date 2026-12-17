@@ -203,6 +203,12 @@ pub struct DiscoverArgs {
     /// semantics as `nasca discover --include GLOB`).
     #[serde(default)]
     pub include: Vec<String>,
+    /// Scan test code (`tests/`, `benches/`, `examples/`, `#[cfg(test)]`
+    /// items, Python `test_*.py`/`*_test.py`/`conftest.py`) as API surface
+    /// instead of excluding it with reason `test_code` (same as
+    /// `nasca discover --include-tests`).
+    #[serde(default)]
+    pub include_tests: bool,
 }
 
 /// Task-kind filter accepted by `nasca_next`.
@@ -677,7 +683,11 @@ pub fn run_discover(
     args: &DiscoverArgs,
 ) -> Result<DiscoverSummary, ToolError> {
     let mut app = open_existing_workspace(configured_root)?;
-    app.discover(&args.include).map_err(ToolError::from)
+    app.discover_with_options(
+        &args.include,
+        crate::app::DiscoverOptions::new().with_include_tests(args.include_tests),
+    )
+    .map_err(ToolError::from)
 }
 
 /// `nasca_next`: lease the next batch of tasks.
@@ -1187,6 +1197,7 @@ pub fn register() {
             &repo,
             &DiscoverArgs {
                 include: vec!["   ".to_owned()],
+                include_tests: false,
             },
         )
         .expect_err("invalid glob");
@@ -1206,6 +1217,7 @@ pub fn register() {
             &repo,
             &DiscoverArgs {
                 include: vec!["src/**".to_owned()],
+                include_tests: false,
             },
         )
         .expect("discover");
@@ -1859,6 +1871,63 @@ pub fn register() {
                 "https://one.example.com".to_owned(),
                 "https://two.example.com".to_owned()
             ]
+        );
+    }
+    #[test]
+    fn tools_discover_excludes_and_includes_test_code() {
+        let test_source = r#"use axum::{Router, routing::get};
+fn build() -> Router {
+    Router::new().route("/api/test-only", get(test_route))
+}
+async fn test_route() {}
+"#;
+        let write_fixture = || {
+            write_repo(&[
+                ("Cargo.toml", AXUM_CARGO),
+                ("src/server.rs", AXUM_SOURCE),
+                ("tests/route_test.rs", test_source),
+            ])
+        };
+
+        let (_dir, repo) = write_fixture();
+        run_init(&repo, &InitArgs::default()).expect("init");
+        let default = run_discover(&repo, &DiscoverArgs::default()).expect("discover");
+        assert_eq!(default.routes_enqueued, 1);
+        assert_eq!(default.exclusions_by_reason.get("test_code"), Some(&1));
+        assert!(
+            App::open(&repo)
+                .expect("open")
+                .store()
+                .expect("store")
+                .get_task("route:GET /api/test-only")
+                .expect("get task")
+                .is_none()
+        );
+
+        let (_dir2, repo2) = write_fixture();
+        run_init(&repo2, &InitArgs::default()).expect("init");
+        let included = run_discover(
+            &repo2,
+            &DiscoverArgs {
+                include: Vec::new(),
+                include_tests: true,
+            },
+        )
+        .expect("discover including tests");
+        assert_eq!(included.routes_enqueued, 2);
+        assert!(
+            !included.exclusions_by_reason.contains_key("test_code"),
+            "{:?}",
+            included.exclusions_by_reason
+        );
+        assert!(
+            App::open(&repo2)
+                .expect("open")
+                .store()
+                .expect("store")
+                .get_task("route:GET /api/test-only")
+                .expect("get task")
+                .is_some()
         );
     }
 }

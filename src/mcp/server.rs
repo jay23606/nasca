@@ -175,7 +175,7 @@ impl NascaServer {
     /// Run framework adapters and enqueue schema, route, and exclusion tasks.
     #[tool(
         name = "nasca_discover",
-        description = "Run built-in framework adapters over the initialized workspace and enqueue shared schema tasks, route tasks, and exclusions. Optional include globs restrict scanning."
+        description = "Run built-in framework adapters over the initialized workspace and enqueue shared schema tasks, route tasks, and exclusions. Test code is excluded by default with reason test_code; set include_tests true to scan it. Optional include globs restrict scanning."
     )]
     async fn nasca_discover(
         &self,
@@ -782,5 +782,28 @@ mod tests {
                 "max_tasks {bad}"
             );
         }
+    }
+    #[test]
+    fn discover_tool_schema_exposes_include_tests_argument() {
+        let server = NascaServer::new("/tmp/example");
+        let discover = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == TOOL_DISCOVER)
+            .expect("nasca_discover descriptor");
+        let properties = discover
+            .input_schema
+            .get("properties")
+            .and_then(|value| value.as_object())
+            .expect("input schema properties");
+        assert!(properties.contains_key("include"));
+        let include_tests = properties
+            .get("include_tests")
+            .expect("include_tests property");
+        assert_eq!(
+            include_tests.get("type").and_then(|value| value.as_str()),
+            Some("boolean")
+        );
     }
 }

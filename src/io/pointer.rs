@@ -41,16 +41,19 @@
 //! In the schema scheme, `{name}`/`{property}` stand for the escaped
 //! schema/property name, not literal braces.
 //!
-//! # Static fallback path convention
+//! # Static fallback convention
 //!
-//! The rust-axum adapter reports an axum `.fallback(...)` / `.fallback_service`
-//! catch-all route under the literal path `/*` (`FALLBACK_PATH`) with
-//! transport `static_fallback`. `/*` is **not** OpenAPI path templating
-//! (OpenAPI templates use `{param}`; `*` has no wildcard meaning in a path
-//! key): it is nasca's fixed spelling for the otherwise-unmatched fallback
-//! handler, and the emitter renders it under the literal path key `/*` with
-//! `x-transport: static_fallback`. Its operation pointer is therefore
-//! `/paths/GET ~1*` (`*` needs no RFC 6901 escaping, `/` does).
+//! The rust-axum adapter still reports an axum `.fallback(...)` /
+//! `.fallback_service(...)` catch-all route under the literal path `/*`
+//! (`FALLBACK_PATH`) with transport `static_fallback`, so the normal route
+//! task can be claimed and drafted. Assembly does **not** emit it under
+//! `paths["/*"]`: a route fragment whose transport is `static_fallback` and
+//! path is `/*` is emitted as the top-level `x-static-fallback` object at
+//! `/x-static-fallback` (with method/path/transport metadata and the
+//! operation fields beneath it). Its canonical pointer is therefore
+//! `/x-static-fallback`, with children such as
+//! `/x-static-fallback/responses/200` and
+//! `/x-static-fallback/responses/200/properties/...`.
 //!
 //! # Identity and collision discipline
 //!
@@ -65,6 +68,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
+use crate::core::discovery::Transport;
 use crate::core::evidence::ElementKind;
 use crate::core::fragment::{
     Citation, DraftFragment, PropertyDraft, RouteFragment, SchemaFragment,
@@ -200,10 +204,49 @@ pub fn security_scheme_pointer(name: &str) -> String {
 /// Canonical pointer of a route operation: `/paths/{METHOD} {path}` with the
 /// operation target key escaped as one RFC 6901 reference token (for example
 /// `POST /api/runs` → `/paths/POST ~1api~1runs`).
+///
+/// Static-fallback route fragments (`transport = static_fallback`, path
+/// `/*`) do **not** use this spelling: they emit under the top-level
+/// `x-static-fallback` extension at `/x-static-fallback` (see
+/// [`static_fallback_pointer`] and [`route_fragment_pointer`]).
 #[must_use]
 pub fn route_pointer(method: &str, path: &str) -> String {
     let operation = format!("{method} {path}");
     append_token(&append_token("", "paths"), &operation)
+}
+
+/// Canonical catch-all path spelled by the adapters for an axum fallback.
+pub const STATIC_FALLBACK_PATH: &str = "/*";
+
+/// Canonical pointer of the top-level `x-static-fallback` extension
+/// (`/x-static-fallback`); sub-elements append `/summary`, `/description`,
+/// `/parameters/{index}`, `/requestBody`, `/responses/{status}`,
+/// `/responses/{status}/headers/{header}`, `/security`, and inline
+/// `/properties/...` / `/items` exactly like a route operation pointer.
+pub const STATIC_FALLBACK_POINTER: &str = "/x-static-fallback";
+
+/// Canonical pointer of the top-level `x-static-fallback` object.
+#[must_use]
+pub fn static_fallback_pointer() -> String {
+    STATIC_FALLBACK_POINTER.to_owned()
+}
+
+/// Whether a route fragment is the canonical static fallback: transport
+/// `static_fallback` with path `/*`.
+#[must_use]
+pub fn is_static_fallback_route(route: &RouteFragment) -> bool {
+    route.transport == Transport::StaticFallback && route.path == STATIC_FALLBACK_PATH
+}
+
+/// Canonical pointer base of a route fragment: `/x-static-fallback` for the
+/// canonical static fallback, otherwise `/paths/{METHOD} {path}`.
+#[must_use]
+pub fn route_fragment_pointer(route: &RouteFragment) -> String {
+    if is_static_fallback_route(route) {
+        static_fallback_pointer()
+    } else {
+        route_pointer(route.method.as_str(), &route.path)
+    }
 }
 
 /// Bidirectional map between canonical pointer spellings and their 64-bit
@@ -321,7 +364,8 @@ pub fn flatten_fragment(fragment: &DraftFragment) -> Vec<FragmentElement> {
 /// Flatten a route fragment into its canonical pointer entries, in
 /// deterministic order:
 ///
-/// 1. the operation (`/paths/{METHOD} {path}`);
+/// 1. the operation (`/paths/{METHOD} {path}`, or `/x-static-fallback` for
+///    the canonical static fallback);
 /// 2. optional `summary` / `description` annotations (uncited);
 /// 3. parameters in declared order (`/parameters/{index}`) plus their
 ///    optional descriptions;
@@ -337,7 +381,7 @@ pub fn flatten_fragment(fragment: &DraftFragment) -> Vec<FragmentElement> {
 /// supporting context and is not a separate pointer element.
 #[must_use]
 pub fn flatten_route_fragment(route: &RouteFragment) -> Vec<FragmentElement> {
-    let base = route_pointer(route.method.as_str(), &route.path);
+    let base = route_fragment_pointer(route);
     let mut out = Vec::new();
     out.push(FragmentElement {
         pointer: base.clone(),
@@ -599,9 +643,90 @@ mod tests {
             security_scheme_pointer("operator/Passcode~1"),
             "/components/securitySchemes/operator~1Passcode~01"
         );
-        // Static fallback convention: literal `/*` path key (not OpenAPI
-        // templating) escaped as one operation token.
+        // Static fallback routes use the dedicated top-level extension
+        // pointer rather than a `/*` path key.
+        assert_eq!(static_fallback_pointer(), "/x-static-fallback");
+        let fallback = RouteFragment {
+            task_id: "route:GET /*".to_owned(),
+            method: crate::core::discovery::Method::Get,
+            path: "/*".to_owned(),
+            transport: Transport::StaticFallback,
+            operation_citation: citation("src/server.rs", 1),
+            handler_citation: citation("src/server.rs", 2),
+            summary: None,
+            description: None,
+            security: None,
+            parameters: Vec::new(),
+            request_body: None,
+            responses: std::collections::BTreeMap::new(),
+        };
+        assert_eq!(route_fragment_pointer(&fallback), "/x-static-fallback");
+        assert!(is_static_fallback_route(&fallback));
+        let normal = RouteFragment {
+            path: "/api/runs".to_owned(),
+            transport: Transport::Http,
+            ..fallback.clone()
+        };
+        assert_eq!(route_fragment_pointer(&normal), "/paths/GET ~1api~1runs");
+        // The generic route_pointer helper still accepts any method/path.
         assert_eq!(route_pointer("GET", "/*"), "/paths/GET ~1*");
+    }
+
+    #[test]
+    fn static_fallback_fragment_flattens_summary_security_and_responses_at_x_extension() {
+        let mut responses = BTreeMap::new();
+        responses.insert(
+            "200".to_owned(),
+            crate::core::fragment::ResponseDraft {
+                content_type: Some("text/html".to_owned()),
+                schema_ref: None,
+                properties: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                citation: citation("src/server.rs", 10),
+                description: None,
+            },
+        );
+        let route = RouteFragment {
+            task_id: "route:GET /*".to_owned(),
+            method: crate::core::discovery::Method::Get,
+            path: "/*".to_owned(),
+            transport: Transport::StaticFallback,
+            operation_citation: citation("src/server.rs", 1),
+            handler_citation: citation("src/server.rs", 2),
+            summary: Some("Static fallback.".to_owned()),
+            description: None,
+            security: Some(crate::core::fragment::SecurityDraft {
+                scheme: "bearer".to_owned(),
+                name: "operatorPasscode".to_owned(),
+                header_name: None,
+                citation: citation("src/server.rs", 3),
+            }),
+            parameters: Vec::new(),
+            request_body: None,
+            responses,
+        };
+        let elements = flatten_fragment(&crate::core::fragment::DraftFragment::Route(Box::new(
+            route,
+        )));
+        let pointers: Vec<&str> = elements
+            .iter()
+            .map(|element| element.pointer.as_str())
+            .collect();
+        assert_eq!(
+            pointers,
+            [
+                "/x-static-fallback",
+                "/x-static-fallback/summary",
+                "/x-static-fallback/responses/200",
+                "/x-static-fallback/security",
+            ]
+        );
+        assert!(
+            elements
+                .iter()
+                .all(|element| !element.pointer.starts_with("/paths/")),
+            "{pointers:?}"
+        );
     }
 
     #[test]

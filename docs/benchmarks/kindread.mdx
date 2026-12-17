@@ -13,24 +13,56 @@ The baseline discovery/drafting scorecard is preserved first, followed by the
 live-probing measurements, the structural-hygiene check, and the
 breaking-change drift demo.
 
+> **Annotation — issue #86 policy change (2026-12-17).** All measured numbers
+> on this page come from the baseline run built from `noemaforge/nasca`
+> commit `ae98d2c`, **before** test-code exclusion by default and before
+> `/x-static-fallback` emission. That baseline treated
+> `sim/tests/agent_loop_tests.rs` as API surface (`POST /chat/completions`) and
+> emitted the axum static fallback as `paths["/*"]`.
+>
+> **Re-verified (discovery only, current working tree with issue #86):** on a
+> fresh copy of `ai-ville` at `b2895739f575935fedf0779d819f536673036874`
+> (copied without `.git`, `target/`, or `node_modules/` under
+> `.scratch/kindread-check`), default
+> `nasca init` + `nasca discover --json` reports
+> `adapters_used: ["rust-axum"]`, `routes_enqueued: 24` (23 ordinary
+> `paths` operations plus the `GET /*` fallback route task),
+> `schemas_enqueued: 156`, `exclusions: 2` (`route_service` × 2),
+> `exclusions_by_reason: { "route_service": 2, "test_code": 52 }`,
+> `tasks_total: 182`, and **no `POST /chat/completions` route task**.
+> Re-running with `--include-tests` reproduces the baseline discovery
+> (`routes_enqueued: 25` including `route:POST /chat/completions`,
+> `schemas_enqueued: 156`, `exclusions: 3`, `tasks_total: 184`). Current
+> assembly code emits a canonical `static_fallback` + `/*` route fragment as
+> top-level `x-static-fallback` with evidence pointer `/x-static-fallback`
+> (covered by new unit/app tests), not under `paths["/*"]`.
+>
+> **Not re-run:** drafting/drop counts, evidence mix, live probing, hygiene
+> findings, and the drift diff below remain baseline measurements (pre-#86)
+> and therefore still include the test-fixture `POST /chat/completions`
+> operation and the old `paths["/*"]` fallback shape. Only the discovery
+> counts above were re-verified; no downstream score has been restated or
+> fabricated.
+
 ## TL;DR scorecard
 
 | Metric | Result |
 |---|---|
 | Target | Kindread (`ai-ville`) at commit `b2895739f575935fedf0779d819f536673036874` (bench copy at `/tmp/opencode/kindread-bench`) |
-| Routes covered / total | 25 covered / 28 route tasks (`25 done`, `0 pending`, `0 claimed`, `3 excluded`); 25 operations across 24 paths |
+| Routes covered / total (baseline, pre-#86) | 25 covered / 28 route tasks (`25 done`, `0 pending`, `0 claimed`, `3 excluded`); 25 operations across 24 paths |
+| Re-verified discovery (post-#86 default) | `routes_enqueued: 24` (23 `paths` operations + `GET /*` fallback task), `schemas_enqueued: 156`, `exclusions: 2`, `exclusions_by_reason.test_code: 52`, `tasks_total: 182`; no `POST /chat/completions`; `--include-tests` restores 25 routes / 3 exclusions / 184 tasks |
 | Schemas | 156 discovered / 156 drafted and `done`; 14 distinct component schemas referenced by route `$ref`s (16 operations) |
 | Citation-gate drops | proposed 1,976; kept 1,970; dropped 6 (0.30%, 30 basis points); all `anchorMismatch` |
 | Evidence mix | Baseline (report total 1,970): 1,693 `static`, 251 `cited`, 26 `inferred`, 0 `observed`; after live probing: 1,467 `static`, 220 `cited`, 26 `inferred`, 257 `observed` |
 | Probed operations / observed count | 7 of 25 operations probed live across 2 probe runs; 257 of 1,970 report elements at `observed:1` |
 | Hygiene findings | 145 in the hygiene check (`unused-component-schema` 142, `missing-response-schema` 3); `requeues_enqueued: 145`; 0 `missing-operation-description`, 0 `unresolved-ref` |
-| Headline caveat | Live probing used `dry_run: true` and never called `/start` (no model/MockBrain turns ran); schemas are flat object/type fragments; the whole-repo scan includes one test-fixture `POST /chat/completions` route; 142 of the 145 hygiene findings are unreferenced whole-repo schema inventory, and 3 are real missing-response-schema gaps |
+| Headline caveat (baseline, pre-#86) | Live probing used `dry_run: true` and never called `/start` (no model/MockBrain turns ran); schemas are flat object/type fragments; the baseline whole-repo scan included one test-fixture `POST /chat/completions` route (now excluded by default as `test_code`) and emitted the fallback as `paths["/*"]` (now `x-static-fallback`); 142 of the 145 hygiene findings are unreferenced whole-repo schema inventory, and 3 are real missing-response-schema gaps |
 
 ## Method
 
-- **Date:** 2026-12-17
+- **Date:** 2026-12-17 (baseline measurements; pre-#86 policy — see annotation above)
 - **Nasca binary:** `nasca 0.1.0` (`./target/debug/nasca --version`), built from
-  `noemaforge/nasca` commit `ae98d2c` with `cargo build --locked`.
+  `noemaforge/nasca` commit `ae98d2c` with `cargo build --locked` (baseline).
 - **Source under test:** `/home/nryn/work/ai-ville` at commit
   `b2895739f575935fedf0779d819f536673036874`.
 - **Isolated copy:** `/tmp/opencode/kindread-bench` (source copied without
@@ -46,8 +78,12 @@ breaking-change drift demo.
   scorecard was also re-read with the co-equal CLI `nasca report --json`; its
   JSON is identical to the MCP `nasca_report` structured content and is quoted
   verbatim below.
-- **Discovery output:** adapters `["rust-axum"]`; `routes_enqueued: 25`,
-  `schemas_enqueued: 156`, `exclusions: 3`, `tasks_total: 184`.
+- **Discovery output (baseline, pre-#86):** adapters `["rust-axum"]`;
+  `routes_enqueued: 25`, `schemas_enqueued: 156`, `exclusions: 3`,
+  `tasks_total: 184`. Current default re-verification: `routes_enqueued: 24`,
+  `exclusions: 2`, `exclusions_by_reason: {route_service: 2, test_code: 52}`,
+  `tasks_total: 182` (see annotation above and the re-verification commands
+  near the end of this page).
 - **Drafting approach:** schema tasks were drafted from each task's
   `source_spans` (`declaration_span` and `property_spans`); route tasks were
   drafted from the router `route_span`, handler `handler_span`, and the real
@@ -58,7 +94,7 @@ breaking-change drift demo.
 
 ## Discovery
 
-### Route coverage
+### Route coverage (baseline, pre-#86)
 
 Discovery produced 25 route tasks plus 3 exclusions. The 25 route tasks break
 down as:
@@ -73,6 +109,11 @@ down as:
 Total in `sim/src`: **24 operations**. Total discovered over the scanned repo:
 **25 route tasks**. All 25 were drafted, accepted with zero remaining drops, and
 marked `done`; **0 missed / 0 pending / 0 claimed**.
+
+*Post-#86 note:* with default discovery the test-fixture `POST /chat/completions`
+task is gone (`routes_enqueued: 24`, 23 ordinary operations plus the
+`GET /*` fallback task) and the fallback emits as `x-static-fallback`. The
+table and statuses below are the pre-#86 baseline and were not re-drafted.
 
 | Method + path | Source route registration | Transport | Status | `$ref` schemas |
 |---|---|---|---|---|
@@ -102,13 +143,13 @@ marked `done`; **0 missed / 0 pending / 0 claimed**.
 | `POST /mcp/{turn_token}` | `sim/src/mcp/mod.rs:194` | `http` | covered | `JsonRpcRequest` (req) |
 | `PUT /api/operator/model-pool` | `sim/src/server.rs:347` | `http` | covered | `SetModelPoolRequest` (req) |
 
-### Exclusions and missed routes
+### Exclusions and missed routes (baseline, pre-#86)
 
 | Method + path | Registration / reason | Status | Reason |
 |---|---|---|---|
 | `GET /operator` | `.route_service("/operator", ...)` (`sim/src/server.rs:365`) | excluded | `route_service` |
 | `GET /operator.html` | `.route_service("/operator.html", ...)` (`sim/src/server.rs:367`) | excluded | `route_service` |
-| `POST /chat/completions` | test-fixture registration occurrence | excluded | `operation_citation_exceeds_span_cap` |
+| `POST /chat/completions` | test-fixture registration occurrence (baseline; now `test_code` skipped by default) | excluded | `operation_citation_exceeds_span_cap` |
 
 Missed routes: **0**. Note that `.route_service("/operator/", ...)` at
 `sim/src/server.rs:366` canonicalizes to `/operator` and deduplicates with the
@@ -116,6 +157,13 @@ first `route_service` exclusion, so three `route_service` calls produce two
 exclusion tasks. `POST /chat/completions` appears as both an exclusion (one test
 occurrence whose operation citation exceeds the 16-line span cap) and a covered route
 task (the compact registration in `agent_loop_tests.rs:163`).
+
+*Post-#86 note:* default discovery re-verifies exactly **2** route exclusions
+(`GET /operator`, `GET /operator.html`, both `route_service`); all 52 skipped
+test-code source files/items are recorded as `test_code` exclusions in
+`exclusions_by_reason` and create no task rows. `--include-tests` restores the
+third `operation_citation_exceeds_span_cap` exclusion and the
+`POST /chat/completions` task.
 ### Schema coverage
 
 | Metric | Count |
@@ -150,7 +198,7 @@ accepted with zero drops.
 | Task | Pointer | Kind | Reason | What happened |
 |---|---|---|---|---|
 | `route:GET /api/runs/{id}/lives` | `.../responses/200` | `statusCode` | `anchorMismatch` | Cited the handler signature (`Json<Vec<...>>`) which has no implicit-OK `Json(` marker; fixed citation to `sim/src/server.rs:1313` (`Ok(Json(lives))`). |
-| `route:POST /chat/completions` | `.../requestBody/properties/body` | `requestField` | `anchorMismatch` | Cited `sim/tests/agent_loop_tests.rs:140` (`) -> (StatusCode, Json<Value>) {`), which lacks the `body` identifier; fixed to line 139 (`Json(body): Json<Value>,`). |
+| `route:POST /chat/completions` (baseline only; excluded as `test_code` today) | `.../requestBody/properties/body` | `requestField` | `anchorMismatch` | Cited `sim/tests/agent_loop_tests.rs:140` (`) -> (StatusCode, Json<Value>) {`), which lacks the `body` identifier; fixed to line 139 (`Json(body): Json<Value>,`). |
 | `route:POST /mcp` | `.../responses/200/properties/error`, `.../responses/400/properties/error` | `responseField` | `anchorMismatch` | Cited `sim/src/mcp/mod.rs:508` (`"id": ...`) instead of the error key; fixed to line 509 (`"error": {`). 2 drops. |
 | `route:POST /mcp/{turn_token}` | `.../responses/200/properties/error`, `.../responses/400/properties/error` | `responseField` | `anchorMismatch` | Same off-by-one error-key citation; fixed to line 509. 2 drops. |
 
@@ -513,6 +561,8 @@ requeues; step errors and skipped steps were **0** in both runs.
   `DELETE /api/operator/presets/{name}`, `POST /mcp`,
   `POST /mcp/{turn_token}`, the test-fixture `POST /chat/completions`, and
   static fallback `GET /*`. Overall 7 of 25 operations were probed live.
+  (Baseline pre-#86: current default discovery has no test-fixture route and
+  the fallback is emitted as `x-static-fallback`; probing was not re-run.)
 - **Optional-absent rule.** The probe reconciliation counts an absent
   documented optional property as confirmed; that is why all 12 `RunConfig`
   properties and 197 of 200 `RunMetrics` properties upgraded even though the
@@ -524,6 +574,13 @@ requeues; step errors and skipped steps were **0** in both runs.
   excerpt (no secrets).
 
 ## Hygiene
+
+**Baseline measurement (pre-#86; not re-run).** These hygiene findings were
+computed on the 25-route baseline spec, including the test-fixture
+`POST /chat/completions` operation and `paths["/*"]` fallback. Under current
+default discovery that test route is excluded as `test_code` and the fallback
+emits as `x-static-fallback`; the hygiene counts below have not been restated
+or re-run.
 
 Measured `nasca check` against the same assembled Kindread spec, reusing
 `/tmp/opencode/kindread-bench` as-is: its `.nasca/state.db` still held the 156
@@ -715,12 +772,22 @@ no duplicate requeue rows), and `openapi.yaml` was unchanged.
   two MCP routes' `202` responses and the test-fixture
   `POST /chat/completions` `200` response carry no schema attributes
   (`$ref`, `type`, `schema`, or `properties`), so those three are genuine
-  follow-up work for the route fragments.
+  follow-up work for the route fragments. (Baseline pre-#86; the test-fixture
+  route is not discovered by default now, so this finding would not be
+  reproduced without `--include-tests`; hygiene was not re-run.)
 - **Configurability confirmed.** The version was read dynamically from the
   selected binary (`2.7.1` ready vs `1.7.0` degraded) and selected via
   `--vimanam`; no binary path or expected version is hardcoded in Nasca.
 
 ## Drift
+
+**Baseline measurement (pre-#86; not re-run).** Both specs in this drift demo
+were generated with the pre-#86 baseline behavior (including the test-fixture
+`POST /chat/completions` operation and `paths["/*"]` fallback). The numbers and
+diff below are preserved as measured; current assembly emits the fallback as
+`x-static-fallback` and default discovery excludes test code, so a new drift
+run would differ in those artifacts. The drift was not re-run for this
+annotation.
 
 Two Nasca-generated specs were compared across Kindread history with the same
 configured Vimanam binary used in the hygiene check:
@@ -789,7 +856,7 @@ unchanged since the baseline, SHA-256 `d4842d8e97f0f84adc01ea10bc9c8f0178bd01ed3
 
 | Metric | Old spec (`7f58f54`) | New spec (`b2895739`) |
 |---|---:|---:|
-| Discovery route tasks / schema tasks / exclusions | 22 / 119 / 3 | 25 / 156 / 3 |
+| Discovery route tasks / schema tasks / exclusions (baseline pre-#86) | 22 / 119 / 3 | 25 / 156 / 3 |
 | Drafted route tasks (done) | 22 / 22 | 25 / 25 |
 | Drafted schema tasks (done) | 119 / 119 | 156 / 156 |
 | Assembled paths / operations / schemas | 21 / 22 / 119 | 24 / 25 / 156 |
@@ -929,10 +996,12 @@ explicitly; no `.vimanam/accept.toml` was needed.
   committed to ai-ville; `/tmp/opencode/kindread-drift-specs/` and the scratch
   history repo hold the artifacts. ai-ville and vimanam `git status` were
   verified clean after the old worktree was removed.
-- **Both specs carry the same Nasca whole-repo artifacts.** Both include the
-  test-fixture `POST /chat/completions` operation and both exclude
-  `GET /operator` / `GET /operator.html` (`route_service`) plus one duplicate
-  test-fixture occurrence (`operation_citation_exceeds_span_cap`).
+- **Both specs carry the same Nasca whole-repo artifacts (baseline pre-#86).**
+  Both include the test-fixture `POST /chat/completions` operation and both
+  exclude `GET /operator` / `GET /operator.html` (`route_service`) plus one
+  duplicate test-fixture occurrence (`operation_citation_exceeds_span_cap`).
+  Under current default discovery the test operation is excluded as
+  `test_code` and the fallback is emitted as `x-static-fallback`.
 - **Old spec has fewer schemas.** 119 old vs 156 new reflects real schema
   additions after `7f58f54` (the `lives`/`LifeRecord` subsystem, `ReplayRoster`,
   `ReplayStreamFrame`, `CorpseMeatLot`, `RumorClaim`, `RumorOrigin`,
@@ -987,17 +1056,69 @@ The isolated copy `/tmp/opencode/kindread-bench` (including `.nasca/state.db`,
 `openapi.yaml`, and `evidence.json`) was intentionally left in place for
 inspection.
 
+### Re-verification commands (issue #86 discovery, current working tree)
+
+The discovery counts in the annotation above were re-verified on 2026-12-17
+with the current Nasca working tree (built with `cargo build --locked`; binary
+reports `nasca 0.1.0`) on fresh copies of `ai-ville` at
+`b2895739f575935fedf0779d819f536673036874` under the gitignored
+`.scratch/kindread-check/`:
+
+```bash
+cd /home/nryn/work/nasca
+cargo build --locked
+
+# Copy the source without build output, git metadata, or node_modules
+rsync -a --exclude .git --exclude target --exclude node_modules --exclude .nasca \
+  /home/nryn/work/ai-ville/ .scratch/kindread-check/default/
+rsync -a .scratch/kindread-check/default/ .scratch/kindread-check/include-tests/
+
+# Default discovery (test code excluded)
+./target/debug/nasca init .scratch/kindread-check/default --json
+./target/debug/nasca --repo .scratch/kindread-check/default discover --json
+# -> {"adapters_used":["rust-axum"],"schemas_enqueued":156,"routes_enqueued":24,
+#     "exclusions":2,"exclusions_by_reason":{"route_service":2,"test_code":52},
+#     "tasks_total":182}
+# route tasks: 23 HTTP/SSE/WebSocket operations + route:GET /* (static_fallback);
+# no route:POST /chat/completions
+
+# Opt-in scan includes test code again
+./target/debug/nasca init .scratch/kindread-check/include-tests --json
+./target/debug/nasca --repo .scratch/kindread-check/include-tests discover --include-tests --json
+# -> {"adapters_used":["rust-axum"],"schemas_enqueued":156,"routes_enqueued":25,
+#     "exclusions":3,
+#     "exclusions_by_reason":{"operation_citation_exceeds_span_cap":1,"route_service":2},
+#     "tasks_total":184}
+# route tasks include route:POST /chat/completions
+```
+
+The route-task lists were checked with SQLite (`sqlite3 state.db`) and the
+default route list contains `route:GET /*` with transport `static_fallback`
+and no `/chat/completions` entry; the `--include-tests` list contains
+`route:POST /chat/completions`. Assembly of the fallback as top-level
+`x-static-fallback` with `/x-static-fallback` evidence is machine-checked by
+`cargo test --locked --lib` (`io::openapi_emit`, `io::pointer`, and `app`
+static-fallback tests) rather than by a full 24-route Kindread re-draft.
+
 ## Honest limits and caveats
 
-- **Whole-repo scan added a test route.** Discovery scanned the whole copy, so
-  the 24 operations in `sim/src` were accompanied by one test-fixture
-  `POST /chat/completions` in `sim/tests/agent_loop_tests.rs`. Both the 24
-  production operations and the test route are covered.
+- **Whole-repo scan added a test route (baseline, pre-#86).** The baseline
+  discovery scanned the whole copy, so the 24 operations in `sim/src` were
+  accompanied by one test-fixture `POST /chat/completions` in
+  `sim/tests/agent_loop_tests.rs`. Both the 24 production operations and the
+  test route are covered in the baseline numbers. Current default discovery
+  excludes test code by default (`test_code` exclusion), so the re-verified
+  default surface is 24 production route tasks (23 ordinary operations + the
+  `GET /*` fallback task) with no `/chat/completions`; `--include-tests`
+  restores it. The fallback now assembles into top-level `x-static-fallback`
+  rather than `paths["/*"]`.
 - **Exclusion accounting.** `.route_service("/operator*")` yields exclusions
   for `GET /operator` and `GET /operator.html` (the `/operator/` call
-  canonicalizes to `/operator` and deduplicates). The third exclusion is a
-  test-fixture `POST /chat/completions` whose operation citation exceeds the
-  adapter's 16-line span cap.
+  canonicalizes to `/operator` and deduplicates). The baseline third exclusion
+  is a test-fixture `POST /chat/completions` whose operation citation exceeds
+  the adapter's 16-line span cap; under current default discovery that test
+  code is skipped and recorded in `exclusions_by_reason.test_code` instead of
+  an excluded route task.
 - **Streaming transports.** `GET /api/runs/{id}/replay/stream` is discovered
   and drafted with transport `http` (not `sse`): the handler returns an NDJSON
   streaming HTTP body (`application/x-ndjson`), not an SSE response. Its
@@ -1007,7 +1128,8 @@ inspection.
   `GET /ws/runs/{id}` similarly uses a `default` response (status `101` has no
   adapter status-symbol spelling in the handler and no numeric literal). The
   static fallback `GET /*` uses `default` for the served asset plus explicit
-  `404` and `405`.
+  `404` and `405` in the baseline drafting; assembly now places that fragment
+  under top-level `x-static-fallback` (`/x-static-fallback`).
 - **MCP endpoint auth.** `POST /mcp` and `POST /mcp/{turn_token}` model the
   `turn_token` path/query parameter and `JsonRpcRequest` body, but they do not
   declare an OpenAPI security scheme: `extract_token` is a token extractor and

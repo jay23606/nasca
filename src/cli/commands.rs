@@ -8,7 +8,7 @@
 //! layer:
 //!
 //! - `nasca init [REPO] [--repin]`
-//! - `nasca discover [REPO] [--include GLOB]...`
+//! - `nasca discover [REPO] [--include GLOB]... [--include-tests]`
 //! - `nasca next [--kind schema|route|requeue] [--batch N]`
 //! - `nasca submit <FILE|-> --claim-id ID`
 //! - `nasca verify`
@@ -124,7 +124,7 @@ pub struct InitArgs {
     pub repin: bool,
 }
 
-/// Arguments for `nasca discover [REPO] [--include GLOB]...`.
+/// Arguments for `nasca discover [REPO] [--include GLOB]... [--include-tests]`.
 #[derive(Debug, Args)]
 pub struct DiscoverArgs {
     /// Repository root (overrides global `--repo`; default: current directory).
@@ -134,6 +134,11 @@ pub struct DiscoverArgs {
     /// Restrict discovery to files matching GLOB (repeatable).
     #[arg(long = "include", value_name = "GLOB")]
     pub include: Vec<String>,
+
+    /// Include test code (`tests/`, `benches/`, `examples/`, `#[cfg(test)]`
+    /// items, Python `test_*.py`/`*_test.py`/`conftest.py`) as API surface.
+    #[arg(long = "include-tests")]
+    pub include_tests: bool,
 }
 
 /// Task-kind filter accepted by `nasca next --kind`.
@@ -537,7 +542,7 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
         }
         Command::Discover(args) => {
             let repo = resolve_repo(global_repo.as_deref(), args.repo.as_deref());
-            let summary = run_discover(&repo, &args.include)?;
+            let summary = run_discover(&repo, &args.include, args.include_tests)?;
             if json {
                 print_json(&summary)?;
             } else {
@@ -716,9 +721,16 @@ fn run_init(repo: &Path, repin: bool) -> Result<InitResult, CliError> {
     })
 }
 
-fn run_discover(repo: &Path, includes: &[String]) -> Result<crate::app::DiscoverSummary, CliError> {
+fn run_discover(
+    repo: &Path,
+    includes: &[String],
+    include_tests: bool,
+) -> Result<crate::app::DiscoverSummary, CliError> {
     let mut app = App::open(repo)?;
-    Ok(app.discover(includes)?)
+    Ok(app.discover_with_options(
+        includes,
+        crate::app::DiscoverOptions::new().with_include_tests(include_tests),
+    )?)
 }
 
 fn run_next(
@@ -882,10 +894,20 @@ fn print_discover_human(summary: &crate::app::DiscoverSummary) -> Result<(), Cli
     } else {
         summary.adapters_used.join(", ")
     };
-    write_stdout(&format!(
-        "adapters: {adapters}\nschemas enqueued: {}\nroutes enqueued: {}\nexclusions: {}\ntasks total: {}\n",
-        summary.schemas_enqueued, summary.routes_enqueued, summary.exclusions, summary.tasks_total,
-    ))
+    let mut out = format!(
+        "adapters: {adapters}\nschemas enqueued: {}\nroutes enqueued: {}\nexclusions: {}\n",
+        summary.schemas_enqueued, summary.routes_enqueued, summary.exclusions,
+    );
+    if !summary.exclusions_by_reason.is_empty() {
+        let reasons: Vec<String> = summary
+            .exclusions_by_reason
+            .iter()
+            .map(|(reason, count)| format!("{reason}={count}"))
+            .collect();
+        out.push_str(&format!("exclusions by reason: {}\n", reasons.join(", ")));
+    }
+    out.push_str(&format!("tasks total: {}\n", summary.tasks_total));
+    write_stdout(&out)
 }
 
 fn print_next_human(batch: &crate::app::NextBatch) -> Result<(), CliError> {

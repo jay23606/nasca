@@ -635,10 +635,16 @@ assembly, and probes. Every reference token escapes `~` as `~0` and `/` as
   `/requestBody` or `/responses/{status}` with `/properties/{property}` (plus
   nested `/properties/...` and `/items`), and nested header fields extend
   `/responses/{status}/headers/{header}` the same way.
-- **Static fallback:** the axum `.fallback(...)` catch-all is reported under
-  the literal path `/*` with transport `static_fallback`. That is a Nasca
-  convention, not OpenAPI path templating, so its operation pointer is
-  `/paths/GET ~1*`.
+- **Static fallback:** the axum `.fallback(...)` / `.fallback_service(...)`
+  catch-all route task is still discovered/drafted with literal path `/*` and
+  transport `static_fallback` (task id `route:GET /*`), but assembly emits it
+  as the top-level `x-static-fallback` object, not under `paths["/*"]`. Its
+  canonical pointer is therefore `/x-static-fallback`, with operation children
+  such as `/x-static-fallback/responses/{status}`, `/x-static-fallback/summary`,
+  and `/x-static-fallback/security`. The emitted YAML shape is:
+  `x-static-fallback: { method: "GET", path: "/*", transport: "static_fallback",
+  responses: { ... } }`; the extension object carries no `x-transport`, and
+  `paths`, `AssembleResult.paths`, and `counts.paths` exclude it.
 
 `pointer_id` is FNV-1a over the canonical spelling. Because a 64-bit hash is
 not collision-free, callers that map pointer strings to `u64` keep a

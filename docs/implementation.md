@@ -178,7 +178,24 @@ pub trait FrameworkAdapter: Send + Sync {
     fn detect(&self, repo: &Path) -> bool;
 
     /// Deterministically discover Phase 1.5 shared schemas and Phase 2 routes.
-    fn discover(&self, repo: &Path, includes: &[GlobPattern]) -> Result<AdapterDiscovery>;
+    /// Defaults to `DiscoverOptions { include_tests: false }`.
+    fn discover(&self, repo: &Path, includes: &[GlobPattern]) -> Result<AdapterDiscovery> {
+        self.discover_with_options(repo, includes, DiscoverOptions::default())
+    }
+
+    /// Deterministically discover schemas, routes, and exclusions with explicit
+    /// options (`include_tests: bool` opts test code back into scanning).
+    /// Adapters that do not implement test-code filtering inherit the default
+    /// delegation to [`Self::discover`].
+    fn discover_with_options(
+        &self,
+        repo: &Path,
+        includes: &[GlobPattern],
+        options: DiscoverOptions,
+    ) -> Result<AdapterDiscovery> {
+        let _ = options;
+        self.discover(repo, includes)
+    }
 
     /// Framework symbol spellings accepted for an HTTP status code (including 200).
     fn status_symbols(&self, code: u16) -> &'static [&'static str];
@@ -191,12 +208,14 @@ pub trait FrameworkAdapter: Send + Sync {
 ### Built-in v1 Adapters
 
 1. **`rust-axum` (`src/adapters/rust_axum.rs`)** — primary target: **Kindread (`ai-ville`)**
+   - **Test-code exclusion (default; issue #86):** whole-repo scanning skips Rust source under any `tests/`, `benches/`, or `examples/` directory segment, and masks token-aware `#[cfg(test)]` / `#![cfg(test)]` / `#[cfg(all(test, ...))]` items (including `mod tests { ... }` blocks, annotated functions/structs/enums with their whole outer-attribute groups, and inner attributes scoped to their enclosing module) before route, function, and serde schema scanning, and resolves out-of-line `#[cfg(test)] mod tests;` / `#[path = "..."]` module declarations (including declarations inside inline modules, with inherited `cfg(test)` and path overrides) to skip their sibling/directory module files. Skipped files and files with skipped `cfg(test)` items are recorded in `AdapterDiscovery.exclusions` as `AdapterExclusion { kind: TestCode, path, reason: "test_code" }`; they are not enqueued as excluded route tasks. `--include-tests` (MCP `include_tests: true`) scans them as before.
    - **Route discovery:** Balanced-token scanner for `.route(...)` (handles multiline calls such as `.route(\n "/api/operator/presets/{name}",\n delete(delete_operator_preset),\n)` and chained handlers like `get(get_runs).post(post_run)`), plus detection of `.fallback(...)` (`static_fallback`) and merged routers (`.merge(...)`).
    - **Transport classification:** Marks SSE endpoints (`Sse<...>`) as `sse`, WebSocket upgrades (`WebSocketUpgrade`) as `websocket`, and SPA/asset fallbacks as `static_fallback`.
    - **Shared schema discovery (Phase 1.5):** Scans `#[derive(..., Serialize, ...)]` / `#[derive(..., Deserialize, ...)]` structs and enums (recording `#[serde(rename = "...")]` / `#[serde(default)]` attributes), producing `schema` tasks eligible for `static` evidence. Each schema surfaces per-property `AdapterProperty` metadata keyed by effective wire name (`rust_name`, `wire_name`, `schema_type`, `required`, optional `item_type`/`type_name`) alongside declaration/property spans; task/claim payloads carry it in `source_spans.property_metadata`, and schema submission anchors `rename_all` wire properties on `rust_name` while emitting the wire name.
    - **Status & OK markers:** `StatusCode::OK`, `StatusCode::CREATED`, `StatusCode::NO_CONTENT`, `StatusCode::BAD_REQUEST`, `StatusCode::UNAUTHORIZED`, `StatusCode::FORBIDDEN`, `StatusCode::NOT_FOUND`, `StatusCode::CONFLICT`, `StatusCode::UNPROCESSABLE_ENTITY`, `StatusCode::INTERNAL_SERVER_ERROR`, etc.; implicit `200` markers `Json(`, `IntoResponse`, `(StatusCode::OK`.
 
 2. **`python-ha` (`src/adapters/python_ha.rs`)** — primary target: **Home Assistant (`home-assistant/core`)**
+   - **Test-code exclusion (default; issue #86):** skips `.py` files under any `tests/` directory segment and files named `test_*.py`, `*_test.py`, or `conftest.py`, recording each as `AdapterExclusion { kind: TestCode, path, reason: "test_code" }`. `--include-tests` / `include_tests: true` scans them as before.
    - **Scoped scanning:** Respects `--include` globs (e.g. `homeassistant/components/{api,history,logbook,config,calendar,camera,intent,search}/**`) so huge monorepos don't scan 2,000 unrelated integrations.
    - **Route discovery:** Scans `class *View(HomeAssistantView):` subclasses, extracting `url`, `extra_urls`, `requires_auth` (default `True`), and `async def get|post|put|patch|delete` methods, classifying `HomeAssistantWebSocket` / `/api/websocket` as `websocket` and `camera_proxy` binary responses as `http` (non-JSON media type).
    - **Shared schema discovery (Phase 1.5):** Scans `TypedDict`, `@dataclass`, and `vol.Schema` helper definitions inside the included components, surfacing per-property `AdapterProperty` metadata keyed by wire name (`rust_name == wire_name` for Python) alongside declaration/property spans.
@@ -440,10 +459,34 @@ share, with every reference token escaped (`~` → `~0`, `/` → `~1`):
   `/description`. Inline request/response object fields extend the pointer
   with `/properties/{property}` (and nested `/properties/...` / `/items`)
   beneath `/requestBody` or `/responses/{status}`, and nested header fields
-  extend `/responses/{status}/headers/{header}` the same way. The axum
-  `.fallback(...)` catch-all is reported under the literal path `/*` with
-  transport `static_fallback` — a nasca convention, not OpenAPI path
-  templating — so its operation pointer is `/paths/GET ~1*`.
+  extend `/responses/{status}/headers/{header}` the same way.
+- **Static fallback:** the axum `.fallback(...)` / `.fallback_service(...)`
+  catch-all is still discovered and claimed as a route task with path `/*`
+  and transport `static_fallback` (its task id / operation anchor remain
+  `route:GET /*` and `GET /*`). Its route-fragment pointer is the dedicated
+  top-level extension pointer `/x-static-fallback` (not `/paths/GET ~1*`),
+  with operation children such as `/x-static-fallback/summary`,
+  `/x-static-fallback/responses/{status}`, `/x-static-fallback/security`, and
+  inline `/properties/...` / `/items`. Assembly emits the canonical
+  `static_fallback` + `/*` route fragment as a top-level object:
+
+  ```yaml
+  x-static-fallback:
+    method: "GET"
+    path: "/*"
+    transport: "static_fallback"
+    # summary/description/parameters/requestBody/responses/security as verified
+    responses:
+      "200":
+        description: "OK"
+  ```
+
+  It is never emitted under `paths["/*"]` (and carries no `x-transport`
+  child). `paths`, `AssembleResult.paths`, and `counts.paths` count only
+  `paths` keys (so a fallback-only assembly reports `paths: 0`, `routes: 1`);
+  `evidence.json` has `/x-static-fallback` (cited by the fallback
+  operation citation) plus its child pointers. Non-`/*` `static_fallback`
+  routes are not treated as the canonical extension.
 
 `pointer_id(pointer)` is FNV-1a over the canonical spelling (same discipline as
 the route-path identity). Because a 64-bit hash is not collision-free, any
@@ -484,7 +527,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Operation | CLI Subcommand (`--json` supported on all) | MCP Tool (`nasca mcp`) | Purpose |
 |---|---|---|---|
 | Init workspace | `nasca init [REPO] [--repin]` | `nasca_init` | Initialize `.nasca/state.db`, pin repo root + git SHA; report drift and keep the old pin unless `--repin`/`repin: true` |
-| Discover | `nasca discover [REPO] [--include GLOB...]` | `nasca_discover` | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + exclusions |
+| Discover | `nasca discover [REPO] [--include GLOB...] [--include-tests]` | `nasca_discover` (`include`, `include_tests`) | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + route exclusions; test code excluded by default with `exclusions_by_reason.test_code` |
 | Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N]` | `nasca_next` | Lease next batch with source spans + verified `$ref` schema index |
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, return counts + `task_status` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
@@ -531,6 +574,14 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   `{"error":{"code":"<kind>","message":"<message>"}}` JSON envelope; they never
   crash or tear down the server. Unknown tool names return a protocol
   `invalidParams` error.
+- **Discovery summary:** `DiscoverSummary` includes `exclusions_by_reason`
+  (a sorted map counting every adapter-reported exclusion entry by reason,
+  including `test_code` file exclusions and route exclusions such as
+  `route_service`); `exclusions` continues to count excluded route task rows
+  only, and `test_code` exclusions create no rows in `tasks`. CLI human
+  output prints `exclusions by reason: ...` when non-empty. `nasca_discover`
+  accepts optional `include` string array and `include_tests` boolean
+  (default `false`).
 - **Wired tools:** All nine tools from issue #58 are advertised.
   `nasca_probe` is wired to `App::probe` and returns the same structured
   `ProbeAppResult` as `nasca probe --json` (default config
@@ -758,7 +809,7 @@ expect_status = [200, 204]
 
 ### Target A: Kindread (`nrynss/ai-ville`, local repo `/home/nryn/work/ai-ville`)
 
-- **Surface:** Rust `axum` + SQLite in `sim/src/server.rs` (20 `.route(` registrations yielding 21 operations across `/api/runs/*`, `/api/operator/*`, `/healthz`, `/api/health`, plus SSE `/api/runs/{id}/replay/stream` and WebSocket `/ws/runs/{id}`, 1 static fallback, 2 MCP routes, and 1 test-fixture route; measured in `docs/benchmarks/kindread.mdx`: 25 route tasks / 25 operations across 24 paths, plus 3 exclusions).
+- **Surface:** Rust `axum` + SQLite in `sim/src/server.rs` (20 `.route(` registrations yielding 21 operations across `/api/runs/*`, `/api/operator/*`, `/healthz`, `/api/health`, plus SSE `/api/runs/{id}/replay/stream` and WebSocket `/ws/runs/{id}`, 1 static fallback, and 2 MCP routes). Under default discovery (issue #86, re-verified) this is 24 route tasks (23 `paths` operations plus the `GET /*` fallback drafted as `x-static-fallback`) and 2 route exclusions; `--include-tests` restores the test-fixture `POST /chat/completions` (25 route tasks / 3 exclusions). The `docs/benchmarks/kindread.mdx` scorecard numbers predate the policy change and are annotated there.
 - **Evidence mix:** Typed `serde` structs (`domain.rs`, `protocol.rs`, `operator.rs`) give `static` schemas alongside inline `serde_json::json!{}` payloads (`cited`).
 - **Live probing:** Boots in <1s against a throwaway SQLite DB using `MockBrain` and `allow_ungated_writes` (plus a gated run to probe `401` auth rejection on `/api/operator/*`).
 - **Drift demo:** Run Nasca against an earlier commit and `HEAD` (160 commits total) and diff with a current `vimanam`.

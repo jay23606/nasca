@@ -58,7 +58,7 @@ From the root of the repository you want to spec:
 
 ```bash
 nasca init                      # creates .nasca/state.db and pins repo root + git SHA
-nasca discover                  # enqueues schema, route, and exclusion tasks
+nasca discover                  # enqueues schema, route, and route-exclusion tasks (test code excluded; --include-tests opts in)
 nasca next --kind schema --batch 1   # prints a claim_id and self-contained source_spans
 # draft a typed DraftFragment (schema or route, never raw OpenAPI YAML)
 nasca submit - --claim-id "$CLAIM_ID" < fragment.json
@@ -161,7 +161,14 @@ linked reports.
 
 ### Kindread (`ai-ville`)
 
-| Metric | Result |
+Baseline numbers below were measured before the issue #86 test-code exclusion
+and `x-static-fallback` policy change; current default discovery re-verifies
+24 production route tasks (23 ordinary operations + the `GET /*` fallback
+task; no test-fixture `POST /chat/completions`) with `exclusions_by_reason`
+`route_service: 2, test_code: 52`. See the benchmark annotation for details
+and `--include-tests` opt-in.
+
+| Metric | Result (baseline, pre-#86, except as noted) |
 |---|---|
 | Routes | 25 covered / 28 route tasks (25 done, 0 pending, 0 claimed, 3 excluded); 25 operations across 24 paths |
 | Schemas | 156 discovered / 156 drafted and done; 14 component schemas referenced by route `$ref`s |
@@ -190,7 +197,8 @@ Full report: [Home Assistant benchmark](https://vimanam.dev/nasca/benchmarks/hom
 1. **Init** — `nasca init` creates `.nasca/state.db` (SQLite WAL) and pins
    repo root, git SHA, and detected adapters.
 2. **Discover** — adapters (`rust-axum`, `python-ha`) enqueue shared schema
-   tasks, route tasks, and exclusions; `--include` globs scope large repos.
+   tasks, route tasks, and exclusions; `--include` globs scope large repos and
+   test code is excluded by default (`--include-tests` opts in).
 3. **Next** — claims a batch with a lease, `source_spans`, and the verified
    `$ref` schema index; schemas are claimed before routes.
 4. **Draft + submit** — agents draft typed `DraftFragment` JSON; the citation

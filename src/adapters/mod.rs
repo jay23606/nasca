@@ -349,28 +349,90 @@ impl AdapterSchema {
     }
 }
 
-/// One route an adapter deliberately excluded from route tasks.
+/// Discovery options shared by the CLI, MCP server, and [`AdapterRegistry`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiscoverOptions {
+    /// Scan test code (`tests/`, `benches/`, `examples/`, `#[cfg(test)]`
+    /// items, Python `test_*.py`/`*_test.py`/`conftest.py`) as API surface
+    /// instead of excluding it with reason `test_code`.
+    pub include_tests: bool,
+}
+
+impl DiscoverOptions {
+    /// Default discovery: production code only, test code excluded.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            include_tests: false,
+        }
+    }
+
+    /// Set whether test code is scanned as API surface.
+    #[must_use]
+    pub const fn with_include_tests(mut self, include_tests: bool) -> Self {
+        self.include_tests = include_tests;
+        self
+    }
+}
+
+/// Whether an [`AdapterExclusion`] describes a route or skipped test source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExclusionKind {
+    /// A route path the adapter excluded (for example `route_service`).
+    #[default]
+    Route,
+    /// Test code skipped by default (`reason = "test_code"`); `path` is a
+    /// repo-relative source file/directory path rather than a route path.
+    TestCode,
+}
+
+/// One route or test-source exclusion reported by an adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterExclusion {
-    /// HTTP method of the excluded route.
+    /// HTTP method of the excluded route (ignored for [`ExclusionKind::TestCode`]).
     pub method: Method,
-    /// Raw route path as declared in the source.
+    /// Raw route path for route exclusions, or the repo-relative source path
+    /// for [`ExclusionKind::TestCode`].
     pub path: String,
-    /// Why the route was excluded (stable machine-readable reason).
+    /// Why the exclusion was reported (stable machine-readable reason, e.g.
+    /// `route_service` or `test_code`).
     pub reason: String,
+    /// Distinguishes route exclusions from skipped test sources.
+    pub kind: ExclusionKind,
 }
 
 impl AdapterExclusion {
-    /// Construct an exclusion.
+    /// Construct a route exclusion.
     #[must_use]
     pub fn new(method: Method, path: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             method,
             path: path.into(),
             reason: reason.into(),
+            kind: ExclusionKind::Route,
         }
     }
+
+    /// Construct a test-code exclusion for a repo-relative source path.
+    #[must_use]
+    pub fn test_code(path: impl Into<String>) -> Self {
+        Self {
+            method: Method::Get,
+            path: path.into(),
+            reason: REASON_TEST_CODE.to_owned(),
+            kind: ExclusionKind::TestCode,
+        }
+    }
+
+    /// Whether this excludes skipped test code rather than a route.
+    #[must_use]
+    pub const fn is_test_code(&self) -> bool {
+        matches!(self.kind, ExclusionKind::TestCode)
+    }
 }
+
+/// Stable exclusion reason for test code skipped by default.
+pub const REASON_TEST_CODE: &str = "test_code";
 
 /// Framework-specific deterministic scanner.
 ///
@@ -382,12 +444,29 @@ pub trait FrameworkAdapter: Send + Sync {
     /// Cheap auto-detection on a target repository.
     fn detect(&self, repo: &Path) -> bool;
 
-    /// Deterministically discover Phase 1.5 shared schemas and Phase 2 routes.
+    /// Deterministically discover Phase 1.5 shared schemas and Phase 2 routes
+    /// with default options (test code excluded unless the adapter is asked
+    /// to include it).
     fn discover(
         &self,
         repo: &Path,
         includes: &[GlobPattern],
-    ) -> Result<AdapterDiscovery, AdapterError>;
+    ) -> Result<AdapterDiscovery, AdapterError> {
+        self.discover_with_options(repo, includes, DiscoverOptions::default())
+    }
+
+    /// Deterministically discover schemas, routes, and exclusions with
+    /// explicit options. Adapters that do not implement test-code filtering
+    /// inherit the default delegation to [`Self::discover`].
+    fn discover_with_options(
+        &self,
+        repo: &Path,
+        includes: &[GlobPattern],
+        options: DiscoverOptions,
+    ) -> Result<AdapterDiscovery, AdapterError> {
+        let _ = options;
+        self.discover(repo, includes)
+    }
 
     /// Framework symbol spellings accepted for HTTP status `code` — including
     /// `200` (e.g. `StatusCode::OK`, `HTTPStatus.OK`), since the rule-5 anchor
@@ -658,20 +737,36 @@ impl AdapterRegistry {
         repo: &Path,
         includes: &[GlobPattern],
     ) -> Result<RegistryDiscovery, AdapterError> {
+        self.discover_with_options(repo, includes, DiscoverOptions::default())
+    }
+
+    /// Like [`Self::discover`], with explicit [`DiscoverOptions`].
+    pub fn discover_with_options(
+        &self,
+        repo: &Path,
+        includes: &[GlobPattern],
+        options: DiscoverOptions,
+    ) -> Result<RegistryDiscovery, AdapterError> {
         let mut discoveries: Vec<(&'static str, AdapterDiscovery)> = Vec::new();
         for adapter in &self.adapters {
             if !adapter.detect(repo) {
                 continue;
             }
             let id = adapter.id();
-            let discovery = adapter.discover(repo, includes).map_err(|err| {
-                AdapterError::new(format!("adapter {id} discovery failed: {err}"))
-            })?;
+            let discovery = adapter
+                .discover_with_options(repo, includes, options)
+                .map_err(|err| {
+                    AdapterError::new(format!("adapter {id} discovery failed: {err}"))
+                })?;
             for route in &discovery.routes {
                 validate_adapter_path(id, "route", &route.path)?;
             }
             for exclusion in &discovery.exclusions {
-                validate_adapter_path(id, "exclusion", &exclusion.path)?;
+                if exclusion.is_test_code() {
+                    validate_source_path(id, &exclusion.path)?;
+                } else {
+                    validate_adapter_path(id, "exclusion", &exclusion.path)?;
+                }
             }
             discoveries.push((id, discovery));
         }
@@ -721,9 +816,14 @@ impl AdapterRegistry {
         }
 
         let mut seen_exclusions: HashSet<RouteKey> = HashSet::new();
+        let mut seen_source_exclusions: HashSet<String> = HashSet::new();
         for (_, discovery) in &discoveries {
             for exclusion in &discovery.exclusions {
-                if seen_exclusions.insert(route_key(exclusion.method, &exclusion.path)) {
+                if exclusion.is_test_code() {
+                    if seen_source_exclusions.insert(exclusion.path.clone()) {
+                        result.exclusions.push(exclusion.clone());
+                    }
+                } else if seen_exclusions.insert(route_key(exclusion.method, &exclusion.path)) {
                     result.exclusions.push(exclusion.clone());
                 }
             }
@@ -925,6 +1025,24 @@ fn validate_adapter_path(adapter_id: &str, kind: &str, path: &str) -> Result<(),
     Err(AdapterError::new(format!(
         "adapter {adapter_id} emitted invalid {kind} path {path:?}: must start with '/' and \
          contain no whitespace or control characters"
+    )))
+}
+
+/// Validate a repo-relative test-code exclusion path (non-empty, not
+/// absolute, and without `..` traversal segments).
+fn validate_source_path(adapter_id: &str, path: &str) -> Result<(), AdapterError> {
+    let clean = !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\0')
+        && !path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..");
+    if clean {
+        return Ok(());
+    }
+    Err(AdapterError::new(format!(
+        "adapter {adapter_id} emitted invalid test-code exclusion path {path:?}: must be a \
+         non-empty repo-relative path without '.' or '..' segments"
     )))
 }
 

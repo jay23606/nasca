@@ -23,18 +23,15 @@
 //!   `$ref: "#/components/schemas/{escaped name}"` and are checked for
 //!   closure before rendering (a dangling ref is [`EmitError::DanglingRef`]).
 //!   Unused schemas are still emitted; hygiene reports them later.
-//! - All discovered routes are emitted under `paths` (including SSE,
-//!   WebSocket, and static-fallback routes). Non-HTTP transports carry an
-//!   `x-transport` extension (`sse`, `websocket`, `static_fallback`) on the
-//!   operation; plain HTTP omits the extension.
+//! - Discovered routes are emitted under `paths` (including SSE and
+//!   WebSocket routes). Non-HTTP transports carry an `x-transport` extension
+//!   (`sse`, `websocket`) on the operation; plain HTTP omits the extension.
 //! - The rust-axum adapter reports an axum `.fallback(...)` /
-//!   `.fallback_service(...)` catch-all route under the literal path key
-//!   `/*` with transport `static_fallback`. This emitter keeps that path key
-//!   verbatim: `/*` is a nasca convention for the otherwise-unmatched
-//!   fallback handler, **not** OpenAPI path templating (OpenAPI templates use
-//!   `{param}` and give `*` no wildcard meaning in a path key). The operation
-//!   is emitted under `paths["/*"]` with `x-transport: "static_fallback"`,
-//!   and its evidence pointer is `/paths/GET ~1*`.
+//!   `.fallback_service(...)` catch-all route under the literal path `/*`
+//!   with transport `static_fallback`, but assembly places it in a top-level
+//!   `x-static-fallback` extension object (method, path, transport, and the
+//!   operation fields), never under `paths["/*"]`. Its evidence pointer is
+//!   `/x-static-fallback` with children such as `/x-static-fallback/responses/200`.
 //!
 //! # Canonical JSON Pointers and the evidence sidecar
 //!
@@ -162,7 +159,10 @@ use crate::core::fragment::{
 };
 use crate::io::citation_reader::VerifiedElement;
 pub use crate::io::pointer::security_scheme_pointer;
-use crate::io::pointer::{append_token, escape_token, route_pointer, schema_pointer};
+use crate::io::pointer::{
+    append_token, escape_token, is_static_fallback_route, route_pointer, schema_pointer,
+    static_fallback_pointer,
+};
 
 /// One verified evidence entry keyed by its canonical JSON Pointer.
 ///
@@ -588,7 +588,7 @@ pub fn emit(input: &EmitInput<'_>) -> Result<EmitOutput, EmitError> {
         entries: BTreeMap::new(),
     };
 
-    let paths = emitter.build_paths(input.routes)?;
+    let (paths, static_fallback) = emitter.build_paths(input.routes)?;
 
     let mut sorted_schemas: Vec<&SchemaFragment> = input.schemas.iter().collect();
     sorted_schemas.sort_by(|a, b| a.name.cmp(&b.name));
@@ -618,6 +618,9 @@ pub fn emit(input: &EmitInput<'_>) -> Result<EmitOutput, EmitError> {
         root.push(("servers".to_owned(), Yaml::Seq(servers)));
     }
     root.push(("paths".to_owned(), paths));
+    if let Some(static_fallback) = static_fallback {
+        root.push(("x-static-fallback".to_owned(), static_fallback));
+    }
     if let Some(components) = components {
         root.push(("components".to_owned(), components));
     }
@@ -918,10 +921,21 @@ impl Emitter<'_> {
         }
     }
 
-    fn build_paths(&mut self, routes: &[RouteFragment]) -> Result<Yaml, EmitError> {
+    fn build_paths(&mut self, routes: &[RouteFragment]) -> Result<(Yaml, Option<Yaml>), EmitError> {
         let mut grouped: BTreeMap<&str, Vec<&RouteFragment>> = BTreeMap::new();
+        let mut static_fallback: Option<&RouteFragment> = None;
         for route in routes {
-            grouped.entry(route.path.as_str()).or_default().push(route);
+            if is_static_fallback_route(route) {
+                if static_fallback.is_some() {
+                    return Err(EmitError::DuplicateOperation {
+                        method: route.method.as_str().to_owned(),
+                        path: route.path.clone(),
+                    });
+                }
+                static_fallback = Some(route);
+            } else {
+                grouped.entry(route.path.as_str()).or_default().push(route);
+            }
         }
         let mut paths = Vec::new();
         for (path, mut path_routes) in grouped {
@@ -937,11 +951,19 @@ impl Emitter<'_> {
             let mut item = Vec::new();
             for route in path_routes {
                 let method_key = route.method.as_str().to_ascii_lowercase();
-                item.push((method_key, self.build_route(route)?));
+                let pointer = route_pointer(route.method.as_str(), &route.path);
+                item.push((method_key, self.build_route(route, &pointer, false)?));
             }
             paths.push((path.to_owned(), Yaml::Map(item)));
         }
-        Ok(Yaml::Map(paths))
+        let static_fallback = match static_fallback {
+            Some(route) => {
+                let pointer = static_fallback_pointer();
+                Some(self.build_route(route, &pointer, true)?)
+            }
+            None => None,
+        };
+        Ok((Yaml::Map(paths), static_fallback))
     }
 
     fn build_components(
@@ -1066,8 +1088,13 @@ impl Emitter<'_> {
         Ok(Yaml::Map(entries))
     }
 
-    fn build_route(&mut self, route: &RouteFragment) -> Result<Yaml, EmitError> {
-        let pointer = route_pointer(route.method.as_str(), &route.path);
+    fn build_route(
+        &mut self,
+        route: &RouteFragment,
+        pointer: &str,
+        static_fallback: bool,
+    ) -> Result<Yaml, EmitError> {
+        let pointer = pointer.to_owned();
         self.record_structural(&pointer, Evidence::Cited, &route.operation_citation)?;
         let summary_pointer = append_token(&pointer, "summary");
         let description_pointer = append_token(&pointer, "description");
@@ -1080,6 +1107,17 @@ impl Emitter<'_> {
         }
 
         let mut entries = Vec::new();
+        if static_fallback {
+            entries.push((
+                "method".to_owned(),
+                Yaml::Str(route.method.as_str().to_owned()),
+            ));
+            entries.push(("path".to_owned(), Yaml::Str(route.path.clone())));
+            entries.push((
+                "transport".to_owned(),
+                Yaml::Str(route.transport.as_str().to_owned()),
+            ));
+        }
         if let Some(summary) = &route.summary {
             entries.push(("summary".to_owned(), Yaml::Str(summary.clone())));
         }
@@ -1122,7 +1160,7 @@ impl Emitter<'_> {
                 )])]),
             ));
         }
-        if route.transport != Transport::Http {
+        if route.transport != Transport::Http && !static_fallback {
             entries.push((
                 "x-transport".to_owned(),
                 Yaml::Str(route.transport.as_str().to_owned()),
@@ -3055,14 +3093,12 @@ components:
     }
 
     #[test]
-    fn static_fallback_route_uses_literal_wildcard_path_key_and_x_transport() {
-        // Convention (see the module docs and `io::pointer`): the rust-axum
-        // adapter reports an axum `.fallback(...)` catch-all under the literal
-        // path key `/*` with transport `static_fallback`. `/*` is nasca's
-        // fixed fallback spelling, NOT OpenAPI path templating (which uses
-        // `{param}` and gives `*` no wildcard meaning), so the emitter keeps
-        // the path key verbatim and tags the operation with
-        // `x-transport: static_fallback`. FALLBACK_PATH is unchanged.
+    fn static_fallback_route_emits_top_level_x_static_fallback() {
+        // The rust-axum adapter still reports the fallback as `GET /*` with
+        // transport `static_fallback` so it can be claimed and drafted, but
+        // assembly emits it as the top-level `x-static-fallback` extension
+        // object, never under `paths["/*"]`. Its evidence pointer is
+        // `/x-static-fallback` with operation children beneath it.
         let mut responses = BTreeMap::new();
         responses.insert(
             "200".to_owned(),
@@ -3091,20 +3127,98 @@ components:
         };
         let output = emit(&EmitInput::new(&[], &[route], &[])).expect("emit fallback");
         assert!(
-            output.yaml.contains("  \"/*\":\n    get:\n"),
+            !output.yaml.contains("  \"/*\":\n"),
+            "fallback must not be emitted under paths: {}",
+            output.yaml
+        );
+        assert!(output.yaml.contains("paths: {}\n"), "{}", output.yaml);
+        assert!(
+            output
+                .yaml
+                .contains("x-static-fallback:\n  method: \"GET\"\n  path: \"/*\"\n  transport: \"static_fallback\"\n"),
+            "{}",
+            output.yaml
+        );
+        assert!(
+            output.yaml.contains("  responses:\n    \"200\":"),
+            "{}",
+            output.yaml
+        );
+        assert!(
+            !output.yaml.contains("x-transport"),
+            "fallback transport is carried by the transport field: {}",
+            output.yaml
+        );
+        let elements = evidence_map(&output.evidence_json);
+        assert!(elements.contains_key("/x-static-fallback"));
+        assert!(elements.contains_key("/x-static-fallback/responses/200"));
+        assert!(!elements.contains_key("/paths/GET ~1*"));
+        assert_eq!(
+            elements["/x-static-fallback"]["citation"]["start_line"],
+            serde_json::json!(1)
+        );
+    }
+
+    #[test]
+    fn static_fallback_route_emits_summary_and_security_under_x_static_fallback() {
+        let mut responses = BTreeMap::new();
+        responses.insert(
+            "200".to_owned(),
+            ResponseDraft {
+                content_type: Some("text/html".to_owned()),
+                schema_ref: None,
+                properties: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                citation: citation("sim/src/server.rs", 10, 10, "StatusCode::OK"),
+                description: None,
+            },
+        );
+        let route = RouteFragment {
+            task_id: "route:GET /*".to_owned(),
+            method: Method::Get,
+            path: "/*".to_owned(),
+            transport: Transport::StaticFallback,
+            operation_citation: citation("sim/src/server.rs", 1, 1, ".fallback(static_fallback)"),
+            handler_citation: citation("sim/src/server.rs", 2, 2, "async fn static_fallback()"),
+            summary: Some("Static fallback page.".to_owned()),
+            description: None,
+            security: Some(crate::core::fragment::SecurityDraft {
+                scheme: "bearer".to_owned(),
+                name: "operatorPasscode".to_owned(),
+                header_name: None,
+                citation: citation("sim/src/server.rs", 3, 3, "require_auth"),
+            }),
+            parameters: Vec::new(),
+            request_body: None,
+            responses,
+        };
+        let output = emit(&EmitInput::new(&[], &[route], &[])).expect("emit fallback");
+        assert!(
+            output.yaml.contains("x-static-fallback:\n"),
             "{}",
             output.yaml
         );
         assert!(
             output
                 .yaml
-                .contains("      x-transport: \"static_fallback\"\n"),
+                .contains("  summary: \"Static fallback page.\"\n"),
+            "{}",
+            output.yaml
+        );
+        assert!(
+            output
+                .yaml
+                .contains("  security:\n    - operatorPasscode: []\n"),
             "{}",
             output.yaml
         );
         let elements = evidence_map(&output.evidence_json);
-        assert!(elements.contains_key("/paths/GET ~1*"));
-        assert!(elements.contains_key("/paths/GET ~1*/responses/200"));
+        assert!(elements.contains_key("/x-static-fallback"));
+        assert!(elements.contains_key("/x-static-fallback/summary"));
+        assert!(elements.contains_key("/x-static-fallback/security"));
+        assert!(elements["/x-static-fallback/summary"]["evidence"] == "inferred");
+        assert!(elements["/x-static-fallback/security"]["evidence"] == "cited");
+        assert!(!elements.contains_key("/paths/GET ~1*"));
     }
 
     #[test]

@@ -245,6 +245,7 @@ fn parser_discover_includes_and_repo_positional() {
                 args.include,
                 vec!["src/**".to_owned(), "tests/**".to_owned()]
             );
+            assert!(!args.include_tests);
         }
         other => panic!("expected discover, got {other:?}"),
     }
@@ -423,7 +424,51 @@ fn discover_json_with_axum_fixture() {
     assert_eq!(summary["schemas_enqueued"], 1);
     assert_eq!(summary["routes_enqueued"], 1);
     assert_eq!(summary["exclusions"], 1);
+    assert_eq!(summary["exclusions_by_reason"]["route_service"], 1);
     assert_eq!(summary["tasks_total"], 3);
+
+    let with_tests = run_args(["discover", repo_str(&repo), "--include-tests", "--json"]);
+    let summary_with_tests = parse_stdout_json(&with_tests);
+    assert_eq!(summary_with_tests["routes_enqueued"], 1);
+}
+
+#[test]
+fn discover_include_tests_flag_parses_and_scans_test_code() {
+    let cli = Cli::try_parse_from(["nasca", "discover", "--include-tests"])
+        .expect("parse discover --include-tests");
+    match cli.command {
+        CliCommand::Discover(args) => assert!(args.include_tests),
+        other => panic!("expected discover, got {other:?}"),
+    }
+
+    let test_source = r#"use axum::{Router, routing::get};
+fn build() -> Router {
+    Router::new().route("/api/test-only", get(test_route))
+}
+async fn test_route() {}
+"#;
+    let (_dir, repo) = write_repo(&[
+        ("Cargo.toml", AXUM_CARGO),
+        ("src/server.rs", AXUM_SOURCE),
+        ("tests/route_test.rs", test_source),
+    ]);
+    let init = run_args(["init", repo_str(&repo), "--json"]);
+    parse_stdout_json(&init);
+
+    let default = run_args(["discover", repo_str(&repo), "--json"]);
+    let default_summary = parse_stdout_json(&default);
+    assert_eq!(default_summary["routes_enqueued"], 1);
+    assert_eq!(default_summary["exclusions_by_reason"]["test_code"], 1);
+
+    let included = run_args(["discover", repo_str(&repo), "--include-tests", "--json"]);
+    let included_summary = parse_stdout_json(&included);
+    assert_eq!(included_summary["routes_enqueued"], 2);
+    assert!(
+        included_summary["exclusions_by_reason"]
+            .get("test_code")
+            .is_none(),
+        "{included_summary}"
+    );
 }
 
 #[test]

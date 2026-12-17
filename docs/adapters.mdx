@@ -25,11 +25,28 @@ pub trait FrameworkAdapter: Send + Sync {
     fn detect(&self, repo: &Path) -> bool;
 
     /// Deterministically discover Phase 1.5 shared schemas and Phase 2 routes.
+    /// Defaults to `DiscoverOptions { include_tests: false }`.
     fn discover(
         &self,
         repo: &Path,
         includes: &[GlobPattern],
-    ) -> Result<AdapterDiscovery, AdapterError>;
+    ) -> Result<AdapterDiscovery, AdapterError> {
+        self.discover_with_options(repo, includes, DiscoverOptions::default())
+    }
+
+    /// Discover schemas, routes, and exclusions with explicit options
+    /// (`include_tests: true` scans test code as API surface). Adapters that
+    /// do not implement test-code filtering inherit the default delegation to
+    /// [`Self::discover`].
+    fn discover_with_options(
+        &self,
+        repo: &Path,
+        includes: &[GlobPattern],
+        options: DiscoverOptions,
+    ) -> Result<AdapterDiscovery, AdapterError> {
+        let _ = options;
+        self.discover(repo, includes)
+    }
 
     /// Framework symbol spellings accepted for HTTP status `code` — including
     /// `200` (e.g. `StatusCode::OK`, `HTTPStatus.OK`), since the rule-5 anchor
@@ -65,11 +82,14 @@ pub struct AdapterDiscovery {
   (`AdapterProperty` entries keyed by effective wire/OpenAPI property name,
   each with `rust_name`, `wire_name`, `schema_type`, `required`, optional
   `item_type`, and optional `type_name`). Its `task_id` is `schema:<name>`.
-- `AdapterExclusion` carries `method`, raw `path`, and a stable
-  machine-readable `reason`. Exclusions become stored task rows with id
-  `exclude:<METHOD> <path>`, `kind = requeue`, and `status = excluded`; they
-  are counted under route coverage, never claimed by `nasca next`, and never
-  treated as hygiene requeue work.
+- `AdapterExclusion` carries `method`, `path`, a stable machine-readable
+  `reason`, and `kind` (`Route` or `TestCode`). Route exclusions become stored
+  task rows with id `exclude:<METHOD> <path>`, `kind = requeue`, and
+  `status = excluded`; they are counted under route coverage, never claimed by
+  `nasca next`, and never treated as hygiene requeue work. Test-code
+  exclusions (`reason = "test_code"`) carry a repo-relative source file path
+  and are reported in `AdapterDiscovery.exclusions` and
+  `DiscoverSummary.exclusions_by_reason`; they create no task rows.
 - `AdapterError` is a string error type. An adapter failure aborts the whole
   registry discovery with a message naming the adapter.
 
@@ -83,11 +103,14 @@ in deterministic order:
 
 `register` rejects a duplicate adapter id. `adapter_ids` and `detect_all(repo)`
 return ids in registration order; `detect_all` is what `nasca init` records as
-the detected adapters. `discover(repo, includes)` runs only adapters whose
-`detect(repo)` returns true, validates every emitted route and exclusion path
-(non-empty, starting with `/`, no whitespace or control characters), and
+the detected adapters. `discover(repo, includes)` (default `DiscoverOptions { include_tests: false }`)
+or `discover_with_options(repo, includes, options)` runs only adapters whose
+`detect(repo)` returns true, validates every emitted route and route-exclusion
+path (non-empty, starting with `/`, no whitespace or control characters),
+validates test-code exclusion paths as clean repo-relative source paths, and
 merges the results as described below. A bad path or adapter error aborts the
-whole discovery.
+whole discovery. `--include-tests` (CLI) and `include_tests: true` (MCP)
+forward `DiscoverOptions { include_tests: true }`.
 
 ### Anchor-rule union
 
@@ -214,6 +237,34 @@ Detection is bounded to skip hidden directories and `target`, `vendor`,
 `node_modules`; it inspects at most 256 files, depth 8, and only files up to
 1 MB.
 
+### Test-code exclusion (default, issue #86)
+
+Whole-repo discovery treats test code as non-API by default:
+`DiscoverOptions.include_tests` defaults to `false`. The built-in adapters
+skip it and record each skipped source in `AdapterDiscovery.exclusions` as
+`AdapterExclusion { kind: TestCode, path, reason: "test_code" }`:
+
+- **`rust-axum`:** `.rs` files under any repo-relative `tests/`, `benches/`,
+  or `examples/` directory segment; plus token-aware `#[cfg(test)]`,
+  `#![cfg(test)]`, and `#[cfg(all(test, ...))]` items (including
+  `mod tests { ... }` blocks and annotated functions/structs/enums with their
+  whole outer-attribute groups; inner attributes are scoped to their enclosing
+  module). Out-of-line `#[cfg(test)] mod tests;` and `#[path = "..."]` module
+  declarations also exclude their resolved sibling/directory module files,
+  including declarations nested inside inline modules. The
+  scanner masks those spans for route, function, and schema scans while
+  preserving byte offsets/line numbers for citations; each skipped file itself
+  is recorded as a `test_code` exclusion.
+- **`python-ha`:** `.py` files under any `tests/` directory segment, plus
+  files named `test_*.py`, `*_test.py`, or `conftest.py`.
+
+`nasca discover --include-tests` or MCP `nasca_discover` with
+`include_tests: true` opts back into scanning them. Test-code exclusions are
+not enqueued as `exclude:` route tasks; `DiscoverSummary.exclusions` still
+counts route-exclusion tasks, while `DiscoverSummary.exclusions_by_reason`
+counts every adapter-reported exclusion entry by reason (`test_code`,
+`route_service`, ...).
+
 ### Route and transport discovery
 
 The scanner is a balanced-token scanner over `.rs` files (sorted by
@@ -231,9 +282,13 @@ repo-relative path). It skips string literals, char literals, comments, and
   expressions. Unknown handlers fall back to `http` with the operation
   citation as the handler citation.
 - **`.fallback(...)` and `.fallback_service(...)`:** emit one canonical
-  `GET /*` route with transport `static_fallback`. The operation citation must
-  anchor the balanced fallback declaration; if it cannot, the route becomes an
-  exclusion with reason `operation_citation_exceeds_span_cap`.
+  `GET /*` route task with transport `static_fallback`. The operation citation
+  must anchor the balanced fallback declaration; if it cannot, the route
+  becomes an exclusion with reason `operation_citation_exceeds_span_cap`.
+  During assembly a canonical `static_fallback` + `/*` route fragment is
+  emitted as the top-level `x-static-fallback` extension object (pointer
+  `/x-static-fallback`), not under `paths["/*"]`; see
+  [the OpenAPI emitter docs](./evidence-and-citations.mdx#canonical-pointer-scheme).
 - **`.merge(...)`:** the scanner keeps scanning inside the merged router
   expression, so inline `Router::new().route(...)` arguments are found.
   Routes in separately defined merged routers are found by their own file
@@ -554,7 +609,11 @@ can never override a deterministic adapter route or emit `observed` evidence.
    bounded file walk rather than parsing the whole repository. Skip hidden and
    build/dependency directories, and bound depth, file count, and file size
    (the built-in adapters use 256 files, depth 8, 1 MB).
-5. **Produce exact citations within the cap.** Use a line map (the built-in
+5. **Respect `DiscoverOptions`.** Inherit the default `discover_with_options`
+   delegation or implement test-code filtering; when skipping test code, emit
+   `AdapterExclusion::test_code(repo_relative_path)` rather than silently
+   dropping it, and only scan test code when `options.include_tests` is true.
+6. **Produce exact citations within the cap.** Use a line map (the built-in
    `rust_axum::LineMap` style) to cite exact 1-based inclusive source lines.
    `Citation.snippet` must be the verbatim source lines. Every span must
    satisfy `end_line - start_line <= 15` (at most 16 consecutive lines), and
@@ -562,16 +621,16 @@ can never override a deterministic adapter route or emit `observed` evidence.
    window; choose the smallest deterministic window that both fits and
    anchors. Citations must be repo-relative paths to real files inside the
    repository.
-6. **Fail closed on unsupported forms.** Emit an `AdapterExclusion` with a
+7. **Fail closed on unsupported forms.** Emit an `AdapterExclusion` with a
    stable reason for route forms that cannot be parsed or anchored within the
    span cap (for example service routes, unresolved method routers, dynamic
    URLs, or cross-file inherited handlers) rather than fabricating a citation
    or silently dropping the route. Validate every emitted route/exclusion path
    as a valid route path; the registry rejects invalid paths.
-7. **Respect include globs.** Walk only files whose repo-relative path matches
+8. **Respect include globs.** Walk only files whose repo-relative path matches
    an `--include` pattern when patterns are supplied; an empty include list
    scans the traversed tree.
-8. **Never emit evidence or verified status.** Adapters emit claims with
+9. **Never emit evidence or verified status.** Adapters emit claims with
    `discovery_source = AdapterStatic` and schemas with
    `source_kind = DeterministicStatic` only when truly adapter-derived. The
    citation gate, probes, and assembly remain the only paths to verified

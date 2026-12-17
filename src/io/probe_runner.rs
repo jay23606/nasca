@@ -57,7 +57,7 @@ use crate::core::fragment::{
 use crate::core::probe::{
     Observation, ObservedPresence, PrimType, ProbeVerdict, confirm, verdict_of,
 };
-use crate::io::pointer::{append_token, route_pointer, schema_pointer};
+use crate::io::pointer::{append_token, route_fragment_pointer, schema_pointer};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::{Host, Url};
@@ -2505,10 +2505,7 @@ impl Reconciler {
             self.requeues.push(ProbeRequeue {
                 task_id: target.route_task_id.to_owned(),
                 target_key: target.route.target_key(),
-                pointer: Some(route_pointer(
-                    target.route.method.as_str(),
-                    &target.route.path,
-                )),
+                pointer: Some(route_fragment_pointer(target.route)),
                 element_kind: Some(ElementKind::Operation.as_str().to_owned()),
                 verdict: ProbeVerdict::UnexpectedStatus.as_str().to_owned(),
                 expected: Some(
@@ -2531,10 +2528,7 @@ impl Reconciler {
             && let Some(security) = target.route.security.as_ref()
             && (unauthenticated == 401 || unauthenticated == 403)
         {
-            let pointer = append_token(
-                &route_pointer(target.route.method.as_str(), &target.route.path),
-                "security",
-            );
+            let pointer = append_token(&route_fragment_pointer(target.route), "security");
             self.confirm_element(
                 &pointer,
                 ElementKind::Security,
@@ -2550,7 +2544,7 @@ impl Reconciler {
                 task_id: target.route_task_id.to_owned(),
                 target_key: target.route.target_key(),
                 pointer: Some(append_token(
-                    &route_pointer(target.route.method.as_str(), &target.route.path),
+                    &route_fragment_pointer(target.route),
                     "security",
                 )),
                 element_kind: Some(ElementKind::Security.as_str().to_owned()),
@@ -2982,7 +2976,7 @@ fn match_response(route: &RouteFragment, status: u16) -> Option<(&str, &Response
 
 /// Canonical pointer of a response status entry under a route operation.
 fn response_status_pointer(route: &RouteFragment, key: &str) -> String {
-    let route_ptr = route_pointer(route.method.as_str(), &route.path);
+    let route_ptr = route_fragment_pointer(route);
     append_token(&append_token(&route_ptr, "responses"), key)
 }
 
@@ -6159,6 +6153,124 @@ expect_status = [200]
         assert_eq!(security_requeue.verdict, "unexpectedStatus");
         assert_eq!(security_requeue.expected.as_deref(), Some("401,403"));
         assert_eq!(security_requeue.observed.as_deref(), Some("200"));
+    }
+
+    #[test]
+    fn reconcile_fallback_route_uses_x_static_fallback_pointers() {
+        let schema = t53_schema();
+        let security = crate::core::fragment::SecurityDraft {
+            scheme: "bearer".to_owned(),
+            name: "operatorPasscode".to_owned(),
+            header_name: None,
+            citation: t53_citation("sim/src/server.rs", "require_write_gate(&state, &headers)"),
+        };
+        let mut route = t53_route(Some(security), Transport::StaticFallback);
+        route.task_id = "route:GET /*".to_owned();
+        route.path = "/*".to_owned();
+        let target = ProbeTarget {
+            step_name: "fallback",
+            route_task_id: "route:GET /*",
+            route: &route,
+            schemas: BTreeMap::from([("RunSummary".to_owned(), &schema)]),
+        };
+
+        // Confirm status and security under /x-static-fallback, keeping the
+        // route task identity and target key as GET /*.
+        let mut step = t53_step(
+            "fallback",
+            "/*",
+            200,
+            true,
+            Some(serde_json::json!({ "id": "run", "seed": 7 })),
+        );
+        step.unauthenticated_status = Some(401);
+        let result = reconcile_run(
+            &t53_run(vec![step]),
+            std::slice::from_ref(&target),
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.mismatched, 0, "{:?}", result.requeues);
+        let status_update = result
+            .updates
+            .iter()
+            .find(|update| update.element_kind == "statusCode")
+            .expect("status update");
+        assert_eq!(status_update.pointer, "/x-static-fallback/responses/200");
+        assert_eq!(status_update.task_id, "route:GET /*");
+        let security_update = result
+            .updates
+            .iter()
+            .find(|update| update.element_kind == "security")
+            .expect("security update");
+        assert_eq!(security_update.pointer, "/x-static-fallback/security");
+        assert_eq!(security_update.task_id, "route:GET /*");
+        assert!(
+            result
+                .updates
+                .iter()
+                .all(|update| !update.pointer.starts_with("/paths/"))
+        );
+
+        // Security and response mismatches requeue on the same canonical
+        // fallback pointers.
+        let mut mismatch_route = route.clone();
+        mismatch_route
+            .responses
+            .get_mut("200")
+            .unwrap()
+            .content_type = Some("text/html".to_owned());
+        let mismatch_target = ProbeTarget {
+            step_name: "fallback",
+            route_task_id: "route:GET /*",
+            route: &mismatch_route,
+            schemas: BTreeMap::from([("RunSummary".to_owned(), &schema)]),
+        };
+        let mut mismatch_step = t53_step(
+            "fallback",
+            "/*",
+            200,
+            true,
+            Some(serde_json::json!({ "ok": true })),
+        );
+        mismatch_step.unauthenticated_status = Some(200);
+        let result = reconcile_run(
+            &t53_run(vec![mismatch_step]),
+            &[mismatch_target],
+            &ExistingEvidence::new(),
+        );
+        let security_requeue = result
+            .requeues
+            .iter()
+            .find(|requeue| requeue.element_kind.as_deref() == Some("security"))
+            .expect("security requeue");
+        assert_eq!(
+            security_requeue.pointer.as_deref(),
+            Some("/x-static-fallback/security")
+        );
+        assert_eq!(security_requeue.task_id, "route:GET /*");
+        assert_eq!(security_requeue.target_key, "GET /*");
+        let status_requeue = result
+            .requeues
+            .iter()
+            .find(|requeue| requeue.element_kind.as_deref() == Some("statusCode"))
+            .expect("status requeue");
+        assert_eq!(
+            status_requeue.pointer.as_deref(),
+            Some("/x-static-fallback/responses/200")
+        );
+        assert_eq!(status_requeue.verdict, "typeMismatch");
+
+        // Unexpected status requeues the operation pointer itself.
+        let result = reconcile_run(
+            &t53_run(vec![t53_step("fallback", "/*", 500, false, None)]),
+            std::slice::from_ref(&target),
+            &ExistingEvidence::new(),
+        );
+        let requeue = &result.requeues[0];
+        assert_eq!(requeue.pointer.as_deref(), Some("/x-static-fallback"));
+        assert_eq!(requeue.task_id, "route:GET /*");
+        assert_eq!(requeue.target_key, "GET /*");
+        assert_eq!(requeue.verdict, "unexpectedStatus");
     }
 
     #[test]

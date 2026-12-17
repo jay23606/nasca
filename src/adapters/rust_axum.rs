@@ -83,6 +83,17 @@
 //! gate. Kindread's NDJSON replay stream (`application/x-ndjson`) therefore
 //! remains `http`; its server surface yields 21 operations plus the fallback,
 //! and MCP router files are scanned independently.
+//!
+//! # Test-code exclusion
+//!
+//! By default (issue #86) files under any `tests/`, `benches/`, or `examples/`
+//! directory segment are skipped, and `#[cfg(test)]` / `#![cfg(test)]` /
+//! `#[cfg(all(test, ...))]` items (including `mod tests { ... }` blocks) are
+//! masked out lexically before route, function, and serde schema scanning
+//! while preserving offsets and line numbers for citations. Each skipped
+//! source is reported as an [`AdapterExclusion::test_code`] entry rather than
+//! silently dropped. `DiscoverOptions { include_tests: true }` (CLI
+//! `--include-tests`, MCP `include_tests`) disables both filters.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -94,7 +105,7 @@ use crate::io::citation_reader::{MAX_SPAN_LINE_DIFF, operation_anchor_matches, s
 
 use super::{
     AdapterDiscovery, AdapterError, AdapterExclusion, AdapterProperty, AdapterRoute, AdapterSchema,
-    FrameworkAdapter, GlobPattern, route_key,
+    DiscoverOptions, FrameworkAdapter, GlobPattern, route_key,
 };
 
 /// Canonical catch-all path used for `.fallback(...)` / `.fallback_service(...)`
@@ -126,22 +137,50 @@ impl FrameworkAdapter for RustAxumAdapter {
         repo.is_dir() && detect_walk(repo)
     }
 
-    fn discover(
+    fn discover_with_options(
         &self,
         repo: &Path,
         includes: &[GlobPattern],
+        options: DiscoverOptions,
     ) -> Result<AdapterDiscovery, AdapterError> {
-        let files = collect_rs_files(repo, includes)?;
-        let mut scanned = Vec::with_capacity(files.len());
+        let (files, mut exclusions) = collect_rs_files(repo, includes, options.include_tests)?;
+        let mut sources: Vec<(String, String)> = Vec::with_capacity(files.len());
         for (rel, path) in files {
             let source = fs::read_to_string(&path).map_err(|err| {
                 AdapterError::new(format!("rust-axum: failed to read {rel}: {err}"))
             })?;
+            sources.push((rel, source));
+        }
+        if !options.include_tests {
+            let (module_files, module_dirs) = cfg_test_module_targets(repo, &sources);
+            let mut kept = Vec::with_capacity(sources.len());
+            for (rel, source) in sources {
+                let excluded = module_files.contains(&rel)
+                    || module_dirs.iter().any(|dir| under_repo_dir(&rel, dir));
+                if excluded {
+                    exclusions.push(AdapterExclusion::test_code(rel));
+                } else {
+                    kept.push((rel, source));
+                }
+            }
+            sources = kept;
+        }
+        let mut scanned = Vec::with_capacity(sources.len());
+        for (rel, source) in sources {
             let lines = LineMap::new(&source);
-            let fns = scan_fns(&source, &lines, &rel);
+            let (scan_source, skipped_cfg_test) = if options.include_tests {
+                (source, false)
+            } else {
+                let (masked, skipped) = mask_cfg_test_items(&source);
+                (masked, skipped)
+            };
+            if skipped_cfg_test {
+                exclusions.push(AdapterExclusion::test_code(rel.clone()));
+            }
+            let fns = scan_fns(&scan_source, &lines, &rel);
             scanned.push(FileData {
                 rel,
-                source,
+                source: scan_source,
                 lines,
                 fns,
             });
@@ -149,9 +188,13 @@ impl FrameworkAdapter for RustAxumAdapter {
 
         let fn_index = build_fn_index(&scanned);
         let mut routes = Vec::new();
-        let mut exclusions = Vec::new();
         let mut seen = HashSet::new();
         let mut seen_exclusions = HashSet::new();
+        for exclusion in &exclusions {
+            if !exclusion.is_test_code() {
+                seen_exclusions.insert(route_key(exclusion.method, &exclusion.path));
+            }
+        }
         for (file_idx, file) in scanned.iter().enumerate() {
             let scan = scan_route_calls(&file.source, &file.lines, &file.rel);
             for exclusion in scan.exclusions {
@@ -174,6 +217,14 @@ impl FrameworkAdapter for RustAxumAdapter {
                 ));
             }
         }
+
+        exclusions.sort_by(|left, right| {
+            (left.path.as_str(), left.reason.as_str(), left.method.rank()).cmp(&(
+                right.path.as_str(),
+                right.reason.as_str(),
+                right.method.rank(),
+            ))
+        });
 
         let mut drafts = Vec::new();
         let mut seen_schemas = HashSet::new();
@@ -359,21 +410,47 @@ fn rust_imports_axum(content: &str) -> bool {
 // Repository scanning
 // ---------------------------------------------------------------------------
 
+type CollectedRsFiles = (Vec<(String, PathBuf)>, Vec<AdapterExclusion>);
+
 fn collect_rs_files(
     repo: &Path,
     includes: &[GlobPattern],
-) -> Result<Vec<(String, PathBuf)>, AdapterError> {
+    include_tests: bool,
+) -> Result<CollectedRsFiles, AdapterError> {
     let mut out = Vec::new();
-    walk_repo(repo, repo, includes, &mut out)?;
+    let mut exclusions = Vec::new();
+    walk_repo(
+        repo,
+        repo,
+        includes,
+        include_tests,
+        &mut out,
+        &mut exclusions,
+    )?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
+    exclusions.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((out, exclusions))
+}
+
+/// Whether a repo-relative Rust source path lives in a test/bench/example
+/// directory (`tests/`, `benches/`, `examples/` at any depth).
+fn is_rust_test_path(rel: &str) -> bool {
+    let segments: Vec<&str> = rel.split('/').collect();
+    let Some((_, directories)) = segments.split_last() else {
+        return false;
+    };
+    directories
+        .iter()
+        .any(|segment| matches!(*segment, "tests" | "benches" | "examples"))
 }
 
 fn walk_repo(
     repo: &Path,
     dir: &Path,
     includes: &[GlobPattern],
+    include_tests: bool,
     out: &mut Vec<(String, PathBuf)>,
+    exclusions: &mut Vec<AdapterExclusion>,
 ) -> Result<(), AdapterError> {
     let entries = fs::read_dir(dir).map_err(|err| {
         AdapterError::new(format!(
@@ -401,7 +478,7 @@ fn walk_repo(
         })?;
         let path = entry.path();
         if file_type.is_dir() {
-            walk_repo(repo, &path, includes, out)?;
+            walk_repo(repo, &path, includes, include_tests, out, exclusions)?;
         } else if file_type.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs")
         {
             let rel = path
@@ -410,11 +487,557 @@ fn walk_repo(
                 .to_string_lossy()
                 .replace('\\', "/");
             if includes.is_empty() || includes.iter().any(|glob| glob.matches_path(&rel)) {
-                out.push((rel, path));
+                if !include_tests && is_rust_test_path(&rel) {
+                    exclusions.push(AdapterExclusion::test_code(rel));
+                } else {
+                    out.push((rel, path));
+                }
             }
         }
     }
     Ok(())
+}
+
+/// One inline module scope enclosing an out-of-line declaration.
+#[derive(Debug, Clone)]
+struct InlineModuleScope {
+    name: String,
+    path_attr: Option<String>,
+}
+
+/// One out-of-line `mod name;` declaration (optionally with `#[path = "..."]`)
+/// together with its enclosing inline-module scopes.
+struct OutOfLineModuleDecl {
+    name: String,
+    path_attr: Option<String>,
+    inline_scopes: Vec<InlineModuleScope>,
+}
+
+/// Find out-of-line module declarations in `source`. When `require_cfg_test`
+/// is true only declarations that are effectively test code (their own
+/// `cfg(test)` attribute, an enclosing inline module's `cfg(test)`, or an
+/// enclosing test module scope) are returned; otherwise every out-of-line
+/// module is returned (used to follow modules whose parent is already test
+/// code). Inline `mod name { ... }` bodies are traversed recursively so child
+/// module paths and inherited `cfg(test)` attributes are respected.
+fn scan_out_of_line_module_decls(source: &str, require_cfg_test: bool) -> Vec<OutOfLineModuleDecl> {
+    let mut decls = Vec::new();
+    scan_module_items(
+        source,
+        0,
+        source.len(),
+        &[],
+        false,
+        require_cfg_test,
+        &mut decls,
+    );
+    decls
+}
+
+fn scan_module_items(
+    source: &str,
+    start: usize,
+    end: usize,
+    scopes: &[InlineModuleScope],
+    inherited_cfg_test: bool,
+    require_cfg_test: bool,
+    decls: &mut Vec<OutOfLineModuleDecl>,
+) {
+    let bytes = source.as_bytes();
+    let mut attrs: Vec<AttrBlock> = Vec::new();
+    let mut scope_inherited_cfg_test = inherited_cfg_test;
+    let mut i = start;
+    while i < end {
+        let next = skip_trivia_until(source, i, end);
+        if next != i {
+            i = next;
+            continue;
+        }
+        if i >= end {
+            break;
+        }
+        if bytes[i] == b'#' {
+            if let Some(block) = parse_attr_block(source, i) {
+                let block_end = block.end.min(end);
+                if block.inner {
+                    if attr_requires_test(source, &block) {
+                        scope_inherited_cfg_test = true;
+                    }
+                    attrs.clear();
+                } else {
+                    attrs.push(block);
+                }
+                i = block_end;
+                continue;
+            }
+            attrs.clear();
+            i = advance_char(source, i).min(end);
+            continue;
+        }
+        if !is_ident_start(bytes[i]) {
+            attrs.clear();
+            if let Some(next) = skip_noncode_at(source, i) {
+                i = next.min(end);
+                continue;
+            }
+            match bytes[i] {
+                b'{' => {
+                    if let Some(close) = find_matching_delim(source, i, b'{', b'}') {
+                        i = (close + 1).min(end);
+                    } else {
+                        i = advance_char(source, i).min(end);
+                    }
+                }
+                _ => i = advance_char(source, i).min(end),
+            }
+            continue;
+        }
+        let ident_end = scan_ident_end(source, i).min(end);
+        let word = &source[i..ident_end];
+        if word == "pub" && !attrs.is_empty() {
+            let after = skip_trivia_until(source, ident_end, end);
+            if bytes.get(after) == Some(&b'(')
+                && let Some(close) = find_matching_delim(source, after, b'(', b')')
+            {
+                i = (close + 1).min(end);
+            } else {
+                i = ident_end;
+            }
+            continue;
+        }
+        if word == "mod" {
+            let name_start = skip_trivia_until(source, ident_end, end);
+            if name_start < end && is_ident_start(bytes[name_start]) {
+                let (name_end, name) = scan_logical_ident(source, name_start);
+                let after_name = skip_trivia_until(source, name_end, end);
+                let path_attr = attrs
+                    .iter()
+                    .rev()
+                    .find(|attr| attr_path_last(&attr.path) == "path")
+                    .and_then(|attr| attr_path_value(source, attr));
+                let decl_cfg_test = attrs.iter().any(|attr| attr_requires_test(source, attr));
+                let effective_cfg_test = scope_inherited_cfg_test || decl_cfg_test;
+                if bytes.get(after_name) == Some(&b';') {
+                    if !require_cfg_test || effective_cfg_test {
+                        decls.push(OutOfLineModuleDecl {
+                            name,
+                            path_attr,
+                            inline_scopes: scopes.to_vec(),
+                        });
+                    }
+                    attrs.clear();
+                    i = (after_name + 1).min(end);
+                    continue;
+                }
+                if bytes.get(after_name) == Some(&b'{') {
+                    if let Some(close) = find_matching_delim(source, after_name, b'{', b'}') {
+                        let mut child_scopes = scopes.to_vec();
+                        child_scopes.push(InlineModuleScope { name, path_attr });
+                        scan_module_items(
+                            source,
+                            after_name + 1,
+                            close.min(end),
+                            &child_scopes,
+                            effective_cfg_test,
+                            require_cfg_test,
+                            decls,
+                        );
+                        attrs.clear();
+                        i = (close + 1).min(end);
+                        continue;
+                    }
+                    attrs.clear();
+                    i = (after_name + 1).min(end);
+                    continue;
+                }
+            }
+        }
+        attrs.clear();
+        i = ident_end;
+    }
+}
+
+/// Extract the string literal of a `#[path = "..."]` attribute.
+fn attr_path_value(source: &str, block: &AttrBlock) -> Option<String> {
+    if attr_path_last(&block.path) != "path" {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut i = block.start;
+    while i < block.end {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next.min(block.end);
+            continue;
+        }
+        if i >= block.end {
+            break;
+        }
+        if bytes[i] == b'=' {
+            let value = skip_trivia_until(source, i + 1, block.end);
+            return parse_string_literal_at(source, value, block.end).map(|(value, _)| value);
+        }
+        i = advance_char(source, i);
+    }
+    None
+}
+
+/// Normalize a repo-relative child path against a repo-relative directory,
+/// resolving `.` and `..` lexically and rejecting paths that escape the repo.
+fn normalize_repo_rel(base: &str, relative: &str) -> Option<String> {
+    let mut parts: Vec<String> = base
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for component in Path::new(relative).components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                parts.push(part.to_string_lossy().into_owned());
+            }
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn join_repo_rel(base: &str, child: &str) -> Option<String> {
+    normalize_repo_rel(base, child)
+}
+
+fn under_repo_dir(rel: &str, dir: &str) -> bool {
+    rel.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Resolve one out-of-line module declaration to candidate repo-relative
+/// module files and child-module directory prefixes.
+fn resolve_out_of_line_module(
+    repo: &Path,
+    source_rel: &str,
+    decl: &OutOfLineModuleDecl,
+) -> (Vec<String>, Vec<String>) {
+    let (parent, file_name) = source_rel
+        .rsplit_once('/')
+        .map_or((String::new(), source_rel.to_owned()), |(parent, name)| {
+            (parent.to_owned(), name.to_owned())
+        });
+    let stem = file_name.strip_suffix(".rs").unwrap_or(&file_name);
+    let root_base = if matches!(stem, "lib" | "main" | "mod") {
+        parent.clone()
+    } else {
+        join_repo_rel(&parent, stem).unwrap_or_else(|| stem.to_owned())
+    };
+    let mut module_dir = Some(root_base.clone());
+    for scope in &decl.inline_scopes {
+        module_dir = module_dir.and_then(|dir| match scope.path_attr.as_deref() {
+            Some(path_attr) => normalize_repo_rel(&dir, path_attr),
+            None => join_repo_rel(&dir, &scope.name),
+        });
+    }
+    let Some(module_dir) = module_dir else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    if let Some(path_attr) = decl.path_attr.as_deref() {
+        // Rust resolves `#[path]` on a root-level declaration in a non-root
+        // module file (e.g. `src/foo.rs`) relative to the directory containing
+        // the source file (`src/`), not the module's child directory
+        // (`src/foo/`). Inside an inline module, `#[path]` resolves relative
+        // to that inline module's directory instead.
+        let path_base = if decl.inline_scopes.is_empty() {
+            parent.as_str()
+        } else {
+            module_dir.as_str()
+        };
+        if let Some(target) = normalize_repo_rel(path_base, path_attr) {
+            if let Some(dir) = target.strip_suffix("/mod.rs") {
+                dirs.push(dir.to_owned());
+            } else if let Some(dir) = target.strip_suffix(".rs") {
+                dirs.push(dir.to_owned());
+            }
+            files.push(target);
+        }
+    } else {
+        let mut found_base = false;
+        for candidate in [
+            join_repo_rel(&module_dir, &format!("{}.rs", decl.name)),
+            join_repo_rel(&module_dir, &format!("{}/mod.rs", decl.name)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if repo.join(&candidate).is_file() {
+                files.push(candidate);
+                found_base = true;
+            }
+        }
+        let mut found_sibling = false;
+        if decl.inline_scopes.is_empty() && !found_base && root_base != parent {
+            for candidate in [
+                join_repo_rel(&parent, &format!("{}.rs", decl.name)),
+                join_repo_rel(&parent, &format!("{}/mod.rs", decl.name)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if repo.join(&candidate).is_file() {
+                    files.push(candidate);
+                    found_sibling = true;
+                }
+            }
+        }
+        if found_base
+            && let Some(dir) = join_repo_rel(&module_dir, &decl.name)
+            && repo.join(&dir).is_dir()
+        {
+            dirs.push(dir);
+        }
+        if found_sibling
+            && let Some(dir) = join_repo_rel(&parent, &decl.name)
+            && repo.join(&dir).is_dir()
+        {
+            dirs.push(dir);
+        }
+    }
+    dirs.retain(|dir| repo.join(dir).is_dir());
+    (files, dirs)
+}
+
+/// Resolve every out-of-line `#[cfg(test)] mod ...;` declaration to the test
+/// source files/directories it owns. Child modules under an already excluded
+/// test module are followed recursively.
+fn cfg_test_module_targets(
+    repo: &Path,
+    sources: &[(String, String)],
+) -> (HashSet<String>, Vec<String>) {
+    let source_map: HashMap<&str, &str> = sources
+        .iter()
+        .map(|(rel, source)| (rel.as_str(), source.as_str()))
+        .collect();
+    let mut target_files = HashSet::new();
+    let mut target_dirs: Vec<String> = Vec::new();
+    let mut queue: Vec<(String, bool)> =
+        sources.iter().map(|(rel, _)| (rel.clone(), true)).collect();
+    let mut processed: HashSet<(String, bool)> = HashSet::new();
+    while let Some((rel, require_cfg_test)) = queue.pop() {
+        if !processed.insert((rel.clone(), require_cfg_test)) {
+            continue;
+        }
+        let Some(source) = source_map.get(rel.as_str()) else {
+            continue;
+        };
+        for decl in scan_out_of_line_module_decls(source, require_cfg_test) {
+            let (files, dirs) = resolve_out_of_line_module(repo, &rel, &decl);
+            for dir in dirs {
+                if target_dirs.contains(&dir) {
+                    continue;
+                }
+                for (other_rel, _) in sources {
+                    if under_repo_dir(other_rel, &dir) {
+                        queue.push((other_rel.clone(), false));
+                    }
+                }
+                target_dirs.push(dir);
+            }
+            for file in files {
+                if file == rel || !source_map.contains_key(file.as_str()) {
+                    continue;
+                }
+                if target_files.insert(file.clone()) {
+                    queue.push((file, false));
+                }
+            }
+        }
+    }
+    (target_files, target_dirs)
+}
+
+/// Whether a parsed attribute is `#[cfg(test)]` or an `all(...)` predicate
+/// that requires `test` (for example `#[cfg(all(test, feature = "x"))]`).
+fn attr_requires_test(source: &str, block: &AttrBlock) -> bool {
+    if attr_path_last(&block.path) != "cfg" {
+        return false;
+    }
+    let Some((start, end)) = block.body else {
+        return false;
+    };
+    let raw = source[start..end].trim();
+    let compact: String = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if compact == "test" {
+        return true;
+    }
+    if compact.starts_with("all(")
+        && compact.ends_with(')')
+        && let Some(inner) = raw
+            .split_once('(')
+            .map(|(_, rest)| rest.trim_end().strip_suffix(')').unwrap_or(rest))
+    {
+        return split_top_level(inner, ',')
+            .into_iter()
+            .any(|part| part.split_whitespace().collect::<String>() == "test");
+    }
+    false
+}
+
+/// Find the end (one past the closing brace or semicolon) of the item or
+/// statement annotated by the attributes ending at `attr_end`.
+fn find_cfg_test_item_end(source: &str, attr_end: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut pos = skip_trivia_until(source, attr_end, len);
+    while pos < len && bytes[pos] == b'#' {
+        let block = parse_attr_block(source, pos)?;
+        if block.inner {
+            break;
+        }
+        pos = skip_trivia_until(source, block.end, len);
+    }
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    while pos < len {
+        if let Some(next) = skip_noncode_at(source, pos) {
+            pos = next;
+            continue;
+        }
+        if pos >= len {
+            break;
+        }
+        match bytes[pos] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'<' if bytes.get(pos.wrapping_sub(1)) != Some(&b'-') => angle += 1,
+            b'>' if angle > 0 => angle -= 1,
+            b'{' if paren == 0 && bracket == 0 && angle == 0 => {
+                let close = find_matching_delim(source, pos, b'{', b'}')?;
+                return Some(close + 1);
+            }
+            b';' | b',' if paren == 0 && bracket == 0 && angle == 0 => return Some(pos + 1),
+            b'}' if paren == 0 && bracket == 0 && angle == 0 => return Some(pos),
+            _ => {}
+        }
+        pos = advance_char(source, pos);
+    }
+    None
+}
+
+/// Mask `#[cfg(test)]` (and `#![cfg(test)]` / `all(test, ...)`) attributed
+/// items out of `source` for all scanners, preserving byte offsets and line
+/// breaks so citations still line up with the original source.
+///
+/// Outer attributes are masked together with the whole contiguous attribute
+/// group preceding the item: an item such as
+/// `#[derive(Serialize)] #[cfg(test)] struct TestOnly;` must not leave the
+/// derive attached to the following production item. Inner `#![cfg(test)]`
+/// attributes are masked only through the closing brace of their enclosing
+/// module/block; a file-level inner attribute masks to EOF.
+fn mask_cfg_test_items(source: &str) -> (String, bool) {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut masked: Option<Vec<u8>> = None;
+    let mut changed = false;
+    let mut attr_group_start: Option<usize> = None;
+    let mut brace_stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' || bytes[i] == b' ' || bytes[i] == b'\t' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' {
+            if bytes.get(i + 1) == Some(&b'/') {
+                i = skip_line_comment(source, i);
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'*') {
+                i = skip_block_comment(source, i);
+                continue;
+            }
+        }
+        if bytes[i] == b'#'
+            && let Some(block) = parse_attr_block(source, i)
+        {
+            if block.inner {
+                attr_group_start = None;
+                if attr_requires_test(source, &block) {
+                    let end = match brace_stack.last().copied() {
+                        Some(open) => find_matching_delim(source, open, b'{', b'}')
+                            .unwrap_or_else(|| len.saturating_sub(1)),
+                        None => len,
+                    };
+                    let buf = masked.get_or_insert_with(|| bytes.to_vec());
+                    for byte in &mut buf[block.start..end] {
+                        if *byte != b'\n' && *byte != b'\r' {
+                            *byte = b' ';
+                        }
+                    }
+                    changed = true;
+                    i = end;
+                    continue;
+                }
+                i = block.end;
+                continue;
+            }
+            if attr_group_start.is_none() {
+                attr_group_start = Some(block.start);
+            }
+            if attr_requires_test(source, &block) {
+                match find_cfg_test_item_end(source, block.end) {
+                    Some(end) => {
+                        let start = attr_group_start.unwrap_or(block.start);
+                        let buf = masked.get_or_insert_with(|| bytes.to_vec());
+                        for byte in &mut buf[start..end] {
+                            if *byte != b'\n' && *byte != b'\r' {
+                                *byte = b' ';
+                            }
+                        }
+                        changed = true;
+                        attr_group_start = None;
+                        i = end;
+                        continue;
+                    }
+                    None => {
+                        attr_group_start = None;
+                        i = block.end;
+                        continue;
+                    }
+                }
+            }
+            i = block.end;
+            continue;
+        }
+        // Any non-trivia token ends a contiguous outer-attribute group.
+        attr_group_start = None;
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => {
+                brace_stack.push(i);
+                i += 1;
+            }
+            b'}' => {
+                brace_stack.pop();
+                i += 1;
+            }
+            _ => i = advance_char(source, i),
+        }
+    }
+    match masked {
+        Some(buf) => (
+            String::from_utf8(buf).expect("masking preserves UTF-8 byte boundaries"),
+            changed,
+        ),
+        None => (source.to_owned(), false),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5519,5 +6142,796 @@ quote! {
                 .verify_element_citation(&ok_request, &AnchorRules::empty())
                 .is_kept()
         );
+    }
+    #[test]
+    fn excludes_test_directories_and_cfg_test_items_by_default() {
+        let production = r#"use axum::{Router, routing::get};
+
+fn build() -> Router {
+    Router::new().route("/api/prod", get(prod))
+}
+async fn prod() -> &'static str { "ok" }
+"#;
+        let with_cfg_test = r#"use axum::{Router, routing::get};
+
+fn build() -> Router {
+    Router::new().route("/api/prod", get(prod))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{Router, routing::get};
+
+    fn test_router() -> Router {
+        Router::new().route("/api/test-module", get(mock))
+    }
+
+    async fn mock() {}
+}
+
+#[cfg(test)]
+fn cfg_test_router() -> Router {
+    Router::new().route("/api/test-fn", get(mock))
+}
+
+pub struct ProductionConfig {
+    pub name: String,
+    #[cfg(test)]
+    pub test_only: bool,
+}
+
+#[cfg(test)]
+fn generic_test_router<T, U>(_values: (T, U)) -> Router {
+    Router::new().route("/api/test-generic", get(mock))
+}
+
+#[cfg(all(test, feature = "extra"))]
+mod extra_tests {
+    fn extra_router() -> Router {
+        Router::new().route("/api/test-all", get(mock))
+    }
+}
+
+async fn prod() -> &'static str { "ok" }
+async fn mock() {}
+"#;
+        let simple = r#"use axum::{Router, routing::get};
+fn build() -> Router {
+    Router::new().route("/api/test-file", get(mock))
+}
+async fn mock() {}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/lib.rs", with_cfg_test),
+            ("src/plain.rs", production),
+            ("tests/integration.rs", simple),
+            ("benches/bench.rs", simple),
+            ("examples/example.rs", simple),
+            ("crates/sub/tests/nested.rs", simple),
+        ]);
+
+        let default = discover(&repo, &[]);
+        let paths: Vec<&str> = default
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/api/prod"], "test routes must be skipped");
+        let test_exclusions: Vec<&str> = default
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.reason == "test_code")
+            .map(|exclusion| exclusion.path.as_str())
+            .collect();
+        assert_eq!(
+            test_exclusions,
+            [
+                "benches/bench.rs",
+                "crates/sub/tests/nested.rs",
+                "examples/example.rs",
+                "src/lib.rs",
+                "tests/integration.rs"
+            ]
+        );
+        assert!(
+            default
+                .exclusions
+                .iter()
+                .all(|exclusion| exclusion.is_test_code())
+        );
+
+        let included = RustAxumAdapter
+            .discover_with_options(&repo, &[], DiscoverOptions::new().with_include_tests(true))
+            .expect("discover including tests");
+        let mut included_paths: Vec<&str> = included
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        included_paths.sort_unstable();
+        assert_eq!(
+            included_paths,
+            [
+                "/api/prod",
+                "/api/test-all",
+                "/api/test-file",
+                "/api/test-fn",
+                "/api/test-generic",
+                "/api/test-module"
+            ]
+        );
+        assert!(
+            included
+                .exclusions
+                .iter()
+                .all(|exclusion| exclusion.reason != "test_code"),
+            "{:?}",
+            included.exclusions
+        );
+    }
+
+    #[test]
+    fn cfg_test_masks_preceding_attribute_group_on_structs_and_fields() {
+        let source = r#"use serde::Serialize;
+
+#[derive(Serialize)]
+// comment between attributes is part of the masked group
+#[cfg(test)]
+struct TestOnly {
+    pub test_id: String,
+}
+
+pub struct Production {
+    pub name: String,
+}
+
+#[derive(Serialize)]
+pub struct Mixed {
+    #[serde(rename = "test_only")]
+    #[cfg(test)]
+    pub hidden: String,
+    pub visible: String,
+}
+
+#[derive(Serialize)]
+pub struct Window {
+    #[serde(rename = "before")]
+    /* block comment between attributes */
+    #[cfg(test)]
+    pub test_field: String,
+    pub after: String,
+}
+"#;
+        let (_dir, repo) = write_repo(&[("src/domain.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        let names: Vec<&str> = discovery
+            .schemas
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .collect();
+        assert_eq!(names, ["Mixed", "Window"]);
+        assert!(
+            !discovery
+                .schemas
+                .iter()
+                .any(|schema| schema.name == "TestOnly"),
+            "cfg(test) struct must be masked"
+        );
+        assert!(
+            !discovery
+                .schemas
+                .iter()
+                .any(|schema| schema.name == "Production"),
+            "preceding derive must not leak onto the production struct"
+        );
+
+        let mixed = find_schema(&discovery, "Mixed");
+        assert!(!mixed.property_spans.contains_key("test_only"));
+        assert!(!mixed.property_metadata.contains_key("test_only"));
+        assert!(!mixed.property_spans.contains_key("hidden"));
+        let visible = &mixed.property_metadata["visible"];
+        assert_eq!(visible.rust_name, "visible");
+        assert_eq!(visible.wire_name, "visible");
+        assert_eq!(visible.schema_type, SchemaType::String);
+        assert!(visible.required);
+
+        let window = find_schema(&discovery, "Window");
+        assert!(!window.property_metadata.contains_key("before"));
+        assert!(!window.property_metadata.contains_key("test_field"));
+        let after = &window.property_metadata["after"];
+        assert_eq!(after.rust_name, "after");
+        assert_eq!(after.wire_name, "after");
+        assert_eq!(after.schema_type, SchemaType::String);
+        assert!(after.required);
+    }
+
+    #[test]
+    fn mask_cfg_test_items_preserves_comments_strings_and_non_test_cfgs() {
+        let source = r##"// #[cfg(test)] mod commented;
+const TEXT: &str = "#[cfg(test)] mod in_string { }";
+const RAW: &str = r#"#[cfg(test)] mod in_raw { }"#;
+#[cfg(test)]
+use axum::Router as TestRouter;
+#[cfg(not(test))]
+pub fn not_test() {}
+#[cfg(any(test, feature = "mock"))]
+pub fn any_test() {}
+#[cfg(all(test, feature = "mock"))]
+pub fn all_test() {}
+"##;
+        let (masked, changed) = mask_cfg_test_items(source);
+        assert!(changed);
+        assert_eq!(masked.lines().count(), source.lines().count());
+        assert!(masked.contains("// #[cfg(test)] mod commented;"));
+        assert!(masked.contains("const TEXT: &str = \"#[cfg(test)] mod in_string { }\";"));
+        assert!(masked.contains("const RAW: &str = r#\"#[cfg(test)] mod in_raw { }\"#;"));
+        assert!(!masked.contains("TestRouter"));
+        assert!(masked.contains("#[cfg(not(test))]"));
+        assert!(masked.contains("pub fn not_test()"));
+        assert!(masked.contains("#[cfg(any(test, feature = \"mock\"))]"));
+        assert!(masked.contains("pub fn any_test()"));
+        assert!(!masked.contains("pub fn all_test()"));
+
+        let file_test = "#![cfg(test)]\nuse axum::Router;\nfn build() -> Router { todo!() }\n";
+        let (file_masked, file_changed) = mask_cfg_test_items(file_test);
+        assert!(file_changed);
+        assert!(!file_masked.contains("fn build"));
+        assert_eq!(file_masked.lines().count(), file_test.lines().count());
+    }
+
+    #[test]
+    fn cfg_not_test_and_cfg_any_test_routes_are_not_masked() {
+        let source = r#"use axum::{Router, routing::get};
+#[cfg(not(test))]
+fn not_test_router() -> Router {
+    Router::new().route("/api/not-test", get(handler))
+}
+#[cfg(any(test, feature = "mock"))]
+fn any_test_router() -> Router {
+    Router::new().route("/api/any-test", get(handler))
+}
+#[cfg(all(test, feature = "mock"))]
+fn all_test_router() -> Router {
+    Router::new().route("/api/all-test", get(handler))
+}
+async fn handler() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        let mut paths: Vec<&str> = discovery
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["/api/any-test", "/api/not-test"]);
+    }
+
+    #[test]
+    fn cfg_test_inner_attribute_in_nested_module_is_bounded_to_that_module() {
+        let source = r#"use axum::{Router, routing::get};
+
+mod inner {
+    #![cfg(test)]
+    pub fn test_router() -> Router {
+        Router::new().route("/api/test-inner", get(test_handler))
+    }
+}
+
+pub fn build() -> Router {
+    Router::new().route("/api/after", get(after))
+}
+
+async fn test_handler() {}
+async fn after() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        let paths: Vec<&str> = discovery
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/api/after"]);
+
+        let included = RustAxumAdapter
+            .discover_with_options(&repo, &[], DiscoverOptions::new().with_include_tests(true))
+            .expect("discover including tests");
+        let mut included_paths: Vec<&str> = included
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        included_paths.sort_unstable();
+        assert_eq!(included_paths, ["/api/after", "/api/test-inner"]);
+    }
+
+    #[test]
+    fn excludes_out_of_line_cfg_test_modules_and_path_attributes_by_default() {
+        let lib = r#"use axum::{Router, routing::get};
+
+#[cfg(test)]
+mod tests;
+
+#[path = "path_support_tests.rs"]
+#[cfg(test)]
+mod path_support_tests;
+
+mod production;
+
+pub fn build() -> Router {
+    Router::new().route("/api/prod", get(prod))
+}
+async fn prod() {}
+"#;
+        let tests_source = r#"use axum::{Router, routing::get};
+pub fn test_router() -> Router {
+    Router::new().route("/api/out-of-line", get(out_of_line_handler))
+}
+async fn out_of_line_handler() {}
+"#;
+        let path_source = r#"use axum::{Router, routing::get};
+pub fn path_router() -> Router {
+    Router::new().route("/api/path-attr", get(path_attr_handler))
+}
+async fn path_attr_handler() {}
+"#;
+        let production_source = r#"use axum::{Router, routing::get};
+pub fn production_router() -> Router {
+    Router::new().route("/api/production-module", get(production_handler))
+}
+async fn production_handler() {}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/lib.rs", lib),
+            ("src/tests.rs", tests_source),
+            ("src/path_support_tests.rs", path_source),
+            ("src/production.rs", production_source),
+        ]);
+
+        let default = discover(&repo, &[]);
+        let mut paths: Vec<&str> = default
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["/api/prod", "/api/production-module"]);
+
+        let test_exclusions: Vec<&str> = default
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.is_test_code())
+            .map(|exclusion| exclusion.path.as_str())
+            .collect();
+        assert_eq!(
+            test_exclusions,
+            ["src/lib.rs", "src/path_support_tests.rs", "src/tests.rs"]
+        );
+
+        let included = RustAxumAdapter
+            .discover_with_options(&repo, &[], DiscoverOptions::new().with_include_tests(true))
+            .expect("discover including tests");
+        let mut included_paths: Vec<&str> = included
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        included_paths.sort_unstable();
+        assert_eq!(
+            included_paths,
+            [
+                "/api/out-of-line",
+                "/api/path-attr",
+                "/api/prod",
+                "/api/production-module"
+            ]
+        );
+        assert!(
+            included
+                .exclusions
+                .iter()
+                .all(|exclusion| !exclusion.is_test_code()),
+            "{:?}",
+            included.exclusions
+        );
+    }
+
+    #[test]
+    fn excludes_out_of_line_cfg_test_directory_modules_by_default() {
+        let lib = r#"use axum::{Router, routing::get};
+#[cfg(test)]
+mod tests;
+pub fn build() -> Router {
+    Router::new().route("/api/prod", get(prod))
+}
+async fn prod() {}
+"#;
+        let mod_rs = r#"use axum::{Router, routing::get};
+mod helpers;
+pub fn test_router() -> Router {
+    Router::new().route("/api/tests-mod", get(mod_handler))
+}
+async fn mod_handler() {}
+"#;
+        let helpers_rs = r#"use axum::{Router, routing::get};
+pub fn helper_router() -> Router {
+    Router::new().route("/api/tests-helper", get(helper_handler))
+}
+async fn helper_handler() {}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/lib.rs", lib),
+            ("src/tests/mod.rs", mod_rs),
+            ("src/tests/helpers.rs", helpers_rs),
+        ]);
+
+        let default = discover(&repo, &[]);
+        let paths: Vec<&str> = default
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/api/prod"]);
+        let test_exclusions: Vec<&str> = default
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.is_test_code())
+            .map(|exclusion| exclusion.path.as_str())
+            .collect();
+        assert_eq!(
+            test_exclusions,
+            ["src/lib.rs", "src/tests/helpers.rs", "src/tests/mod.rs"]
+        );
+
+        let included = RustAxumAdapter
+            .discover_with_options(&repo, &[], DiscoverOptions::new().with_include_tests(true))
+            .expect("discover including tests");
+        let mut included_paths: Vec<&str> = included
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        included_paths.sort_unstable();
+        assert_eq!(
+            included_paths,
+            ["/api/prod", "/api/tests-helper", "/api/tests-mod"]
+        );
+    }
+
+    #[test]
+    fn excludes_out_of_line_cfg_test_module_inside_inline_module() {
+        let lib = r#"use axum::{Router, routing::get};
+mod outer {
+    #[cfg(test)]
+    mod tests;
+}
+pub fn build() -> Router {
+    Router::new().route("/api/prod", get(prod))
+}
+async fn prod() {}
+"#;
+        let tests_source = r#"use axum::{Router, routing::get};
+pub fn test_router() -> Router {
+    Router::new().route("/api/inline-test", get(inline_handler))
+}
+async fn inline_handler() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/lib.rs", lib), ("src/outer/tests.rs", tests_source)]);
+
+        let default = discover(&repo, &[]);
+        let paths: Vec<&str> = default
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/api/prod"]);
+        let test_exclusions: Vec<&str> = default
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.is_test_code())
+            .map(|exclusion| exclusion.path.as_str())
+            .collect();
+        assert_eq!(test_exclusions, ["src/lib.rs", "src/outer/tests.rs"]);
+
+        let included = RustAxumAdapter
+            .discover_with_options(&repo, &[], DiscoverOptions::new().with_include_tests(true))
+            .expect("discover including tests");
+        let mut included_paths: Vec<&str> = included
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        included_paths.sort_unstable();
+        assert_eq!(included_paths, ["/api/inline-test", "/api/prod"]);
+        assert!(
+            included
+                .exclusions
+                .iter()
+                .all(|exclusion| !exclusion.is_test_code()),
+            "{:?}",
+            included.exclusions
+        );
+    }
+
+    #[test]
+    fn excludes_nested_inline_cfg_test_module_paths() {
+        let lib = r#"use axum::{Router, routing::get};
+mod outer {
+    mod inner {
+        #[cfg(test)]
+        mod tests;
+    }
+}
+pub fn build() -> Router {
+    Router::new().route("/api/prod", get(prod))
+}
+async fn prod() {}
+"#;
+        let tests_source = r#"use axum::{Router, routing::get};
+pub fn test_router() -> Router {
+    Router::new().route("/api/nested-test", get(nested_handler))
+}
+async fn nested_handler() {}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/lib.rs", lib),
+            ("src/outer/inner/tests.rs", tests_source),
+        ]);
+
+        let default = discover(&repo, &[]);
+        let paths: Vec<&str> = default
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/api/prod"]);
+        let test_exclusions: Vec<&str> = default
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.is_test_code())
+            .map(|exclusion| exclusion.path.as_str())
+            .collect();
+        assert_eq!(test_exclusions, ["src/lib.rs", "src/outer/inner/tests.rs"]);
+
+        let included = RustAxumAdapter
+            .discover_with_options(&repo, &[], DiscoverOptions::new().with_include_tests(true))
+            .expect("discover including tests");
+        let mut included_paths: Vec<&str> = included
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        included_paths.sort_unstable();
+        assert_eq!(included_paths, ["/api/nested-test", "/api/prod"]);
+    }
+
+    #[test]
+    fn inline_module_cfg_test_attribute_is_inherited_by_out_of_line_children() {
+        let lib = r#"use axum::{Router, routing::get};
+#[cfg(test)]
+mod outer {
+    mod tests;
+}
+pub fn build() -> Router {
+    Router::new().route("/api/prod", get(prod))
+}
+async fn prod() {}
+"#;
+        let tests_source = r#"use axum::{Router, routing::get};
+pub fn test_router() -> Router {
+    Router::new().route("/api/inherited-test", get(inherited_handler))
+}
+async fn inherited_handler() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/lib.rs", lib), ("src/outer/tests.rs", tests_source)]);
+
+        let default = discover(&repo, &[]);
+        let paths: Vec<&str> = default
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/api/prod"]);
+        let test_exclusions: Vec<&str> = default
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.is_test_code())
+            .map(|exclusion| exclusion.path.as_str())
+            .collect();
+        assert_eq!(test_exclusions, ["src/lib.rs", "src/outer/tests.rs"]);
+
+        let included = RustAxumAdapter
+            .discover_with_options(&repo, &[], DiscoverOptions::new().with_include_tests(true))
+            .expect("discover including tests");
+        let mut included_paths: Vec<&str> = included
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        included_paths.sort_unstable();
+        assert_eq!(included_paths, ["/api/inherited-test", "/api/prod"]);
+    }
+
+    #[test]
+    fn inline_module_path_attribute_redirects_out_of_line_child_module() {
+        let lib = r#"use axum::{Router, routing::get};
+#[path = "custom"]
+mod outer {
+    #[cfg(test)]
+    mod tests;
+}
+mod another {
+    #[path = "override_tests.rs"]
+    #[cfg(test)]
+    mod tests;
+}
+pub fn build() -> Router {
+    Router::new().route("/api/prod", get(prod))
+}
+async fn prod() {}
+"#;
+        let custom_tests = r#"use axum::{Router, routing::get};
+pub fn test_router() -> Router {
+    Router::new().route("/api/custom-test", get(custom_handler))
+}
+async fn custom_handler() {}
+"#;
+        let override_tests = r#"use axum::{Router, routing::get};
+pub fn test_router() -> Router {
+    Router::new().route("/api/override-test", get(override_handler))
+}
+async fn override_handler() {}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/lib.rs", lib),
+            ("src/custom/tests.rs", custom_tests),
+            ("src/another/override_tests.rs", override_tests),
+        ]);
+
+        let default = discover(&repo, &[]);
+        let paths: Vec<&str> = default
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/api/prod"]);
+        let test_exclusions: Vec<&str> = default
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.is_test_code())
+            .map(|exclusion| exclusion.path.as_str())
+            .collect();
+        assert_eq!(
+            test_exclusions,
+            [
+                "src/another/override_tests.rs",
+                "src/custom/tests.rs",
+                "src/lib.rs"
+            ]
+        );
+
+        let included = RustAxumAdapter
+            .discover_with_options(&repo, &[], DiscoverOptions::new().with_include_tests(true))
+            .expect("discover including tests");
+        let mut included_paths: Vec<&str> = included
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        included_paths.sort_unstable();
+        assert_eq!(
+            included_paths,
+            ["/api/custom-test", "/api/override-test", "/api/prod"]
+        );
+    }
+
+    #[test]
+    fn out_of_line_path_attribute_in_non_root_module_resolves_against_source_directory() {
+        let lib = r#"use axum::{Router, routing::get};
+mod foo;
+pub fn build() -> Router {
+    Router::new().route("/api/prod", get(prod))
+}
+async fn prod() {}
+"#;
+        let foo = r#"#[cfg(test)]
+#[path = "bar.rs"]
+mod tests;
+"#;
+        let bar = r#"use axum::{Router, routing::get};
+pub fn test_router() -> Router {
+    Router::new().route("/api/foo-bar-test", get(bar_handler))
+}
+async fn bar_handler() {}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/lib.rs", lib),
+            ("src/foo.rs", foo),
+            ("src/bar.rs", bar),
+        ]);
+
+        let default = discover(&repo, &[]);
+        let paths: Vec<&str> = default
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/api/prod"]);
+        let test_exclusions: Vec<&str> = default
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.is_test_code())
+            .map(|exclusion| exclusion.path.as_str())
+            .collect();
+        assert_eq!(test_exclusions, ["src/bar.rs", "src/foo.rs"]);
+
+        let included = RustAxumAdapter
+            .discover_with_options(&repo, &[], DiscoverOptions::new().with_include_tests(true))
+            .expect("discover including tests");
+        let mut included_paths: Vec<&str> = included
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        included_paths.sort_unstable();
+        assert_eq!(included_paths, ["/api/foo-bar-test", "/api/prod"]);
+        assert!(
+            included
+                .exclusions
+                .iter()
+                .all(|exclusion| !exclusion.is_test_code()),
+            "{:?}",
+            included.exclusions
+        );
+    }
+
+    #[test]
+    fn production_sibling_inline_module_out_of_line_child_is_discovered() {
+        let lib = r#"use axum::{Router, routing::get};
+mod outer {
+    mod real;
+}
+mod other {
+    #[cfg(test)]
+    mod tests;
+}
+pub fn build() -> Router {
+    Router::new().route("/api/prod", get(prod))
+}
+async fn prod() {}
+"#;
+        let real_source = r#"use axum::{Router, routing::get};
+pub fn real_router() -> Router {
+    Router::new().route("/api/real", get(real_handler))
+}
+async fn real_handler() {}
+"#;
+        let tests_source = r#"use axum::{Router, routing::get};
+pub fn test_router() -> Router {
+    Router::new().route("/api/other-test", get(other_handler))
+}
+async fn other_handler() {}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/lib.rs", lib),
+            ("src/outer/real.rs", real_source),
+            ("src/other/tests.rs", tests_source),
+        ]);
+
+        let default = discover(&repo, &[]);
+        let paths: Vec<&str> = default
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/api/prod", "/api/real"]);
+        let test_exclusions: Vec<&str> = default
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.is_test_code())
+            .map(|exclusion| exclusion.path.as_str())
+            .collect();
+        assert_eq!(test_exclusions, ["src/lib.rs", "src/other/tests.rs"]);
     }
 }

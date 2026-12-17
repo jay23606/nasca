@@ -72,6 +72,11 @@
 //! - a URL that is not a valid route path: `/*` with reason `invalid_url`;
 //! - span-cap and anchor failures as described above.
 //!
+//! By default (issue #86) `.py` files under any `tests/` directory segment and
+//! files named `test_*.py`, `*_test.py`, or `conftest.py` are skipped and
+//! reported as [`AdapterExclusion::test_code`] entries; `DiscoverOptions
+//! { include_tests: true }` scans them normally.
+//!
 //! Exclusion paths are validated before being reported (an invalid path would
 //! abort registry discovery), and an exclusion whose canonical key is also
 //! discovered as a route is dropped: a route always wins.
@@ -117,7 +122,7 @@ use crate::io::citation_reader::{
 
 use super::{
     AdapterDiscovery, AdapterError, AdapterExclusion, AdapterProperty, AdapterRoute, AdapterSchema,
-    FrameworkAdapter, GlobPattern, SecurityHint, route_key,
+    DiscoverOptions, FrameworkAdapter, GlobPattern, SecurityHint, route_key,
 };
 
 const REASON_MISSING_URL: &str = "missing_url";
@@ -189,12 +194,13 @@ impl FrameworkAdapter for PythonHaAdapter {
         repo.is_dir() && detect_walk(repo)
     }
 
-    fn discover(
+    fn discover_with_options(
         &self,
         repo: &Path,
         includes: &[GlobPattern],
+        options: DiscoverOptions,
     ) -> Result<AdapterDiscovery, AdapterError> {
-        discover_views(repo, includes)
+        discover_views(repo, includes, options)
     }
 
     fn status_symbols(&self, code: u16) -> &'static [&'static str] {
@@ -331,21 +337,51 @@ fn py_imports_module(content: &str, module: &str) -> bool {
 // Repository scanning
 // ---------------------------------------------------------------------------
 
+type CollectedPyFiles = (Vec<(String, PathBuf)>, Vec<AdapterExclusion>);
+
 fn collect_py_files(
     repo: &Path,
     includes: &[GlobPattern],
-) -> Result<Vec<(String, PathBuf)>, AdapterError> {
+    include_tests: bool,
+) -> Result<CollectedPyFiles, AdapterError> {
     let mut out = Vec::new();
-    walk_repo(repo, repo, includes, &mut out)?;
+    let mut exclusions = Vec::new();
+    walk_repo(
+        repo,
+        repo,
+        includes,
+        include_tests,
+        &mut out,
+        &mut exclusions,
+    )?;
     out.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(out)
+    exclusions.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok((out, exclusions))
+}
+
+/// Whether a repo-relative Python path is test code: under a `tests/`
+/// directory, or a `test_*.py`, `*_test.py`, or `conftest.py` file.
+fn is_python_test_path(rel: &str) -> bool {
+    let segments: Vec<&str> = rel.split('/').collect();
+    let Some((file_name, directories)) = segments.split_last() else {
+        return false;
+    };
+    if directories.contains(&"tests") {
+        return true;
+    }
+    (*file_name).ends_with(".py")
+        && ((*file_name).starts_with("test_")
+            || (*file_name).ends_with("_test.py")
+            || *file_name == "conftest.py")
 }
 
 fn walk_repo(
     repo: &Path,
     dir: &Path,
     includes: &[GlobPattern],
+    include_tests: bool,
     out: &mut Vec<(String, PathBuf)>,
+    exclusions: &mut Vec<AdapterExclusion>,
 ) -> Result<(), AdapterError> {
     let entries = fs::read_dir(dir).map_err(|err| {
         AdapterError::new(format!(
@@ -373,7 +409,7 @@ fn walk_repo(
         })?;
         let path = entry.path();
         if file_type.is_dir() {
-            walk_repo(repo, &path, includes, out)?;
+            walk_repo(repo, &path, includes, include_tests, out, exclusions)?;
         } else if file_type.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("py")
         {
             let rel = path
@@ -382,7 +418,11 @@ fn walk_repo(
                 .to_string_lossy()
                 .replace('\\', "/");
             if includes.is_empty() || includes.iter().any(|glob| glob.matches_path(&rel)) {
-                out.push((rel, path));
+                if !include_tests && is_python_test_path(&rel) {
+                    exclusions.push(AdapterExclusion::test_code(rel));
+                } else {
+                    out.push((rel, path));
+                }
             }
         }
     }
@@ -1511,8 +1551,12 @@ fn resolve_views(files: &[ParsedFile]) -> Vec<Vec<ResolvedView>> {
     resolved
 }
 
-fn discover_views(repo: &Path, includes: &[GlobPattern]) -> Result<AdapterDiscovery, AdapterError> {
-    let files = collect_py_files(repo, includes)?;
+fn discover_views(
+    repo: &Path,
+    includes: &[GlobPattern],
+    options: DiscoverOptions,
+) -> Result<AdapterDiscovery, AdapterError> {
+    let (files, mut exclusions) = collect_py_files(repo, includes, options.include_tests)?;
     let mut parsed = Vec::with_capacity(files.len());
     for (rel, path) in files {
         let source = fs::read_to_string(&path)
@@ -1522,7 +1566,6 @@ fn discover_views(repo: &Path, includes: &[GlobPattern]) -> Result<AdapterDiscov
 
     let resolved = resolve_views(&parsed);
     let mut routes = Vec::new();
-    let mut exclusions = Vec::new();
     let mut seen_routes = HashSet::new();
     let mut seen_exclusions = HashSet::new();
     for views in &resolved {
@@ -1537,9 +1580,12 @@ fn discover_views(repo: &Path, includes: &[GlobPattern]) -> Result<AdapterDiscov
             );
         }
     }
-    // A discovered route wins over an exclusion for the same canonical key.
-    exclusions
-        .retain(|exclusion| !seen_routes.contains(&route_key(exclusion.method, &exclusion.path)));
+    // A discovered route wins over a route exclusion for the same canonical
+    // key; test-code source exclusions are path records, not route keys.
+    exclusions.retain(|exclusion| {
+        exclusion.is_test_code()
+            || !seen_routes.contains(&route_key(exclusion.method, &exclusion.path))
+    });
 
     let schemas = discover_schemas(&parsed);
 
@@ -5480,6 +5526,79 @@ CONFIG = {"name": "x"}
             discovery.schemas.is_empty(),
             "{:?}",
             schema_names(&discovery)
+        );
+    }
+    #[test]
+    fn excludes_python_test_paths_by_default() {
+        let source = r#"from homeassistant.components.http import HomeAssistantView
+
+
+class TestView(HomeAssistantView):
+    url = "/api/ROUTE"
+
+    async def get(self, request):
+        return None
+"#;
+        let prod = source.replace("/api/ROUTE", "/api/prod");
+        let tests_dir = source.replace("/api/ROUTE", "/api/tests-dir");
+        let test_prefix = source.replace("/api/ROUTE", "/api/test-prefix");
+        let test_suffix = source.replace("/api/ROUTE", "/api/test-suffix");
+        let conftest = source.replace("/api/ROUTE", "/api/conftest");
+        let (_dir, repo) = write_repo(&[
+            ("homeassistant/components/api/view.py", &prod),
+            ("tests/test_integration.py", &tests_dir),
+            ("homeassistant/components/api/test_foo.py", &test_prefix),
+            ("homeassistant/components/api/foo_test.py", &test_suffix),
+            ("homeassistant/components/api/conftest.py", &conftest),
+        ]);
+
+        let default = discover(&repo, &[]);
+        let paths: Vec<&str> = default
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/api/prod"]);
+        let test_exclusions: Vec<&str> = default
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.reason == "test_code")
+            .map(|exclusion| exclusion.path.as_str())
+            .collect();
+        assert_eq!(
+            test_exclusions,
+            [
+                "homeassistant/components/api/conftest.py",
+                "homeassistant/components/api/foo_test.py",
+                "homeassistant/components/api/test_foo.py",
+                "tests/test_integration.py"
+            ]
+        );
+
+        let included = PythonHaAdapter
+            .discover_with_options(&repo, &[], DiscoverOptions::new().with_include_tests(true))
+            .expect("discover including tests");
+        let mut included_paths: Vec<&str> = included
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        included_paths.sort_unstable();
+        assert_eq!(
+            included_paths,
+            [
+                "/api/conftest",
+                "/api/prod",
+                "/api/test-prefix",
+                "/api/test-suffix",
+                "/api/tests-dir"
+            ]
+        );
+        assert!(
+            included
+                .exclusions
+                .iter()
+                .all(|exclusion| exclusion.reason != "test_code")
         );
     }
 }

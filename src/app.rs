@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+pub use crate::adapters::DiscoverOptions;
 use crate::adapters::fallback::{self, RegisterRouteError, RegisterRouteRequest};
 use crate::adapters::glob::MAX_BRACE_EXPANSIONS;
 use crate::adapters::{
@@ -48,8 +49,11 @@ use crate::io::openapi_emit::{
     EmitError, EmitInput, EvidenceProvenance, PointerEvidence, SecurityScheme, emit,
     validate_server_url,
 };
+#[cfg(test)]
+use crate::io::pointer::route_pointer;
 use crate::io::pointer::{
-    FragmentElement, append_token, flatten_fragment, route_pointer, schema_pointer, unescape_token,
+    FragmentElement, append_token, flatten_fragment, is_static_fallback_route,
+    route_fragment_pointer, schema_pointer, unescape_token,
 };
 use crate::io::probe_runner::{
     BaseUrlPolicy, EvidenceUpdate, ExistingEvidence, ProbeError, ProbePlan, ProbeRequeue,
@@ -1583,6 +1587,10 @@ pub struct DiscoverSummary {
     pub routes_enqueued: usize,
     /// Excluded routes recorded as `excluded` task rows.
     pub exclusions: usize,
+    /// All adapter-reported exclusions (route exclusions plus skipped
+    /// test-code sources) counted by machine-readable reason.
+    #[serde(default)]
+    pub exclusions_by_reason: BTreeMap<String, usize>,
     /// Total number of task rows in the workspace after discovery.
     pub tasks_total: usize,
 }
@@ -2300,8 +2308,17 @@ impl App {
     /// `includes` are raw `--include` glob patterns; an invalid pattern
     /// returns [`AppError::InvalidGlobPattern`].
     pub fn discover(&mut self, includes: &[String]) -> Result<DiscoverSummary, AppError> {
+        self.discover_with_options(includes, DiscoverOptions::default())
+    }
+
+    /// Discover with explicit options (for example `--include-tests`).
+    pub fn discover_with_options(
+        &mut self,
+        includes: &[String],
+        options: DiscoverOptions,
+    ) -> Result<DiscoverSummary, AppError> {
         let patterns = parse_include_patterns(includes)?;
-        self.discover_with_patterns(&patterns)
+        self.discover_with_patterns(&patterns, options)
     }
 
     /// Discover using already-parsed glob patterns.
@@ -2309,12 +2326,22 @@ impl App {
         &mut self,
         includes: &[GlobPattern],
     ) -> Result<DiscoverSummary, AppError> {
-        self.discover_with_patterns(includes)
+        self.discover_with_patterns(includes, DiscoverOptions::default())
+    }
+
+    /// Discover using already-parsed glob patterns and explicit options.
+    pub fn discover_globs_with_options(
+        &mut self,
+        includes: &[GlobPattern],
+        options: DiscoverOptions,
+    ) -> Result<DiscoverSummary, AppError> {
+        self.discover_with_patterns(includes, options)
     }
 
     fn discover_with_patterns(
         &mut self,
         includes: &[GlobPattern],
+        options: DiscoverOptions,
     ) -> Result<DiscoverSummary, AppError> {
         let repo_root = self
             .repo_root
@@ -2324,15 +2351,22 @@ impl App {
         // Fail fast on an un-opened workspace before running any adapter.
         self.require_store()?;
         let registry = AdapterRegistry::with_builtin_adapters();
-        let discovery = registry.discover(&repo_root, includes)?;
+        let discovery = registry.discover_with_options(&repo_root, includes, options)?;
 
         let schema_inputs = schema_inputs_from_discovery(&discovery);
         let route_inputs = route_inputs_from_discovery(&discovery);
         let exclusion_tasks = discovery
             .exclusions
             .iter()
+            .filter(|exclusion| !exclusion.is_test_code())
             .map(build_exclusion_task)
             .collect::<Result<Vec<_>, PayloadError>>()?;
+        let mut exclusions_by_reason = BTreeMap::new();
+        for exclusion in &discovery.exclusions {
+            *exclusions_by_reason
+                .entry(exclusion.reason.clone())
+                .or_insert(0usize) += 1;
+        }
 
         let fragments = self.require_store()?.list_verified_fragments()?;
         let schema_index = schema_index_from_verified_fragments(&fragments);
@@ -2349,6 +2383,7 @@ impl App {
             schemas_enqueued: schema_tasks.len(),
             routes_enqueued: route_tasks.len(),
             exclusions: exclusion_tasks.len(),
+            exclusions_by_reason,
             tasks_total: 0,
         };
 
@@ -4157,7 +4192,7 @@ fn build_proposed_elements(
             }
         }
         DraftFragment::Route(route) => {
-            let base = route_pointer(route.method.as_str(), &route.path);
+            let base = route_fragment_pointer(route);
             for element in elements {
                 let kind = element
                     .kind
@@ -4516,7 +4551,7 @@ fn build_probe_fixture(fragments: &[VerifiedFragment]) -> Result<ProbeFixture, A
             .collect();
         let (route_base, parameter_remap) = match &fragment {
             DraftFragment::Route(route) => (
-                Some(route_pointer(route.method.as_str(), &route.path)),
+                Some(route_fragment_pointer(route)),
                 RouteParameterRemap::from_kept(route, &original_kept),
             ),
             DraftFragment::Schema(_) => (None, RouteParameterRemap::default()),
@@ -4629,7 +4664,7 @@ fn apply_probe_updates_tx(
             .collect();
         let inverse_remap = match &fragment {
             DraftFragment::Route(route) => Some((
-                route_pointer(route.method.as_str(), &route.path),
+                route_fragment_pointer(route),
                 RouteParameterRemap::from_kept(route, &original_kept),
             )),
             DraftFragment::Schema(_) => None,
@@ -4960,7 +4995,7 @@ fn fallback_proposal(
                     ))
                 }
                 ElementKind::RequestField => {
-                    let base = route_pointer(route.method.as_str(), &route.path);
+                    let base = route_fragment_pointer(route);
                     if pointer == append_token(&base, "requestBody") {
                         match route
                             .request_body
@@ -5598,7 +5633,7 @@ struct RouteParameterRemap {
 
 impl RouteParameterRemap {
     fn from_kept(route: &RouteFragment, kept: &BTreeSet<String>) -> Self {
-        let base = route_pointer(route.method.as_str(), &route.path);
+        let base = route_fragment_pointer(route);
         let params_base = append_token(&base, "parameters");
         let mut old_to_new = BTreeMap::new();
         let mut next = 0usize;
@@ -6140,7 +6175,7 @@ fn build_assembly_outputs(
             DraftFragment::Schema(_) => RouteParameterRemap::default(),
         };
         if let DraftFragment::Route(route) = fragment {
-            let base = route_pointer(route.method.as_str(), &route.path);
+            let base = route_fragment_pointer(route);
             parameter_remap.remap_kept_records(&base, &mut stored.kept);
         }
         let kept_pointers: BTreeSet<String> = stored
@@ -6187,7 +6222,11 @@ fn build_assembly_outputs(
         .with_provenance(provenance);
     let output = emit(&input)?;
 
-    let path_keys: BTreeSet<&str> = routes.iter().map(|route| route.path.as_str()).collect();
+    let path_keys: BTreeSet<&str> = routes
+        .iter()
+        .filter(|route| !is_static_fallback_route(route))
+        .map(|route| route.path.as_str())
+        .collect();
     let paths = path_keys.len();
     let operations = routes.len();
     let schema_count = schemas.len();
@@ -6402,7 +6441,7 @@ fn prune_fragment_to_kept(
             Some(DraftFragment::Schema(pruned))
         }
         DraftFragment::Route(route) => {
-            let base = route_pointer(route.method.as_str(), &route.path);
+            let base = route_fragment_pointer(route);
             if !kept.contains(&base) {
                 return None;
             }
@@ -13049,6 +13088,187 @@ async fn get_runs() -> Json<RunSummary> {
         );
         let _ = server.finish();
     }
+
+    #[test]
+    fn discover_excludes_test_code_by_default_and_records_exclusions() {
+        let (_dir, repo) = write_repo(&[
+            ("Cargo.toml", AXUM_CARGO),
+            ("src/server.rs", AXUM_SOURCE),
+            (
+                "tests/route_test.rs",
+                r#"use axum::{Router, routing::get};
+fn build() -> Router {
+    Router::new().route("/api/test-only", get(test_route))
+}
+async fn test_route() {}
+"#,
+            ),
+        ]);
+        let mut app = App::init(&repo).expect("init workspace");
+        let summary = app.discover(&[]).expect("discover");
+        assert_eq!(summary.routes_enqueued, 1);
+        assert_eq!(summary.exclusions, 1);
+        assert_eq!(summary.exclusions_by_reason.get("test_code"), Some(&1));
+        assert_eq!(summary.exclusions_by_reason.get("route_service"), Some(&1));
+        assert!(
+            app.store()
+                .expect("store")
+                .get_task("route:GET /api/test-only")
+                .expect("get task")
+                .is_none(),
+            "test route must not be enqueued"
+        );
+        let excluded = app
+            .store()
+            .expect("store")
+            .list_tasks(None, Some(TaskStatus::Excluded))
+            .expect("excluded tasks");
+        assert_eq!(excluded.len(), 1);
+        assert_eq!(excluded[0].id, "exclude:GET /operator");
+
+        let (_dir2, repo2) = write_repo(&[
+            ("Cargo.toml", AXUM_CARGO),
+            ("src/server.rs", AXUM_SOURCE),
+            (
+                "tests/route_test.rs",
+                r#"use axum::{Router, routing::get};
+fn build() -> Router {
+    Router::new().route("/api/test-only", get(test_route))
+}
+async fn test_route() {}
+"#,
+            ),
+        ]);
+        let mut included_app = App::init(&repo2).expect("init workspace");
+        let included = included_app
+            .discover_with_options(&[], DiscoverOptions::new().with_include_tests(true))
+            .expect("discover including tests");
+        assert_eq!(included.routes_enqueued, 2);
+        assert_eq!(included.exclusions, 1);
+        assert!(
+            !included.exclusions_by_reason.contains_key("test_code"),
+            "{:?}",
+            included.exclusions_by_reason
+        );
+        assert!(
+            included_app
+                .store()
+                .expect("store")
+                .get_task("route:GET /api/test-only")
+                .expect("get task")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn static_fallback_submits_and_assembles_under_x_static_fallback() {
+        let source = r#"use axum::{Router, routing::get, response::Response};
+
+pub fn build() -> Router {
+    Router::new()
+        .route("/api/runs", get(get_runs))
+        .fallback(static_fallback)
+}
+
+async fn get_runs() -> &'static str { "ok" }
+async fn static_fallback() -> Response { Response::default() }
+"#;
+        let (_dir, repo) = write_repo(&[("Cargo.toml", AXUM_CARGO), ("src/server.rs", source)]);
+        let mut app = App::init(&repo).expect("init workspace");
+        let summary = app.discover(&[]).expect("discover");
+        assert_eq!(summary.routes_enqueued, 2);
+        let batch = app
+            .next(Some(TaskKind::Route), 10)
+            .expect("claim route tasks");
+        assert!(
+            batch
+                .tasks
+                .iter()
+                .any(|task| task.task_id == "route:GET /*"),
+            "{:?}",
+            batch.tasks
+        );
+        let operation_citation =
+            cite_in_source(source, "src/server.rs", ".fallback(static_fallback)");
+        let handler_citation =
+            cite_in_source(source, "src/server.rs", "async fn static_fallback()");
+        let fragment = DraftFragment::Route(Box::new(RouteFragment {
+            task_id: "route:GET /*".to_owned(),
+            method: Method::Get,
+            path: "/*".to_owned(),
+            transport: Transport::StaticFallback,
+            operation_citation: operation_citation.clone(),
+            handler_citation,
+            summary: None,
+            description: None,
+            security: None,
+            parameters: Vec::new(),
+            request_body: None,
+            responses: BTreeMap::from([(
+                "default".to_owned(),
+                ResponseDraft {
+                    content_type: None,
+                    schema_ref: None,
+                    properties: BTreeMap::new(),
+                    headers: BTreeMap::new(),
+                    citation: operation_citation,
+                    description: None,
+                },
+            )]),
+        }));
+        let submitted = app
+            .submit_fragment(&batch.claim_id, &fragment)
+            .expect("submit fallback route");
+        assert_eq!(submitted.task_id, "route:GET /*");
+        assert_eq!(submitted.proposed, 2);
+        assert_eq!(submitted.kept, 2);
+        assert_eq!(submitted.dropped, 0);
+        let kept_pointers: Vec<&str> = submitted
+            .kept_elements
+            .iter()
+            .map(|record| record.pointer.as_str())
+            .collect();
+        assert_eq!(
+            kept_pointers,
+            ["/x-static-fallback", "/x-static-fallback/responses/default"]
+        );
+
+        let assembled = app.assemble(false).expect("assemble");
+        assert!(
+            assembled.yaml.contains("x-static-fallback:\n"),
+            "{}",
+            assembled.yaml
+        );
+        assert!(
+            assembled
+                .yaml
+                .contains("  method: \"GET\"\n  path: \"/*\"\n  transport: \"static_fallback\"\n"),
+            "{}",
+            assembled.yaml
+        );
+        assert!(
+            !assembled.yaml.contains("  \"/*\":\n"),
+            "fallback must not be a paths key: {}",
+            assembled.yaml
+        );
+        assert_eq!(assembled.paths, 0);
+        assert_eq!(assembled.routes, 1);
+        assert_eq!(assembled.counts.paths, 0);
+        let evidence: serde_json::Value =
+            serde_json::from_str(&assembled.evidence_json).expect("evidence json");
+        assert_eq!(
+            evidence["elements"]["/x-static-fallback"]["evidence"],
+            "cited"
+        );
+        assert_eq!(
+            evidence["elements"]["/x-static-fallback/responses/default"]["evidence"],
+            "cited"
+        );
+        assert!(
+            evidence["elements"].get("/paths/GET ~1*").is_none(),
+            "legacy fallback pointer must not be emitted: {evidence}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -13284,7 +13504,7 @@ mod probe_tests {
     }
 
     fn route_kept_records(route: &RouteFragment, inline_fields: &[&str]) -> Vec<KeptElementRecord> {
-        let base = route_pointer(route.method.as_str(), &route.path);
+        let base = route_fragment_pointer(route);
         let mut records = vec![
             kept(base.clone(), ElementKind::Operation, Evidence::Cited),
             kept(

@@ -153,16 +153,20 @@ commit), `adapters` (array of adapter ids), `created_at`, `git_exclude`.
   nothing was checked or written (human output: `git not found ...`);
 - `failed`, with a `reason` (init still succeeds; human mode warns).
 
-### `nasca discover [REPO] [--include GLOB]...`
+### `nasca discover [REPO] [--include GLOB]... [--include-tests]`
 
 Run the built-in framework adapters and enqueue shared schema tasks, route tasks,
 and exclusions.
 
 **Flags:** `--include GLOB` is repeatable and restricts scanning to matching
-files. An empty, control-character, or over-expanded glob pattern fails with
-`invalid_glob_pattern` (exit `1`). Discovery is idempotent: existing task rows
-keep their status and lease when re-discovered. Excluded routes are stored as
-`requeue` tasks with status `excluded` and id `exclude:METHOD /path`.
+files. `--include-tests` scans test code (`tests/`, `benches/`, `examples/`,
+`#[cfg(test)]` items for Rust; `tests/`, `test_*.py`, `*_test.py`,
+`conftest.py` for Python) as API surface; by default test code is skipped and
+recorded as exclusion reason `test_code` (and does not create route-exclusion
+task rows). An empty, control-character, or over-expanded glob pattern fails
+with `invalid_glob_pattern` (exit `1`). Discovery is idempotent: existing task
+rows keep their status and lease when re-discovered. Excluded routes are
+stored as `requeue` tasks with status `excluded` and id `exclude:METHOD /path`.
 
 **Human output:**
 
@@ -171,6 +175,7 @@ adapters: rust-axum
 schemas enqueued: 1
 routes enqueued: 1
 exclusions: 1
+exclusions by reason: route_service=1
 tasks total: 3
 ```
 
@@ -182,13 +187,18 @@ tasks total: 3
   "schemas_enqueued": 1,
   "routes_enqueued": 1,
   "exclusions": 1,
+  "exclusions_by_reason": {
+    "route_service": 1
+  },
   "tasks_total": 3
 }
 ```
 
-Fields: `adapters_used`, `schemas_enqueued`, `routes_enqueued`, `exclusions`,
-`tasks_total` (total task rows in the workspace after discovery, including
-exclusions).
+Fields: `adapters_used`, `schemas_enqueued`, `routes_enqueued`, `exclusions`
+(route-exclusion task rows), `exclusions_by_reason` (every adapter-reported
+exclusion entry counted by reason, including `test_code` source exclusions and
+route exclusions), and `tasks_total` (total task rows in the workspace after
+discovery, including route exclusions but not test-code exclusions).
 
 ### `nasca next [--kind schema|route|requeue] [--batch N]`
 
@@ -484,7 +494,12 @@ first.
 An empty workspace still writes valid files with empty `paths` and
 `components`. Assembly is the sole emitter; it can fail with `emit_error` on
 invalid emission conditions such as a dangling `$ref` or duplicate
-schema/operation.
+schema/operation. A route fragment with `transport = static_fallback` and path
+`/*` is emitted as a top-level `x-static-fallback` object (`method`, `path`,
+`transport`, and the operation fields) with evidence pointer
+`/x-static-fallback` and children such as `/x-static-fallback/responses/200`,
+never under `paths["/*"]`; `paths`, `AssembleResult.paths`, and `counts.paths` exclude the fallback (a
+fallback-only assembly reports `paths: 0`, `routes: 1`).
 
 Re-verification behavior is documented in
 [Re-verification and provenance](./evidence-and-citations.mdx#re-verification-and-provenance).
@@ -993,7 +1008,7 @@ same payload as the corresponding CLI `--json` result.
 | Tool | Arguments (all optional unless marked) | Success payload | Notes |
 |---|---|---|---|
 | `nasca_init` | `repo` string (must be a relative path inside the configured root), `repin` boolean default `false` | `InitResult` | Explicit workspace initialization; calls `App::init_with_options` on the configured root by default. Drift (`meta.git_commit` != `HEAD`) is reported and keeps the old pin unless `repin` is true. In a git work tree it also appends `.nasca/` to the `info/exclude` file of the enclosing git repository (reported as `git_exclude`, with an absolute `path` whose git directory is canonicalized). That file is outside the configured root when, for example, the root is not the top of its own repository: a subdirectory of a work tree (for example `nasca mcp --repo services/api` in a monorepo), a linked worktree, or a submodule. The repository's own `.git` (a `.git` file, `.git/commondir`, or a symlinked `.git`) decides which git directory that is, so a crafted repository can point it at another git directory; only the `.nasca/` line is appended there, and `path` reports where. If `info/` or `info/exclude` is a symbolic link (or not a directory or regular file), nothing is written and `git_exclude` is `failed`. Apart from creating a missing `info/` directory, this append to the file at the reported `path` is the only `nasca_init` write outside `.nasca/`. |
-| `nasca_discover` | `include` array of strings | `DiscoverSummary` | Empty array scans the whole repository; same glob semantics as `nasca discover --include`. |
+| `nasca_discover` | `include` array of strings, `include_tests` boolean default `false` | `DiscoverSummary` | Empty `include` scans the whole repository; same glob semantics as `nasca discover --include`. Test code is excluded with reason `test_code` by default; set `include_tests: true` to scan it (same as `nasca discover --include-tests`). |
 | `nasca_next` | `kind` (`schema`, `route`, or `requeue`), `batch` integer default `1` | `NextBatch` | Schema tasks are claimed before routes unless `kind` filters; `batch: 0` returns `invalid_arguments`. |
 | `nasca_register_route` | Required: `method`, `path`, `file`, `start_line`, `end_line`, `snippet`. Optional: `handler_file`, `handler_start_line`, `handler_end_line`, `handler_snippet` (all four together), `transport` (`http`, `sse`, `websocket`, `static_fallback`; alias `static-fallback`) | `RegisterRouteResult` | Same citation gate and duplicate/override checks as the CLI; partial handler citation fields or non-positive line values return `invalid_arguments`. |
 | `nasca_submit` | Required: `claim_id` string, `fragment` (DraftFragment JSON object or a string containing the fragment JSON) | `SubmitResult` | Non-object/non-string `fragment` returns `invalid_arguments`; drops keep the task claimed under `claim_id` with `task_status: "claimed"`. |
