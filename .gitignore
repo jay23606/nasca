@@ -10,3 +10,6 @@
 .env.*
 __pycache__/
 *.pyc
+
+# Scratch worktrees and benchmark copies (never commit)
+/.scratch/
