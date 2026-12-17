@@ -23,7 +23,7 @@
 //! as `/api/runs/{id}`, `/api/runs/:id`, and `/api/runs/<id>` collapse to one
 //! route.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -141,6 +141,13 @@ pub struct AdapterRoute {
     /// Framework operation/view name declared in source, when the adapter has
     /// one (python-ha's `name = "..."` class attribute).
     pub view_name: Option<String>,
+    /// Named schema types seeded from the handler signature/body when the
+    /// adapter could analyze the handler (issue #90).
+    pub schema_seeds: Vec<String>,
+    /// True when the adapter could not determine the handler's schema seeds
+    /// (inline/unknown handler, opaque return type, or unannotated Python
+    /// handler), which makes reachable-only schema selection fail open.
+    pub schema_seed_unknown: bool,
 }
 
 impl AdapterRoute {
@@ -164,6 +171,8 @@ impl AdapterRoute {
             nearby_schema_spans: BTreeMap::new(),
             security: None,
             view_name: None,
+            schema_seeds: Vec::new(),
+            schema_seed_unknown: false,
         }
     }
 
@@ -192,6 +201,22 @@ impl AdapterRoute {
     #[must_use]
     pub fn with_view_name(mut self, name: impl Into<String>) -> Self {
         self.view_name = Some(name.into());
+        self
+    }
+
+    /// Attach sorted, deduplicated handler schema seeds and whether the
+    /// handler seed analysis was incomplete (unknown).
+    #[must_use]
+    pub fn with_schema_seeds(
+        mut self,
+        seeds: impl IntoIterator<Item = String>,
+        unknown: bool,
+    ) -> Self {
+        let mut seeds: Vec<String> = seeds.into_iter().collect();
+        seeds.sort();
+        seeds.dedup();
+        self.schema_seeds = seeds;
+        self.schema_seed_unknown = unknown;
         self
     }
 
@@ -244,6 +269,12 @@ pub struct AdapterProperty {
     /// Referenced named type (custom struct/class), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_name: Option<String>,
+    /// Every named type component referenced by the field's type, including
+    /// inside nested generics (`Vec<Foo>` -> `Foo`, `Option<Vec<Bar>>` ->
+    /// `Bar`, `HashMap<String, Foo>` -> `Foo`). Used to compute the transitive
+    /// schema reachability closure (issue #90).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_refs: Vec<String>,
 }
 
 impl AdapterProperty {
@@ -262,6 +293,7 @@ impl AdapterProperty {
             required,
             item_type: None,
             type_name: None,
+            type_refs: Vec::new(),
         }
     }
 
@@ -276,6 +308,16 @@ impl AdapterProperty {
     #[must_use]
     pub fn with_type_name(mut self, type_name: Option<String>) -> Self {
         self.type_name = type_name;
+        self
+    }
+
+    /// Attach every named type component referenced by the property type.
+    #[must_use]
+    pub fn with_type_refs(mut self, type_refs: impl IntoIterator<Item = String>) -> Self {
+        let mut type_refs: Vec<String> = type_refs.into_iter().collect();
+        type_refs.sort();
+        type_refs.dedup();
+        self.type_refs = type_refs;
         self
     }
 }
@@ -347,23 +389,81 @@ impl AdapterSchema {
     pub fn task_id(&self) -> String {
         format!("schema:{}", self.name)
     }
+
+    /// Every named schema referenced by this schema's properties (from
+    /// [`AdapterProperty::type_refs`] and, for older metadata, `type_name`).
+    #[must_use]
+    pub fn referenced_schemas(&self) -> BTreeSet<String> {
+        let mut refs = BTreeSet::new();
+        for property in self.property_metadata.values() {
+            refs.extend(property.type_refs.iter().cloned());
+            if let Some(type_name) = &property.type_name {
+                refs.insert(type_name.clone());
+            }
+        }
+        refs
+    }
+}
+
+/// Which discovered schemas a discovery run keeps reachable (issue #90).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaSelection {
+    /// Keep only schemas reachable from discovered route handler seeds
+    /// (transitive closure over property type references). Unreachable schema
+    /// tasks are parked as `excluded` with reason `unreachable_schema`.
+    #[default]
+    Reachable,
+    /// Keep every discovered schema (the pre-issue-#90 behavior).
+    All,
+}
+
+impl SchemaSelection {
+    /// Stable lowercase spelling (`"reachable"` / `"all"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reachable => "reachable",
+            Self::All => "all",
+        }
+    }
+
+    /// Parse a lowercase spelling (`"reachable"` / `"all"`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "reachable" => Some(Self::Reachable),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
 }
 
 /// Discovery options shared by the CLI, MCP server, and [`AdapterRegistry`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiscoverOptions {
     /// Scan test code (`tests/`, `benches/`, `examples/`, `#[cfg(test)]`
     /// items, Python `test_*.py`/`*_test.py`/`conftest.py`) as API surface
     /// instead of excluding it with reason `test_code`.
     pub include_tests: bool,
+    /// Schema reachability selection (`reachable` by default, issue #90).
+    pub schemas: SchemaSelection,
+}
+
+impl Default for DiscoverOptions {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DiscoverOptions {
-    /// Default discovery: production code only, test code excluded.
+    /// Default discovery: production code only, test code excluded, and only
+    /// schemas reachable from routes kept pending (unreachable schemas are
+    /// parked as `excluded` with reason `unreachable_schema`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
             include_tests: false,
+            schemas: SchemaSelection::Reachable,
         }
     }
 
@@ -371,6 +471,13 @@ impl DiscoverOptions {
     #[must_use]
     pub const fn with_include_tests(mut self, include_tests: bool) -> Self {
         self.include_tests = include_tests;
+        self
+    }
+
+    /// Set schema reachability selection.
+    #[must_use]
+    pub const fn with_schemas(mut self, schemas: SchemaSelection) -> Self {
+        self.schemas = schemas;
         self
     }
 }
@@ -433,6 +540,10 @@ impl AdapterExclusion {
 
 /// Stable exclusion reason for test code skipped by default.
 pub const REASON_TEST_CODE: &str = "test_code";
+
+/// Stable exclusion reason for schema tasks parked by reachable-only
+/// discovery (issue #90).
+pub const REASON_UNREACHABLE_SCHEMA: &str = "unreachable_schema";
 
 /// Framework-specific deterministic scanner.
 ///

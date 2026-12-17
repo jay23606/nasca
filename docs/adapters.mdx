@@ -25,7 +25,7 @@ pub trait FrameworkAdapter: Send + Sync {
     fn detect(&self, repo: &Path) -> bool;
 
     /// Deterministically discover Phase 1.5 shared schemas and Phase 2 routes.
-    /// Defaults to `DiscoverOptions { include_tests: false }`.
+    /// Defaults to `DiscoverOptions { include_tests: false, schemas: Reachable }`.
     fn discover(
         &self,
         repo: &Path,
@@ -35,9 +35,10 @@ pub trait FrameworkAdapter: Send + Sync {
     }
 
     /// Discover schemas, routes, and exclusions with explicit options
-    /// (`include_tests: true` scans test code as API surface). Adapters that
-    /// do not implement test-code filtering inherit the default delegation to
-    /// [`Self::discover`].
+    /// (`include_tests: true` scans test code as API surface; `schemas`
+    /// selects reachable-only vs all schema handling at the App layer, #90).
+    /// Adapters that do not implement test-code filtering inherit the default
+    /// delegation to [`Self::discover`].
     fn discover_with_options(
         &self,
         repo: &Path,
@@ -74,14 +75,20 @@ pub struct AdapterDiscovery {
 - `AdapterRoute` carries `method`, raw `path`, `transport`,
   `discovery_source` (`AdapterStatic` for adapters), `operation_citation`,
   `handler_citation`, `nearby_schema_spans` (map of schema name to citation),
-  optional `security` (`SecurityHint` with `requires_auth`), and optional
-  `view_name`. Its canonical `task_id` is `route:<METHOD> <path>`.
+  optional `security` (`SecurityHint` with `requires_auth`), optional
+  `view_name`, `schema_seeds` (named types referenced by the handler
+  signature/body, issue #90), and `schema_seed_unknown` (handler seeds could
+  not be determined; reachable selection fails open). Its canonical `task_id`
+  is `route:<METHOD> <path>`.
 - `AdapterSchema` carries `name`, `source_kind` (`deterministic_static` for
   adapter-derived schemas), `discovery_source`, `declaration_span`,
   `property_spans` keyed by property name, and `property_metadata`
   (`AdapterProperty` entries keyed by effective wire/OpenAPI property name,
   each with `rust_name`, `wire_name`, `schema_type`, `required`, optional
-  `item_type`, and optional `type_name`). Its `task_id` is `schema:<name>`.
+  `item_type`, optional `type_name`, and `type_refs` collecting every named
+  type component inside nested generics). `referenced_schemas()` derives the
+  schema's outgoing reference names from that metadata; its `task_id` is
+  `schema:<name>`.
 - `AdapterExclusion` carries `method`, `path`, a stable machine-readable
   `reason`, and `kind` (`Route` or `TestCode`). Route exclusions become stored
   task rows with id `exclude:<METHOD> <path>`, `kind = requeue`, and
@@ -103,14 +110,45 @@ in deterministic order:
 
 `register` rejects a duplicate adapter id. `adapter_ids` and `detect_all(repo)`
 return ids in registration order; `detect_all` is what `nasca init` records as
-the detected adapters. `discover(repo, includes)` (default `DiscoverOptions { include_tests: false }`)
+the detected adapters. `discover(repo, includes)` (default `DiscoverOptions { include_tests: false, schemas: Reachable }`)
 or `discover_with_options(repo, includes, options)` runs only adapters whose
 `detect(repo)` returns true, validates every emitted route and route-exclusion
 path (non-empty, starting with `/`, no whitespace or control characters),
 validates test-code exclusion paths as clean repo-relative source paths, and
 merges the results as described below. A bad path or adapter error aborts the
 whole discovery. `--include-tests` (CLI) and `include_tests: true` (MCP)
-forward `DiscoverOptions { include_tests: true }`.
+forward `DiscoverOptions { include_tests: true }`; `--schemas reachable|all`
+(CLI) and `schemas` (MCP, default `reachable`) forward
+`DiscoverOptions { schemas: SchemaSelection }` for App-level reachability.
+
+### Schema reachability (issue #90)
+
+`DiscoverOptions.schemas` defaults to `SchemaSelection::Reachable`. App builds
+the transitive, cycle-safe closure of discovered schema names starting from all
+routes' `schema_seeds` and following each schema's `referenced_schemas()`
+(`AdapterProperty.type_refs` + `type_name`, populated for Rust and Python
+nested generics such as `Vec<Foo>`, `Option<Vec<Bar>>`, `HashMap<String, Foo>`,
+`list[Foo]`, and `dict[str, Foo]`).
+
+- **Fail-open unknown seeds:** if any discovered route has
+  `schema_seed_unknown == true` (inline/missing handler, unresolved `impl
+  Trait`/`Response` body or `Json(...)` payload, or unannotated Python view
+  handler), reachable mode keeps every discovered schema and reports `schema_fallback_all: true`,
+  `unknown_seed_routes`, and a human warning. This prevents silently dropping
+  a `$ref` a route might need. Rust `impl IntoResponse` bodies with inline
+  JSON literals are resolved as no-schema rather than unknown; unresolved
+  bodies remain unknown.
+- **Parked representation:** unreachable schemas stay visible as
+  `TaskKind::Schema` rows with `status = excluded` and
+  `SchemaTaskPayload.excluded_reason = "unreachable_schema"` (not a separate
+  `exclude:` requeue row). `--schemas all` / `schemas: "all"` re-enables those
+  rows to `pending`; completed or currently claimed rows are preserved (and
+  keep a payload without `excluded_reason`). Summary `schemas_reachable` /
+  `schemas_parked` / `schemas_enqueued` are recounted from stored schema statuses
+  after the discovery transaction. `nasca next` never claims excluded rows.
+- **Report:** `report` adds `schema_coverage` with `total`, `done`, `pending`,
+  `claimed`, `excluded`, `reachable` (`total - parked`), `parked`, and sorted
+  `excluded_reasons`.
 
 ### Anchor-rule union
 
@@ -342,7 +380,9 @@ Type mapping summary:
 - `Vec<T>`, slices, arrays, sets, and tuples map to `array` (tuple element
   types are retained internally and the contract records the first).
 - Maps, `serde_json::Value`, and `serde_json::Map` map to `object`;
-  `std::time::Duration` maps to `object` (`secs`/`nanos`).
+  `std::time::Duration` maps to `object` (`secs`/`nanos`). Map key/value
+  generic arguments are still traversed into `type_refs` (for example
+  `HashMap<String, Foo>` records `Foo`).
 - `()` and `PhantomData<T>` map to `null`.
 - `Option<T>` unwraps to `T` with `required = false`.
 - Other named types map to `object` with the type name retained as a
@@ -520,7 +560,10 @@ wins) and sorted by name. Each schema carries an exact declaration citation,
 one property citation per field/key (clamped to the 16-line citation cap while
 keeping the field name/key inside the span), and per-property
 `AdapterProperty` metadata keyed by the same name with `rust_name == wire_name`
-for Python fields/keys.
+for Python fields/keys and `type_refs` carrying nested generic references
+(`list`, `Optional`, `dict`, unions). View handlers also record
+`schema_seeds` from parameter/return annotations; handlers with no annotations
+set `schema_seed_unknown` so reachable discovery falls back to all schemas.
 
 ### Status symbols and implicit-OK markers
 

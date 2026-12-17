@@ -938,6 +938,11 @@ struct MethodDecl {
     sig_end_line: usize,
     /// `websocket` handler (mapped to `GET`).
     is_websocket_handler: bool,
+    /// Named schema types seeded from handler annotations (issue #90).
+    schema_seeds: Vec<String>,
+    /// True when the handler has no determinable annotations; reachable-only
+    /// schema selection then fails open to all schemas.
+    schema_seed_unknown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1031,7 +1036,7 @@ fn parse_file(rel: &str, source: &str) -> ParsedFile {
             if !masked_line.statement || masked_line.indent != body_indent {
                 continue;
             }
-            if let Some(method) = parse_method(bounded, line_idx) {
+            if let Some(method) = parse_method(bounded, &lines, line_idx) {
                 // Signature continuation lines are not statements, so the
                 // loop skips them on its own.
                 class.methods.push(method);
@@ -1131,7 +1136,7 @@ fn push_base(bases: &mut Vec<String>, current: &mut String) {
     current.clear();
 }
 
-fn parse_method(masked: &[MaskedLine], line_idx: usize) -> Option<MethodDecl> {
+fn parse_method(masked: &[MaskedLine], lines: &[String], line_idx: usize) -> Option<MethodDecl> {
     let text = &masked[line_idx].text;
     let trimmed = text.trim_start();
     // `def name(` or `async def name(` at this statement's indent.
@@ -1159,12 +1164,178 @@ fn parse_method(masked: &[MaskedLine], line_idx: usize) -> Option<MethodDecl> {
         None if name == "websocket" => (Method::Get, true),
         None => return None,
     };
+    let (schema_seeds, schema_seed_unknown) =
+        parse_handler_annotations(masked, lines, line_idx, open_col, close, sig_end_line);
     Some(MethodDecl {
         method,
         def_line: line_idx,
         sig_end_line,
         is_websocket_handler,
+        schema_seeds,
+        schema_seed_unknown,
     })
+}
+
+/// Extract handler parameter/return annotations from a view method signature
+/// into named schema seeds (issue #90). A handler with no annotations at all
+/// is reported unknown so reachable-only discovery fails open.
+fn parse_handler_annotations(
+    masked: &[MaskedLine],
+    lines: &[String],
+    def_line: usize,
+    open_col: usize,
+    close: (usize, usize),
+    sig_end_line: usize,
+) -> (Vec<String>, bool) {
+    let mut seeds: Vec<String> = Vec::new();
+    let mut has_annotation = false;
+    // Annotation text comes from the original lines (masked lines blank
+    // string literals, which would erase quoted forward references like
+    // `-> "RunSummary"`); structural positions still come from masked lines.
+    let params = source_range(lines, def_line, open_col + 1, close.0, close.1);
+    for part in split_top_level_py(&params, b',') {
+        let part = part.trim();
+        if part.is_empty() || part == "self" || part == "cls" {
+            continue;
+        }
+        if let Some(colon) = find_top_level_colon(part) {
+            let annotation = strip_annotation_default(part[colon + 1..].trim()).trim();
+            if annotation.is_empty() {
+                continue;
+            }
+            has_annotation = true;
+            let parsed = parse_annotation(annotation);
+            for name in parsed.ty.type_refs {
+                if !seeds.contains(&name) {
+                    seeds.push(name);
+                }
+            }
+        }
+    }
+    // Return annotation: text after the closing `)` up to the signature colon.
+    if let Some((colon_line, colon_col)) = find_signature_colon(masked, close, sig_end_line) {
+        let mut ret = if colon_line == close.0 {
+            lines[close.0][close.1 + 1..colon_col].to_owned()
+        } else {
+            let mut text = lines[close.0][close.1 + 1..].to_owned();
+            for line in lines.iter().take(colon_line).skip(close.0 + 1) {
+                text.push('\n');
+                text.push_str(line);
+            }
+            text.push('\n');
+            text.push_str(&lines[colon_line][..colon_col]);
+            text
+        };
+        if let Some(rest) = ret.trim_start().strip_prefix("->") {
+            ret = rest.to_owned();
+        }
+        let ret = strip_outer_parens(ret.trim());
+        if !ret.is_empty() {
+            has_annotation = true;
+            let parsed = parse_annotation(ret);
+            for name in parsed.ty.type_refs {
+                if !seeds.contains(&name) {
+                    seeds.push(name);
+                }
+            }
+        }
+    }
+    seeds.sort();
+    seeds.dedup();
+    (seeds, !has_annotation)
+}
+
+/// Strip a parameter default (`Foo = None`) at top-level `=`.
+fn strip_annotation_default(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut depth = 0isize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                i = advance_py_string(text, i);
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = bytes.get(i + 1).copied().unwrap_or(0);
+                if !matches!(prev, b'=' | b'!' | b'<' | b'>' | b':') && next != b'=' {
+                    return &text[..i];
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    text
+}
+
+fn source_range(
+    lines: &[String],
+    start_line: usize,
+    start_col: usize,
+    end_line: usize,
+    end_col: usize,
+) -> String {
+    if start_line == end_line {
+        return lines[start_line][start_col..end_col].to_owned();
+    }
+    let mut text = lines[start_line][start_col..].to_owned();
+    for line in lines.iter().take(end_line).skip(start_line + 1) {
+        text.push('\n');
+        text.push_str(line);
+    }
+    text.push('\n');
+    text.push_str(&lines[end_line][..end_col]);
+    text
+}
+
+fn find_signature_colon(
+    masked: &[MaskedLine],
+    close: (usize, usize),
+    sig_end_line: usize,
+) -> Option<(usize, usize)> {
+    let mut depth = 0isize;
+    for (line_idx, line) in masked
+        .iter()
+        .enumerate()
+        .take(sig_end_line + 1)
+        .skip(close.0)
+    {
+        let bytes = line.text.as_bytes();
+        let from = if line_idx == close.0 { close.1 + 1 } else { 0 };
+        for (col, &byte) in bytes.iter().enumerate().skip(from) {
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b':' if depth == 0 => return Some((line_idx, col)),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn find_top_level_colon(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0isize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b':' if depth == 0 => return Some(i),
+            b'\'' | b'"' => {
+                i = advance_py_string(text, i);
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn method_for_name(name: &str) -> Option<Method> {
@@ -1814,6 +1985,10 @@ fn collect_view_routes(
                         if let Some(name) = &view.name_attr {
                             route = route.with_view_name(name.clone());
                         }
+                        route = route.with_schema_seeds(
+                            method.decl.schema_seeds.iter().cloned(),
+                            method.decl.schema_seed_unknown,
+                        );
                         routes.push(route);
                     }
                 }
@@ -1945,6 +2120,9 @@ struct PyTypeInfo {
     optional: bool,
     items: Vec<PyTypeInfo>,
     type_name: Option<String>,
+    /// Every named type component referenced by the annotation, including
+    /// inside nested generics.
+    type_refs: Vec<String>,
 }
 
 impl PyTypeInfo {
@@ -1954,6 +2132,7 @@ impl PyTypeInfo {
             optional: false,
             items: Vec::new(),
             type_name: None,
+            type_refs: Vec::new(),
         }
     }
 
@@ -1963,12 +2142,30 @@ impl PyTypeInfo {
     }
 
     fn with_item(mut self, item: PyTypeInfo) -> Self {
+        for name in &item.type_refs {
+            if !self.type_refs.contains(name) {
+                self.type_refs.push(name.clone());
+            }
+        }
         self.items.push(item);
         self
     }
 
     fn named(mut self, name: impl Into<String>) -> Self {
-        self.type_name = Some(name.into());
+        let name = name.into();
+        if !self.type_refs.contains(&name) {
+            self.type_refs.push(name.clone());
+        }
+        self.type_name = Some(name);
+        self
+    }
+
+    fn with_refs(mut self, refs: impl IntoIterator<Item = String>) -> Self {
+        for name in refs {
+            if !self.type_refs.contains(&name) {
+                self.type_refs.push(name);
+            }
+        }
         self
     }
 
@@ -2026,6 +2223,7 @@ struct PyPropertyInfo {
     citation: Citation,
     item_type: Option<SchemaType>,
     type_name: Option<String>,
+    type_refs: Vec<String>,
 }
 
 impl PyPropertyInfo {
@@ -2038,6 +2236,7 @@ impl PyPropertyInfo {
             citation: field.citation.clone(),
             item_type: field.ty.first_item().map(|item| item.schema_type),
             type_name: field.ty.type_name.clone(),
+            type_refs: field.ty.type_refs.clone(),
         }
     }
 }
@@ -2068,6 +2267,7 @@ impl PySchemaDraft {
                 required: property.required,
                 item_type: property.item_type,
                 type_name: property.type_name,
+                type_refs: property.type_refs,
             };
             schema
                 .property_metadata
@@ -2404,6 +2604,7 @@ fn is_none_type(text: &str) -> bool {
 fn parse_union_parts(parts: &[&str]) -> ParsedAnnotation {
     let mut has_none = false;
     let mut chosen: Option<ParsedAnnotation> = None;
+    let mut refs: Vec<String> = Vec::new();
     for part in parts {
         let part = part.trim();
         if part.is_empty() {
@@ -2413,8 +2614,14 @@ fn parse_union_parts(parts: &[&str]) -> ParsedAnnotation {
             has_none = true;
             continue;
         }
+        let parsed = parse_annotation(part);
+        for name in &parsed.ty.type_refs {
+            if !refs.contains(name) {
+                refs.push(name.clone());
+            }
+        }
         if chosen.is_none() {
-            chosen = Some(parse_annotation(part));
+            chosen = Some(parsed);
         }
     }
     let mut result =
@@ -2422,6 +2629,7 @@ fn parse_union_parts(parts: &[&str]) -> ParsedAnnotation {
     if has_none {
         result.ty = result.ty.optional();
     }
+    result.ty = result.ty.with_refs(refs);
     result
 }
 
@@ -2474,9 +2682,30 @@ fn parse_annotation(text: &str) -> ParsedAnnotation {
             "Annotated" | "Final" => {
                 return parse_annotation(first_arg());
             }
+            "tuple" | "Tuple" => {
+                let mut ty = PyTypeInfo::new(SchemaType::Array);
+                let mut refs: Vec<String> = Vec::new();
+                for arg in split_top_level_py(args, b',') {
+                    let arg = arg.trim();
+                    if arg.is_empty() || arg == "..." {
+                        continue;
+                    }
+                    let parsed = parse_annotation(arg).ty;
+                    for name in &parsed.type_refs {
+                        if !refs.contains(name) {
+                            refs.push(name.clone());
+                        }
+                    }
+                    if ty.items.is_empty() {
+                        ty = ty.with_item(parsed);
+                    }
+                }
+                ty = ty.with_refs(refs);
+                return ParsedAnnotation::new(ty);
+            }
             "List" | "Sequence" | "MutableSequence" | "Iterable" | "Iterator" | "Collection"
-            | "list" | "tuple" | "Tuple" | "set" | "Set" | "FrozenSet" | "frozenset" | "deque"
-            | "Deque" | "AbstractSet" | "Reversible" => {
+            | "list" | "set" | "Set" | "FrozenSet" | "frozenset" | "deque" | "Deque"
+            | "AbstractSet" | "Reversible" => {
                 let mut ty = PyTypeInfo::new(SchemaType::Array);
                 let arg = first_arg();
                 if !arg.is_empty() && arg != "..." {
@@ -2486,7 +2715,19 @@ fn parse_annotation(text: &str) -> ParsedAnnotation {
             }
             "Dict" | "dict" | "Mapping" | "MutableMapping" | "DefaultDict" | "OrderedDict"
             | "ChainMap" | "Counter" => {
-                return ParsedAnnotation::new(PyTypeInfo::new(SchemaType::Object));
+                let mut refs: Vec<String> = Vec::new();
+                for arg in split_top_level_py(args, b',') {
+                    let arg = arg.trim();
+                    if arg.is_empty() || arg == "..." {
+                        continue;
+                    }
+                    for name in parse_annotation(arg).ty.type_refs {
+                        if !refs.contains(&name) {
+                            refs.push(name);
+                        }
+                    }
+                }
+                return ParsedAnnotation::new(PyTypeInfo::new(SchemaType::Object).with_refs(refs));
             }
             "Any" => {
                 return ParsedAnnotation::new(PyTypeInfo::new(SchemaType::Object));
@@ -2495,8 +2736,22 @@ fn parse_annotation(text: &str) -> ParsedAnnotation {
                 return parse_annotation(first_arg());
             }
             _ => {
+                let mut refs: Vec<String> = vec![last.to_owned()];
+                for arg in split_top_level_py(args, b',') {
+                    let arg = arg.trim();
+                    if arg.is_empty() || arg == "..." {
+                        continue;
+                    }
+                    for name in parse_annotation(arg).ty.type_refs {
+                        if !refs.contains(&name) {
+                            refs.push(name);
+                        }
+                    }
+                }
                 return ParsedAnnotation::new(
-                    PyTypeInfo::new(SchemaType::Object).named(last.to_owned()),
+                    PyTypeInfo::new(SchemaType::Object)
+                        .named(last.to_owned())
+                        .with_refs(refs),
                 );
             }
         }
@@ -3254,6 +3509,7 @@ fn parse_vol_schema_call(
                 citation,
                 item_type: ty.first_item().map(|item| item.schema_type),
                 type_name: ty.type_name,
+                type_refs: ty.type_refs,
             },
         );
     }

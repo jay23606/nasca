@@ -51,6 +51,7 @@ breaking-change drift demo.
 | Target | Kindread (`ai-ville`) at commit `b2895739f575935fedf0779d819f536673036874` (bench copy at `/tmp/opencode/kindread-bench`) |
 | Routes covered / total (baseline, pre-#86) | 25 covered / 28 route tasks (`25 done`, `0 pending`, `0 claimed`, `3 excluded`); 25 operations across 24 paths |
 | Re-verified discovery (post-#86 default) | `routes_enqueued: 24` (23 `paths` operations + `GET /*` fallback task), `schemas_enqueued: 156`, `exclusions: 2`, `exclusions_by_reason.test_code: 52`, `tasks_total: 182`; no `POST /chat/completions`; `--include-tests` restores 25 routes / 3 exclusions / 184 tasks |
+| Re-verified discovery (post-#90 default) | `routes_enqueued: 24`, `schemas_discovered: 156`, `schemas_reachable: 107`, `schemas_enqueued: 107`, `schemas_parked: 49`, `unknown_seed_routes: []`, `schema_fallback_all: false`, `tasks_total: 182`; `--schemas all` restores `schemas_enqueued: 156` / 0 parked |
 | Schemas | 156 discovered / 156 drafted and `done`; 14 distinct component schemas referenced by route `$ref`s (16 operations) |
 | Citation-gate drops | proposed 1,976; kept 1,970; dropped 6 (0.30%, 30 basis points); all `anchorMismatch` |
 | Evidence mix | Baseline (report total 1,970): 1,693 `static`, 251 `cited`, 26 `inferred`, 0 `observed`; after live probing: 1,467 `static`, 220 `cited`, 26 `inferred`, 257 `observed` |
@@ -1326,3 +1327,64 @@ a re-run after cleanup.
 so the HA mismatch count is **unavailable** and is not estimated. Re-running
 the HA subset and reading `nasca report --repo <workspace> --json | jq
 .type_mismatches` would reproduce it.
+
+## Schema reachability (#90)
+
+Measured 2026-12-18 on a fresh discovery-only copy of Kindread (`ai-ville`
+at `b2895739f575935fedf0779d819f536673036874`, copied without `.git`,
+`target/`, `node_modules/`, or `.nasca` into
+`.scratch/kindread-plan-check`), with the #90 working tree built with
+`cargo build --locked`:
+
+```bash
+./target/debug/nasca init .scratch/kindread-plan-check --json
+./target/debug/nasca discover .scratch/kindread-plan-check --json
+./target/debug/nasca discover .scratch/kindread-plan-check --schemas all --json
+./target/debug/nasca discover .scratch/kindread-plan-check --json   # default again
+./target/debug/nasca report --repo .scratch/kindread-plan-check --json
+```
+
+| Metric | Default (`--schemas reachable`) | `--schemas all` |
+|---|---:|---:|
+| `schemas_discovered` | 156 | 156 |
+| `schemas_reachable` | **107** | 156 |
+| `schemas_enqueued` | **107** | 156 |
+| `schemas_parked` | **49** | 0 |
+| `schema_selection` | `reachable` | `all` |
+| `schema_fallback_all` | `false` | `false` |
+| `unknown_seed_routes` | `[]` (0) | `[]` (0) |
+| `routes_enqueued` | 24 | 24 |
+| `exclusions` / `exclusions_by_reason` | 2; `route_service=2, test_code=52` | 2; `route_service=2, test_code=52` |
+| `tasks_total` | 182 (107 pending schema + 49 excluded parked schema + 24 route + 2 excluded route) | 182 (156 pending schema + 24 route + 2 excluded route) |
+
+All 24 discovered routes had determinable handler seeds
+(`unknown_seed_routes: []`, `schema_fallback_all: false`). The reachable
+closure contains every one of the 14 component schemas referenced by the
+scripted route fragments (`CreateRunRequest`, `JsonRpcRequest`, `LifeRecord`,
+`OperatorPreset`, `PauseResponse`, `ProbeModelRequest`, `ReplayBundle`,
+`ReplayRoster`, `ReplayStreamFrame`, `RunConfig`, `RunMetrics`, `RunSummary`,
+`SetModelPoolRequest`, `UpsertPresetRequest`) and their transitive field
+references (the closure from just those 14 names is 101 schemas; the 107
+reachable seeds additionally include `OperatorRunRow`, `PauseReason`,
+`PauseRecord`, `QuotaFailure`, `RequestKind`, and `TokenQuery`). The 49 parked
+schemas are visible as `TaskKind::Schema` rows with `status = excluded` and
+`SchemaTaskPayload.excluded_reason = "unreachable_schema"`. After re-running
+default reachable discovery, `nasca report --json` reports
+`schema_coverage: { total: 156, done: 0, pending: 107, claimed: 0, excluded: 49,
+reachable: 107, parked: 49, excluded_reasons: { unreachable_schema: 49 } }`.
+Re-running with `--schemas all` re-enabled all 49 parked rows to `pending`
+(156 pending schema tasks, 0 parked).
+
+**Honest scope:** the issue's "far fewer than 156 tasks" wording is not
+literally met: 107/156 is a 31% reduction, because the transitive field
+closure of the 14 route-referenced schemas is already 101 schemas and the
+remaining 6 are genuinely route/handler-reachable seeds. The reduction is 49
+parked schema tasks rather than the 142 one might hope for from "only 14
+referenced". The `check` effect was not demonstrated by a full real-`vimanam`
+run (drafting the 107 reachable schemas was judged too costly for this
+review): parked schemas never enter the assembled spec, so the baseline 142
+`unused-component-schema` findings can no longer include those 49; at most 93
+could remain if the 107 reachable schemas were drafted as flat fragments, and
+the actual count depends on whether nested `$ref`s are emitted for the 14
+route-referenced schemas (unverified). Only discovery and report were
+re-measured.

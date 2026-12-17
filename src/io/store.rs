@@ -726,6 +726,15 @@ impl Store {
         enqueue_requeue_task_on(&self.conn, task)
     }
 
+    /// Set a task's lifecycle status and clear any lease/claim metadata.
+    ///
+    /// Used by discover's schema reachability parking/re-enable transitions
+    /// (`pending` <-> `excluded`); callers choose which existing statuses to
+    /// transition.
+    pub fn set_task_status(&mut self, task_id: &str, status: TaskStatus) -> StoreResult<bool> {
+        set_task_status_on(&self.conn, task_id, status)
+    }
+
     /// Fetch a task by id.
     pub fn get_task(&self, task_id: &str) -> StoreResult<Option<Task>> {
         let task = self
@@ -1387,6 +1396,12 @@ impl StoreTx<'_> {
         enqueue_requeue_task_on(&self.tx, task)
     }
 
+    /// Set a task's lifecycle status and clear any lease/claim metadata
+    /// inside the transaction. See [`Store::set_task_status`].
+    pub fn set_task_status(&mut self, task_id: &str, status: TaskStatus) -> StoreResult<bool> {
+        set_task_status_on(&self.tx, task_id, status)
+    }
+
     /// List all verified fragments ordered by task id inside the transaction.
     pub fn list_verified_fragments(&self) -> StoreResult<Vec<VerifiedFragment>> {
         let mut stmt = self.tx.prepare(
@@ -1650,6 +1665,16 @@ fn enqueue_requeue_task_on(conn: &Connection, task: &Task) -> StoreResult<()> {
         ],
     )?;
     Ok(())
+}
+
+fn set_task_status_on(conn: &Connection, task_id: &str, status: TaskStatus) -> StoreResult<bool> {
+    let changed = conn.execute(
+        "UPDATE tasks
+         SET status = ?1, claim_id = NULL, claimed_at = NULL, lease_secs = ?2
+         WHERE id = ?3",
+        params![status.as_str(), DEFAULT_LEASE_TTL_SECS, task_id],
+    )?;
+    Ok(changed > 0)
 }
 
 fn finish_task_on(

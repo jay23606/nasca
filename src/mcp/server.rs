@@ -177,7 +177,7 @@ impl NascaServer {
     /// Run framework adapters and enqueue schema, route, and exclusion tasks.
     #[tool(
         name = "nasca_discover",
-        description = "Run built-in framework adapters over the initialized workspace and enqueue shared schema tasks, route tasks, and exclusions. Test code is excluded by default with reason test_code; set include_tests true to scan it. Optional include globs restrict scanning."
+        description = "Run built-in framework adapters over the initialized workspace and enqueue shared schema tasks, route tasks, and exclusions. By default only schemas reachable from handler signatures/field references are kept pending; unreachable schemas are parked as excluded with reason unreachable_schema (set schemas to \"all\" to keep every discovered schema; any other value is invalid_arguments). Test code is excluded by default with reason test_code; set include_tests true to scan it. Optional include globs restrict scanning."
     )]
     async fn nasca_discover(
         &self,
@@ -823,5 +823,44 @@ mod tests {
             include_tests.get("type").and_then(|value| value.as_str()),
             Some("boolean")
         );
+        let schemas = properties.get("schemas").expect("schemas property");
+        let schema_text = serde_json::to_string(schemas).expect("serialize schemas schema");
+        assert!(
+            schema_text.contains("reachable") && schema_text.contains("all"),
+            "{schema_text}"
+        );
+        let schema_defs = discover
+            .input_schema
+            .get("$defs")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let defs_text = serde_json::to_string(&schema_defs).expect("serialize defs");
+        assert!(
+            defs_text.contains("reachable") && defs_text.contains("all"),
+            "{defs_text}"
+        );
+    }
+
+    #[test]
+    fn discover_tool_parse_args_accepts_schemas_and_rejects_invalid_value() {
+        let mut all_args = JsonObject::new();
+        all_args.insert("schemas".to_owned(), serde_json::Value::from("all"));
+        let parsed =
+            parse_args::<DiscoverArgs>(TOOL_DISCOVER, all_args).expect("schemas all parses");
+        assert_eq!(parsed.schemas, crate::mcp::tools::DiscoverSchemas::All);
+
+        let default_args = JsonObject::new();
+        let parsed = parse_args::<DiscoverArgs>(TOOL_DISCOVER, default_args)
+            .expect("default discover args parse");
+        assert_eq!(
+            parsed.schemas,
+            crate::mcp::tools::DiscoverSchemas::Reachable
+        );
+
+        let mut invalid = JsonObject::new();
+        invalid.insert("schemas".to_owned(), serde_json::Value::from("everything"));
+        let err = parse_args::<DiscoverArgs>(TOOL_DISCOVER, invalid)
+            .expect_err("invalid schemas value is rejected");
+        assert_eq!(err.code, "invalid_arguments");
     }
 }

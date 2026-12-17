@@ -171,7 +171,14 @@ fn schema_fragment(
 }
 
 fn discover_and_claim_schema(app: &mut App, name: &str) -> String {
-    app.discover(&[]).expect("discover");
+    // Issue #90 made reachable-only schema selection the discover default.
+    // These fixtures declare schemas without routes, so request `all` to keep
+    // the schema task claimable for the #89 type-mismatch assertions.
+    app.discover_with_options(
+        &[],
+        nasca::app::DiscoverOptions::new().with_schemas(nasca::app::SchemaSelection::All),
+    )
+    .expect("discover");
     let batch = app.next(Some(TaskKind::Schema), 10).expect("claim schemas");
     let task = batch
         .tasks

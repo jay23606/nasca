@@ -95,7 +95,8 @@
 //! silently dropped. `DiscoverOptions { include_tests: true }` (CLI
 //! `--include-tests`, MCP `include_tests`) disables both filters.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -206,15 +207,18 @@ impl FrameworkAdapter for RustAxumAdapter {
                 if !seen.insert(route_key(call.method, &call.path)) {
                     continue;
                 }
-                let (transport, handler_citation) =
+                let (transport, handler_citation, seeds, seed_unknown) =
                     resolve_handler(&scanned, &fn_index, file_idx, &call);
-                routes.push(AdapterRoute::new(
-                    call.method,
-                    call.path,
-                    transport,
-                    call.operation_citation,
-                    handler_citation,
-                ));
+                routes.push(
+                    AdapterRoute::new(
+                        call.method,
+                        call.path,
+                        transport,
+                        call.operation_citation,
+                        handler_citation,
+                    )
+                    .with_schema_seeds(seeds, seed_unknown),
+                );
             }
         }
 
@@ -1116,6 +1120,7 @@ impl LineMap {
 struct FnDef {
     name: String,
     def_start: usize,
+    sig_end: usize,
     def_end: usize,
     citation: Citation,
 }
@@ -1200,6 +1205,7 @@ fn scan_fns(source: &str, lines: &LineMap, rel: &str) -> Vec<FnDef> {
                         defs.push(FnDef {
                             name,
                             def_start: i,
+                            sig_end: open,
                             def_end: close + 1,
                             citation,
                         });
@@ -1788,7 +1794,7 @@ fn resolve_handler(
     fn_index: &HashMap<String, Vec<FnKey>>,
     current_file: usize,
     call: &RouteCall,
-) -> (Transport, Citation) {
+) -> (Transport, Citation, Vec<String>, bool) {
     if call.is_fallback {
         let citation = match &call.handler {
             HandlerRef::Function(name) => lookup_fn(files, fn_index, current_file, name)
@@ -1798,21 +1804,1577 @@ fn resolve_handler(
                 ),
             HandlerRef::Inline(_) | HandlerRef::Unknown => call.operation_citation.clone(),
         };
-        return (Transport::StaticFallback, citation);
+        let (seeds, unknown) = analyze_handler_seeds(files, fn_index, current_file, &call.handler);
+        return (Transport::StaticFallback, citation, seeds, unknown);
     }
     match &call.handler {
         HandlerRef::Function(name) => {
             if let Some((file_idx, def)) = lookup_fn(files, fn_index, current_file, name) {
                 let file = &files[file_idx];
                 let code = &file.source[def.def_start..def.def_end];
-                (classify_transport(code), def.citation.clone())
+                let (seeds, unknown) =
+                    analyze_handler_seeds(files, fn_index, current_file, &call.handler);
+                (
+                    classify_transport(code),
+                    def.citation.clone(),
+                    seeds,
+                    unknown,
+                )
             } else {
-                (Transport::Http, call.operation_citation.clone())
+                (
+                    Transport::Http,
+                    call.operation_citation.clone(),
+                    Vec::new(),
+                    true,
+                )
             }
         }
-        HandlerRef::Inline(code) => (classify_transport(code), call.operation_citation.clone()),
-        HandlerRef::Unknown => (Transport::Http, call.operation_citation.clone()),
+        HandlerRef::Inline(code) => (
+            classify_transport(code),
+            call.operation_citation.clone(),
+            Vec::new(),
+            true,
+        ),
+        HandlerRef::Unknown => (
+            Transport::Http,
+            call.operation_citation.clone(),
+            Vec::new(),
+            true,
+        ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Handler schema seeds (issue #90)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SeedAnalysis {
+    seeds: BTreeSet<String>,
+    unknown: bool,
+}
+
+struct SeedContext<'a> {
+    files: &'a [FileData],
+    fn_index: &'a HashMap<String, Vec<FnKey>>,
+    root_file: usize,
+    /// Function definitions fully analyzed in this route's seed analysis.
+    analyzed: RefCell<HashSet<(usize, usize)>>,
+}
+
+fn analyze_handler_seeds(
+    files: &[FileData],
+    fn_index: &HashMap<String, Vec<FnKey>>,
+    current_file: usize,
+    handler: &HandlerRef,
+) -> (Vec<String>, bool) {
+    let HandlerRef::Function(name) = handler else {
+        return (Vec::new(), true);
+    };
+    let Some((file_idx, def)) = lookup_fn(files, fn_index, current_file, name) else {
+        return (Vec::new(), true);
+    };
+    let mut analysis = SeedAnalysis::default();
+    let mut visited = HashSet::new();
+    let ctx = SeedContext {
+        files,
+        fn_index,
+        root_file: file_idx,
+        analyzed: RefCell::new(HashSet::new()),
+    };
+    analyze_fn_seeds(&ctx, file_idx, def, 0, &mut visited, &mut analysis);
+    (analysis.seeds.into_iter().collect(), analysis.unknown)
+}
+
+fn resolve_fn_key<'a>(
+    files: &'a [FileData],
+    fn_index: &HashMap<String, Vec<FnKey>>,
+    current_file: usize,
+    name: &str,
+) -> Option<(usize, &'a FnDef)> {
+    lookup_fn(files, fn_index, current_file, name)
+}
+
+fn analyze_fn_seeds(
+    ctx: &SeedContext<'_>,
+    file_idx: usize,
+    def: &FnDef,
+    depth: usize,
+    visited: &mut HashSet<(usize, usize)>,
+    out: &mut SeedAnalysis,
+) {
+    if depth > 4 || !visited.insert((file_idx, def.def_start)) {
+        return;
+    }
+    let files = ctx.files;
+    let fn_index = ctx.fn_index;
+    let root_file = ctx.root_file;
+    let source = &files[file_idx].source;
+    let signature = strip_comments(&source[def.def_start..def.sig_end], true);
+    let seeds_before = out.seeds.len();
+    let inspection =
+        parse_signature_seeds(&signature, depth == 0, &mut out.seeds, &mut out.unknown);
+    let body = &source[def.sig_end + 1..def.def_end.saturating_sub(1)];
+
+    // One level of source aware callee analysis: direct helper functions
+    // contribute their signature seeds and root-level local type annotations,
+    // but do not recurse arbitrarily through the call graph. This runs before
+    // body/local resolution so helper seeds and unknown flags are available to
+    // the caller's body inspection.
+    if depth == 0 {
+        for callee in scan_body_callee_names(body) {
+            if let Some((callee_file, callee_def)) =
+                resolve_fn_key(files, fn_index, file_idx, &callee)
+            {
+                analyze_fn_seeds(ctx, callee_file, callee_def, depth + 1, visited, out);
+            }
+        }
+    }
+
+    // Body inspection is needed for `impl Trait` / `Response` returns, and for
+    // same-file direct callees whose signature did not yield schema seeds
+    // themselves (for example a JSON-RPC helper whose body parses a named
+    // request type).
+    let scan_body = inspection.is_some()
+        || (depth > 0 && file_idx == root_file && out.seeds.len() == seeds_before);
+    let locals = if scan_body {
+        scan_body_root_locals(ctx, file_idx, body, &mut out.seeds)
+    } else {
+        BodyLocals::default()
+    };
+
+    if let Some(inspection) = inspection
+        && body_response_is_opaque(ctx, file_idx, body, inspection, &locals, &mut out.seeds)
+    {
+        out.unknown = true;
+    }
+    ctx.analyzed.borrow_mut().insert((file_idx, def.def_start));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyInspection {
+    Impl,
+    Response,
+}
+
+#[derive(Default, Clone)]
+struct BodyLocals {
+    annotated: HashSet<String>,
+    resolved: HashSet<String>,
+}
+
+/// Parse a Rust function signature (comments stripped) for handler schema
+/// seeds. Returns which body inspection policy the return type requires.
+fn parse_signature_seeds(
+    signature: &str,
+    include_params: bool,
+    seeds: &mut BTreeSet<String>,
+    unknown: &mut bool,
+) -> Option<BodyInspection> {
+    let bytes = signature.as_bytes();
+    let Some(fn_pos) = find_keyword(signature, "fn") else {
+        *unknown = true;
+        return None;
+    };
+    let mut i = skip_ws_bytes(bytes, fn_pos + 2);
+    let name_start = i;
+    i = scan_ident_end(signature, i);
+    if i == name_start {
+        *unknown = true;
+        return None;
+    }
+    i = skip_ws_bytes(bytes, i);
+    if bytes.get(i) == Some(&b'<') {
+        let Some(end) = find_matching_angle(signature, i) else {
+            *unknown = true;
+            return None;
+        };
+        i = end + 1;
+    }
+    i = skip_ws_bytes(bytes, i);
+    if bytes.get(i) != Some(&b'(') {
+        *unknown = true;
+        return None;
+    }
+    let Some(close) = find_matching_delim(signature, i, b'(', b')') else {
+        *unknown = true;
+        return None;
+    };
+    let params_text = &signature[i + 1..close];
+    if include_params {
+        for part in split_top_level(params_text, ',') {
+            let part = part.trim();
+            if part.is_empty()
+                || part == "self"
+                || part == "&self"
+                || part == "mut self"
+                || part == "&mut self"
+            {
+                continue;
+            }
+            if let Some(colon) = find_top_level_single_colon(part) {
+                let type_text = part[colon + 1..].trim();
+                collect_type_seeds(type_text, seeds);
+            }
+        }
+    }
+    let after = signature[close + 1..].trim_start();
+    let ret = after.strip_prefix("->")?;
+    let ret = strip_where_clause(ret.trim());
+    if ret.trim().is_empty() {
+        return None;
+    }
+    let trimmed = ret.trim();
+    if trimmed.starts_with("impl ") || trimmed.starts_with("impl\t") {
+        // Ignore the trait name (`IntoResponse` is not a schema); the body
+        // inspection decides whether the concrete response exposes a named
+        // schema type or is unresolved.
+        return Some(BodyInspection::Impl);
+    }
+    if return_is_response_type(trimmed) {
+        return Some(BodyInspection::Response);
+    }
+    collect_type_seeds(trimmed, seeds);
+    None
+}
+
+/// Whether a return type is a concrete `Response` (including through
+/// `Result`/`Option`/wrapper generics such as `Result<Response, ApiError>`).
+fn return_is_response_type(text: &str) -> bool {
+    let text = strip_reference(text.trim()).trim();
+    if let Some((base, args)) = split_generic(text) {
+        let base_name = base.rsplit("::").next().unwrap_or(base).trim();
+        return match base_name {
+            "Result" | "Option" | "Box" | "Arc" | "Cow" => split_top_level(args, ',')
+                .first()
+                .copied()
+                .is_some_and(return_is_response_type),
+            _ => false,
+        };
+    }
+    let base = text.rsplit("::").next().unwrap_or(text).trim();
+    base == "Response"
+}
+
+fn find_keyword(text: &str, keyword: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(text, i) {
+            i = next;
+            continue;
+        }
+        if is_ident_start(bytes[i]) {
+            let end = scan_ident_end(text, i);
+            if &text[i..end] == keyword {
+                return Some(i);
+            }
+            i = end;
+            continue;
+        }
+        i = advance_char(text, i);
+    }
+    None
+}
+
+fn skip_ws_bytes(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn find_matching_angle(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open) != Some(&b'<') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(text, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'<' => depth += 1,
+            b'>' if !(i > 0 && bytes[i - 1] == b'-') => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i = advance_char(text, i);
+    }
+    None
+}
+
+fn find_top_level_single_colon(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0isize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(text, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b'>' if !(i > 0 && bytes[i - 1] == b'-') => depth -= 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b':' if depth == 0
+                && bytes.get(i + 1) != Some(&b':')
+                && (i == 0 || bytes[i - 1] != b':') =>
+            {
+                return Some(i);
+            }
+            _ => {}
+        }
+        i = advance_char(text, i);
+    }
+    None
+}
+
+fn strip_where_clause(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut depth = 0isize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(text, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b'>' if !(i > 0 && bytes[i - 1] == b'-') => depth -= 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ if depth == 0 && is_ident_start(bytes[i]) => {
+                let end = scan_ident_end(text, i);
+                if &text[i..end] == "where" {
+                    return &text[..i];
+                }
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i = advance_char(text, i);
+    }
+    text
+}
+
+const NON_SCHEMA_TYPE_NAMES: &[&str] = &[
+    "String",
+    "str",
+    "char",
+    "bool",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "f32",
+    "f64",
+    "Value",
+    "Object",
+    "Null",
+    "Unit",
+    "StatusCode",
+    "Response",
+    "Request",
+    "HeaderMap",
+    "HeaderValue",
+    "Bytes",
+    "Body",
+    "WebSocketUpgrade",
+    "WebSocket",
+    "ConnectInfo",
+    "SocketAddr",
+    "IpAddr",
+    "Ipv4Addr",
+    "Ipv6Addr",
+    "PathBuf",
+    "Path",
+    "Uuid",
+    "Url",
+    "DateTime",
+    "NaiveDate",
+    "NaiveDateTime",
+    "NaiveTime",
+    "Duration",
+    "Infallible",
+    "Error",
+    "Self",
+    "T",
+];
+
+/// Collect named schema type seeds from one handler type spelling.
+fn collect_type_seeds(text: &str, seeds: &mut BTreeSet<String>) {
+    let text = strip_reference(text.trim()).trim();
+    if text.is_empty() || text == "()" || text == "_" {
+        return;
+    }
+    if text.starts_with("impl ")
+        || text.starts_with("impl\t")
+        || text.starts_with("dyn ")
+        || text.starts_with("for<")
+    {
+        // Opaque parameter types (for example `path: impl AsRef<Path>`) do
+        // not expose a response schema; ignore them here. The handler return
+        // type's `impl Trait` is handled separately in `parse_signature_seeds`.
+        return;
+    }
+    if text.starts_with('(') && text.ends_with(')') {
+        let inner = &text[1..text.len() - 1];
+        if inner.trim().is_empty() {
+            return;
+        }
+        for part in split_top_level(inner, ',') {
+            if !part.is_empty() {
+                collect_type_seeds(part, seeds);
+            }
+        }
+        return;
+    }
+    if let Some(rest) = text.strip_prefix('[')
+        && let Some(inner) = rest.strip_suffix(']')
+    {
+        let item = split_top_level(inner, ';')
+            .first()
+            .copied()
+            .unwrap_or(inner);
+        collect_type_seeds(item, seeds);
+        return;
+    }
+    if let Some((base, args)) = split_generic(text) {
+        let base_name = base.rsplit("::").next().unwrap_or(base).trim();
+        match base_name {
+            // `State<T>` is application state, never a request/response schema.
+            "State" => return,
+            "Json" | "Query" | "Path" | "Extension" => {
+                for arg in split_top_level(args, ',') {
+                    if !arg.is_empty() {
+                        collect_type_seeds(arg, seeds);
+                    }
+                }
+                return;
+            }
+            "Result" => {
+                if let Some(ok) = split_top_level(args, ',').first().copied() {
+                    collect_type_seeds(ok, seeds);
+                }
+                return;
+            }
+            "Option" | "Box" | "Arc" | "Rc" | "Cell" | "RefCell" | "Mutex" | "RwLock" | "Pin"
+            | "Vec" | "VecDeque" | "HashSet" | "BTreeSet" | "LinkedList" | "BinaryHeap"
+            | "ArrayVec" | "HashMap" | "BTreeMap" | "IndexMap" | "Map" | "Cow" => {
+                for arg in split_top_level(args, ',') {
+                    if arg.trim().is_empty() || arg.trim_start().starts_with('\'') {
+                        continue;
+                    }
+                    collect_type_seeds(arg, seeds);
+                }
+                return;
+            }
+            // Transport/stream wrappers never carry JSON schema types.
+            "Sse" | "Stream" | "Future" | "IntoResponse" => return,
+            "DateTime" | "NaiveDate" | "NaiveDateTime" | "NaiveTime" | "PhantomData" => return,
+            "Response" | "Request" | "StatusCode" | "HeaderMap" | "HeaderValue" | "Bytes"
+            | "Body" | "ConnectInfo" | "WebSocketUpgrade" | "WebSocket" => return,
+            _ => {
+                if !NON_SCHEMA_TYPE_NAMES.contains(&base_name) && !base_name.is_empty() {
+                    seeds.insert(base_name.to_owned());
+                }
+                for arg in split_top_level(args, ',') {
+                    if arg.trim().is_empty() || arg.trim_start().starts_with('\'') {
+                        continue;
+                    }
+                    collect_type_seeds(arg, seeds);
+                }
+                return;
+            }
+        }
+    }
+    let base = text.rsplit("::").next().unwrap_or(text).trim();
+    if base.is_empty()
+        || base == "_"
+        || base.starts_with('\'')
+        || base.starts_with('&')
+        || NON_SCHEMA_TYPE_NAMES.contains(&base)
+        || matches!(base, "Ok" | "Err" | "None" | "Some" | "true" | "false")
+        || !base.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+    {
+        return;
+    }
+    seeds.insert(base.to_owned());
+}
+
+/// Scan a function body's root-level (brace depth 0) `let` bindings for type
+/// annotations and resolvable local variable names.
+fn scan_body_root_locals(
+    ctx: &SeedContext<'_>,
+    file_idx: usize,
+    body: &str,
+    seeds: &mut BTreeSet<String>,
+) -> BodyLocals {
+    let mut locals = BodyLocals::default();
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0isize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(body, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if is_ident_start(bytes[i]) {
+            let end = scan_ident_end(body, i);
+            if &body[i..end] == "let"
+                && let Some(binding) = parse_root_let_binding(body, end)
+            {
+                if let Some(name) = binding.var {
+                    if let Some(annotation) = binding.annotation {
+                        // Type annotations seed schemas only at the handler
+                        // function's root level (depth 0).
+                        if depth == 0 {
+                            let cleaned = strip_comments(&annotation, true);
+                            collect_type_seeds(&cleaned, seeds);
+                            locals.annotated.insert(name.clone());
+                            locals.resolved.insert(name);
+                        }
+                    } else if let Some(initializer) = binding.initializer
+                        && initializer_is_resolved(ctx, file_idx, &initializer, &locals, seeds)
+                    {
+                        locals.resolved.insert(name);
+                    }
+                }
+                i = binding.end;
+                continue;
+            }
+            i = end;
+            continue;
+        }
+        i = advance_char(body, i);
+    }
+    locals
+}
+
+struct LetBinding {
+    var: Option<String>,
+    annotation: Option<String>,
+    initializer: Option<String>,
+    end: usize,
+}
+
+/// Parse one root-level `let` binding starting just after the `let` keyword.
+fn parse_root_let_binding(body: &str, from: usize) -> Option<LetBinding> {
+    let bytes = body.as_bytes();
+    let mut i = from;
+    let mut depth = 0isize;
+    let mut colon = None;
+    let mut eq = None;
+    let mut semi = None;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(body, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b':' if depth == 0
+                && colon.is_none()
+                && eq.is_none()
+                && bytes.get(i + 1) != Some(&b':')
+                && (i == 0 || bytes[i - 1] != b':') =>
+            {
+                colon = Some(i);
+            }
+            b'=' if depth == 0
+                && eq.is_none()
+                && bytes.get(i + 1) != Some(&b'=')
+                && (i == 0 || !matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>' | b':')) =>
+            {
+                eq = Some(i);
+            }
+            b';' if depth == 0 => {
+                semi = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i = advance_char(body, i);
+    }
+    let eq_or_semi = eq.or(semi).unwrap_or(bytes.len());
+    let pattern_end = colon.unwrap_or(eq_or_semi).min(eq_or_semi);
+    let pattern = body[from..pattern_end].trim();
+    let var = {
+        let trimmed = pattern.trim_start_matches("mut ").trim();
+        if !trimmed.is_empty()
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            Some(trimmed.to_owned())
+        } else {
+            None
+        }
+    };
+    let annotation = colon.and_then(|colon| {
+        let end = eq_or_semi.max(colon + 1);
+        let text = body[colon + 1..end].trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    });
+    let initializer = eq.and_then(|eq| {
+        let end = semi.unwrap_or(bytes.len());
+        let text = body[eq + 1..end].trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    });
+    let end = semi.map_or(i, |semi| semi + 1);
+    Some(LetBinding {
+        var,
+        annotation,
+        initializer,
+        end,
+    })
+}
+
+/// Whether an unannotated `let` initializer is resolvable without guessing:
+/// a literal/struct literal, a call to a resolved repository function, or a
+/// previously resolved local.
+fn initializer_is_resolved(
+    ctx: &SeedContext<'_>,
+    file_idx: usize,
+    initializer: &str,
+    locals: &BodyLocals,
+    seeds: &mut BTreeSet<String>,
+) -> bool {
+    let cleaned = strip_comments(initializer, true);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_json_macro(trimmed)
+        || is_literal_expression(trimmed)
+        || struct_literal_type_path(trimmed).is_some_and(|path| {
+            collect_type_seeds(path, seeds);
+            true
+        })
+    {
+        return true;
+    }
+    if let Some((path, rest)) = leading_path(trimmed)
+        && rest.trim().is_empty()
+    {
+        let last = last_path_segment(path);
+        if locals.resolved.contains(last) {
+            return true;
+        }
+    }
+    // A local inferred from a call to a resolved repository function (for
+    // example `let roster = ... load_replay_roster(...) ...;`) is safe: the
+    // direct-callee pass has already collected that function's seeds.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(trimmed, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if is_ident_start(bytes[i]) {
+            let end = scan_ident_end(trimmed, i);
+            let name = &trimmed[i..end];
+            let mut j = skip_ws_bytes(bytes, end);
+            if trimmed[j..].starts_with("::<")
+                && let Some(angle_close) = find_matching_angle(trimmed, j + 2)
+            {
+                j = skip_ws_bytes(bytes, angle_close + 1);
+            }
+            if bytes.get(j) == Some(&b'(')
+                && let Some((callee_file, callee_def)) =
+                    lookup_fn(ctx.files, ctx.fn_index, file_idx, name)
+                && ctx
+                    .analyzed
+                    .borrow()
+                    .contains(&(callee_file, callee_def.def_start))
+            {
+                return true;
+            }
+            i = end;
+            continue;
+        }
+        i = advance_char(trimmed, i);
+    }
+    // Recognize serializer calls (`serde_json::to_string(&Foo { .. })`) and
+    // known no-schema constructors (`Body::from_stream(...)`) used to build
+    // response bodies.
+    if let Some((path, rest)) = leading_path(trimmed) {
+        let rest_trimmed = rest.trim_start();
+        if rest_trimmed.starts_with('(')
+            && let Some(close) =
+                find_matching_delim(trimmed, trimmed.len() - rest_trimmed.len(), b'(', b')')
+        {
+            let args = &trimmed[trimmed.len() - rest_trimmed.len() + 1..close];
+            let last = last_path_segment(path);
+            if is_serialization_path(path, last) {
+                return split_top_level(args, ',')
+                    .into_iter()
+                    .filter(|arg| !arg.trim().is_empty())
+                    .all(|arg| expression_is_resolved(ctx, file_idx, arg, locals, seeds));
+            }
+            if non_schema_constructor_path(path, last) {
+                return true;
+            }
+        }
+    }
+    // Serializer calls with postfix methods (`.unwrap()`, `.expect(...)`): look
+    // for the leading serializer path inside the initializer.
+    if scan_serialization_call(ctx, file_idx, trimmed, locals, seeds) == Some(true) {
+        return true;
+    }
+    false
+}
+
+fn is_json_macro(text: &str) -> bool {
+    let Some((path, rest)) = leading_path(text) else {
+        return false;
+    };
+    if last_path_segment(path) != "json" {
+        return false;
+    }
+    let rest = rest.trim_start();
+    let Some(after_bang) = rest.strip_prefix('!') else {
+        return false;
+    };
+    after_bang.trim_start().starts_with(['(', '[', '{'])
+}
+
+fn is_literal_expression(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('"')
+        || trimmed.starts_with("r\"")
+        || trimmed.starts_with("r#")
+        || trimmed.starts_with("b\"")
+        || trimmed.starts_with('[')
+    {
+        return true;
+    }
+    if trimmed == "true" || trimmed == "false" {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_digit)
+        || (matches!(bytes.first(), Some(b'-' | b'+'))
+            && bytes.get(1).is_some_and(u8::is_ascii_digit))
+}
+
+/// Parse a leading Rust path (`foo::Bar`), returning the path text and the
+/// remaining source after it.
+fn leading_path(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    if text.starts_with("::") {
+        i = 2;
+    }
+    let start = i;
+    let mut end = 0usize;
+    loop {
+        i = skip_ws_bytes(bytes, i);
+        if i >= bytes.len() || !is_ident_start(bytes[i]) {
+            break;
+        }
+        let ident_end = scan_ident_end(text, i);
+        end = ident_end;
+        i = skip_ws_bytes(bytes, ident_end);
+        if text[i..].starts_with("::") {
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    if end <= start {
+        return None;
+    }
+    Some((text[start..end].trim(), &text[i..]))
+}
+
+fn last_path_segment(path: &str) -> &str {
+    path.trim()
+        .trim_matches(':')
+        .rsplit("::")
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+
+fn struct_literal_type_path(text: &str) -> Option<&str> {
+    let (path, rest) = leading_path(text)?;
+    if rest.trim_start().starts_with('{') && !path.is_empty() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Collect simple function-call identifier names from a handler body.
+fn scan_body_callee_names(body: &str) -> Vec<String> {
+    let bytes = body.as_bytes();
+    let mut names = BTreeSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(body, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if is_ident_start(bytes[i]) {
+            let end = scan_ident_end(body, i);
+            let name = &body[i..end];
+            let prev_is_member = i > 0 && bytes[i - 1] == b'.';
+            let mut j = skip_ws_bytes(bytes, end);
+            if body[j..].starts_with("::<")
+                && let Some(angle_close) = find_matching_angle(body, j + 2)
+            {
+                j = skip_ws_bytes(bytes, angle_close + 1);
+            }
+            if !prev_is_member && bytes.get(j) == Some(&b'(') {
+                names.insert(name.to_owned());
+            }
+            i = end;
+            continue;
+        }
+        i = advance_char(body, i);
+    }
+    names.into_iter().collect()
+}
+
+/// Whether a body-inspected return (`impl Trait` or concrete `Response`)
+/// contains response construction whose schema type cannot be determined.
+fn body_response_is_opaque(
+    ctx: &SeedContext<'_>,
+    file_idx: usize,
+    body: &str,
+    _inspection: BodyInspection,
+    locals: &BodyLocals,
+    seeds: &mut BTreeSet<String>,
+) -> bool {
+    let mut found_response = false;
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(body, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if is_ident_start(bytes[i]) {
+            let end = scan_ident_end(body, i);
+            let wrapper = &body[i..end];
+            if matches!(wrapper, "Json" | "Query" | "Path" | "Extension") {
+                let mut j = skip_ws_bytes(bytes, end);
+                let mut resolved = false;
+                if body[j..].starts_with("::<") {
+                    let Some(angle_close) = find_matching_angle(body, j + 2) else {
+                        return true;
+                    };
+                    let type_text = strip_comments(&body[j + 3..angle_close], true);
+                    collect_type_seeds(&type_text, seeds);
+                    resolved = true;
+                    j = skip_ws_bytes(bytes, angle_close + 1);
+                }
+                if bytes.get(j) == Some(&b'(')
+                    && let Some(close) = find_matching_delim(body, j, b'(', b')')
+                {
+                    found_response = true;
+                    if !resolved {
+                        let arg = body[j + 1..close].trim();
+                        if !payload_is_resolved(ctx, file_idx, arg, locals, seeds) {
+                            return true;
+                        }
+                    }
+                    i = close + 1;
+                    continue;
+                }
+                if resolved {
+                    continue;
+                }
+            }
+            i = end;
+            continue;
+        }
+        i = advance_char(body, i);
+    }
+    if found_response {
+        return false;
+    }
+    !response_tail_expressions_are_resolved(ctx, file_idx, body, locals, seeds)
+}
+
+/// Extract top-level tail and explicit `return` expressions from a function
+/// body, then require each to be a recognized resolved response expression.
+fn response_tail_expressions_are_resolved(
+    ctx: &SeedContext<'_>,
+    file_idx: usize,
+    body: &str,
+    locals: &BodyLocals,
+    seeds: &mut BTreeSet<String>,
+) -> bool {
+    let expressions = extract_response_expressions(body);
+    if expressions.is_empty() {
+        return false;
+    }
+    expressions
+        .iter()
+        .all(|expr| expression_is_resolved(ctx, file_idx, expr, locals, seeds))
+}
+
+fn extract_response_expressions(body: &str) -> Vec<String> {
+    let bytes = body.as_bytes();
+    let mut returns = BTreeSet::new();
+    let mut tail_start = 0usize;
+    let mut depth = 0isize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(body, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' => {
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let rest = body[i + 1..].trim();
+                    let is_final_match = body[tail_start..i].trim_start().starts_with("match ");
+                    if !rest.is_empty() || !is_final_match {
+                        tail_start = i + 1;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            b';' if depth == 0 => {
+                tail_start = i + 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if is_ident_start(bytes[i]) {
+            let end = scan_ident_end(body, i);
+            if &body[i..end] == "return" {
+                let start = skip_ws_bytes(bytes, end);
+                let mut expr_end = None;
+                let mut local_depth = 0isize;
+                let mut k = start;
+                while k < bytes.len() {
+                    if let Some(next) = skip_noncode_at(body, k) {
+                        k = next;
+                        continue;
+                    }
+                    if k >= bytes.len() {
+                        break;
+                    }
+                    match bytes[k] {
+                        b'(' | b'[' | b'{' => local_depth += 1,
+                        b')' | b']' | b'}' => local_depth -= 1,
+                        b';' if local_depth == 0 => {
+                            expr_end = Some(k);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k = advance_char(body, k);
+                }
+                let end_idx = expr_end.unwrap_or(bytes.len());
+                let expr = body[start..end_idx].trim();
+                if !expr.is_empty() {
+                    returns.insert(expr.to_owned());
+                }
+                i = end_idx.max(end);
+                continue;
+            }
+            i = end;
+            continue;
+        }
+        i = advance_char(body, i);
+    }
+    let mut out: Vec<String> = returns.into_iter().collect();
+    let tail = body[tail_start.min(body.len())..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_owned());
+    }
+    out
+}
+
+fn is_serialization_path(path: &str, last: &str) -> bool {
+    matches!(last, "to_string" | "to_vec" | "to_value" | "to_writer")
+        && (path.contains("serde_json") || path.contains("serde::"))
+}
+
+fn non_schema_constructor_path(path: &str, last: &str) -> bool {
+    let path_has = |name: &str| path.split("::").any(|part| part.trim() == name);
+    if path_has("StatusCode") {
+        return true;
+    }
+    if path_has("ServeFile") {
+        return true;
+    }
+    if path_has("Response") && matches!(last, "builder" | "new") {
+        return true;
+    }
+    if path_has("Body") && matches!(last, "from_stream" | "from" | "empty") {
+        return true;
+    }
+    if path_has("HeaderValue")
+        && matches!(
+            last,
+            "from_static" | "from" | "from_str" | "new" | "try_from"
+        )
+    {
+        return true;
+    }
+    if path_has("HeaderName") && matches!(last, "from_static" | "from" | "new") {
+        return true;
+    }
+    path_has("String") && matches!(last, "from" | "new")
+}
+
+fn scan_serialization_call(
+    ctx: &SeedContext<'_>,
+    file_idx: usize,
+    text: &str,
+    locals: &BodyLocals,
+    seeds: &mut BTreeSet<String>,
+) -> Option<bool> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(text, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if is_ident_start(bytes[i]) {
+            if let Some((path, rest)) = leading_path(&text[i..]) {
+                let last = last_path_segment(path);
+                if is_serialization_path(path, last) {
+                    let rest_start = rest.len();
+                    let trimmed_start = rest.trim_start();
+                    let offset = i + rest_start - trimmed_start.len();
+                    if bytes.get(offset) == Some(&b'(')
+                        && let Some(close) = find_matching_delim(text, offset, b'(', b')')
+                    {
+                        let args = &text[offset + 1..close];
+                        let all_resolved = split_top_level(args, ',')
+                            .into_iter()
+                            .filter(|arg| !arg.trim().is_empty())
+                            .all(|arg| expression_is_resolved(ctx, file_idx, arg, locals, seeds));
+                        return Some(all_resolved);
+                    }
+                }
+            }
+            let end = scan_ident_end(text, i);
+            i = end;
+            continue;
+        }
+        i = advance_char(text, i);
+    }
+    None
+}
+
+fn split_top_level_chain(text: &str) -> (&str, Vec<&str>) {
+    let bytes = text.as_bytes();
+    let mut depth = 0isize;
+    let mut boundaries = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(text, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'.' if depth == 0
+                && bytes.get(i + 1) != Some(&b'.')
+                && (i == 0 || bytes[i - 1] != b'.') =>
+            {
+                boundaries.push(i);
+            }
+            _ => {}
+        }
+        i = advance_char(text, i);
+    }
+    let Some(&first) = boundaries.first() else {
+        return (text, Vec::new());
+    };
+    let base = text[..first].trim();
+    let mut chain = Vec::new();
+    for (idx, &start) in boundaries.iter().enumerate() {
+        let end = boundaries.get(idx + 1).copied().unwrap_or(bytes.len());
+        chain.push(text[start..end].trim());
+    }
+    (base, chain)
+}
+
+fn expression_is_resolved(
+    ctx: &SeedContext<'_>,
+    file_idx: usize,
+    expr: &str,
+    locals: &BodyLocals,
+    seeds: &mut BTreeSet<String>,
+) -> bool {
+    let cleaned = strip_comments(expr, true);
+    let mut text = cleaned.trim().trim_end_matches(';').trim();
+    while let Some(stripped) = text.strip_suffix('?') {
+        text = stripped.trim_end();
+    }
+    let text = strip_reference(text).trim();
+    if text.is_empty() {
+        return false;
+    }
+    if is_json_macro(text) || is_literal_expression(text) {
+        return true;
+    }
+    if let Some(path) = struct_literal_type_path(text) {
+        collect_type_seeds(path, seeds);
+        return true;
+    }
+    if starts_with_word(text, "match") {
+        return match_expression_is_resolved(ctx, file_idx, text, locals, seeds);
+    }
+    let (base, chain) = split_top_level_chain(text);
+    let has_on_upgrade = chain
+        .iter()
+        .any(|segment| segment.trim().starts_with(".on_upgrade("));
+    if !expression_base_is_resolved(ctx, file_idx, base, locals, seeds) {
+        if has_on_upgrade && !base.trim().is_empty() {
+            return true;
+        }
+        return false;
+    }
+    for segment in chain {
+        let Some(segment) = segment.trim().strip_prefix('.') else {
+            return false;
+        };
+        let name_end = scan_ident_end(segment, 0);
+        let name = &segment[..name_end];
+        let rest = segment[name_end..].trim();
+        match name {
+            "await" | "into_response" | "unwrap" | "into" | "to_string" | "to_owned" | "clone"
+            | "finish" | "to_vec" | "as_str" | "as_bytes" => {
+                if !rest.is_empty()
+                    && !(rest.starts_with('(')
+                        && find_matching_delim(rest, 0, b'(', b')')
+                            == Some(rest.len().saturating_sub(1)))
+                {
+                    return false;
+                }
+            }
+            "expect" => {
+                if rest.starts_with('(')
+                    && find_matching_delim(rest, 0, b'(', b')')
+                        == Some(rest.len().saturating_sub(1))
+                {
+                    let args = &rest[1..rest.len() - 1];
+                    if !split_top_level(args, ',')
+                        .into_iter()
+                        .filter(|arg| !arg.trim().is_empty())
+                        .all(|arg| expression_is_resolved(ctx, file_idx, arg, locals, seeds))
+                    {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            "body" | "status" | "header" | "headers" | "extension" => {
+                if !rest.starts_with('(')
+                    || find_matching_delim(rest, 0, b'(', b')')
+                        != Some(rest.len().saturating_sub(1))
+                {
+                    return false;
+                }
+                let args = &rest[1..rest.len() - 1];
+                if !split_top_level(args, ',')
+                    .into_iter()
+                    .filter(|arg| !arg.trim().is_empty())
+                    .all(|arg| expression_is_resolved(ctx, file_idx, arg, locals, seeds))
+                {
+                    return false;
+                }
+            }
+            "on_upgrade" => {
+                if rest.starts_with('(')
+                    && find_matching_delim(rest, 0, b'(', b')')
+                        == Some(rest.len().saturating_sub(1))
+                {
+                    return true;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn expression_base_is_resolved(
+    ctx: &SeedContext<'_>,
+    file_idx: usize,
+    base: &str,
+    locals: &BodyLocals,
+    seeds: &mut BTreeSet<String>,
+) -> bool {
+    let base = base.trim();
+    if base.is_empty() {
+        return false;
+    }
+    if struct_literal_type_path(base).is_some_and(|path| {
+        collect_type_seeds(path, seeds);
+        true
+    }) {
+        return true;
+    }
+    if base.starts_with('(')
+        && find_matching_delim(base, 0, b'(', b')') == Some(base.len().saturating_sub(1))
+    {
+        let inner = &base[1..base.len() - 1];
+        let parts: Vec<&str> = split_top_level(inner, ',')
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .collect();
+        if parts.is_empty() {
+            return true;
+        }
+        return parts
+            .into_iter()
+            .all(|part| expression_is_resolved(ctx, file_idx, part, locals, seeds));
+    }
+    if base.starts_with('[')
+        && find_matching_delim(base, 0, b'[', b']') == Some(base.len().saturating_sub(1))
+    {
+        let inner = &base[1..base.len() - 1];
+        return split_top_level(inner, ',')
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .all(|part| expression_is_resolved(ctx, file_idx, part, locals, seeds));
+    }
+    let Some((path, rest)) = leading_path(base) else {
+        return false;
+    };
+    let rest = rest.trim();
+    let last = last_path_segment(path);
+    if rest.starts_with('(')
+        && find_matching_delim(rest, 0, b'(', b')') == Some(rest.len().saturating_sub(1))
+    {
+        let args = &rest[1..rest.len() - 1];
+        if matches!(last, "Ok" | "Some") {
+            return !args.trim().is_empty()
+                && split_top_level(args, ',')
+                    .into_iter()
+                    .filter(|arg| !arg.trim().is_empty())
+                    .all(|arg| expression_is_resolved(ctx, file_idx, arg, locals, seeds));
+        }
+        if last == "Err" {
+            return true;
+        }
+        if is_serialization_path(path, last) {
+            return split_top_level(args, ',')
+                .into_iter()
+                .filter(|arg| !arg.trim().is_empty())
+                .all(|arg| expression_is_resolved(ctx, file_idx, arg, locals, seeds));
+        }
+        if non_schema_constructor_path(path, last) {
+            if path.contains("Response") && last == "new" {
+                return split_top_level(args, ',')
+                    .into_iter()
+                    .filter(|arg| !arg.trim().is_empty())
+                    .all(|arg| expression_is_resolved(ctx, file_idx, arg, locals, seeds));
+            }
+            if path.contains("HeaderValue") || path.contains("HeaderName") {
+                return split_top_level(args, ',')
+                    .into_iter()
+                    .filter(|arg| !arg.trim().is_empty())
+                    .all(|arg| expression_is_resolved(ctx, file_idx, arg, locals, seeds));
+            }
+            return true;
+        }
+        if let Some((callee_file, callee_def)) = lookup_fn(ctx.files, ctx.fn_index, file_idx, last)
+        {
+            return ctx
+                .analyzed
+                .borrow()
+                .contains(&(callee_file, callee_def.def_start));
+        }
+        return false;
+    }
+    if rest.is_empty() {
+        if locals.resolved.contains(last) {
+            return true;
+        }
+        if last.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+            && !NON_SCHEMA_TYPE_NAMES.contains(&last)
+        {
+            collect_type_seeds(last, seeds);
+            return true;
+        }
+        if path.starts_with("StatusCode::") {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_expression_is_resolved(
+    ctx: &SeedContext<'_>,
+    file_idx: usize,
+    expr: &str,
+    locals: &BodyLocals,
+    seeds: &mut BTreeSet<String>,
+) -> bool {
+    let bytes = expr.as_bytes();
+    let mut open = None;
+    let mut i = "match".len();
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(expr, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'{' {
+            open = Some(i);
+            break;
+        }
+        i = advance_char(expr, i);
+    }
+    let Some(open) = open else {
+        return false;
+    };
+    let Some(close) = find_matching_delim(expr, open, b'{', b'}') else {
+        return false;
+    };
+    let scrutinee = expr["match".len()..open].trim();
+    let trusted_bindings = scrutinee.contains("ServeFile")
+        || scrutinee.contains(".oneshot")
+        || scrutinee.contains("Response");
+    let inner = &expr[open + 1..close];
+    let arms = split_match_arms(inner);
+    if arms.is_empty() {
+        return false;
+    }
+    for (pattern, arm_expr) in arms {
+        let mut arm_locals = locals.clone();
+        if trusted_bindings {
+            for ident in pattern_identifiers(pattern) {
+                arm_locals.resolved.insert(ident);
+            }
+        }
+        if !expression_is_resolved(ctx, file_idx, arm_expr, &arm_locals, seeds) {
+            return false;
+        }
+    }
+    true
+}
+
+fn split_match_arms(inner: &str) -> Vec<(&str, &str)> {
+    let bytes = inner.as_bytes();
+    let mut arms = Vec::new();
+    let mut i = 0usize;
+    let mut depth = 0isize;
+    let mut arm_start = 0usize;
+    let mut arrow = None;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(inner, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 && bytes.get(i + 1) == Some(&b'>') && arrow.is_none() => {
+                arrow = Some(i);
+                i += 2;
+                continue;
+            }
+            b',' if depth == 0 && arrow.is_some() => {
+                let pattern = inner[arm_start..arrow.unwrap()].trim();
+                let expr = inner[arrow.unwrap() + 2..i].trim();
+                if !expr.is_empty() {
+                    arms.push((pattern, expr));
+                }
+                arm_start = i + 1;
+                arrow = None;
+            }
+            _ => {}
+        }
+        i = advance_char(inner, i);
+    }
+    if let Some(arrow) = arrow {
+        let pattern = inner[arm_start..arrow].trim();
+        let expr = inner[arrow + 2..].trim();
+        if !expr.is_empty() {
+            arms.push((pattern, expr));
+        }
+    }
+    arms
+}
+
+fn pattern_identifiers(pattern: &str) -> Vec<String> {
+    let bytes = pattern.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_ident_start(bytes[i]) {
+            let end = scan_ident_end(pattern, i);
+            let ident = &pattern[i..end];
+            if ident != "_" && ident != "Ok" && ident != "Err" && ident != "Some" && ident != "None"
+            {
+                out.push(ident.to_owned());
+            }
+            i = end;
+            continue;
+        }
+        i = advance_char(pattern, i);
+    }
+    out
+}
+
+fn starts_with_word(text: &str, keyword: &str) -> bool {
+    text.strip_prefix(keyword).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .chars()
+                .next()
+                .is_some_and(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'))
+    })
+}
+
+/// Whether the argument of a `Json(...)`/`Query(...)`/`Path(...)` expression
+/// is a known no-schema literal/struct literal/local, or carries a leading
+/// type path whose seed was collected. Anything else is opaque.
+fn payload_is_resolved(
+    ctx: &SeedContext<'_>,
+    file_idx: usize,
+    arg: &str,
+    locals: &BodyLocals,
+    seeds: &mut BTreeSet<String>,
+) -> bool {
+    let cleaned = strip_comments(arg, true);
+    let arg = cleaned.trim();
+    if arg.is_empty() {
+        return false;
+    }
+    if is_json_macro(arg) || is_literal_expression(arg) {
+        return true;
+    }
+    if let Some(path) = struct_literal_type_path(arg) {
+        collect_type_seeds(path, seeds);
+        return true;
+    }
+    if let Some((path, rest)) = leading_path(arg) {
+        let rest_trimmed = rest.trim();
+        if rest_trimmed.is_empty() {
+            let last = last_path_segment(path);
+            if locals.resolved.contains(last) {
+                return true;
+            }
+            // Unit struct / enum constructor (`Json(Foo)`), or a bare type
+            // path value: collect the leading type seed and resolve.
+            if last.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+                && !NON_SCHEMA_TYPE_NAMES.contains(&last)
+            {
+                collect_type_seeds(last, seeds);
+                return true;
+            }
+        } else if rest_trimmed.starts_with('(') {
+            // A call to a resolved repository helper (for example
+            // `Json(rpc_error(...))`): seed its return type from the known
+            // signature; unresolved callees stay opaque.
+            let last = last_path_segment(path);
+            if let Some((callee_file, callee_def)) =
+                resolve_fn_key(ctx.files, ctx.fn_index, file_idx, last)
+            {
+                let signature = strip_comments(
+                    &ctx.files[callee_file].source[callee_def.def_start..callee_def.sig_end],
+                    true,
+                );
+                let mut unknown = false;
+                let inspection = parse_signature_seeds(&signature, false, seeds, &mut unknown);
+                return !unknown && inspection.is_none();
+            }
+        }
+    }
+    false
 }
 
 fn lookup_fn<'a>(
@@ -2449,6 +4011,9 @@ struct TypeInfo {
     optional: bool,
     items: Vec<TypeInfo>,
     type_name: Option<String>,
+    /// Every named type component encountered while parsing this type
+    /// (including inside nested generic arguments).
+    type_refs: Vec<String>,
 }
 
 impl TypeInfo {
@@ -2458,6 +4023,7 @@ impl TypeInfo {
             optional: false,
             items: Vec::new(),
             type_name: None,
+            type_refs: Vec::new(),
         }
     }
 
@@ -2481,7 +4047,20 @@ impl TypeInfo {
     }
 
     fn named(mut self, name: impl Into<String>) -> Self {
-        self.type_name = Some(name.into());
+        let name = name.into();
+        if !self.type_refs.contains(&name) {
+            self.type_refs.push(name.clone());
+        }
+        self.type_name = Some(name);
+        self
+    }
+
+    fn with_refs(mut self, refs: impl IntoIterator<Item = String>) -> Self {
+        for name in refs {
+            if !self.type_refs.contains(&name) {
+                self.type_refs.push(name);
+            }
+        }
         self
     }
 }
@@ -2497,6 +4076,7 @@ struct PropertyInfo {
     citation: Citation,
     item_type: Option<SchemaType>,
     type_name: Option<String>,
+    type_refs: Vec<String>,
     /// Marker for `#[serde(flatten)]` (or a transparent/newtype projection):
     /// resolved into the target schema's properties in the second pass.
     flattened: bool,
@@ -2520,6 +4100,7 @@ impl PropertyInfo {
             citation,
             item_type: ty.first_item().map(|item| item.schema_type),
             type_name: ty.type_name.clone(),
+            type_refs: ty.type_refs.clone(),
             flattened: false,
             flatten_target: None,
         }
@@ -2534,6 +4115,7 @@ impl PropertyInfo {
             citation,
             item_type: ty.first_item().map(|item| item.schema_type),
             type_name: ty.type_name.clone(),
+            type_refs: ty.type_refs.clone(),
             flattened: true,
             flatten_target: ty.type_name.clone(),
         }
@@ -2577,6 +4159,7 @@ impl SchemaDraft {
                 required: property.required,
                 item_type: property.item_type,
                 type_name: property.type_name,
+                type_refs: property.type_refs,
             };
             schema
                 .property_metadata
@@ -2719,7 +4302,11 @@ fn parse_type_inner(text: &str) -> TypeInfo {
             .first()
             .copied()
             .unwrap_or(inner);
-        return TypeInfo::new(SchemaType::Array).with_item(parse_type_inner(item_text));
+        let item = parse_type_inner(item_text);
+        let refs = item.type_refs.clone();
+        return TypeInfo::new(SchemaType::Array)
+            .with_refs(refs)
+            .with_item(item);
     }
     if text.starts_with('(') && text.ends_with(')') {
         let inner = &text[1..text.len() - 1];
@@ -2731,7 +4318,13 @@ fn parse_type_inner(text: &str) -> TypeInfo {
             .filter(|part| !part.is_empty())
             .map(parse_type_inner)
             .collect();
-        return TypeInfo::new(SchemaType::Array).with_items(parts);
+        let refs: Vec<String> = parts
+            .iter()
+            .flat_map(|part| part.type_refs.iter().cloned())
+            .collect();
+        return TypeInfo::new(SchemaType::Array)
+            .with_refs(refs)
+            .with_items(parts);
     }
     if let Some((base, args)) = split_generic(text) {
         let base_name = base.rsplit("::").next().unwrap_or(base).trim();
@@ -2739,11 +4332,18 @@ fn parse_type_inner(text: &str) -> TypeInfo {
             "Option" => return parse_type_inner(first_arg(args)).optional(),
             "Vec" | "VecDeque" | "HashSet" | "BTreeSet" | "LinkedList" | "BinaryHeap"
             | "ArrayVec" => {
+                let item = parse_type_inner(first_arg(args));
+                let refs = item.type_refs.clone();
                 return TypeInfo::new(SchemaType::Array)
-                    .with_item(parse_type_inner(first_arg(args)));
+                    .with_refs(refs)
+                    .with_item(item);
             }
             "HashMap" | "BTreeMap" | "IndexMap" | "Map" | "JsonMap" => {
-                return TypeInfo::new(SchemaType::Object);
+                let refs: Vec<String> = split_top_level(args, ',')
+                    .into_iter()
+                    .flat_map(|arg| parse_type_inner(arg).type_refs)
+                    .collect();
+                return TypeInfo::new(SchemaType::Object).with_refs(refs);
             }
             "Box" | "Arc" | "Rc" | "Cell" | "RefCell" | "Mutex" | "RwLock" | "Pin" => {
                 return parse_type_inner(first_arg(args));
@@ -2759,8 +4359,19 @@ fn parse_type_inner(text: &str) -> TypeInfo {
             }
             "Duration" => return TypeInfo::new(SchemaType::Object),
             "PhantomData" => return TypeInfo::new(SchemaType::Null),
-            "Json" => return TypeInfo::new(SchemaType::Object),
-            _ => return TypeInfo::new(SchemaType::Object).named(base_name),
+            "Json" => {
+                let refs = parse_type_inner(first_arg(args)).type_refs;
+                return TypeInfo::new(SchemaType::Object).with_refs(refs);
+            }
+            _ => {
+                let mut refs = vec![base_name.to_owned()];
+                for arg in split_top_level(args, ',') {
+                    refs.extend(parse_type_inner(arg).type_refs);
+                }
+                return TypeInfo::new(SchemaType::Object)
+                    .named(base_name)
+                    .with_refs(refs);
+            }
         }
     }
     let base = text.rsplit("::").next().unwrap_or(text).trim();
@@ -3267,6 +4878,7 @@ fn parse_struct_item(
                         optional: false,
                         items: property.item_type.into_iter().map(TypeInfo::new).collect(),
                         type_name: Some(target.clone()),
+                        type_refs: property.type_refs.clone(),
                     };
                     (
                         vec![PropertyInfo::flatten(
@@ -3282,6 +4894,7 @@ fn parse_struct_item(
                         optional: false,
                         items: property.item_type.into_iter().map(TypeInfo::new).collect(),
                         type_name: None,
+                        type_refs: property.type_refs.clone(),
                     };
                     (Vec::new(), SchemaShape::Scalar(ty))
                 }
@@ -3514,6 +5127,7 @@ fn variant_property(variant: &VariantInfo, all_unit: bool) -> PropertyInfo {
         citation: variant.citation.clone(),
         item_type: ty.first_item().map(|item| item.schema_type),
         type_name: ty.type_name,
+        type_refs: ty.type_refs,
         flattened: false,
         flatten_target: None,
     }
@@ -3536,6 +5150,7 @@ fn enum_properties(
             citation: declaration.clone(),
             item_type: None,
             type_name: None,
+            type_refs: Vec::new(),
             flattened: false,
             flatten_target: None,
         });
@@ -3548,6 +5163,7 @@ fn enum_properties(
                 citation: declaration.clone(),
                 item_type: None,
                 type_name: None,
+                type_refs: Vec::new(),
                 flattened: false,
                 flatten_target: None,
             });

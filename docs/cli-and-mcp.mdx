@@ -153,7 +153,7 @@ commit), `adapters` (array of adapter ids), `created_at`, `git_exclude`.
   nothing was checked or written (human output: `git not found ...`);
 - `failed`, with a `reason` (init still succeeds; human mode warns).
 
-### `nasca discover [REPO] [--include GLOB]... [--include-tests]`
+### `nasca discover [REPO] [--include GLOB]... [--include-tests] [--schemas reachable|all]`
 
 Run the built-in framework adapters and enqueue shared schema tasks, route tasks,
 and exclusions.
@@ -163,10 +163,21 @@ files. `--include-tests` scans test code (`tests/`, `benches/`, `examples/`,
 `#[cfg(test)]` items for Rust; `tests/`, `test_*.py`, `*_test.py`,
 `conftest.py` for Python) as API surface; by default test code is skipped and
 recorded as exclusion reason `test_code` (and does not create route-exclusion
-task rows). An empty, control-character, or over-expanded glob pattern fails
-with `invalid_glob_pattern` (exit `1`). Discovery is idempotent: existing task
-rows keep their status and lease when re-discovered. Excluded routes are
-stored as `requeue` tasks with status `excluded` and id `exclude:METHOD /path`.
+task rows). `--schemas reachable|all` selects schema reachability and defaults
+to `reachable` (issue #90): reachable keeps schemas in the closure seeded from
+discovered handler signatures/annotations and field type references, while
+unreachable schemas are parked as `schema` tasks with status `excluded` and
+payload reason `unreachable_schema`; `all` restores the pre-#90 behavior of
+keeping every discovered schema (and re-enables parked rows). If any route's
+handler seeds cannot be determined, reachable mode fails open to keeping all
+schemas with `schema_fallback_all: true` and an `unknown_seed_routes` warning.
+An invalid `--schemas` value is a clap usage error (exit `2`). An empty,
+control-character, or over-expanded glob pattern fails with
+`invalid_glob_pattern` (exit `1`). Discovery is idempotent: existing task rows
+keep their status and lease when re-discovered (except parking pending
+unreachable schemas and re-enabling previously parked `unreachable_schema`
+rows under `all`). Excluded routes are stored as `requeue` tasks with status
+`excluded` and id `exclude:METHOD /path`.
 
 **Human output:**
 
@@ -176,6 +187,7 @@ schemas enqueued: 1
 routes enqueued: 1
 exclusions: 1
 exclusions by reason: route_service=1
+schemas: discovered=1 reachable=1 parked=0 (mode reachable)
 tasks total: 3
 ```
 
@@ -185,6 +197,12 @@ tasks total: 3
 {
   "adapters_used": ["rust-axum"],
   "schemas_enqueued": 1,
+  "schemas_discovered": 1,
+  "schemas_reachable": 1,
+  "schemas_parked": 0,
+  "schema_selection": "reachable",
+  "schema_fallback_all": false,
+  "unknown_seed_routes": [],
   "routes_enqueued": 1,
   "exclusions": 1,
   "exclusions_by_reason": {
@@ -194,11 +212,16 @@ tasks total: 3
 }
 ```
 
-Fields: `adapters_used`, `schemas_enqueued`, `routes_enqueued`, `exclusions`
-(route-exclusion task rows), `exclusions_by_reason` (every adapter-reported
-exclusion entry counted by reason, including `test_code` source exclusions and
-route exclusions), and `tasks_total` (total task rows in the workspace after
-discovery, including route exclusions but not test-code exclusions).
+Fields: `adapters_used`, `schemas_enqueued` (reachable/non-parked schemas kept
+pending; equals `schemas_discovered` in `all` mode), `schemas_discovered`,
+`schemas_reachable`, `schemas_parked`, `schema_selection` (`reachable`|`all`),
+`schema_fallback_all` (unknown seeds forced all schemas), `unknown_seed_routes`
+(route task ids whose handler seeds were unknown), `routes_enqueued`,
+`exclusions` (route-exclusion task rows), `exclusions_by_reason` (every
+adapter-reported exclusion entry counted by reason, including `test_code`
+source exclusions and route exclusions), and `tasks_total` (total task rows in
+the workspace after discovery, including route exclusions and parked schema
+rows but not test-code exclusions).
 
 ### `nasca next [--kind schema|route|requeue] [--batch N] [--lease-secs N]`
 
@@ -681,6 +704,8 @@ the store only and has no subcommand-specific flags beyond the global
 **Human output:**
 
 ```text
+schemas: total=1 done=0 pending=1 claimed=0 excluded=0 reachable=1 parked=0
+  excluded reasons: (none)
 route coverage: total=2 done=0 pending=1 claimed=0 excluded=1
   excluded reasons: route_service=1
 drop rate: dropped=0 kept=4 proposed=4 (0 bp)
@@ -697,6 +722,16 @@ probes: runs=0 finished=0 unfinished=0
 
 ```json
 {
+  "schema_coverage": {
+    "total": 1,
+    "done": 0,
+    "pending": 1,
+    "claimed": 0,
+    "excluded": 0,
+    "reachable": 1,
+    "parked": 0,
+    "excluded_reasons": {}
+  },
   "route_coverage": {
     "total": 2,
     "done": 0,
@@ -741,6 +776,11 @@ probes: runs=0 finished=0 unfinished=0
 
 **Section semantics:**
 
+- `schema_coverage`: `done`, `pending`, `claimed`, and `excluded` schema task
+  counts with `total = done + pending + claimed + excluded`, `reachable =
+  total - parked`, `parked` counting excluded schema rows whose payload reason
+  is `unreachable_schema`, and sorted `excluded_reasons` (`unknown` when
+  absent).
 - `route_coverage`: `done`, `pending`, `claimed`, and `excluded` route task
   counts plus adapter exclusions, with `total = done + pending + claimed +
   excluded`. `excluded_reasons` maps parsed exclusion payload reasons
@@ -1109,7 +1149,7 @@ corresponding CLI `--json` result.
 | Tool | Arguments (all optional unless marked) | Success payload | Notes |
 |---|---|---|---|
 | `nasca_init` | `repo` string (must be a relative path inside the configured root), `repin` boolean default `false` | `InitResult` | Explicit workspace initialization; calls `App::init_with_options` on the configured root by default. Drift (`meta.git_commit` != `HEAD`) is reported and keeps the old pin unless `repin` is true. In a git work tree it also appends `.nasca/` to the `info/exclude` file of the enclosing git repository (reported as `git_exclude`, with an absolute `path` whose git directory is canonicalized). That file is outside the configured root when, for example, the root is not the top of its own repository: a subdirectory of a work tree (for example `nasca mcp --repo services/api` in a monorepo), a linked worktree, or a submodule. The repository's own `.git` (a `.git` file, `.git/commondir`, or a symlinked `.git`) decides which git directory that is, so a crafted repository can point it at another git directory; only the `.nasca/` line is appended there, and `path` reports where. If `info/` or `info/exclude` is a symbolic link (or not a directory or regular file), nothing is written and `git_exclude` is `failed`. Apart from creating a missing `info/` directory, this append to the file at the reported `path` is the only `nasca_init` write outside `.nasca/`. |
-| `nasca_discover` | `include` array of strings, `include_tests` boolean default `false` | `DiscoverSummary` | Empty `include` scans the whole repository; same glob semantics as `nasca discover --include`. Test code is excluded with reason `test_code` by default; set `include_tests: true` to scan it (same as `nasca discover --include-tests`). |
+| `nasca_discover` | `include` array of strings, `include_tests` boolean default `false`, `schemas` `"reachable"` (default) or `"all"` | `DiscoverSummary` | Empty `include` scans the whole repository; same glob semantics as `nasca discover --include`. Test code is excluded with reason `test_code` by default; set `include_tests: true` to scan it (same as `nasca discover --include-tests`). `schemas` defaults to `reachable` (unreachable schemas parked as excluded `unreachable_schema`); `"all"` keeps every discovered schema; any other value is `invalid_arguments`. |
 | `nasca_next` | `kind` (`schema`, `route`, or `requeue`), `batch` integer default `1`, `lease_secs` integer default `300` (`1..=86400`) | `NextBatch` | Schema tasks are claimed before routes unless `kind` filters; `batch: 0` or an out-of-range/non-integer `lease_secs` returns `invalid_arguments`; payloads include `lease_ttl_secs` and `lease_expires_at`. |
 | `nasca_register_route` | Required: `method`, `path`, `file`, `start_line`, `end_line`, `snippet`. Optional: `handler_file`, `handler_start_line`, `handler_end_line`, `handler_snippet` (all four together), `transport` (`http`, `sse`, `websocket`, `static_fallback`; alias `static-fallback`) | `RegisterRouteResult` | Same citation gate and duplicate/override checks as the CLI; partial handler citation fields or non-positive line values return `invalid_arguments`. |
 | `nasca_submit` | Required: `claim_id` string, `fragment` (DraftFragment JSON object or a string containing the fragment JSON) | `SubmitResult` | Non-object/non-string `fragment` returns `invalid_arguments`; every valid-claim submit refreshes `claimed_at` with the task's lease and returns `lease_expires_at`; drops keep the task claimed under `claim_id` with `task_status: "claimed"`. |

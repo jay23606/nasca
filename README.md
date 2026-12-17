@@ -58,7 +58,7 @@ From the root of the repository you want to spec:
 
 ```bash
 nasca init                      # creates .nasca/state.db and pins repo root + git SHA
-nasca discover                  # enqueues schema, route, and route-exclusion tasks (test code excluded; --include-tests opts in)
+nasca discover                  # enqueues reachable schema, route, and route-exclusion tasks (--schemas all for every schema; --include-tests opts in)
 nasca next --kind schema --batch 1   # prints a claim_id and self-contained source_spans
 # draft a typed DraftFragment (schema or route, never raw OpenAPI YAML)
 nasca submit - --claim-id "$CLAIM_ID" < fragment.json

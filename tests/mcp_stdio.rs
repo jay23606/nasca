@@ -1459,3 +1459,71 @@ fn stdio_server_default_vimanam_ignores_relative_and_empty_path_entries() {
     assert!(!git_marker.exists(), "planted git in the repository ran");
     server.finish();
 }
+
+#[test]
+fn stdio_server_discover_schemas_reachable_all_and_invalid_over_tool_call() {
+    let source = r#"use axum::{Router, routing::get};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct Reachable {
+    pub id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Unused {
+    pub id: String,
+}
+
+pub fn build() -> Router {
+    Router::new().route("/api/reachable", get(get_reachable))
+}
+
+async fn get_reachable() -> axum::Json<Reachable> {
+    todo!()
+}
+"#;
+    let (_dir, repo) = write_repo(&[("Cargo.toml", AXUM_CARGO), ("src/server.rs", source)]);
+    let mut server = McpChild::spawn(&repo);
+    let init = server.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "nasca-stdio-discover-schemas-test", "version": "0.1.0" },
+        }),
+    );
+    assert!(init.get("error").is_none(), "initialize failed: {init}");
+    server.notify("notifications/initialized", json!({}));
+    assert_success_tool_result(&server.call_tool(2, "nasca_init", json!({})));
+
+    let default = server.call_tool(3, "nasca_discover", json!({}));
+    let payload = assert_success_tool_result(&default);
+    assert_eq!(payload["schema_selection"], "reachable");
+    assert_eq!(payload["schemas_discovered"], 2);
+    assert_eq!(payload["schemas_reachable"], 1);
+    assert_eq!(payload["schemas_parked"], 1);
+    assert_eq!(payload["schemas_enqueued"], 1);
+    let report = assert_success_tool_result(&server.call_tool(4, "nasca_report", json!({})));
+    assert_eq!(report["schema_coverage"]["parked"], 1);
+    assert_eq!(report["schema_coverage"]["reachable"], 1);
+
+    let all = server.call_tool(5, "nasca_discover", json!({ "schemas": "all" }));
+    let all_payload = assert_success_tool_result(&all);
+    assert_eq!(all_payload["schema_selection"], "all");
+    assert_eq!(all_payload["schemas_discovered"], 2);
+    assert_eq!(all_payload["schemas_reachable"], 2);
+    assert_eq!(all_payload["schemas_parked"], 0);
+    assert_eq!(all_payload["schemas_enqueued"], 2);
+    let report = assert_success_tool_result(&server.call_tool(6, "nasca_report", json!({})));
+    assert_eq!(report["schema_coverage"]["parked"], 0);
+    assert_eq!(report["schema_coverage"]["pending"], 2);
+
+    let invalid = server.call_tool(7, "nasca_discover", json!({ "schemas": "everything" }));
+    assert_error_tool_result(&invalid, "invalid_arguments");
+    // Invalid arguments must not have mutated the workspace.
+    let report = assert_success_tool_result(&server.call_tool(8, "nasca_report", json!({})));
+    assert_eq!(report["schema_coverage"]["parked"], 0);
+    server.finish();
+}

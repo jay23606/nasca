@@ -27,13 +27,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub use crate::adapters::DiscoverOptions;
 use crate::adapters::fallback::{self, RegisterRouteError, RegisterRouteRequest};
 use crate::adapters::glob::MAX_BRACE_EXPANSIONS;
 use crate::adapters::{
     AdapterError, AdapterProperty, AdapterRegistry, AdapterSchema, CombinedAnchorRules,
-    GlobPattern, RegistryDiscovery, SecurityHint, route_key,
+    GlobPattern, REASON_UNREACHABLE_SCHEMA, RegistryDiscovery, SecurityHint, route_key,
 };
+pub use crate::adapters::{DiscoverOptions, SchemaSelection};
 use crate::core::citation::DropReason;
 use crate::core::discovery::{Candidate, DiscoverySource, Method, Transport, merge_discovered};
 use crate::core::evidence::{ElementKind, Evidence};
@@ -508,6 +508,10 @@ pub struct SchemaTaskPayload {
     pub source_spans: TaskSourceSpans,
     /// Verified component schemas available for `$ref` resolution.
     pub schema_index: Vec<SchemaIndexEntry>,
+    /// Stable exclusion reason when this schema task is parked (for example
+    /// `unreachable_schema` from reachable-only discovery, issue #90).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_reason: Option<String>,
 }
 
 /// `payload_json` for a Phase 2 route task.
@@ -884,6 +888,16 @@ pub fn build_schema_task(
     input: &SchemaTaskInput,
     schema_index: &[SchemaIndexEntry],
 ) -> Result<Task, PayloadError> {
+    build_schema_task_with_exclusion(input, schema_index, None)
+}
+
+/// Build a Phase 1.5 schema task, optionally parked as `excluded` with a
+/// stable exclusion reason in its schema payload.
+fn build_schema_task_with_exclusion(
+    input: &SchemaTaskInput,
+    schema_index: &[SchemaIndexEntry],
+    excluded_reason: Option<&str>,
+) -> Result<Task, PayloadError> {
     if input.name.trim().is_empty() {
         return Err(FragmentError::MissingField {
             field: "schema name".to_owned(),
@@ -908,11 +922,15 @@ pub fn build_schema_task(
         )
         .with_property_metadata(input.property_metadata.clone()),
         schema_index: schema_index.to_vec(),
+        excluded_reason: excluded_reason.map(str::to_owned),
     });
     let payload_json = payload.to_json()?;
     let mut task = Task::pending(task_id, TaskKind::Schema, input.name.clone());
     task.discovery_source = Some(input.discovery_source.as_str().to_owned());
     task.payload_json = Some(payload_json);
+    if excluded_reason.is_some() {
+        task.status = TaskStatus::Excluded;
+    }
     Ok(task)
 }
 
@@ -1622,8 +1640,35 @@ pub struct DiscoverSummary {
     /// Adapter ids that detected the repository and ran discovery, in
     /// registration order.
     pub adapters_used: Vec<String>,
-    /// Phase 1.5 schema tasks discovered (and enqueued/upserted).
+    /// Phase 1.5 schema tasks kept reachable and enqueued/upserted as
+    /// pending or existing work. With `--schemas all` this equals
+    /// `schemas_discovered`; reachable-only runs omit parked schemas here
+    /// (see `schemas_parked`).
     pub schemas_enqueued: usize,
+    /// Total Phase 1.5 schemas discovered by adapters, including parked
+    /// unreachable schemas (issue #90; `#[serde(default)]` for older JSON).
+    #[serde(default)]
+    pub schemas_discovered: usize,
+    /// Discovered schemas in the reachable closure (equals
+    /// `schemas_discovered` in `all` mode or after an unknown-seed
+    /// fail-open).
+    #[serde(default)]
+    pub schemas_reachable: usize,
+    /// Discovered schemas parked as `excluded` with reason
+    /// `unreachable_schema`.
+    #[serde(default)]
+    pub schemas_parked: usize,
+    /// Schema selection mode used (`reachable` or `all`).
+    #[serde(default)]
+    pub schema_selection: SchemaSelection,
+    /// True when reachable mode found unknown handler seeds and failed open
+    /// to keeping every discovered schema.
+    #[serde(default)]
+    pub schema_fallback_all: bool,
+    /// Route task ids whose handler schema seeds could not be determined
+    /// (inline/unknown handlers, opaque returns, unannotated Python views).
+    #[serde(default)]
+    pub unknown_seed_routes: Vec<String>,
     /// Phase 2 route tasks discovered (and enqueued/upserted).
     pub routes_enqueued: usize,
     /// Excluded routes recorded as `excluded` task rows.
@@ -1903,9 +1948,42 @@ pub struct ProbeStats {
     pub entries: Vec<ProbeRunReport>,
 }
 
+/// Schema coverage section of [`Report`] (issue #90).
+///
+/// `total` counts every `schema` task row (`done + pending + claimed +
+/// excluded`). `parked` counts `excluded` schema rows with reason
+/// `unreachable_schema`; `reachable` is `total - parked` (the schemas kept in
+/// the active/reachable set, including already submitted ones).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SchemaCoverage {
+    /// Total schema task rows (`done + pending + claimed + excluded`).
+    pub total: usize,
+    /// Schema tasks completed by a verified submission.
+    pub done: usize,
+    /// Schema tasks waiting to be claimed.
+    pub pending: usize,
+    /// Schema tasks currently leased to a claim.
+    pub claimed: usize,
+    /// Excluded schema rows (parked unreachable schemas).
+    pub excluded: usize,
+    /// Schema tasks not parked (`total - parked`).
+    #[serde(default)]
+    pub reachable: usize,
+    /// Excluded schema rows parked with reason `unreachable_schema`.
+    #[serde(default)]
+    pub parked: usize,
+    /// Exclusion reason breakdown from stored schema payloads (`unknown`
+    /// when an excluded row has no parseable reason).
+    #[serde(default)]
+    pub excluded_reasons: BTreeMap<String, usize>,
+}
+
 /// Serializable scorecard returned by [`App::report`] and `nasca report`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
+    /// Schema coverage by status and parking reason.
+    #[serde(default)]
+    pub schema_coverage: SchemaCoverage,
     /// Route coverage by status and exclusion reason.
     pub route_coverage: RouteCoverage,
     /// Drop counts, rate, and breakdowns.
@@ -2463,8 +2541,33 @@ impl App {
         let fragments = self.require_store()?.list_verified_fragments()?;
         let schema_index = schema_index_from_verified_fragments(&fragments);
 
-        let schema_tasks = build_schema_tasks(&schema_inputs, &schema_index)?;
         let route_tasks = build_route_tasks(&route_inputs, &schema_index)?;
+        let (reachable_names, unknown_seed_routes, schema_fallback_all) =
+            schema_reachability(&discovery, options.schemas);
+
+        let mut schema_tasks = Vec::with_capacity(schema_inputs.len());
+        // Payload variants used when a previously completed/claimed schema is
+        // now unreachable: its status is preserved, but the parked
+        // `excluded_reason` must not be written onto the preserved row.
+        let mut cleared_parked_payloads: BTreeMap<String, Task> = BTreeMap::new();
+        for input in &schema_inputs {
+            let parked = !reachable_names.contains(&input.name);
+            let task = build_schema_task_with_exclusion(
+                input,
+                &schema_index,
+                parked.then_some(REASON_UNREACHABLE_SCHEMA),
+            )?;
+            if task.status == TaskStatus::Excluded
+                && let Some(raw) = task.payload_json.as_deref()
+                && let TaskPayload::Schema(mut payload) = TaskPayload::from_json(raw)?
+            {
+                payload.excluded_reason = None;
+                let mut cleared = task.clone();
+                cleared.payload_json = Some(TaskPayload::Schema(payload).to_json()?);
+                cleared_parked_payloads.insert(task.id.clone(), cleared);
+            }
+            schema_tasks.push(task);
+        }
 
         let summary = DiscoverSummary {
             adapters_used: discovery
@@ -2472,7 +2575,13 @@ impl App {
                 .iter()
                 .map(|id| (*id).to_owned())
                 .collect(),
-            schemas_enqueued: schema_tasks.len(),
+            schemas_enqueued: 0,
+            schemas_discovered: schema_inputs.len(),
+            schemas_reachable: 0,
+            schemas_parked: 0,
+            schema_selection: options.schemas,
+            schema_fallback_all,
+            unknown_seed_routes,
             routes_enqueued: route_tasks.len(),
             exclusions: exclusion_tasks.len(),
             exclusions_by_reason,
@@ -2481,17 +2590,58 @@ impl App {
 
         let store = self.require_store_mut()?;
         store.with_transaction(|tx| {
-            for task in schema_tasks
-                .iter()
-                .chain(route_tasks.iter())
-                .chain(exclusion_tasks.iter())
-            {
+            for task in schema_tasks.iter().chain(route_tasks.iter()) {
+                if task.kind == TaskKind::Schema
+                    && let Some(existing) = tx.get_task(&task.id)?
+                {
+                    if task.status == TaskStatus::Excluded {
+                        if matches!(existing.status, TaskStatus::Pending | TaskStatus::Excluded) {
+                            // Park pending (or already parked) unreachable
+                            // schemas; preserve completed/claimed work.
+                            tx.set_task_status(&task.id, TaskStatus::Excluded)?;
+                        } else if let Some(cleared) = cleared_parked_payloads.get(&task.id) {
+                            // Done/claimed rows keep their status; do not put
+                            // an `unreachable_schema` reason on the payload.
+                            tx.enqueue_task(cleared)?;
+                            continue;
+                        }
+                    } else if existing.status == TaskStatus::Excluded
+                        && task_schema_excluded_reason(&existing).as_deref()
+                            == Some(REASON_UNREACHABLE_SCHEMA)
+                    {
+                        // `--schemas all` (or a newly reachable closure)
+                        // re-enables parked schema tasks.
+                        tx.set_task_status(&task.id, TaskStatus::Pending)?;
+                    }
+                }
+                tx.enqueue_task(task)?;
+            }
+            for task in exclusion_tasks.iter() {
                 tx.enqueue_task(task)?;
             }
             Ok(())
         })?;
+        let discovered_ids: BTreeSet<&str> =
+            schema_tasks.iter().map(|task| task.id.as_str()).collect();
+        let schema_rows = store.list_tasks(Some(TaskKind::Schema), None)?;
+        let discovered_rows: Vec<&Task> = schema_rows
+            .iter()
+            .filter(|task| discovered_ids.contains(task.id.as_str()))
+            .collect();
+        let actual_parked = discovered_rows
+            .iter()
+            .filter(|task| {
+                task.status == TaskStatus::Excluded
+                    && task_schema_excluded_reason(task).as_deref()
+                        == Some(REASON_UNREACHABLE_SCHEMA)
+            })
+            .count();
+        let actual_reachable = discovered_rows.len().saturating_sub(actual_parked);
         let tasks_total = store.count_tasks()?;
         Ok(DiscoverSummary {
+            schemas_enqueued: actual_reachable,
+            schemas_reachable: actual_reachable,
+            schemas_parked: actual_parked,
             tasks_total,
             ..summary
         })
@@ -3906,6 +4056,7 @@ impl App {
         let probe_runs = store.list_probe_runs()?;
         let kept_total = store.count_kept_elements()?;
 
+        let mut schema_coverage = SchemaCoverage::default();
         let mut coverage = RouteCoverage {
             total: 0,
             done: 0,
@@ -3936,7 +4087,26 @@ impl App {
                 continue;
             }
             match task.kind {
-                TaskKind::Schema => {}
+                TaskKind::Schema => {
+                    schema_coverage.total += 1;
+                    match task.status {
+                        TaskStatus::Done => schema_coverage.done += 1,
+                        TaskStatus::Pending => schema_coverage.pending += 1,
+                        TaskStatus::Claimed => schema_coverage.claimed += 1,
+                        TaskStatus::Excluded => {
+                            schema_coverage.excluded += 1;
+                            let reason = task_schema_excluded_reason(task)
+                                .unwrap_or_else(|| "unknown".to_owned());
+                            if reason == REASON_UNREACHABLE_SCHEMA {
+                                schema_coverage.parked += 1;
+                            }
+                            *schema_coverage
+                                .excluded_reasons
+                                .entry(reason)
+                                .or_insert(0usize) += 1;
+                        }
+                    }
+                }
                 TaskKind::Route => match task.status {
                     TaskStatus::Done => coverage.done += 1,
                     TaskStatus::Pending => coverage.pending += 1,
@@ -3967,6 +4137,7 @@ impl App {
             }
         }
         coverage.total = coverage.done + coverage.pending + coverage.claimed + coverage.excluded;
+        schema_coverage.reachable = schema_coverage.total.saturating_sub(schema_coverage.parked);
 
         let mut by_element_kind = BTreeMap::new();
         let mut by_drop_reason = BTreeMap::new();
@@ -4048,6 +4219,7 @@ impl App {
         let type_mismatches = TypeMismatchReport::from_mismatches(stored_type_mismatches(store)?);
 
         Ok(Report {
+            schema_coverage,
             route_coverage: coverage,
             drop_rate,
             evidence_mix,
@@ -4103,6 +4275,14 @@ fn task_requeue_payload(task: &Task) -> Option<RequeuePayload> {
 
 fn task_requeue_reason(task: &Task) -> Option<String> {
     task_requeue_payload(task).map(|payload| payload.reason)
+}
+
+fn task_schema_excluded_reason(task: &Task) -> Option<String> {
+    let raw = task.payload_json.as_deref()?;
+    match TaskPayload::from_json(raw).ok()? {
+        TaskPayload::Schema(payload) => payload.excluded_reason,
+        _ => None,
+    }
 }
 
 /// Anchor tables for the built-in adapters that detect `repo_root`.
@@ -7622,6 +7802,61 @@ fn split_top_level_commas(content: &[char]) -> Vec<&[char]> {
     parts
 }
 
+/// Compute the reachable schema set for `selection` (issue #90).
+///
+/// Seeds come from each discovered route's adapter-computed
+/// [`AdapterRoute::schema_seeds`](crate::adapters::AdapterRoute); the closure
+/// follows [`AdapterSchema::referenced_schemas`] transitively and is
+/// cycle-safe. In reachable mode, any route with
+/// `schema_seed_unknown == true` triggers a fail-open fallback to all
+/// discovered schemas (reported via `schema_fallback_all` and
+/// `unknown_seed_routes`).
+fn schema_reachability(
+    discovery: &RegistryDiscovery,
+    selection: SchemaSelection,
+) -> (BTreeSet<String>, Vec<String>, bool) {
+    let schema_names: BTreeSet<&str> = discovery
+        .schemas
+        .iter()
+        .map(|schema| schema.name.as_str())
+        .collect();
+    let references: BTreeMap<&str, BTreeSet<String>> = discovery
+        .schemas
+        .iter()
+        .map(|schema| (schema.name.as_str(), schema.referenced_schemas()))
+        .collect();
+    let mut unknown_seed_routes: Vec<String> = discovery
+        .routes
+        .iter()
+        .filter(|route| route.claim.schema_seed_unknown)
+        .map(|route| route.claim.task_id())
+        .collect();
+    unknown_seed_routes.sort();
+
+    let all_names: BTreeSet<String> = schema_names.iter().map(|name| (*name).to_owned()).collect();
+    if selection == SchemaSelection::All {
+        return (all_names, unknown_seed_routes, false);
+    }
+    if !unknown_seed_routes.is_empty() {
+        return (all_names, unknown_seed_routes, true);
+    }
+    let mut reachable = BTreeSet::new();
+    let mut stack: Vec<String> = discovery
+        .routes
+        .iter()
+        .flat_map(|route| route.claim.schema_seeds.iter().cloned())
+        .collect();
+    while let Some(name) = stack.pop() {
+        if !schema_names.contains(name.as_str()) || !reachable.insert(name.clone()) {
+            continue;
+        }
+        if let Some(children) = references.get(name.as_str()) {
+            stack.extend(children.iter().cloned());
+        }
+    }
+    (reachable, unknown_seed_routes, false)
+}
+
 fn schema_inputs_from_discovery(discovery: &RegistryDiscovery) -> Vec<SchemaTaskInput> {
     discovery
         .schemas
@@ -8012,6 +8247,7 @@ class ApiStatusView(HomeAssistantView):
                 )]),
             ),
             schema_index: index.clone(),
+            excluded_reason: None,
         });
         let route_payload = TaskPayload::Route(RouteTaskPayload {
             task_id: "route:POST /api/runs".to_owned(),
@@ -15725,6 +15961,7 @@ exit 2"#
             discovery_source: DiscoverySource::AdapterStatic,
             source_spans: TaskSourceSpans::for_schema(citation, BTreeMap::new()),
             schema_index: Vec::new(),
+            excluded_reason: None,
         };
         let mut task = Task::pending(format!("schema:{name}"), TaskKind::Schema, name);
         task.discovery_source = Some("adapter_static".to_owned());

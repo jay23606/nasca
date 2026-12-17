@@ -202,6 +202,27 @@ pub struct InitArgs {
     pub repin: bool,
 }
 
+/// Schema reachability mode accepted by `nasca_discover.schemas`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoverSchemas {
+    /// Keep only schemas reachable from route handlers; park unreachable
+    /// schemas as `excluded` with reason `unreachable_schema`.
+    #[default]
+    Reachable,
+    /// Keep every discovered schema.
+    All,
+}
+
+impl From<DiscoverSchemas> for crate::adapters::SchemaSelection {
+    fn from(value: DiscoverSchemas) -> Self {
+        match value {
+            DiscoverSchemas::Reachable => Self::Reachable,
+            DiscoverSchemas::All => Self::All,
+        }
+    }
+}
+
 /// Arguments for `nasca_discover`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct DiscoverArgs {
@@ -215,6 +236,10 @@ pub struct DiscoverArgs {
     /// `nasca discover --include-tests`).
     #[serde(default)]
     pub include_tests: bool,
+    /// Schema reachability mode (`reachable` default, or `all`); an invalid
+    /// value is rejected as `invalid_arguments`.
+    #[serde(default)]
+    pub schemas: DiscoverSchemas,
 }
 
 /// Task-kind filter accepted by `nasca_next`.
@@ -728,7 +753,9 @@ pub fn run_discover(
     let mut app = open_existing_workspace(configured_root)?;
     app.discover_with_options(
         &args.include,
-        crate::app::DiscoverOptions::new().with_include_tests(args.include_tests),
+        crate::app::DiscoverOptions::new()
+            .with_include_tests(args.include_tests)
+            .with_schemas(args.schemas.into()),
     )
     .map_err(ToolError::from)
 }
@@ -1322,6 +1349,7 @@ pub fn register() {
             &DiscoverArgs {
                 include: vec!["   ".to_owned()],
                 include_tests: false,
+                schemas: DiscoverSchemas::Reachable,
             },
         )
         .expect_err("invalid glob");
@@ -1343,6 +1371,7 @@ pub fn register() {
             &DiscoverArgs {
                 include: vec!["src/**".to_owned()],
                 include_tests: false,
+                schemas: DiscoverSchemas::Reachable,
             },
         )
         .expect("discover");
@@ -2036,6 +2065,7 @@ async fn test_route() {}
             &DiscoverArgs {
                 include: Vec::new(),
                 include_tests: true,
+                schemas: DiscoverSchemas::Reachable,
             },
         )
         .expect("discover including tests");

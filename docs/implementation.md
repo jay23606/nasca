@@ -178,13 +178,14 @@ pub trait FrameworkAdapter: Send + Sync {
     fn detect(&self, repo: &Path) -> bool;
 
     /// Deterministically discover Phase 1.5 shared schemas and Phase 2 routes.
-    /// Defaults to `DiscoverOptions { include_tests: false }`.
+    /// Defaults to `DiscoverOptions { include_tests: false, schemas: Reachable }`.
     fn discover(&self, repo: &Path, includes: &[GlobPattern]) -> Result<AdapterDiscovery> {
         self.discover_with_options(repo, includes, DiscoverOptions::default())
     }
 
     /// Deterministically discover schemas, routes, and exclusions with explicit
-    /// options (`include_tests: bool` opts test code back into scanning).
+    /// options (`include_tests: bool` opts test code back into scanning;
+    /// `schemas: Reachable | All` selects schema reachability for App, #90).
     /// Adapters that do not implement test-code filtering inherit the default
     /// delegation to [`Self::discover`].
     fn discover_with_options(
@@ -211,19 +212,22 @@ pub trait FrameworkAdapter: Send + Sync {
    - **Test-code exclusion (default; issue #86):** whole-repo scanning skips Rust source under any `tests/`, `benches/`, or `examples/` directory segment, and masks token-aware `#[cfg(test)]` / `#![cfg(test)]` / `#[cfg(all(test, ...))]` items (including `mod tests { ... }` blocks, annotated functions/structs/enums with their whole outer-attribute groups, and inner attributes scoped to their enclosing module) before route, function, and serde schema scanning, and resolves out-of-line `#[cfg(test)] mod tests;` / `#[path = "..."]` module declarations (including declarations inside inline modules, with inherited `cfg(test)` and path overrides) to skip their sibling/directory module files. Skipped files and files with skipped `cfg(test)` items are recorded in `AdapterDiscovery.exclusions` as `AdapterExclusion { kind: TestCode, path, reason: "test_code" }`; they are not enqueued as excluded route tasks. `--include-tests` (MCP `include_tests: true`) scans them as before.
    - **Route discovery:** Balanced-token scanner for `.route(...)` (handles multiline calls such as `.route(\n "/api/operator/presets/{name}",\n delete(delete_operator_preset),\n)` and chained handlers like `get(get_runs).post(post_run)`), plus detection of `.fallback(...)` (`static_fallback`) and merged routers (`.merge(...)`).
    - **Transport classification:** Marks SSE endpoints (`Sse<...>`) as `sse`, WebSocket upgrades (`WebSocketUpgrade`) as `websocket`, and SPA/asset fallbacks as `static_fallback`.
-   - **Shared schema discovery (Phase 1.5):** Scans `#[derive(..., Serialize, ...)]` / `#[derive(..., Deserialize, ...)]` structs and enums (recording `#[serde(rename = "...")]` / `#[serde(default)]` attributes), producing `schema` tasks eligible for `static` evidence. Each schema surfaces per-property `AdapterProperty` metadata keyed by effective wire name (`rust_name`, `wire_name`, `schema_type`, `required`, optional `item_type`/`type_name`) alongside declaration/property spans; task/claim payloads carry it in `source_spans.property_metadata`, and schema submission anchors `rename_all` wire properties on `rust_name` while emitting the wire name.
+   - **Shared schema discovery (Phase 1.5):** Scans `#[derive(..., Serialize, ...)]` / `#[derive(..., Deserialize, ...)]` structs and enums (recording `#[serde(rename = "...")]` / `#[serde(default)]` attributes), producing `schema` tasks eligible for `static` evidence. Each schema surfaces per-property `AdapterProperty` metadata keyed by effective wire name (`rust_name`, `wire_name`, `schema_type`, `required`, optional `item_type`/`type_name`, and `type_refs` collecting every named type component inside nested generics such as `Vec<Foo>`, `Option<Vec<Bar>>`, `HashMap<String, Foo>`, and tuples) alongside declaration/property spans; task/claim payloads carry it in `source_spans.property_metadata`, and schema submission anchors `rename_all` wire properties on `rust_name` while emitting the wire name.
+   - **Handler schema seeds (issue #90):** Each discovered route analyzes its handler source slice (token-aware, via the function index) and records `schema_seeds` plus `schema_seed_unknown` on `AdapterRoute`. Seeds come from `Json<T>`, `Query<T>`, `Path<T>`, tuple/`Result`/`Option`/collection wrappers in parameter and return types, and one level of direct helper resolution (callee return types plus same-file root-level `let` type annotations, e.g. `let req: JsonRpcRequest`), while skipping `State<T>` and transport wrappers. `impl IntoResponse` and concrete `Response`/`axum::response::Response` bodies are inspected: leading type paths in `Json(Foo{..})`, turbofish `Json::<Foo>(..)`, root-level `let x: Foo` annotations, and same-file helper calls are seeded; only inline `json!`/string/number/bool/array literals (and resolvable locals) are known no-schema, while unresolved payload expressions, unresolved helper bodies, or missing/inline handlers mark `schema_seed_unknown` and fail open.
    - **Status & OK markers:** `StatusCode::OK`, `StatusCode::CREATED`, `StatusCode::NO_CONTENT`, `StatusCode::BAD_REQUEST`, `StatusCode::UNAUTHORIZED`, `StatusCode::FORBIDDEN`, `StatusCode::NOT_FOUND`, `StatusCode::CONFLICT`, `StatusCode::UNPROCESSABLE_ENTITY`, `StatusCode::INTERNAL_SERVER_ERROR`, etc.; implicit `200` markers `Json(`, `IntoResponse`, `(StatusCode::OK`.
 
 2. **`python-ha` (`src/adapters/python_ha.rs`)** — primary target: **Home Assistant (`home-assistant/core`)**
    - **Test-code exclusion (default; issue #86):** skips `.py` files under any `tests/` directory segment and files named `test_*.py`, `*_test.py`, or `conftest.py`, recording each as `AdapterExclusion { kind: TestCode, path, reason: "test_code" }`. `--include-tests` / `include_tests: true` scans them as before.
    - **Scoped scanning:** Respects `--include` globs (e.g. `homeassistant/components/{api,history,logbook,config,calendar,camera,intent,search}/**`) so huge monorepos don't scan 2,000 unrelated integrations.
    - **Route discovery:** Scans `class *View(HomeAssistantView):` subclasses, extracting `url`, `extra_urls`, `requires_auth` (default `True`), and `async def get|post|put|patch|delete` methods, classifying `HomeAssistantWebSocket` / `/api/websocket` as `websocket` and `camera_proxy` binary responses as `http` (non-JSON media type).
-   - **Shared schema discovery (Phase 1.5):** Scans `TypedDict`, `@dataclass`, and `vol.Schema` helper definitions inside the included components, surfacing per-property `AdapterProperty` metadata keyed by wire name (`rust_name == wire_name` for Python) alongside declaration/property spans.
+   - **Shared schema discovery (Phase 1.5):** Scans `TypedDict`, `@dataclass`, and `vol.Schema` helper definitions inside the included components, surfacing per-property `AdapterProperty` metadata keyed by wire name (`rust_name == wire_name` for Python) alongside declaration/property spans. Annotation metadata carries `type_refs` through nested generics (`list[Foo]`, `Optional[list[Bar]]`, `dict[str, Foo]`, unions, and all top-level `tuple[...]`/`Tuple[...]` elements). Each view handler's parameter/return annotations (including defaulted parameters and quoted forward references) also seed `schema_seeds`; a handler with no annotations at all is marked `schema_seed_unknown` so reachable discovery fails open.
    - **Status & OK markers:** `HTTPStatus.OK`, `HTTPStatus.CREATED`, `HTTPStatus.BAD_REQUEST`, `HTTPStatus.UNAUTHORIZED`, `HTTPStatus.FORBIDDEN`, `HTTPStatus.NOT_FOUND`, `HTTPStatus.UNPROCESSABLE_ENTITY`, `HTTPStatus.INTERNAL_SERVER_ERROR`, etc.; implicit `200` markers `self.json(`, `self.json_message(`, `web.Response(`.
 
    - **Type metadata is the source of truth for schema type checking (issue #89):** the `AdapterProperty` metadata comes from the adapter's Rust/Python type mapping (`String`/`&str`/`Uuid`/chrono → `string`, integers → `integer`, `f32`/`f64` → `number`, `bool` → `boolean`, `Vec<T>`/`HashSet<T>` → `array`, `HashMap<_,_>` → `object`, `Option<T>`/`#[serde(default)]` → not required, Python annotations `str`/`int`/`float`/`bool`/`list[...]`/`dict[...]`/`Optional[...]` where present). Named/generic references (`type_name`) and unmatched flattened/unknown properties are skipped as unknown.
 
-3. **Fallback (`nasca_register_route` / `nasca register-route`)**
+3. **Schema reachability (issue #90):** `discover --schemas reachable|all` (CLI) and `nasca_discover.schemas` (MCP, `"reachable"` default; any other value is `invalid_arguments`). In `reachable` mode App seeds the transitive, cycle-safe closure of discovered schemas from all route `schema_seeds` over `AdapterSchema::referenced_schemas()` (derived from `AdapterProperty::type_refs` and `type_name`). If any route has `schema_seed_unknown`, reachable mode fails open to keeping every discovered schema and reports `schema_fallback_all: true`, `unknown_seed_routes`, and a warning in human output (never silently missing route `$ref`s). Unreachable schema tasks are still stored as visible `TaskKind::Schema` rows with `status = excluded` and `SchemaTaskPayload.excluded_reason = "unreachable_schema"`; `discover --schemas all` re-enables previously parked rows to `pending` (completed/claimed rows are preserved). `DiscoverSummary` reports `schemas_discovered`, `schemas_reachable`, `schemas_parked`, `schemas_enqueued` (reachable count), `schema_selection`, `schema_fallback_all`, and `unknown_seed_routes`; reachable/parked counts are computed from stored schema task statuses after the discovery transaction so preserved done/claimed rows are not miscounted or tagged with a stale `excluded_reason`. `report` adds `schema_coverage` (`total`, `done`, `pending`, `claimed`, `excluded`, `reachable`, `parked`, `excluded_reasons`).
+
+4. **Fallback (`nasca_register_route` / `nasca register-route`)**
    - Always available for unsupported frameworks (Express, Next.js, FastAPI, Rails, Go) or dynamically computed routes. Requires a valid code citation and never overrides an identical `(Method, Path)` already discovered by a deterministic adapter (`Discovery.lean`); existing routes are checked against fresh adapter discovery merged with stored route tasks, and duplicate agent registrations are rejected (see §7).
 
 ---
@@ -536,7 +540,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Operation | CLI Subcommand (`--json` supported on all) | MCP Tool (`nasca mcp`) | Purpose |
 |---|---|---|---|
 | Init workspace | `nasca init [REPO] [--repin]` | `nasca_init` | Initialize `.nasca/state.db`, pin repo root + git SHA; report drift and keep the old pin unless `--repin`/`repin: true` |
-| Discover | `nasca discover [REPO] [--include GLOB...] [--include-tests]` | `nasca_discover` (`include`, `include_tests`) | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + route exclusions; test code excluded by default with `exclusions_by_reason.test_code` |
+| Discover | `nasca discover [REPO] [--include GLOB...] [--include-tests] [--schemas reachable\|all]` | `nasca_discover` (`include`, `include_tests`, `schemas`) | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + route exclusions; schemas reachable by default (unreachable parked as excluded `unreachable_schema`; `all` restores every schema); test code excluded by default with `exclusions_by_reason.test_code` |
 | Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N] [--lease-secs N]` | `nasca_next` (`kind`, `batch`, `lease_secs`) | Lease next batch with source spans, `$ref` schema index, and `lease_ttl_secs`/`lease_expires_at`; `--lease-secs`/`lease_secs` bounded to `1..=86400` (default 300) |
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, refresh `claimed_at` with the task's lease, return counts + `task_status` + `lease_expires_at` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
@@ -590,8 +594,15 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   `route_service`); `exclusions` continues to count excluded route task rows
   only, and `test_code` exclusions create no rows in `tasks`. CLI human
   output prints `exclusions by reason: ...` when non-empty. `nasca_discover`
-  accepts optional `include` string array and `include_tests` boolean
-  (default `false`).
+  accepts optional `include` string array, `include_tests` boolean
+  (default `false`), and `schemas` string (`"reachable"` default or `"all"`;
+  invalid values are `invalid_arguments`). Issue #90 fields (all serde
+  defaults for older payloads): `schemas_discovered`, `schemas_reachable`,
+  `schemas_parked`, `schema_selection`, `schema_fallback_all`, and
+  `unknown_seed_routes`; `schemas_enqueued` counts the reachable (non-parked)
+  schemas, so `reachable` reports the reduced count while `all` reports the
+  full discovered count. CLI human output prints a `schemas: discovered=...
+  reachable=... parked=... (mode ...)` line plus any unknown-seed warning.
 - **Wired tools:** All nine tools from issue #58 are advertised, plus
   `nasca_renew` (issue #87), for ten advertised tools including `nasca_next`
   (`kind`, `batch`, `lease_secs`), `nasca_submit` (refreshes `claimed_at` and
@@ -700,6 +711,11 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   `--handler-snippet` must be supplied together.
 - **Scorecard:** `App::report` / `nasca report` reads `state.db` only and is serialized
   as a deterministic `Report` struct (`--json` or human lines). Sections:
+  - `schema_coverage`: `total`/`done`/`pending`/`claimed`/`excluded` counts for
+    `schema` tasks, `reachable = total - parked`, `parked` (excluded schema rows
+    whose `SchemaTaskPayload.excluded_reason == "unreachable_schema"`), and a
+    sorted `excluded_reasons` map. Older reports omit the field and deserialize
+    it as all zeros.
   - `route_coverage`: `done`/`pending`/`claimed`/excluded counts for `route` tasks plus
     adapter exclusions (stored as `kind = requeue`, `status = excluded`, id
     `exclude:METHOD /path`), with `total = done + pending + claimed + excluded` and a

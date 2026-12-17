@@ -53,6 +53,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+use crate::adapters::SchemaSelection;
 use crate::app::{
     App, AppError, AssembleOptions, CheckResult, CheckStatus, GitExcludeStatus, ProbeAppResult,
     ProbeOptions, ProbePlanOptions, ProbePlanResult, RegisterRouteInput, RegisterRouteResult,
@@ -131,7 +132,26 @@ pub struct InitArgs {
     pub repin: bool,
 }
 
-/// Arguments for `nasca discover [REPO] [--include GLOB]... [--include-tests]`.
+/// Schema reachability mode accepted by `nasca discover --schemas`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SchemasArg {
+    /// Keep only schemas reachable from discovered route handlers; park the
+    /// rest as `excluded` with reason `unreachable_schema`.
+    Reachable,
+    /// Keep every discovered schema (pre-#90 behavior).
+    All,
+}
+
+impl From<SchemasArg> for SchemaSelection {
+    fn from(value: SchemasArg) -> Self {
+        match value {
+            SchemasArg::Reachable => Self::Reachable,
+            SchemasArg::All => Self::All,
+        }
+    }
+}
+
+/// Arguments for `nasca discover [REPO] [--include GLOB]... [--include-tests] [--schemas MODE]`.
 #[derive(Debug, Args)]
 pub struct DiscoverArgs {
     /// Repository root (overrides global `--repo`; default: current directory).
@@ -146,6 +166,17 @@ pub struct DiscoverArgs {
     /// items, Python `test_*.py`/`*_test.py`/`conftest.py`) as API surface.
     #[arg(long = "include-tests")]
     pub include_tests: bool,
+
+    /// Schema selection: `reachable` keeps schemas reachable from route
+    /// handlers and parks unreachable ones as excluded; `all` keeps every
+    /// discovered schema. Defaults to `reachable`.
+    #[arg(
+        long = "schemas",
+        value_enum,
+        default_value = "reachable",
+        value_name = "MODE"
+    )]
+    pub schemas: SchemasArg,
 }
 
 /// Task-kind filter accepted by `nasca next --kind`.
@@ -619,7 +650,7 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
         }
         Command::Discover(args) => {
             let repo = resolve_repo(global_repo.as_deref(), args.repo.as_deref());
-            let summary = run_discover(&repo, &args.include, args.include_tests)?;
+            let summary = run_discover(&repo, &args.include, args.include_tests, args.schemas)?;
             if json {
                 print_json(&summary)?;
             } else {
@@ -830,11 +861,14 @@ fn run_discover(
     repo: &Path,
     includes: &[String],
     include_tests: bool,
+    schemas: SchemasArg,
 ) -> Result<crate::app::DiscoverSummary, CliError> {
     let mut app = App::open(repo)?;
     Ok(app.discover_with_options(
         includes,
-        crate::app::DiscoverOptions::new().with_include_tests(include_tests),
+        crate::app::DiscoverOptions::new()
+            .with_include_tests(include_tests)
+            .with_schemas(schemas.into()),
     )?)
 }
 
@@ -1028,6 +1062,24 @@ fn print_discover_human(summary: &crate::app::DiscoverSummary) -> Result<(), Cli
             .map(|(reason, count)| format!("{reason}={count}"))
             .collect();
         out.push_str(&format!("exclusions by reason: {}\n", reasons.join(", ")));
+    }
+    out.push_str(&format!(
+        "schemas: discovered={} reachable={} parked={} (mode {})\n",
+        summary.schemas_discovered,
+        summary.schemas_reachable,
+        summary.schemas_parked,
+        summary.schema_selection.as_str(),
+    ));
+    if summary.schema_fallback_all {
+        out.push_str(
+            "warning: unknown handler schema seeds; keeping all discovered schemas reachable\n",
+        );
+    }
+    if !summary.unknown_seed_routes.is_empty() {
+        out.push_str(&format!(
+            "unknown seed routes: {}\n",
+            summary.unknown_seed_routes.join(", ")
+        ));
     }
     out.push_str(&format!("tasks total: {}\n", summary.tasks_total));
     write_stdout(&out)
@@ -1302,15 +1354,30 @@ fn format_breakdown(breakdown: &std::collections::BTreeMap<String, usize>) -> St
 }
 
 fn print_report_human(report: &Report) -> Result<(), CliError> {
+    let schemas = &report.schema_coverage;
     let coverage = &report.route_coverage;
     let drops = &report.drop_rate;
     let evidence = &report.evidence_mix;
     let hygiene = &report.hygiene;
     let probes = &report.probes;
     let mut out = format!(
+        "schemas: total={} done={} pending={} claimed={} excluded={} reachable={} parked={}\n",
+        schemas.total,
+        schemas.done,
+        schemas.pending,
+        schemas.claimed,
+        schemas.excluded,
+        schemas.reachable,
+        schemas.parked,
+    );
+    out.push_str(&format!(
+        "  excluded reasons: {}\n",
+        format_breakdown(&schemas.excluded_reasons)
+    ));
+    out.push_str(&format!(
         "route coverage: total={} done={} pending={} claimed={} excluded={}\n",
         coverage.total, coverage.done, coverage.pending, coverage.claimed, coverage.excluded,
-    );
+    ));
     out.push_str(&format!(
         "  excluded reasons: {}\n",
         format_breakdown(&coverage.excluded_reasons)
