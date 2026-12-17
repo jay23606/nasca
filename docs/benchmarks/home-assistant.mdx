@@ -884,7 +884,7 @@ change.
   chain and are missed (10 operations). The generic `BaseEditConfigView`
   header also is not parsed as a view.
 - **Span-cap and anchor exclusions.** `APIEntityStateView` `POST`/`DELETE` on
-  `/api/states/{entity_id}` exceed the 15-line operation citation cap;
+  `/api/states/{entity_id}` exceed the 16-line operation citation span cap;
   `LogbookView`, `IntentHandleView`, and the inherited `CameraView` handlers
   fail the operation anchor (5 `operation_anchor_unavailable` exclusions).
   `CameraView` itself has no `url` (`missing_url` exclusion `GET /*`).

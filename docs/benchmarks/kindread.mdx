@@ -114,7 +114,7 @@ Missed routes: **0**. Note that `.route_service("/operator/", ...)` at
 `sim/src/server.rs:366` canonicalizes to `/operator` and deduplicates with the
 first `route_service` exclusion, so three `route_service` calls produce two
 exclusion tasks. `POST /chat/completions` appears as both an exclusion (one test
-occurrence whose operation citation exceeds the 15-line cap) and a covered route
+occurrence whose operation citation exceeds the 16-line span cap) and a covered route
 task (the compact registration in `agent_loop_tests.rs:163`).
 ### Schema coverage
 
@@ -997,7 +997,7 @@ inspection.
   for `GET /operator` and `GET /operator.html` (the `/operator/` call
   canonicalizes to `/operator` and deduplicates). The third exclusion is a
   test-fixture `POST /chat/completions` whose operation citation exceeds the
-  adapter's 15-line span cap.
+  adapter's 16-line span cap.
 - **Streaming transports.** `GET /api/runs/{id}/replay/stream` is discovered
   and drafted with transport `http` (not `sse`): the handler returns an NDJSON
   streaming HTTP body (`application/x-ndjson`), not an SSE response. Its

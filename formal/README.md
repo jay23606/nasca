@@ -152,7 +152,7 @@ functions, mirrored rule-for-rule in `src/core/`:
   `$ref` traversal (`src/io/probe_runner.rs`);
 - OpenAPI 3.1.0 YAML and `evidence.json` emission (`src/io/openapi_emit.rs`);
 - CLI and stdio MCP transports (`src/cli/`, `src/mcp/`) and the `vimanam
-  2.7.0` CLI integration (`src/io/vimanam.rs`).
+  2.7.x` CLI integration (`src/io/vimanam.rs`).
 
 Lean never pulls raw strings, `HashMap`, or recursive JSON ASTs into proofs:
 Rust computes the boolean/enum facts and `src/core/` mirrors the Lean

@@ -768,7 +768,7 @@ fn stdio_server_advertises_and_serves_spec_repo_prompt() {
         "nasca_report",
         "Citation rules",
         "file:line",
-        "15-line",
+        "16 lines",
         "verbatim",
         "Comments (// and #) are stripped",
         "Non-200 statuses",

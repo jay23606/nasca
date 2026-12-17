@@ -107,7 +107,7 @@ Every cited element carries
 `{"file", "start_line", "end_line", "snippet"}`:
 
 - Repo-relative `file`, `1 <= start_line <= end_line`, and spans of at most
-  15 lines (`end_line - start_line <= 15`).
+  16 lines (`end_line - start_line <= 15`).
 - `snippet` is the verbatim source at `[start_line..=end_line]` (trailing
   whitespace per line trimmed when compared). Keep indentation intact.
 - Comments (`//`, `#`) are stripped before anchor checks; identifiers must
@@ -135,6 +135,8 @@ Every cited element carries
 
 - `docs/implementation.md` — blueprint: §5 `DraftFragment` contract and
   citation gate, §7 CLI/MCP surface and `nasca_spec_repo` prompt.
-- `docs/tasks.md` — build plan; the MDX guides (`docs/cli-and-mcp.mdx`,
-  `docs/evidence-and-citations.mdx`, `docs/adapters.mdx`, `docs/probing.mdx`)
-  are planned for phase P7.
+- `docs/tasks.md` — build plan.
+- Guides: [`docs/cli-and-mcp.mdx`](../../docs/cli-and-mcp.mdx),
+  [`docs/evidence-and-citations.mdx`](../../docs/evidence-and-citations.mdx),
+  [`docs/adapters.mdx`](../../docs/adapters.mdx), and
+  [`docs/probing.mdx`](../../docs/probing.mdx).

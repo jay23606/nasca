@@ -312,7 +312,7 @@ pub trait FrameworkAdapter: Send + Sync {
 }
 ```
 
-*(Inline object fields are also permitted on `request_body` / `responses` when no shared struct exists — e.g., `serde_json::json!{}` or Python dict literals — with each property carrying its own `citation`, verified as `cited` rather than `static`. A body or response must pick exactly one shape: `schema_ref` **or** inline properties, never both.)*
+*(Inline object fields are also permitted on `request_body` / `responses` when no shared struct exists — e.g., `serde_json::json!{}` or Python dict literals — with each property carrying its own `citation`, verified as `cited` rather than `static`. A `request_body` must pick exactly one shape: `schema_ref` **or** non-empty inline properties, never both and never neither; a response may pick either shape (never both) or have neither for a status-only entry.)*
 
 *A route `security` requirement may also carry an optional `"header_name"` string (for `api_key` schemes) naming the header that carries the key, e.g. `"header_name": "X-API-Key"`; when absent, the emitter falls back to the scheme `name` as the OpenAPI `apiKey` header name.*
 
@@ -567,7 +567,7 @@ Nasca integrates with the external **Vimanam** CLI through runtime capability pr
      - `unused-component-schema`: `type` entity whose id never appears in another entity's `references[]` (self-references do not count); `task_id = schema:<name>`, pointer `/components/schemas/<name>`, `element_kind = requestField` (matching the app's schema-declaration kept-element convention).
      Findings are sorted deterministically by `(kind, task_id, pointer, element_kind, detail)` and deduplicated by `(kind, task_id, pointer)` (`dedup_key = "<kind>|<task_id>|<pointer>"`).
    - **Requeue mapping:** One `requeue:<target_key>` task per distinct affected canonical `route:...`/`schema:...` task. Findings for a task are sorted by `(kind, pointer, element_kind, detail)`; the first is representative and its `kind` becomes both `RequeuePayload.reason` and `hygiene_finding`. `canonical_task_id`, `canonical_kind` (`route`/`schema`), `pointer`, `element_kind`, `expected`, and `observed` come from that finding; `http_status`/`response_json` are `None`; canonical task source spans/schema index (and schema `source_kind`) are copied when the task row exists. Existing terminal (`done`/`excluded`) requeue rows reopen to `pending` with lease cleared; pending/claimed rows keep status and lease. `CheckResult` is serialized identically by CLI `--json` and MCP.
-   - **Real-binary integration test:** `tests/vimanam_real_binary.rs` runs `App::check` against a real `vimanam` binary selected by the `NASCA_TEST_VIMANAM_BIN` environment variable (never a hardcoded path or expected version). When the variable is unset or blank the test returns early as a skipped pass; when set it asserts ready status, a non-empty dynamically parsed version, a `missing-operation-description` finding for a bare operation, and at least one hygiene requeue. CI runs it with `NASCA_TEST_VIMANAM_BIN=<path-to-vimanam> cargo test --locked`.
+   - **Real-binary integration test:** `tests/vimanam_real_binary.rs` runs `App::check` against a real `vimanam` binary selected by the `NASCA_TEST_VIMANAM_BIN` environment variable (never a hardcoded path or expected version). When the variable is unset or blank the test returns early as a skipped pass; when set it asserts ready status, a non-empty dynamically parsed version, a `missing-operation-description` finding for a bare operation, and at least one hygiene requeue. CI runs the test suite without `NASCA_TEST_VIMANAM_BIN` set (so this test is a skipped pass); real-binary verification is run locally with `NASCA_TEST_VIMANAM_BIN=<path-to-vimanam> cargo test --locked`.
 3. **Downstream deliverables (external `vimanam` CLI commands, not Nasca tools):**
    - **Agent skill tree (`#239`):** `vimanam openapi.yaml --output-mode skill -o ./<skill-out>` writes an agent-navigable `SKILL.md` tree into that output directory from Nasca's verified spec (for example `-o ./ha-skill` for the Home Assistant skill). It uses the same configured `vimanam` binary as `nasca check` (explicit `--vimanam` / MCP `vimanam` argument > `NASCA_VIMANAM_BIN` > `PATH`); Nasca does not hardcode its path or version.
    - **Breaking-change diff (`#246` + `#209`):** `vimanam diff <old> <new>` compares two spec files and classifies changes as breaking, non-breaking, or needing review; `--fail-on-breaking` exits 3 when non-accepted breaking changes exist, and `--accept <FILE>` (or `.vimanam/accept.toml`) accepts known changes. In vimanam 2.7.x the Git-ref form is `vimanam diff --from-ref <old-ref> --to-ref <new-ref> --spec <path>`. For a dated timeline across refs with per-step changes and first-seen refs, use `vimanam history --from-ref <ref> --to-ref <ref> --spec <path>` (JSON contract 2 in 2.7.x; `--refs commits` walks commits touching the spec, `--refs tags` is the default), not `vimanam diff`. Run Nasca on two historical commits (for example via `git worktree`) and feed the two `openapi.yaml` files or refs to these commands.
@@ -659,7 +659,7 @@ expect_status = [200, 204]
 
 ### Target A: Kindread (`nrynss/ai-ville`, local repo `/home/nryn/work/ai-ville`)
 
-- **Surface:** Rust `axum` + SQLite in `sim/src/server.rs` (20 route registrations / 21 HTTP operations across `/api/runs/*`, `/api/operator/*`, `/healthz`, `/api/health`, plus SSE `/api/runs/{id}/replay/stream` and WebSocket `/ws/runs/{id}`).
+- **Surface:** Rust `axum` + SQLite in `sim/src/server.rs` (20 `.route(` registrations yielding 21 operations across `/api/runs/*`, `/api/operator/*`, `/healthz`, `/api/health`, plus SSE `/api/runs/{id}/replay/stream` and WebSocket `/ws/runs/{id}`, 1 static fallback, 2 MCP routes, and 1 test-fixture route; measured in `docs/benchmarks/kindread.mdx`: 25 route tasks / 25 operations across 24 paths, plus 3 exclusions).
 - **Evidence mix:** Typed `serde` structs (`domain.rs`, `protocol.rs`, `operator.rs`) give `static` schemas alongside inline `serde_json::json!{}` payloads (`cited`).
 - **Live probing:** Boots in <1s against a throwaway SQLite DB using `MockBrain` and `allow_ungated_writes` (plus a gated run to probe `401` auth rejection on `/api/operator/*`).
 - **Drift demo:** Run Nasca against an earlier commit and `HEAD` (160 commits total) and diff with a current `vimanam`.
@@ -691,7 +691,7 @@ Documentation lives inside `noemaforge/nasca` and is written alongside each buil
 
 ---
 
-## 12. Build Order (via Nexus Auto)
+## 12. Build Order (Nexus Auto opening phase, then OpenCode Go)
 
 1. **Lean 4.37.0 Specs & Oracle (`formal/`):**
    Initialize `noemaforge/nasca`, write `Evidence`, `Citation`, `Discovery`, `Merge`, `Probe`, `Audit`, `OracleExport`, and `formal/README.md`. Pass `lake build --wfail`, axiom audit, and generate `formal/oracle/*.json`.

@@ -1685,7 +1685,7 @@ pub struct HygieneStats {
     pub claimed: usize,
     /// Completed requeue tasks.
     pub done: usize,
-    /// Excluded requeue rows (including adapter route exclusions).
+    /// Excluded requeue rows (excluding adapter route exclusions).
     pub excluded: usize,
     /// Requeue reason breakdown from stored payloads.
     pub by_reason: BTreeMap<String, usize>,

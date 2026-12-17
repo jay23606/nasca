@@ -519,6 +519,18 @@ pub fn run_register_route(
     configured_root: &Path,
     args: &RegisterRouteArgs,
 ) -> Result<RegisterRouteResult, ToolError> {
+    if args.start_line == 0 || args.end_line == 0 {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "start_line and end_line must be at least 1",
+        ));
+    }
+    if args.handler_start_line == Some(0) || args.handler_end_line == Some(0) {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "handler_start_line and handler_end_line must be at least 1",
+        ));
+    }
     let operation_citation = Citation {
         file: args.file.clone(),
         start_line: args.start_line,
@@ -999,6 +1011,51 @@ pub fn register() {
         )
         .expect_err("partial handler citation");
         assert_eq!(partial_handler.code, "invalid_arguments");
+    }
+
+    #[test]
+    fn tools_register_route_rejects_non_positive_line_values() {
+        let (_dir, repo) = write_repo(&[("src/routes.rs", REGISTER_SOURCE)]);
+        run_init(&repo, &InitArgs::default()).expect("init");
+        let (notes_line, notes_snippet) = find_line(REGISTER_SOURCE, "\"/api/notes\"");
+
+        let zero_operation_line = run_register_route(
+            &repo,
+            &RegisterRouteArgs {
+                method: "GET".to_owned(),
+                path: "/api/notes".to_owned(),
+                file: "src/routes.rs".to_owned(),
+                start_line: 0,
+                end_line: notes_line,
+                snippet: notes_snippet.clone(),
+                handler_file: None,
+                handler_start_line: None,
+                handler_end_line: None,
+                handler_snippet: None,
+                transport: None,
+            },
+        )
+        .expect_err("zero operation start_line");
+        assert_eq!(zero_operation_line.code, "invalid_arguments");
+
+        let zero_handler_line = run_register_route(
+            &repo,
+            &RegisterRouteArgs {
+                method: "GET".to_owned(),
+                path: "/api/notes".to_owned(),
+                file: "src/routes.rs".to_owned(),
+                start_line: notes_line,
+                end_line: notes_line,
+                snippet: notes_snippet,
+                handler_file: Some("src/routes.rs".to_owned()),
+                handler_start_line: Some(0),
+                handler_end_line: Some(notes_line),
+                handler_snippet: Some(REGISTER_SOURCE.lines().next().unwrap().to_owned()),
+                transport: None,
+            },
+        )
+        .expect_err("zero handler start_line");
+        assert_eq!(zero_handler_line.code, "invalid_arguments");
     }
 
     #[test]

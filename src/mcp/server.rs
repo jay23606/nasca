@@ -490,7 +490,7 @@ Workflow:
    - Route task (Phase 2 operation): {"kind":"route","task_id":"route:<METHOD> <path>","method":"GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS","path":"/...","transport":"http|sse|websocket|static_fallback","operation_citation":{...route span...},"handler_citation":{...handler span...},"summary":"optional","description":"optional","security":{"scheme":"bearer|api_key|basic|digest|oauth2|openIdConnect","name":"...","header_name":"optional","citation":{...auth guard...}},"parameters":[{"name":"...","in":"query|path|header|cookie","required":true,"schema_type":"string","citation":{...}}],"request_body":{"content_type":"application/json","schema_ref":"<name from schema_index> (OR inline properties, never both)","citation":{...}},"responses":{"200":{"content_type":"application/json","schema_ref":"<name from schema_index> (OR inline properties, never both)","headers":{},"citation":{...}}}}. security, request_body, summary, and description are optional; responses must not be empty. Use exactly one of schema_ref or inline properties per body/response, never both.
 4. Citation rules (the deterministic gate verifies every cited element and drops failures):
    - Cite repo-relative file:line as {"file":"...","start_line":N,"end_line":N,"snippet":"..."}.
-   - 1 <= start_line <= end_line <= file line count, and end_line - start_line <= 15 (maximum 15-line span).
+   - 1 <= start_line <= end_line <= file line count, and end_line - start_line <= 15 (at most 16 lines; maximum 16-line span).
    - snippet must be the exact verbatim source text on [start_line..=end_line] (trailing whitespace per line is trimmed for comparison; keep indentation and every other character exact).
    - Comments (// and #) are stripped before anchor checks, so a symbol that appears only in a comment does not count. Every field, parameter, header, or $ref identifier must appear on an identifier boundary in cited code (or via an explicit serialization rename such as #[serde(rename = "...")] or a Python dict key string); operation citations must anchor the router declaration or canonical route path/method.
    - Status codes: 200 may cite an explicit 200/status symbol OR an adapter implicit-OK marker (for example Json(, IntoResponse, (StatusCode::OK, self.json(, self.json_message(, web.Response(). Non-200 statuses (201, 204, 400, 401, 404, 422, ...) MUST cite the numeric literal or the framework status symbol (for example StatusCode::CREATED or HTTPStatus.NOT_FOUND); implicit-OK markers never justify non-200 codes.
@@ -593,7 +593,7 @@ mod tests {
             "nasca_assemble",
             "nasca_report",
             "citation",
-            "15-line",
+            "16 lines",
             "verbatim",
             "Comments (// and #) are stripped",
             "implicit-OK",

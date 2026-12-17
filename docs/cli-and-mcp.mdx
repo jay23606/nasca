@@ -237,7 +237,7 @@ fragment whose `source_kind` disagrees with the claimed task returns
 `source_kind_mismatch`. Unreadable input files return `io_error`.
 
 **Citation gate behavior:** the gate verifies repo confinement, line-range
-validity, the 15-line span cap, verbatim snippet matching, comment stripping,
+validity, the 16-line span cap (`end_line - start_line <= 15`), verbatim snippet matching, comment stripping,
 and element anchors. Every proposed element is either kept or dropped, with
 conservation `proposed == kept + dropped`. Drop reasons are exact spellings:
 `fileMissing`, `rangeInvalid`, `spanTooWide`, `snippetMismatch`, and
@@ -648,7 +648,7 @@ reopen to `pending`, while pending/claimed rows keep status and lease.
 **Human output:**
 
 ```text
-vimanam: 2.7.0
+vimanam: 2.7.1
 status: ready
 spec: /path/to/repo/openapi.yaml
 file sha256: <sha256>
@@ -666,7 +666,7 @@ the spec path, `findings: 0`, and `requeues enqueued: 0`.
 ```json
 {
   "status": { "state": "ready" },
-  "version": "2.7.0",
+  "version": "2.7.1",
   "findings": [
     {
       "kind": "missing-operation-description",

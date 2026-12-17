@@ -76,7 +76,7 @@ Emit OpenAPI 3.1 with evidence and expose the shared App layer through co-equal 
 
 ## P5 Probing and Vimanam integration
 
-Confirm fields against a running server and shell out to vimanam 2.7.0 for hygiene.
+Confirm fields against a running server and shell out to vimanam 2.7.x for hygiene.
 
 | Issue | Requires | Size | Tier |
 |---|---|---|---|
@@ -84,7 +84,7 @@ Confirm fields against a running server and shell out to vimanam 2.7.0 for hygie
 | [T5.2 Run ordered probe steps with variable chaining](https://github.com/noemaforge/nasca/issues/61) | T5.1 | M | frontier |
 | [T5.3 Reconcile probe verdicts and requeue mismatches](https://github.com/noemaforge/nasca/issues/62) | T5.2, T3.3, T2.6 | M | frontier |
 | [T5.4 Expose probe through App, CLI and MCP](https://github.com/noemaforge/nasca/issues/63) | T5.3, T4.4, T4.6 | S | mid |
-| [T5.5 Integrate vimanam 2.7.0 check Contract v2 JSON](https://github.com/noemaforge/nasca/issues/64) | T3.1, T4.3 | M | frontier |
+| [T5.5 Integrate vimanam 2.7.x check Contract v2 JSON](https://github.com/noemaforge/nasca/issues/64) | T3.1, T4.3 | M | frontier |
 | [T5.6 Wire nasca check through App, CLI and MCP](https://github.com/noemaforge/nasca/issues/65) | T5.5, T4.6 | S | mid |
 
 ## P6 Target verification
@@ -95,7 +95,7 @@ Run Nasca end to end on Kindread and scoped Home Assistant and publish measured 
 |---|---|---|---|
 | [T6.1 Run Kindread discovery and MCP drafting benchmark](https://github.com/noemaforge/nasca/issues/66) | T4.6, T4.7, T3.6, T3.7 | M | frontier |
 | [T6.2 Probe Kindread end to end with MockBrain](https://github.com/noemaforge/nasca/issues/67) | T6.1, T5.4 | M | frontier |
-| [T6.3 Check Kindread spec with vimanam 2.7.0](https://github.com/noemaforge/nasca/issues/68) | T6.1, T5.6 | S | frontier |
+| [T6.3 Check Kindread spec with vimanam 2.7.x](https://github.com/noemaforge/nasca/issues/68) | T6.1, T5.6 | S | frontier |
 | [T6.4 Produce Kindread two-commit drift demo with vimanam diff](https://github.com/noemaforge/nasca/issues/69) | T6.3 | M | mid |
 | [T6.5 Run scoped Home Assistant discovery and drafting](https://github.com/noemaforge/nasca/issues/70) | T3.8, T3.9, T4.6 | M | frontier |
 | [T6.6 Probe Home Assistant demo instance and spot-check REST docs](https://github.com/noemaforge/nasca/issues/71) | T6.5, T5.4 | L | frontier |

@@ -190,7 +190,7 @@ Full report: [`docs/benchmarks/home-assistant.mdx`](docs/benchmarks/home-assista
 3. **Next** — claims a batch with a lease, `source_spans`, and the verified
    `$ref` schema index; schemas are claimed before routes.
 4. **Draft + submit** — agents draft typed `DraftFragment` JSON; the citation
-   gate verifies repo confinement, range and 15-line cap, verbatim snippet,
+   gate verifies repo confinement, range and 16-line span cap (`end_line - start_line <= 15`), verbatim snippet,
    comment stripping, and element anchors, logging drops and keeping failed
    tasks claimed for retry.
 5. **Assemble** — the sole emitter writes OpenAPI 3.1.0 `openapi.yaml` and

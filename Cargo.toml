@@ -30,6 +30,7 @@ exclude = [
     "/scripts",
     "/.github",
     "/site",
+    "/docs/submission.md",
 ]
 
 [lib]

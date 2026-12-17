@@ -57,7 +57,9 @@ pub struct RunSummary {
 }
 
 pub fn build() -> Router {
-    Router::new().route("/api/runs", get(get_runs))
+    Router::new()
+        .route("/api/runs", get(get_runs))
+        .route_service("/operator", ServeFile::new("operator.html"))
 }
 
 async fn get_runs() -> Json<RunSummary> {
@@ -266,6 +268,5 @@ configuration rules.
 - [Nasca skill wrapper](../skills/nasca/SKILL.md) — the thin skill that points
   an MCP agent at `nasca mcp --repo .` and the guided workflow.
 
-Dedicated pages on evidence grades and citations, framework adapters, and
-live probing are planned for the next documentation pass; until they land,
-the README and implementation blueprint cover those topics in detail.
+Dedicated pages cover [evidence grades and citations](./evidence-and-citations.mdx),
+[framework adapters](./adapters.mdx), and [live probing](./probing.mdx).
