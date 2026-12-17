@@ -13,6 +13,19 @@ The T6.1 discovery/drafting scorecard is preserved first, followed by the T6.2
 live-probing measurements, the T6.3 structural-hygiene check, and the T6.4
 breaking-change drift demo.
 
+## TL;DR scorecard
+
+| Metric | Result |
+|---|---|
+| Target | Kindread (`ai-ville`) at commit `b2895739f575935fedf0779d819f536673036874` (bench copy at `/tmp/opencode/kindread-bench`) |
+| Routes covered / total | 25 covered / 28 route tasks (`25 done`, `0 pending`, `0 claimed`, `3 excluded`); 25 operations across 24 paths |
+| Schemas | 156 discovered / 156 drafted and `done`; 14 distinct component schemas referenced by route `$ref`s (16 operations) |
+| Citation-gate drops | proposed 1,976; kept 1,970; dropped 6 (0.30%, 30 basis points); all `anchorMismatch` |
+| Evidence mix | T6.1 baseline (report total 1,970): 1,693 `static`, 251 `cited`, 26 `inferred`, 0 `observed`; after T6.2 probing: 1,467 `static`, 220 `cited`, 26 `inferred`, 257 `observed` |
+| Probed operations / observed count | 7 of 25 operations probed live across 2 probe runs; 257 of 1,970 report elements at `observed:1` |
+| Hygiene findings | 145 in T6.3 (`unused-component-schema` 142, `missing-response-schema` 3); `requeues_enqueued: 145`; 0 `missing-operation-description`, 0 `unresolved-ref` |
+| Headline caveat | T6.2 probing used `dry_run: true` and never called `/start` (no model/MockBrain turns ran); schemas are flat object/type fragments; the whole-repo scan includes one test-fixture `POST /chat/completions` route; 142 of the 145 hygiene findings are unreferenced whole-repo schema inventory, and 3 are real missing-response-schema gaps |
+
 ## Method
 
 - **Date:** 2026-12-17
@@ -41,8 +54,11 @@ breaking-change drift demo.
   handler/guard/status lines in the copy. Every dropped element was re-read
   against source and resubmitted under the same `claim_id` (T5.4 drop-retry
   semantics).
+- **Provenance:** Measured 2026-12-17 (T6.1–T6.4). Source under test is Kindread (`ai-ville`) at commit `b2895739f575935fedf0779d819f536673036874` (T6.1–T6.3 and the new T6.4 side), with the old T6.4 side at `7f58f54f895370d2d65ae31125263a8a943bb515`. Nasca is `0.1.0`, built from `noemaforge/nasca` commit `ae98d2c` with `cargo build --locked`. Vimanam for the recorded check/diff/history commands was the explicitly selected `/home/nryn/work/vimanam/target/debug/vimanam` (`noemaforge/vimanam` `main` at `b0cab19`; observed `vimanam --version` -> `vimanam 2.7.1`); that path is the configured binary selection for this run, not a Nasca requirement (selection precedence: explicit `--vimanam`/MCP argument > `NASCA_VIMANAM_BIN` > `vimanam` on `PATH`, with the version read dynamically from `--version`). Bench workspaces under `/tmp/opencode/kindread-bench`, `/tmp/opencode/kindread-drift-specs`, and `/tmp/opencode/kindread-drift-repo` are this-session artifacts, not canonical repository paths.
 
-## Route coverage
+## Discovery
+
+### Route coverage
 
 Discovery produced 25 route tasks plus 3 exclusions. The 25 route tasks break
 down as:
@@ -100,8 +116,7 @@ first `route_service` exclusion, so three `route_service` calls produce two
 exclusion tasks. `POST /chat/completions` appears as both an exclusion (one test
 occurrence whose operation citation exceeds the 15-line cap) and a covered route
 task (the compact registration in `agent_loop_tests.rs:163`).
-
-## Schema coverage
+### Schema coverage
 
 | Metric | Count |
 |---|---|
@@ -122,7 +137,24 @@ needed for `$ref` closure at assembly — are:
 `ReplayStreamFrame`, `RunConfig`, `RunMetrics`, `RunSummary`,
 `SetModelPoolRequest`, `UpsertPresetRequest`.
 
-## Measured scorecard
+## Drafting and citation-gate drops (T6.1)
+
+Across all submission attempts (including retries), the gate proposed **1,976**
+elements, kept **1,970**, and dropped **6** — a drop rate of **6 / 1,976 = 0.30%
+(30 basis points)**. All six drops were `anchorMismatch`; there were no
+`fileMissing`, `rangeInvalid`, `spanTooWide`, or `snippetMismatch` drops.
+Every dropped element was fixed by re-reading the real source and resubmitting
+the corrected fragment with the same `claim_id`; the resubmissions were
+accepted with zero drops.
+
+| Task | Pointer | Kind | Reason | What happened |
+|---|---|---|---|---|
+| `route:GET /api/runs/{id}/lives` | `.../responses/200` | `statusCode` | `anchorMismatch` | Cited the handler signature (`Json<Vec<...>>`) which has no implicit-OK `Json(` marker; fixed citation to `sim/src/server.rs:1313` (`Ok(Json(lives))`). |
+| `route:POST /chat/completions` | `.../requestBody/properties/body` | `requestField` | `anchorMismatch` | Cited `sim/tests/agent_loop_tests.rs:140` (`) -> (StatusCode, Json<Value>) {`), which lacks the `body` identifier; fixed to line 139 (`Json(body): Json<Value>,`). |
+| `route:POST /mcp` | `.../responses/200/properties/error`, `.../responses/400/properties/error` | `responseField` | `anchorMismatch` | Cited `sim/src/mcp/mod.rs:508` (`"id": ...`) instead of the error key; fixed to line 509 (`"error": {`). 2 drops. |
+| `route:POST /mcp/{turn_token}` | `.../responses/200/properties/error`, `.../responses/400/properties/error` | `responseField` | `anchorMismatch` | Same off-by-one error-key citation; fixed to line 509. 2 drops. |
+
+### Verbatim report (T6.1 baseline)
 
 Verbatim `nasca report --json` output for the copy (T6.1 baseline, before the
 T6.2 live probes):
@@ -184,19 +216,19 @@ T6.2 live probes):
 }
 ```
 
-### Assembly
+## Assembly (T6.1)
 
 `nasca_assemble` with default sidecar mode succeeded:
 
 - `paths: 24`, `operations: 25`, `schemas: 156`,
   `evidence_elements: 1971`.
-- `openapi.yaml`: **127,475 bytes** (5,323 lines); OpenAPI `"3.1.0"`.
+- `openapi.yaml`: **127,475 bytes** (5,322 lines); OpenAPI `"3.1.0"`.
 - `evidence.json`: **425,127 bytes**.
 - `evidence.json` contains 1,971 elements: 1,693 `static`, 252 `cited`, 26
   `inferred`. The report's `evidence_mix.total` is 1,970 because it counts the
-  251 cited path elements and excludes the one additional cited
-  `/components/securitySchemes/gatePasscode` element that is present in
-  `evidence.json`.
+  251 cited path elements (plus `static` and `inferred`) and excludes the one
+  additional cited `/components/securitySchemes/gatePasscode` element present in
+  `evidence.json` (1,971 total).
 - No hygiene requeue tasks were created (`hygiene` is all zero; `nasca_check`
   was not part of this T6.1 run).
 
@@ -216,7 +248,7 @@ inferred    26 █                                                  1.32%
 observed     0                                                    0.00%
 ```
 
-## Live probing (T6.2)
+## Probing (T6.2)
 
 Measured end-to-end probing against the running Kindread server, reusing the
 T6.1 workspace copy at `/tmp/opencode/kindread-bench` as-is (its
@@ -381,7 +413,7 @@ preserving their `require_gate` citation at `sim/src/server.rs:542-546`:
 
 Before probing, `report.evidence_mix.total` was 1,970 and `evidence.json`
 held 1,971 elements (the extra element is the cited
-`/components/securitySchemes/gatePasscode` entry, as noted for T6.1). After
+`/components/securitySchemes/gatePasscode` entry explained in **Assembly (T6.1)**). After
 both probe runs, the 257 upgraded elements are all `observed:1`; no new
 pointers were appended and no citations changed.
 
@@ -473,9 +505,9 @@ requeues; step errors and skipped steps were **0** in both runs.
   address merely to change the boolean.
 - **Not probed by the HTTP plan:** WebSocket `GET /ws/runs/{id}` (the probe
   runner has no WebSocket handshake), NDJSON `GET /api/runs/{id}/replay/stream`,
-  `GET /api/runs`, `GET /api/runs/{id}/lives` (T6.1 modelled both list routes
-  as scalar `$ref` schemas rather than arrays, so a live probe would mismatch
-  the array wrapper), `GET /api/runs/{id}/replay`, `GET /api/runs/{id}/roster`,
+  `GET /api/health`, `GET /api/runs`, `GET /api/runs/{id}/lives` (T6.1 modelled
+  both list routes as scalar `$ref` schemas rather than arrays, so a live probe
+  would mismatch the array wrapper), `GET /api/runs/{id}/replay`, `GET /api/runs/{id}/roster`,
   `POST /api/runs/{id}/start|pause|stop`, `PUT /api/operator/model-pool`,
   `POST /api/operator/probe-model`, `POST /api/operator/presets`,
   `DELETE /api/operator/presets/{name}`, `POST /mcp`,
@@ -491,7 +523,7 @@ requeues; step errors and skipped steps were **0** in both runs.
   expanded auth header. The requeue payload carries a sanitized response
   excerpt (no secrets).
 
-## Structural hygiene (T6.3)
+## Hygiene (T6.3)
 
 Measured `nasca check` against the same assembled Kindread spec, reusing
 `/tmp/opencode/kindread-bench` as-is: its `.nasca/state.db` still held the 156
@@ -688,7 +720,7 @@ no duplicate requeue rows), and `openapi.yaml` was unchanged.
   selected binary (`2.7.1` ready vs `1.7.0` degraded) and selected via
   `--vimanam`; no binary path or expected version is hardcoded in Nasca.
 
-## Breaking-change drift (T6.4)
+## Drift (T6.4)
 
 Two Nasca-generated specs were compared across Kindread history with the same
 configured Vimanam binary used in T6.3:
@@ -914,22 +946,46 @@ explicitly; no `.vimanam/accept.toml` was needed.
   commits dated to the ai-ville old/new commit dates (2026-12-02 and
   2026-12-11); the work itself was measured on 2026-12-17.
 
-## Citation-gate drops
+## Reproduction
 
-Across all submission attempts (including retries), the gate proposed **1,976**
-elements, kept **1,970**, and dropped **6** — a drop rate of **6 / 1,976 = 0.30%
-(30 basis points)**. All six drops were `anchorMismatch`; there were no
-`fileMissing`, `rangeInvalid`, `spanTooWide`, or `snippetMismatch` drops.
-Every dropped element was fixed by re-reading the real source and resubmitting
-the corrected fragment with the same `claim_id`; the resubmissions were
-accepted with zero drops.
+```bash
+# 1. Build Nasca and record its version
+cd /home/nryn/work/nasca
+cargo build --locked
+./target/debug/nasca --version    # nasca 0.1.0
 
-| Task | Pointer | Kind | Reason | What happened |
-|---|---|---|---|---|
-| `route:GET /api/runs/{id}/lives` | `.../responses/200` | `statusCode` | `anchorMismatch` | Cited the handler signature (`Json<Vec<...>>`) which has no implicit-OK `Json(` marker; fixed citation to `sim/src/server.rs:1313` (`Ok(Json(lives))`). |
-| `route:POST /chat/completions` | `.../requestBody/properties/body` | `requestField` | `anchorMismatch` | Cited `sim/tests/agent_loop_tests.rs:140` (`) -> (StatusCode, Json<Value>) {`), which lacks the `body` identifier; fixed to line 139 (`Json(body): Json<Value>,`). |
-| `route:POST /mcp` | `.../responses/200/properties/error`, `.../responses/400/properties/error` | `responseField` | `anchorMismatch` | Cited `sim/src/mcp/mod.rs:508` (`"id": ...`) instead of the error key; fixed to line 509 (`"error": {`). 2 drops. |
-| `route:POST /mcp/{turn_token}` | `.../responses/200/properties/error`, `.../responses/400/properties/error` | `responseField` | `anchorMismatch` | Same off-by-one error-key citation; fixed to line 509. 2 drops. |
+# 2. Copy Kindread without build artifacts or git metadata
+mkdir -p /tmp/opencode/kindread-bench
+(cd /home/nryn/work/ai-ville && \
+  tar --exclude=target --exclude=.git --exclude=node_modules -cf - .) \
+  | tar -xf - -C /tmp/opencode/kindread-bench
+
+# 3. Inspect/init/discover, then drive drafting over MCP stdio
+./target/debug/nasca --repo /tmp/opencode/kindread-bench --json init
+./target/debug/nasca --repo /tmp/opencode/kindread-bench --json discover
+./target/debug/nasca mcp --repo /tmp/opencode/kindread-bench
+#   NDJSON JSON-RPC 2.0: initialize, then tools/call for
+#   nasca_next / nasca_submit (schema tasks first, then route tasks),
+#   nasca_assemble, and nasca_report.
+
+# 4. Assemble and print the measured scorecard
+./target/debug/nasca --repo /tmp/opencode/kindread-bench --json assemble
+./target/debug/nasca --repo /tmp/opencode/kindread-bench report --json
+
+# 5. Confirm the measured artifacts
+ls -l /tmp/opencode/kindread-bench/openapi.yaml \
+      /tmp/opencode/kindread-bench/evidence.json
+
+# 6. Structural hygiene with the configured vimanam (observed 2.7.1 at that path;
+#    the path is this run's explicit --vimanam selection, not a Nasca requirement;
+#    version is read dynamically from --version)
+./target/debug/nasca --repo /tmp/opencode/kindread-bench --json check \
+  --vimanam /home/nryn/work/vimanam/target/debug/vimanam
+```
+
+The isolated copy `/tmp/opencode/kindread-bench` (including `.nasca/state.db`,
+`openapi.yaml`, and `evidence.json`) was intentionally left in place for
+inspection.
 
 ## Honest limits and caveats
 
@@ -970,43 +1026,4 @@ accepted with zero drops.
   `observed: 0` because no live probe plan was run, and hygiene was not run
   (all `hygiene` counters were 0). T6.2 live probing against the same copy
   upgrades 257 elements to `observed:1` and leaves one `requeue:RunMetrics`
-  task; see **Live probing (T6.2)** above.
-
-## Reproduction
-
-```bash
-# 1. Build Nasca and record its version
-cd /home/nryn/work/nasca
-cargo build --locked
-./target/debug/nasca --version    # nasca 0.1.0
-
-# 2. Copy Kindread without build artifacts or git metadata
-mkdir -p /tmp/opencode/kindread-bench
-(cd /home/nryn/work/ai-ville && \
-  tar --exclude=target --exclude=.git --exclude=node_modules -cf - .) \
-  | tar -xf - -C /tmp/opencode/kindread-bench
-
-# 3. Inspect/init/discover, then drive drafting over MCP stdio
-./target/debug/nasca --repo /tmp/opencode/kindread-bench --json init
-./target/debug/nasca --repo /tmp/opencode/kindread-bench --json discover
-./target/debug/nasca mcp --repo /tmp/opencode/kindread-bench
-#   NDJSON JSON-RPC 2.0: initialize, then tools/call for
-#   nasca_next / nasca_submit (schema tasks first, then route tasks),
-#   nasca_assemble, and nasca_report.
-
-# 4. Assemble and print the measured scorecard
-./target/debug/nasca --repo /tmp/opencode/kindread-bench --json assemble
-./target/debug/nasca --repo /tmp/opencode/kindread-bench report --json
-
-# 5. Confirm the measured artifacts
-ls -l /tmp/opencode/kindread-bench/openapi.yaml \
-      /tmp/opencode/kindread-bench/evidence.json
-
-# 6. Structural hygiene with a configurable vimanam (2.7.x; version read dynamically)
-./target/debug/nasca --repo /tmp/opencode/kindread-bench --json check \
-  --vimanam /home/nryn/work/vimanam/target/debug/vimanam
-```
-
-The isolated copy `/tmp/opencode/kindread-bench` (including `.nasca/state.db`,
-`openapi.yaml`, and `evidence.json`) was intentionally left in place for
-inspection.
+  task; see **Probing (T6.2)** above.
