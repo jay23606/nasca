@@ -1,6 +1,6 @@
 ---
 title: "Framework Adapters"
-description: "The FrameworkAdapter trait, registry and detection, glob includes, discovery merge semantics, the built-in rust-axum and python-ha adapters, fallback register-route, and how to write a new adapter."
+description: "The FrameworkAdapter trait, registry and detection, glob includes, discovery merge semantics, the built-in rust-axum, python-ha, and express adapters, fallback register-route, and how to write a new adapter."
 ---
 
 Nasca separates framework-specific static scanning (`src/adapters/`) from the
@@ -10,7 +10,7 @@ They never verify evidence and never emit `observed` evidence; trust isolation
 is enforced by construction and proved in `formal/NascaProofs/Discovery.lean`.
 
 This page covers the adapter contract, glob scoping, registry merge semantics,
-the two built-in adapters, the citation-gated fallback route, and how to add
+the three built-in adapters, the citation-gated fallback route, and how to add
 a new adapter. For evidence grades and the citation gate, see
 [Evidence and Citations](./evidence-and-citations.mdx).
 
@@ -18,7 +18,7 @@ a new adapter. For evidence grades and the citation gate, see
 
 ```rust
 pub trait FrameworkAdapter: Send + Sync {
-    /// Stable adapter identifier (e.g. "rust-axum", "python-ha").
+    /// Stable adapter identifier (e.g. "rust-axum", "python-ha", "express").
     fn id(&self) -> &'static str;
 
     /// Cheap auto-detection on a target repository.
@@ -107,6 +107,7 @@ in deterministic order:
 
 1. `rust-axum` (`RustAxumAdapter`)
 2. `python-ha` (`PythonHaAdapter`)
+3. `express` (`ExpressAdapter`)
 
 `register` rejects a duplicate adapter id. `adapter_ids` and `detect_all(repo)`
 return ids in registration order; `detect_all` is what `nasca init` records as
@@ -128,7 +129,8 @@ the transitive, cycle-safe closure of discovered schema names starting from all
 routes' `schema_seeds` and following each schema's `referenced_schemas()`
 (`AdapterProperty.type_refs` + `type_name`, populated for Rust and Python
 nested generics such as `Vec<Foo>`, `Option<Vec<Bar>>`, `HashMap<String, Foo>`,
-`list[Foo]`, and `dict[str, Foo]`).
+`list[Foo]`, `dict[str, Foo]`, and TypeScript `Foo[]`/`Array<Foo>`/
+  `Record<string, Foo>`).
 
 - **Fail-open unknown seeds:** if any discovered route has
   `schema_seed_unknown == true` (inline/missing handler, unresolved `impl
@@ -200,10 +202,11 @@ Normalization and caps:
   matching returns no match, and CLI/MCP validation rejects it as an invalid
   pattern.
 
-Adapter traversal also skips hidden names (leading `.`) and dependency/build
-directories: `target`, `vendor`, and `node_modules` for both adapters;
-`python-ha` additionally skips `__pycache__` and `.venv`. Include globs are
-applied to the resulting file list.
+Adapter traversal also skips hidden names (leading `.`) and `target`,
+`vendor`, and `node_modules` for all adapters. `python-ha` additionally skips
+`__pycache__` and `.venv`; `express` additionally skips `__pycache__`, `.venv`,
+`dist`, `build`, `coverage`, and `__mocks__`. Include globs are applied to the
+resulting file list.
 
 ## Discovery merge semantics
 
@@ -295,6 +298,9 @@ skip it and record each skipped source in `AdapterDiscovery.exclusions` as
   is recorded as a `test_code` exclusion.
 - **`python-ha`:** `.py` files under any `tests/` directory segment, plus
   files named `test_*.py`, `*_test.py`, or `conftest.py`.
+- **`express`:** JS/TS files under any `tests/`, `test/`, or `__tests__/`
+  directory segment, plus files whose names contain `.test.` or `.spec.` (for
+  example `*.test.js`, `*.spec.ts`).
 
 `nasca discover --include-tests` or MCP `nasca_discover` with
 `include_tests: true` opts back into scanning them. Test-code exclusions are
@@ -585,11 +591,110 @@ still anchor those codes.
 `implicit_ok_markers()` returns `self.json(`, `self.json_message(`, and
 `web.Response(`. They are consulted only for status `200`.
 
+## `express` adapter
+
+`ExpressAdapter` (`src/adapters/express.rs`) is a deterministic, std-only
+lexical scanner for JavaScript and TypeScript Express applications
+(`.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`). It uses no JS
+parser dependency.
+
+### Detection
+
+`detect` returns true when a bounded walk finds either:
+
+- a `package.json` containing `"express"` or `"@types/express"`, or
+- a JS/TS file that imports/requires `express`, or contains an
+  `express`/`Router` token together with a route-call-shaped method call.
+
+The walk uses the same bounds (256 files, depth 8, 1 MB per file) and skips
+hidden names plus `target`, `node_modules`, `vendor`, `__pycache__`, `.venv`,
+`dist`, `build`, `coverage`, and `__mocks__`.
+
+### Lexical scanner and route discovery
+
+The scanner skips `//` line comments, `/* ... */` block comments,
+single/double-quoted strings, template literals (with `${...}` expressions
+treated as opaque nesting), and recognizable regex literals while preserving
+byte offsets for citations. Balanced delimiter matching runs over the masked
+source.
+
+Included files are scanned in sorted repo-relative path order:
+
+- **Routes:** `<router>.get|post|put|patch|delete|head|options('/x', ...)`
+  on in-file router variables declared as `express()` / `express.Router()` /
+  `Router()` (or `require('express')()` / `require('express').Router()`).
+  Chained `app.route('/x').get(h).post(h)` is supported, and `.all(...)`
+  expands to the seven standard methods in deterministic order.
+- **Same-file mounts:** `app.use('/prefix', router)`, `router.use('/prefix',
+  sub)`, nested mounts, and `app.use(router)` without a prefix join prefixes
+  onto route paths. A router mounted at multiple prefixes yields one route per
+  mount prefix. Same-file router declarations may appear before or after the
+  mount calls.
+- **Cross-file mounts fail closed:** mounting `require('./routes')`, an
+  imported router/middleware variable, a router-factory call, or an exported
+  router that is never mounted in its own file emits a
+  `mounted_router_unresolved` exclusion instead of guessing a prefix (for a
+  static prefix `/api`, the exclusion path is
+  `/api/<mounted-router-unresolved>`). Routes on an exported router with no
+  in-file mount are reported as `mounted_router_unresolved` rather than
+  emitted with an assumed root prefix.
+- **Path literals:** single/double-quoted static strings and template literals
+  without `${...}` interpolation are used as-is; template literals with
+  interpolation, string concatenation, and computed expressions emit
+  `dynamic_url` on `/<dynamic-url>`; regex-literal paths emit `unsupported_path`
+  on `/<unsupported-path>`; invalid strings emit `invalid_url`; a missing path
+  argument emits `missing_path`.
+- **Transport:** every route is `http`; SSE/websocket upgrade classification is
+  not attempted by this adapter.
+- **Handler citations:** a simple identifier handler resolves in the same file
+  to `function h`, `async function h`, `function* h`, or
+  `const/let/var h = async (...) => ...` / function expressions and cites the
+  declaration line(s). Inline handlers, member expressions, imported handlers,
+  and unresolved names fall back to the operation citation.
+- **Operation citations:** the smallest deterministic window (at most 16 lines)
+  containing the route declaration that passes the JavaScript operation anchor
+  (route path plus method in the same call chain). Declarations that cannot be
+  anchored within the cap emit `operation_citation_exceeds_span_cap`.
+- **Dedupe and order:** routes are deduplicated by canonical route key in
+  sorted file order (first wins); exclusions dedupe by canonical key and sort
+  deterministically. A discovered route wins over an exclusion for the same
+  key.
+
+### TypeScript schema discovery
+
+Phase 1.5 schema discovery scans TypeScript `interface X { ... }` and
+`type X = { ... }` object declarations:
+
+- properties expose `AdapterProperty` metadata keyed by name with
+  `rust_name == wire_name`, mapped `schema_type` (`string`, `number`,
+  `boolean`, `array`, `object`, `null`), `required` (`?` or `| undefined` /
+  `| null` makes a property optional), array `item_type`, and named
+  `type_name`/`type_refs`;
+- `extends` chains are merged (base properties inherited, own properties win),
+  with exact declaration and per-property spans within the 16-line cap;
+- schemas are deduplicated by name in sorted file order and sorted by name;
+- handler annotations `Request<Params, ResBody, ReqBody, Query>` and
+  `Response<Body>` seed every referenced discovered schema in their generic
+  arguments (`schema_seeds`). Plain JavaScript handlers or inline handlers with
+  no `Request`/`Response` annotation set `schema_seed_unknown` so reachable
+  selection fails open.
+
+JSDoc `@typedef` blocks and runtime validators (zod, joi, express-validator,
+etc.) are not interpreted; the adapter does not extract schemas from object
+literals in JavaScript.
+
+### Status symbols and implicit-OK markers
+
+`status_symbols(code)` returns an empty slice: Express statuses are numeric
+(`res.status(404)`), and the citation gate already anchors numeric literals.
+`implicit_ok_markers()` returns `res.json(`, `res.send(`,
+`res.status(200)`, `res.end(`, and `res.sendStatus(200)`.
+
 ## Fallback `register-route`
 
 The citation-gated fallback (`nasca register-route` or MCP
 `nasca_register_route`) is always available for unsupported frameworks
-(Express, Next.js, FastAPI, Rails, Go, and others) and dynamically computed
+(Next.js, FastAPI, Django, Spring, Rails, Go, and others) and dynamically computed
 routes. It does not use a framework adapter; it registers one route after the
 citation gate and conflict checks pass. See the
 [CLI and MCP reference](./cli-and-mcp.mdx) for flags and payloads.
@@ -688,5 +793,6 @@ can never override a deterministic adapter route or emit `observed` evidence.
 - [Nasca ❤️ Lean](./nasca-hearts-lean.mdx)
 - [README](../README.md)
 - [Formal models and theorem table](../formal/README.md)
-- [Kindread benchmark](./benchmarks/kindread.mdx) and
-  [Home Assistant benchmark](./benchmarks/home-assistant.mdx)
+- [Kindread benchmark](./benchmarks/kindread.mdx),
+  [Home Assistant benchmark](./benchmarks/home-assistant.mdx), and
+  [Express benchmark](./benchmarks/express.mdx)

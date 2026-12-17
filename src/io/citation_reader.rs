@@ -56,6 +56,7 @@ use std::sync::{Arc, Mutex};
 use crate::core::citation::{CitationFacts, DropReason, SourceKind, VerifyResult, verify_element};
 use crate::core::evidence::{ElementKind, Evidence};
 use crate::core::fragment::{description_allowed, is_valid_route_path};
+use crate::io::js_lex::JsLexTracker;
 use crate::io::store::DropRecord;
 
 /// One code citation as submitted by an agent (blueprint §5 `DraftFragment`).
@@ -80,7 +81,8 @@ pub type AnchorPredicate<'a> = &'a dyn Fn(&str) -> bool;
 /// Source-language context for rule-5 string-literal scanning.
 ///
 /// [`CitationReader`] selects this from the cited file extension
-/// (`is_rust_path`): `.rs` files use Rust lexical rules, everything else uses
+/// ([`is_rust_path`], [`is_javascript_path`]): `.rs` files use Rust lexical
+/// rules, JS/TS files use JavaScript lexical rules, and everything else uses
 /// Python-style single/double-quoted strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AnchorLanguage {
@@ -93,6 +95,13 @@ pub enum AnchorLanguage {
     /// double-quoted strings with backslash escapes are string spans,
     /// including content containing `;` or `"`.
     Python,
+    /// JavaScript / TypeScript: single- and double-quoted strings,
+    /// template literals (with nested `${...}` expressions treated as one
+    /// opaque span), and recognizable regex literals are masked as string
+    /// spans. Both `//` line comments and `/* ... */` block comments are
+    /// stripped before anchor checks. Operation anchors match Express route
+    /// declarations (`.get('/x', h)`, `.route('/x').post(h)`).
+    JavaScript,
 }
 
 /// Internal language-aware anchor predicate used by `CitationReader::check`.
@@ -619,6 +628,9 @@ pub fn operation_anchor_matches_in(
     path: &str,
     language: AnchorLanguage,
 ) -> bool {
+    if language == AnchorLanguage::JavaScript {
+        return express_operation_anchor_matches(text, method, path);
+    }
     if language == AnchorLanguage::Rust
         && path == "/*"
         && method.eq_ignore_ascii_case("GET")
@@ -984,6 +996,9 @@ fn route_declaration_slices(text: &str, language: AnchorLanguage) -> Vec<&str> {
 /// ordinary characters; Python single-quoted strings are skipped whole.
 /// Unterminated double/raw strings fail closed (`None`).
 fn matching_paren(text: &str, open_idx: usize, language: AnchorLanguage) -> Option<usize> {
+    if language == AnchorLanguage::JavaScript {
+        return js_matching_paren(text, open_idx);
+    }
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let mut i = open_idx;
@@ -1202,7 +1217,7 @@ pub fn identifier_anchor_matches_in(text: &str, name: &str, language: AnchorLang
         return false;
     }
     let strings = find_string_spans(text, language);
-    contains_identifier_outside_strings(text, name, &strings)
+    contains_identifier_outside_strings(text, name, &strings, language)
         || contains_serde_rename(text, name)
         || contains_quoted_key(text, name, &strings)
 }
@@ -1273,17 +1288,41 @@ pub fn security_anchor_matches_in(text: &str, language: AnchorLanguage) -> bool 
     {
         return true;
     }
+    if language == AnchorLanguage::JavaScript {
+        for token in [
+            "authMiddleware",
+            "requireAuth",
+            "requireLogin",
+            "authenticateToken",
+            "verifyToken",
+            "isAuthenticated",
+            "passport",
+        ] {
+            if contains_bounded_token(text, token, language) {
+                return true;
+            }
+        }
+    }
     let spans = find_string_spans(text, language);
     // Any identifier token starting with `require_` (e.g. `require_write_gate`).
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+        let is_start = bytes[i].is_ascii_alphabetic()
+            || bytes[i] == b'_'
+            || (language == AnchorLanguage::JavaScript && bytes[i] == b'$');
+        if is_start {
             let start = i;
-            while i < bytes.len() && is_ident_byte(bytes[i]) {
+            while i < bytes.len()
+                && (is_ident_byte(bytes[i])
+                    || (language == AnchorLanguage::JavaScript && bytes[i] == b'$'))
+            {
                 i += 1;
             }
-            if text[start..i].starts_with("require_") && !occurrence_in_string(&spans, start, i) {
+            if left_ident_boundary_in(text, start, language)
+                && text[start..i].starts_with("require_")
+                && !occurrence_in_string(&spans, start, i)
+            {
                 return true;
             }
         } else {
@@ -1305,18 +1344,30 @@ fn is_ident_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_' || (!ch.is_ascii() && !ch.is_whitespace())
 }
 
+fn is_ident_char_in(ch: char, language: AnchorLanguage) -> bool {
+    is_ident_char(ch) || (language == AnchorLanguage::JavaScript && ch == '$')
+}
+
 fn left_ident_boundary(text: &str, idx: usize) -> bool {
-    text[..idx]
-        .chars()
-        .next_back()
-        .is_none_or(|ch| !is_ident_char(ch))
+    left_ident_boundary_in(text, idx, AnchorLanguage::Rust)
 }
 
 fn right_ident_boundary(text: &str, end: usize) -> bool {
+    right_ident_boundary_in(text, end, AnchorLanguage::Rust)
+}
+
+fn left_ident_boundary_in(text: &str, idx: usize, language: AnchorLanguage) -> bool {
+    text[..idx]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !is_ident_char_in(ch, language))
+}
+
+fn right_ident_boundary_in(text: &str, end: usize, language: AnchorLanguage) -> bool {
     text[end..]
         .chars()
         .next()
-        .is_none_or(|ch| !is_ident_char(ch))
+        .is_none_or(|ch| !is_ident_char_in(ch, language))
 }
 
 /// Find the next char-boundary index after `idx` in `text`.
@@ -1371,7 +1422,31 @@ fn closing_single_quote_on_line(
     match language {
         AnchorLanguage::Rust => closing_rust_char_literal(text, content_start),
         AnchorLanguage::Python => closing_python_single_quote_on_line(text, content_start),
+        AnchorLanguage::JavaScript => closing_js_single_quote(text, content_start),
     }
+}
+
+/// Closing quote for a JavaScript single-quoted literal, which must close on
+/// the same line (honoring backslash escapes and line continuations).
+fn closing_js_single_quote(text: &str, content_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut j = content_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => {
+                if j + 1 >= bytes.len() {
+                    return None;
+                }
+                // Backslash-newline is a legal JS line continuation; keep
+                // scanning the following line.
+                j += 2;
+            }
+            b'\n' => return None,
+            b'\'' => return Some(j),
+            _ => j += 1,
+        }
+    }
+    None
 }
 
 fn closing_python_single_quote_on_line(text: &str, content_start: usize) -> Option<usize> {
@@ -1458,6 +1533,15 @@ fn closing_rust_char_literal(text: &str, content_start: usize) -> Option<usize> 
 fn closing_quote_index(text: &str, quote_idx: usize, language: AnchorLanguage) -> Option<usize> {
     let bytes = text.as_bytes();
     let quote = *bytes.get(quote_idx)?;
+    if language == AnchorLanguage::JavaScript && (quote == b'"' || quote == b'\'') {
+        let content_start = quote_idx + 1;
+        let close = if quote == b'"' {
+            closing_js_double_quote(text, content_start)
+        } else {
+            closing_js_single_quote(text, content_start)
+        };
+        return close;
+    }
     if language == AnchorLanguage::Python && (quote == b'"' || quote == b'\'') {
         let start = PythonStringStart {
             quote_idx,
@@ -1799,6 +1883,9 @@ fn find_raw_string_close(
 /// Python prefixes/triple/f-strings), returning `(content, after_end)`.
 fn string_literal_at(text: &str, idx: usize, language: AnchorLanguage) -> Option<(&str, usize)> {
     let bytes = text.as_bytes();
+    if language == AnchorLanguage::JavaScript {
+        return js_string_literal_at(text, idx);
+    }
     if language == AnchorLanguage::Python {
         let start = python_string_start_at(text, idx)?;
         let (content_start, content_end, after_end) = scan_python_string_literal(text, start);
@@ -1828,6 +1915,9 @@ fn string_literal_at(text: &str, idx: usize, language: AnchorLanguage) -> Option
 /// (unterminated strings mask the rest of the text).
 fn skip_string_literal_at(text: &str, idx: usize, language: AnchorLanguage) -> Option<usize> {
     let bytes = text.as_bytes();
+    if language == AnchorLanguage::JavaScript {
+        return js_skip_literal_at(text, idx);
+    }
     if language == AnchorLanguage::Python {
         let start = python_string_start_at(text, idx)?;
         let (_, _, after_end) = scan_python_string_literal(text, start);
@@ -1855,7 +1945,79 @@ fn find_string_spans(text: &str, language: AnchorLanguage) -> Vec<StringSpan> {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
     let mut i = 0;
+    let mut js_tracker = JsLexTracker::new();
     while i < bytes.len() {
+        if language == AnchorLanguage::JavaScript {
+            match bytes[i] {
+                b'"' | b'\'' => {
+                    let content_start = i + 1;
+                    let close = if bytes[i] == b'"' {
+                        closing_js_double_quote(text, content_start)
+                    } else {
+                        closing_js_single_quote(text, content_start)
+                    };
+                    match close {
+                        Some(content_end) => {
+                            spans.push(StringSpan {
+                                content_start,
+                                content_end,
+                                quote: bytes[i],
+                            });
+                            js_tracker.on_literal();
+                            i = content_end + 1;
+                        }
+                        None => {
+                            spans.push(StringSpan {
+                                content_start,
+                                content_end: bytes.len(),
+                                quote: bytes[i],
+                            });
+                            break;
+                        }
+                    }
+                }
+                b'`' => {
+                    let (content_end, after_end) = scan_js_template_span(text, i);
+                    spans.push(StringSpan {
+                        content_start: i + 1,
+                        content_end,
+                        quote: b'`',
+                    });
+                    js_tracker.on_literal();
+                    if after_end >= bytes.len() {
+                        break;
+                    }
+                    i = after_end;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
+                b'/' if js_tracker.regex_allowed() => {
+                    if let Some(after_end) = scan_js_regex_literal(text, i) {
+                        spans.push(StringSpan {
+                            content_start: i + 1,
+                            content_end: after_end,
+                            quote: 0,
+                        });
+                        js_tracker.on_literal();
+                        i = after_end;
+                    } else {
+                        i = js_tracker.consume_token(text, i);
+                    }
+                }
+                _ => i = js_tracker.consume_token(text, i),
+            }
+            continue;
+        }
         if language == AnchorLanguage::Python {
             if let Some(start) = python_string_start_at(text, i) {
                 let (content_start, content_end, after_end) =
@@ -1939,6 +2101,561 @@ fn find_string_spans(text: &str, language: AnchorLanguage) -> Vec<StringSpan> {
     spans
 }
 
+// ---------------------------------------------------------------------------
+// JavaScript / TypeScript lexical helpers and Express operation anchors
+// ---------------------------------------------------------------------------
+
+fn is_js_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
+}
+
+fn is_js_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+/// Closing `"` of a JavaScript double-quoted literal; unescaped newlines fail
+/// closed (`None`), backslash-newline line continuations are honored.
+fn closing_js_double_quote(text: &str, content_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut j = content_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => {
+                if j + 1 >= bytes.len() {
+                    return None;
+                }
+                j += 2;
+            }
+            b'\n' => return None,
+            b'"' => return Some(j),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Scan a JavaScript template literal starting at the opening backtick,
+/// returning `(content_end, after_end, dynamic)` where `dynamic` is true when
+/// an unescaped `${` interpolation was seen. Unterminated templates extend to
+/// the end of the text (fail closed).
+fn scan_js_template_inner(text: &str, start: usize) -> (usize, usize, bool) {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    let mut dynamic = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i = bytes.len();
+                }
+            }
+            b'`' => return (i, i + 1, dynamic),
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                dynamic = true;
+                i = skip_js_template_expr(text, i + 2);
+            }
+            _ => i += 1,
+        }
+    }
+    (bytes.len(), bytes.len(), dynamic)
+}
+
+fn scan_js_template_span(text: &str, backtick_idx: usize) -> (usize, usize) {
+    let (content_end, after_end, _) = scan_js_template_inner(text, backtick_idx + 1);
+    (content_end, after_end)
+}
+
+/// Skip a `${ ... }` template expression starting just after `{`; returns the
+/// index after the matching `}` (or end of text fail-closed).
+fn skip_js_template_expr(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 1usize;
+    let mut tracker = JsLexTracker::new();
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                if let Some(close) = closing_js_single_quote(text, i + 1) {
+                    tracker.on_literal();
+                    i = close + 1;
+                } else {
+                    tracker.on_operator();
+                    i += 1;
+                }
+            }
+            b'"' => {
+                if let Some(close) = closing_js_double_quote(text, i + 1) {
+                    tracker.on_literal();
+                    i = close + 1;
+                } else {
+                    tracker.on_operator();
+                    i += 1;
+                }
+            }
+            b'`' => {
+                let (_, after_end) = scan_js_template_span(text, i);
+                tracker.on_literal();
+                i = after_end.max(i + 1);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'/' if tracker.regex_allowed() => {
+                if let Some(after_end) = scan_js_regex_literal(text, i) {
+                    tracker.on_literal();
+                    i = after_end;
+                } else {
+                    i = tracker.consume_token(text, i);
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i = tracker.consume_token(text, i);
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+                tracker.on_close_brace();
+            }
+            _ => i = tracker.consume_token(text, i),
+        }
+    }
+    bytes.len()
+}
+
+/// Consume a recognizable JavaScript regex literal starting at `/`, returning
+/// the index after its closing `/flags`, or `None` if it is not closed on the
+/// same line (fail closed).
+fn scan_js_regex_literal(text: &str, slash_idx: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(slash_idx) != Some(&b'/') {
+        return None;
+    }
+    let mut i = slash_idx + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() || bytes[i + 1] == b'\n' {
+                    return None;
+                }
+                i += 2;
+            }
+            b'\n' | b'\r' => return None,
+            b'[' if !in_class => {
+                in_class = true;
+                i += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                i += 1;
+            }
+            b'/' if !in_class => {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                return Some(i);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Parse a JavaScript string/template literal at `idx`, returning
+/// `(content, after_end)`. Template literals with `${}` interpolation return
+/// `None` (dynamic, not a static path); unterminated literals return `None`.
+fn js_string_literal_at(text: &str, idx: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    match bytes.get(idx)? {
+        b'"' => {
+            let close = closing_js_double_quote(text, idx + 1)?;
+            Some((&text[idx + 1..close], close + 1))
+        }
+        b'\'' => {
+            let close = closing_js_single_quote(text, idx + 1)?;
+            Some((&text[idx + 1..close], close + 1))
+        }
+        b'`' => {
+            let (content_end, after_end, dynamic) = scan_js_template_inner(text, idx + 1);
+            if dynamic || content_end >= bytes.len() || after_end <= content_end {
+                return None;
+            }
+            Some((&text[idx + 1..content_end], after_end))
+        }
+        _ => None,
+    }
+}
+
+/// Skip a JS string or template literal at `idx`, returning the index after
+/// it (unterminated backticks consume the rest fail-closed). Regex literals
+/// are handled by callers with a [`JsLexTracker`] because `/` may also be a
+/// division operator.
+fn js_skip_literal_at(text: &str, idx: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    match bytes.get(idx)? {
+        b'"' => closing_js_double_quote(text, idx + 1).map(|close| close + 1),
+        b'\'' => closing_js_single_quote(text, idx + 1).map(|close| close + 1),
+        b'`' => {
+            let (_, after_end) = scan_js_template_span(text, idx);
+            Some(after_end.max(idx + 1))
+        }
+        _ => None,
+    }
+}
+
+/// Strip `//` and `/* ... */` comments from JavaScript source outside string,
+/// template, and regex literals, replacing them with spaces and preserving
+/// every byte offset and newline.
+fn js_strip_comments_preserve_len(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut tracker = JsLexTracker::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => {
+                if let Some(after_end) = js_skip_literal_at(source, i) {
+                    tracker.on_literal();
+                    i = after_end.max(i + 1);
+                } else {
+                    tracker.on_operator();
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    if bytes[i] != b'\r' {
+                        out[i] = b' ';
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let start = i;
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                let end = if i + 1 < bytes.len() {
+                    i + 2
+                } else {
+                    bytes.len()
+                };
+                for byte in &mut out[start..end] {
+                    if *byte != b'\n' && *byte != b'\r' {
+                        *byte = b' ';
+                    }
+                }
+                i = end;
+            }
+            b'/' if tracker.regex_allowed() => {
+                if let Some(after_end) = scan_js_regex_literal(source, i) {
+                    tracker.on_literal();
+                    i = after_end.max(i + 1);
+                } else {
+                    i = tracker.consume_token(source, i);
+                }
+            }
+            _ => i = tracker.consume_token(source, i),
+        }
+    }
+    String::from_utf8(out).expect("comment masking preserves UTF-8")
+}
+/// Byte index after the `)` matching `(` at `open_idx` for JS operation
+/// declarations.
+fn js_matching_paren(text: &str, open_idx: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut tracker = JsLexTracker::new();
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => {
+                if let Some(after) = js_skip_literal_at(text, i) {
+                    tracker.on_literal();
+                    i = after.max(i + 1);
+                } else {
+                    i = tracker.consume_token(text, i);
+                }
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'/' if tracker.regex_allowed() => {
+                if let Some(after) = scan_js_regex_literal(text, i) {
+                    tracker.on_literal();
+                    i = after.max(i + 1);
+                } else {
+                    i = tracker.consume_token(text, i);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i = tracker.consume_token(text, i);
+    }
+    None
+}
+fn skip_js_ws(text: &str, mut idx: usize) -> usize {
+    let bytes = text.as_bytes();
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+/// Split the top-level comma-separated arguments of a JS call whose `(` is at
+/// `open_idx` and matching `)` is at `close_idx`.
+fn js_call_arg_ranges(text: &str, open_idx: usize, close_idx: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut depth = 0usize;
+    let mut start = open_idx + 1;
+    let mut i = open_idx + 1;
+    let mut tracker = JsLexTracker::new();
+    tracker.on_open_paren();
+    while i < close_idx {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => {
+                if let Some(after) = js_skip_literal_at(text, i) {
+                    tracker.on_literal();
+                    i = after.max(i + 1);
+                } else {
+                    i = tracker.consume_token(text, i);
+                }
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'/' if tracker.regex_allowed() => {
+                if let Some(after) = scan_js_regex_literal(text, i) {
+                    tracker.on_literal();
+                    i = after.max(i + 1);
+                } else {
+                    i = tracker.consume_token(text, i);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                ranges.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i = tracker.consume_token(text, i);
+    }
+    ranges.push((start, close_idx));
+    ranges
+}
+fn trim_js_range(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let mut s = start.min(bytes.len());
+    let mut e = end.min(bytes.len());
+    while s < e && bytes[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && bytes[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    (s, e)
+}
+
+/// Whether a declared route path anchors the expected operation path. Exact
+/// match wins; because Express mounts a router's local declaration under a
+/// mount prefix, an expected path may also end with the declaration path on a
+/// path-segment boundary (for example `/api/x` anchored by `.get('/x', ...)`).
+/// A local root declaration `/` only anchors the root or a path with a
+/// trailing slash.
+fn express_path_matches(expected: &str, declared: &str) -> bool {
+    let expected_trimmed = if expected.len() > 1 {
+        expected.trim_end_matches('/')
+    } else {
+        expected
+    };
+    let declared_trimmed = if declared.len() > 1 {
+        declared.trim_end_matches('/')
+    } else {
+        declared
+    };
+    if expected_trimmed == declared_trimmed {
+        return true;
+    }
+    if declared == "/" || declared.is_empty() {
+        return expected.ends_with('/');
+    }
+    declared.starts_with('/') && expected_trimmed.ends_with(declared_trimmed)
+}
+
+fn express_method_name_matches(declared: &str, expected: &str) -> bool {
+    declared == "all" || declared.eq_ignore_ascii_case(expected)
+}
+
+/// Whether `text` (comment-stripped) contains an Express route declaration
+/// with the expected method and path in the same call chain.
+fn express_operation_anchor_matches(text: &str, method: &str, path: &str) -> bool {
+    if method.is_empty() || path.is_empty() {
+        return false;
+    }
+    let spans = find_string_spans(text, AnchorLanguage::JavaScript);
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'.' || occurrence_in_string(&spans, i, i + 1) {
+            i = next_char_boundary(text, i);
+            continue;
+        }
+        let ident_start = skip_js_ws(text, i + 1);
+        if ident_start >= bytes.len() || !is_js_ident_start(bytes[ident_start]) {
+            i += 1;
+            continue;
+        }
+        let mut ident_end = ident_start + 1;
+        while ident_end < bytes.len() && is_js_ident_byte(bytes[ident_end]) {
+            ident_end += 1;
+        }
+        let ident = &text[ident_start..ident_end];
+        let open = skip_js_ws(text, ident_end);
+        if bytes.get(open) != Some(&b'(') {
+            i = ident_end;
+            continue;
+        }
+        let close = js_matching_paren(text, open);
+        let scan_end = close.unwrap_or(text.len());
+        if matches!(
+            ident,
+            "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "all"
+        ) {
+            let args = js_call_arg_ranges(text, open, scan_end);
+            if let Some((start, end)) = args.first().copied() {
+                let (start, end) = trim_js_range(text, start, end);
+                let terminator = skip_js_ws(text, end);
+                let has_terminator = bytes
+                    .get(terminator)
+                    .is_some_and(|byte| matches!(*byte, b',' | b')'));
+                if let Some((declared, after)) =
+                    string_literal_at(text, start, AnchorLanguage::JavaScript)
+                    && after == end
+                    && (close.is_some() || has_terminator)
+                    && express_method_name_matches(ident, method)
+                    && express_path_matches(path, declared)
+                {
+                    return true;
+                }
+            }
+            i = close.map_or(text.len(), |close| close + 1);
+            continue;
+        }
+        let Some(close) = close else {
+            i = ident_end;
+            continue;
+        };
+        if ident == "route" {
+            let args = js_call_arg_ranges(text, open, close);
+            let route_path = args.first().copied().and_then(|(start, end)| {
+                let (start, end) = trim_js_range(text, start, end);
+                string_literal_at(text, start, AnchorLanguage::JavaScript)
+                    .filter(|(_, after)| *after == end)
+                    .map(|(declared, _)| declared)
+            });
+            let mut chain_end = close + 1;
+            if let Some(declared) = route_path
+                && express_path_matches(path, declared)
+            {
+                let mut k = skip_js_ws(text, close + 1);
+                while bytes.get(k) == Some(&b'.') {
+                    let m_start = skip_js_ws(text, k + 1);
+                    if m_start >= bytes.len() || !is_js_ident_start(bytes[m_start]) {
+                        break;
+                    }
+                    let mut m_end = m_start + 1;
+                    while m_end < bytes.len() && is_js_ident_byte(bytes[m_end]) {
+                        m_end += 1;
+                    }
+                    let m_name = &text[m_start..m_end];
+                    let m_open = skip_js_ws(text, m_end);
+                    if bytes.get(m_open) != Some(&b'(') {
+                        break;
+                    }
+                    if matches!(
+                        m_name,
+                        "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "all"
+                    ) && express_method_name_matches(m_name, method)
+                    {
+                        return true;
+                    }
+                    let Some(m_close) = js_matching_paren(text, m_open) else {
+                        break;
+                    };
+                    chain_end = m_close + 1;
+                    k = skip_js_ws(text, m_close + 1);
+                }
+            }
+            i = chain_end;
+            continue;
+        }
+        i = close + 1;
+    }
+    false
+}
+
 fn occurrence_in_string(spans: &[StringSpan], idx: usize, end: usize) -> bool {
     spans
         .iter()
@@ -1947,7 +2664,12 @@ fn occurrence_in_string(spans: &[StringSpan], idx: usize, end: usize) -> bool {
 
 /// `\b<ident>\b`-style match over Unicode identifier characters outside string
 /// literals.
-fn contains_identifier_outside_strings(text: &str, ident: &str, spans: &[StringSpan]) -> bool {
+fn contains_identifier_outside_strings(
+    text: &str,
+    ident: &str,
+    spans: &[StringSpan],
+    language: AnchorLanguage,
+) -> bool {
     if ident.is_empty() {
         return false;
     }
@@ -1956,8 +2678,8 @@ fn contains_identifier_outside_strings(text: &str, ident: &str, spans: &[StringS
         let idx = start + rel;
         let end = idx + ident.len();
         if !occurrence_in_string(spans, idx, end)
-            && left_ident_boundary(text, idx)
-            && right_ident_boundary(text, end)
+            && left_ident_boundary_in(text, idx, language)
+            && right_ident_boundary_in(text, end, language)
         {
             return true;
         }
@@ -2087,14 +2809,20 @@ fn contains_bounded_token(text: &str, token: &str, language: AnchorLanguage) -> 
     }
     let spans = find_string_spans(text, language);
     let token_bytes = token.as_bytes();
-    let check_left = token.chars().next().is_some_and(is_ident_char);
-    let check_right = token.chars().next_back().is_some_and(is_ident_char);
+    let check_left = token
+        .chars()
+        .next()
+        .is_some_and(|ch| is_ident_char_in(ch, language));
+    let check_right = token
+        .chars()
+        .next_back()
+        .is_some_and(|ch| is_ident_char_in(ch, language));
     let mut start = 0;
     while let Some(rel) = text[start..].find(token) {
         let idx = start + rel;
         let end = idx + token_bytes.len();
-        let left_ok = !check_left || left_ident_boundary(text, idx);
-        let right_ok = !check_right || right_ident_boundary(text, end);
+        let left_ok = !check_left || left_ident_boundary_in(text, idx, language);
+        let right_ok = !check_right || right_ident_boundary_in(text, end, language);
         if left_ok && right_ok && !occurrence_in_string(&spans, idx, end) {
             return true;
         }
@@ -2128,13 +2856,14 @@ fn contains_number_literal(text: &str, number: u16, language: AnchorLanguage) ->
     while let Some(rel) = text[start..].find(&needle) {
         let idx = start + rel;
         let end = idx + needle_bytes.len();
-        let left_ok = left_ident_boundary(text, idx);
-        let right_ok = if right_ident_boundary(text, end) {
+        let left_ok = left_ident_boundary_in(text, idx, language);
+        let right_ok = if right_ident_boundary_in(text, end, language) {
             true
         } else {
             let rest = &text[end..];
             suffixes.iter().any(|suffix| {
-                rest.starts_with(suffix) && right_ident_boundary(text, end + suffix.len())
+                rest.starts_with(suffix)
+                    && right_ident_boundary_in(text, end + suffix.len(), language)
             })
         };
         if left_ok && right_ok && !occurrence_in_string(&spans, idx, end) {
@@ -2829,19 +3558,56 @@ impl CitationReader {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let is_rust = is_rust_path(resolved);
+                let is_js = is_javascript_path(resolved);
                 let language = if is_rust {
                     AnchorLanguage::Rust
+                } else if is_js {
+                    AnchorLanguage::JavaScript
                 } else {
                     AnchorLanguage::Python
                 };
-                let stripped = strip_comments(&span_text, is_rust);
                 let full_text = String::from_utf8_lossy(content);
-                let anchor_text = if is_rust {
-                    let initial_state = string_line_state_before(&full_text, start);
-                    mask_multiline_raw_strings(&stripped, &span_text, initial_state)
+                let anchor_text = if is_js {
+                    let stripped_full = js_strip_comments_preserve_len(&full_text);
+                    let raw_lines: Vec<&str> = stripped_full.split('\n').collect();
+                    let first = (start as usize).saturating_sub(1);
+                    let last = (end as usize).min(raw_lines.len());
+                    let span_stripped = raw_lines[first..last]
+                        .iter()
+                        .map(|line| line.trim_end_matches('\r').trim_end())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let spans = find_string_spans(&stripped_full, AnchorLanguage::JavaScript);
+                    let mut line_starts = Vec::with_capacity(raw_lines.len());
+                    let mut offset = 0usize;
+                    for line in &raw_lines {
+                        line_starts.push(offset);
+                        offset += line.len() + 1;
+                    }
+                    let continuation_lines: Vec<bool> = (start as usize - 1..end as usize)
+                        .map(|line_idx| {
+                            let line_start = *line_starts.get(line_idx).unwrap_or(&usize::MAX);
+                            spans.iter().any(|span| {
+                                span.content_start < line_start && line_start <= span.content_end
+                            })
+                        })
+                        .collect();
+                    let mut lines: Vec<&str> = span_stripped.split('\n').collect();
+                    for (idx, continuation) in continuation_lines.iter().enumerate() {
+                        if *continuation && idx < lines.len() {
+                            lines[idx] = "";
+                        }
+                    }
+                    lines.join("\n")
                 } else {
-                    let initial_state = python_line_state_before(&full_text, start);
-                    mask_multiline_python_strings(&stripped, &span_text, initial_state)
+                    let stripped = strip_comments(&span_text, is_rust);
+                    if is_rust {
+                        let initial_state = string_line_state_before(&full_text, start);
+                        mask_multiline_raw_strings(&stripped, &span_text, initial_state)
+                    } else {
+                        let initial_state = python_line_state_before(&full_text, start);
+                        mask_multiline_python_strings(&stripped, &span_text, initial_state)
+                    }
                 };
                 predicate(&anchor_text, language)
             }
@@ -2907,6 +3673,38 @@ impl CitationReader {
 #[must_use]
 pub fn is_rust_path(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+}
+
+/// True when `path` is a JavaScript/TypeScript source file (`.js`, `.jsx`,
+/// `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`), selecting
+/// [`AnchorLanguage::JavaScript`] and JS comment rules.
+#[must_use]
+pub fn is_javascript_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts")
+    )
+}
+
+/// Strip comments using the lexical rules of `language`.
+///
+/// Rust and Python keep the fail-closed line cutting documented on
+/// [`strip_comments`]. JavaScript strips `//` and `/* ... */` comments outside
+/// single/double/template/regex literals, preserving line positions.
+#[must_use]
+pub fn strip_comments_in(source: &str, language: AnchorLanguage) -> String {
+    match language {
+        AnchorLanguage::Rust => strip_comments(source, true),
+        AnchorLanguage::Python => strip_comments(source, false),
+        AnchorLanguage::JavaScript => {
+            let masked = js_strip_comments_preserve_len(source);
+            masked
+                .lines()
+                .map(|line| line.trim_end())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
 }
 
 /// Strip `//` and `#` line comments from source text (rule 4), so identifiers
@@ -7579,5 +8377,786 @@ status = f\"{d[\"404\"]}\"
         assert!(clone.verify_citation(&new, &|_| true).passed());
         clone.clear_cache();
         assert!(!clone.verify_citation(&new, &|_| true).passed());
+    }
+
+    // ------------------------------------------------------------------
+    // JavaScript / TypeScript anchor language
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn javascript_comment_stripping_is_string_regex_and_block_aware() {
+        let js = "// line comment\nconst a = 'https://example.com/x'; // tail\nconst b = `a // b`;\nconst r = /\\/\\//;\n/* block\n   secret_field\n*/\nconst c = 1;\n";
+        let stripped = strip_comments_in(js, AnchorLanguage::JavaScript);
+        let lines: Vec<&str> = stripped.lines().collect();
+        assert_eq!(lines.len(), 8);
+        assert_eq!(lines[0], "");
+        assert_eq!(lines[1], "const a = 'https://example.com/x';");
+        assert_eq!(lines[2], "const b = `a // b`;");
+        assert_eq!(lines[3], "const r = /\\/\\//;");
+        assert_eq!(lines[4], "");
+        assert_eq!(lines[5], "");
+        assert_eq!(lines[6], "");
+        assert_eq!(lines[7], "const c = 1;");
+    }
+
+    #[test]
+    fn javascript_operation_anchor_matches_express_declarations() {
+        let source = "\
+const app = express();
+app.get('/health', health);
+router.post(\"/users/:id\", mw, updateUser);
+app.route('/books')
+  .get(listBooks)
+  .post(createBook);
+";
+        assert!(operation_anchor_matches_in(
+            "app.get('/health', health)",
+            "GET",
+            "/health",
+            AnchorLanguage::JavaScript
+        ));
+        assert!(operation_anchor_matches_in(
+            "router.post(\"/users/:id\", mw, updateUser)",
+            "post",
+            "/users/:id",
+            AnchorLanguage::JavaScript
+        ));
+        for method in ["GET", "POST"] {
+            assert!(operation_anchor_matches_in(
+                "app.route('/books')\n  .get(listBooks)\n  .post(createBook);",
+                method,
+                "/books",
+                AnchorLanguage::JavaScript
+            ));
+        }
+        // Path from one declaration cannot combine with a method from another.
+        assert!(!operation_anchor_matches_in(
+            "app.get('/a', h); app.post('/b', h);",
+            "POST",
+            "/a",
+            AnchorLanguage::JavaScript
+        ));
+        assert!(!operation_anchor_matches_in(
+            "app.get('/health', health)",
+            "POST",
+            "/health",
+            AnchorLanguage::JavaScript
+        ));
+        assert!(!operation_anchor_matches_in(
+            "app.get('/health', health)",
+            "GET",
+            "/healthz",
+            AnchorLanguage::JavaScript
+        ));
+        // Mounted router local declarations anchor the prefixed path on a
+        // segment boundary only.
+        assert!(operation_anchor_matches_in(
+            "router.get('/items', list);",
+            "GET",
+            "/api/v1/items",
+            AnchorLanguage::JavaScript
+        ));
+        assert!(!operation_anchor_matches_in(
+            "router.get('/items', list);",
+            "GET",
+            "/api/v1/items-extra",
+            AnchorLanguage::JavaScript
+        ));
+        assert!(operation_anchor_matches_in(
+            "router.get('/', root);",
+            "GET",
+            "/api/",
+            AnchorLanguage::JavaScript
+        ));
+        assert!(!operation_anchor_matches_in(
+            "router.get('/', root);",
+            "GET",
+            "/api/items",
+            AnchorLanguage::JavaScript
+        ));
+        // A nested client.get inside a handler call is not another route.
+        assert!(!operation_anchor_matches_in(
+            "app.get('/outer', () => { client.get('/inner', h); });",
+            "GET",
+            "/inner",
+            AnchorLanguage::JavaScript
+        ));
+        let _ = source;
+    }
+
+    #[test]
+    fn javascript_anchor_rules_ignore_strings_comments_regex_and_templates() {
+        let source = "\
+const app = express();
+// app.get('/commented', h);
+/* app.post('/blocked', h); */
+const fake = \"app.put('/string', h)\";
+const tpl = `app.delete('/tpl', h)`;
+const re = /app\\.get\\('\\/regex', h\\)/;
+app.get('/real', (req, res) => {
+  const name = 'field_x';
+  const other = \"name\";
+  // name: string
+  const re2 = /name:/;
+  const t = `name: string`;
+  if (req.missing) res.status(404).json({ error: 'not found 500' });
+  res.status(201).json({ name });
+});
+";
+        let (_dir, reader) = repo_with_file("server.js", source);
+        let rules = AnchorRules::empty();
+        let verify = |line: u32, snippet: &str, kind, target| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    kind,
+                    "/p",
+                    cite("server.js", line, line, snippet),
+                    target,
+                ),
+                &rules,
+            )
+        };
+        // Real route anchors.
+        assert!(
+            verify(
+                7,
+                "app.get('/real', (req, res) => {",
+                ElementKind::Operation,
+                AnchorTarget::operation("GET", "/real")
+            )
+            .is_kept()
+        );
+        // Fake route declarations in comments/strings/templates/regex drop.
+        for (line, snippet, method, path) in [
+            (2, "// app.get('/commented', h);", "GET", "/commented"),
+            (3, "/* app.post('/blocked', h); */", "POST", "/blocked"),
+            (
+                4,
+                "const fake = \"app.put('/string', h)\";",
+                "PUT",
+                "/string",
+            ),
+            (5, "const tpl = `app.delete('/tpl', h)`;", "DELETE", "/tpl"),
+            (
+                6,
+                "const re = /app\\.get\\('\\/regex', h\\)/;",
+                "GET",
+                "/regex",
+            ),
+        ] {
+            let result = verify(
+                line,
+                snippet,
+                ElementKind::Operation,
+                AnchorTarget::operation(method, path),
+            );
+            assert!(
+                !result.is_kept(),
+                "fake declaration must drop: line {line}, method {method}, path {path}: {result:?}"
+            );
+        }
+        // Identifier anchors use word boundaries outside strings/comments.
+        assert!(
+            verify(
+                8,
+                "  const name = 'field_x';",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("name")
+            )
+            .is_kept()
+        );
+        for (line, snippet) in [
+            (9, "  const other = \"name\";"),
+            (10, "  // name: string"),
+            (11, "  const re2 = /name:/;"),
+            (12, "  const t = `name: string`;"),
+        ] {
+            let result = verify(
+                line,
+                snippet,
+                ElementKind::RequestField,
+                AnchorTarget::identifier("name"),
+            );
+            assert!(!result.is_kept(), "line {line} must not anchor: {result:?}");
+        }
+        // Status numeric literals outside strings/comments anchor.
+        assert!(
+            verify(
+                13,
+                "  if (req.missing) res.status(404).json({ error: 'not found 500' });",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404)
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                13,
+                "  if (req.missing) res.status(404).json({ error: 'not found 500' });",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(500)
+            )
+            .is_kept()
+        );
+        assert!(
+            verify(
+                14,
+                "  res.status(201).json({ name });",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(201)
+            )
+            .is_kept()
+        );
+        // Security token presence ignores strings/comments.
+        assert!(
+            !verify(
+                1,
+                "const app = express();",
+                ElementKind::Security,
+                AnchorTarget::security()
+            )
+            .is_kept()
+        );
+        let auth_source = "\
+app.use(authMiddleware);
+const s = 'authMiddleware';
+// requireAuth
+app.use('/admin', requireAuth);
+";
+        let (_dir, auth_reader) = repo_with_file("auth.ts", auth_source);
+        let verify_auth = |line: u32, snippet: &str| {
+            auth_reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Security,
+                    "/security",
+                    cite("auth.ts", line, line, snippet),
+                    AnchorTarget::security(),
+                ),
+                &rules,
+            )
+        };
+        assert!(verify_auth(1, "app.use(authMiddleware);").is_kept());
+        assert!(!verify_auth(2, "const s = 'authMiddleware';").is_kept());
+        assert!(!verify_auth(3, "// requireAuth").is_kept());
+        assert!(verify_auth(4, "app.use('/admin', requireAuth);").is_kept());
+    }
+
+    #[test]
+    fn javascript_multiline_template_and_block_comment_lines_are_masked() {
+        let source = "\
+const app = express();
+const t = `line1
+field_x
+404
+requires_auth
+line5`;
+/*
+block_field
+*/
+";
+        let (_dir, reader) = repo_with_file("server.js", source);
+        let rules = AnchorRules::empty();
+        for (line, snippet, kind, target) in [
+            (
+                3,
+                "field_x",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("field_x"),
+            ),
+            (
+                4,
+                "404",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404),
+            ),
+            (
+                5,
+                "requires_auth",
+                ElementKind::Security,
+                AnchorTarget::security(),
+            ),
+            (
+                8,
+                "block_field",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("block_field"),
+            ),
+        ] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "route",
+                    kind,
+                    "/p",
+                    cite("server.js", line, line, snippet),
+                    target.clone(),
+                ),
+                &rules,
+            );
+            assert!(
+                !result.is_kept(),
+                "multiline string/comment line {line} must be masked: {result:?}"
+            );
+            let _ = target;
+        }
+        // Citing the full template opener line still lets a route-ish call
+        // on another line anchor normally.
+        let normal = "\
+app.get('/ok', handler);
+";
+        let (_dir, normal_reader) = repo_with_file("ok.ts", normal);
+        assert!(
+            normal_reader
+                .verify_element_citation(
+                    &request(
+                        "route",
+                        ElementKind::Operation,
+                        "/p",
+                        cite("ok.ts", 1, 1, "app.get('/ok', handler);"),
+                        AnchorTarget::operation("GET", "/ok"),
+                    ),
+                    &rules,
+                )
+                .is_kept()
+        );
+    }
+
+    #[test]
+    fn javascript_regex_division_and_statement_contexts_do_not_leak_anchors() {
+        let source = "\
+if (x) /secretField/.test(y);
+if (x) /requireAuth/.test(y);
+if (x) {} /404/.test(y);
+const a = a++ / b; // secretField
+const b = a + b; // 404 requireAuth
+const c = {}; /afterBlock/.test(c);
+return /returnedRegex/.test(c);
+const d = a / b;
+const secretField = 1;
+";
+        let (_dir, reader) = repo_with_file("state.js", source);
+        let rules = AnchorRules::empty();
+        let verify = |line: u32, snippet: &str, kind, target| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    kind,
+                    "/p",
+                    cite("state.js", line, line, snippet),
+                    target,
+                ),
+                &rules,
+            )
+        };
+        assert!(
+            !verify(
+                1,
+                "if (x) /secretField/.test(y);",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("secretField"),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                2,
+                "if (x) /requireAuth/.test(y);",
+                ElementKind::Security,
+                AnchorTarget::security(),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                3,
+                "if (x) {} /404/.test(y);",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                4,
+                "const a = a++ / b; // secretField",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("secretField"),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                5,
+                "const b = a + b; // 404 requireAuth",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                5,
+                "const b = a + b; // 404 requireAuth",
+                ElementKind::Security,
+                AnchorTarget::security(),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                6,
+                "const c = {}; /afterBlock/.test(c);",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("afterBlock"),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                7,
+                "return /returnedRegex/.test(c);",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("returnedRegex"),
+            )
+            .is_kept()
+        );
+        // A real declaration still anchors after the fixes.
+        assert!(
+            verify(
+                9,
+                "const secretField = 1;",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("secretField"),
+            )
+            .is_kept()
+        );
+        assert!(
+            !strip_comments_in(
+                "const x = a++ / b; // secretField",
+                AnchorLanguage::JavaScript
+            )
+            .contains("secretField")
+        );
+        assert!(
+            !strip_comments_in(
+                "const x = {} / b; // secretField",
+                AnchorLanguage::JavaScript
+            )
+            .contains("secretField")
+        );
+    }
+
+    // Issue #94: a `/` that begins a regex literal must be masked even when the
+    // preceding construct is a spread, a label/`case` colon, an arrow block
+    // body, or a `break`/`continue`/`debugger` statement (ASI).
+    #[test]
+    fn javascript_regex_after_spread_label_arrow_block_and_statement_keywords_is_masked() {
+        let source = "\
+const spread = [.../secretField/];
+label: {} /secretField/.test(y);
+switch (x) { case 1: {} /secretField/.test(y); }
+const f = () => {}
+/secretField/.test(y);
+while (x) { break
+/secretField/.test(y); }
+while (y) { continue
+/secretField/.test(y); }
+debugger
+/secretField/.test(y);
+while (z) { break outer
+/secretField/.test(y); }
+const secretField = 1;
+";
+        let (_dir, reader) = repo_with_file("issue94.js", source);
+        let rules = AnchorRules::empty();
+        let verify = |start: u32, end: u32, snippet: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::RequestField,
+                    "/p",
+                    cite("issue94.js", start, end, snippet),
+                    AnchorTarget::identifier("secretField"),
+                ),
+                &rules,
+            )
+        };
+        for (start, end, snippet) in [
+            (1, 1, "const spread = [.../secretField/];"),
+            (2, 2, "label: {} /secretField/.test(y);"),
+            (3, 3, "switch (x) { case 1: {} /secretField/.test(y); }"),
+            (4, 5, "const f = () => {}\n/secretField/.test(y);"),
+            (6, 7, "while (x) { break\n/secretField/.test(y); }"),
+            (8, 9, "while (y) { continue\n/secretField/.test(y); }"),
+            (10, 11, "debugger\n/secretField/.test(y);"),
+            (12, 13, "while (z) { break outer\n/secretField/.test(y); }"),
+        ] {
+            let result = verify(start, end, snippet);
+            assert_eq!(
+                result.drop_record().map(|dropped| dropped.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "line {start}: regex body must be masked, not a snippet mismatch"
+            );
+        }
+        // A real declaration after the regex statements still anchors.
+        assert!(
+            verify(14, 14, "const secretField = 1;").is_kept(),
+            "plain declaration must still anchor"
+        );
+
+        // Spread items are still regex literals, so neither body leaks.
+        let spread_source = "const x = [.../a/, /b/];\n";
+        let (_dir, spread_reader) = repo_with_file("spread.js", spread_source);
+        for anchor in ["a", "b"] {
+            let result = spread_reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::RequestField,
+                    "/p",
+                    cite("spread.js", 1, 1, "const x = [.../a/, /b/];"),
+                    AnchorTarget::identifier(anchor),
+                ),
+                &rules,
+            );
+            assert_eq!(
+                result.drop_record().map(|dropped| dropped.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "spread regex body {anchor} must be masked"
+            );
+        }
+        // An arrow returning a parenthesized object still ends an expression,
+        // so the following `/` is division and the trailing comment is stripped.
+        assert!(
+            !strip_comments_in(
+                "const x = () => ({}) / 2; // secretField",
+                AnchorLanguage::JavaScript
+            )
+            .contains("secretField")
+        );
+    }
+
+    #[test]
+    fn javascript_regex_closing_slash_before_comment_or_multiplier_is_preserved() {
+        let source = "\
+const x = /secretField/// comment
+const y = /404/// comment
+const z = /requireAuth/// comment
+const r = /a/;// comment
+const s = /a/ /* comment */
+const m = /a/*2;
+app.get('/real', h);
+const after = 1;
+";
+        let (_dir, reader) = repo_with_file("regex-edge.js", source);
+        let rules = AnchorRules::empty();
+        let verify = |line: u32, snippet: &str, kind, target| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    kind,
+                    "/p",
+                    cite("regex-edge.js", line, line, snippet),
+                    target,
+                ),
+                &rules,
+            )
+        };
+        assert!(
+            !verify(
+                1,
+                "const x = /secretField/// comment",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("secretField"),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                2,
+                "const y = /404/// comment",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                3,
+                "const z = /requireAuth/// comment",
+                ElementKind::Security,
+                AnchorTarget::security(),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                4,
+                "const r = /a/;// comment",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("a"),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                5,
+                "const s = /a/ /* comment */",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("a"),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                6,
+                "const m = /a/*2;",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("a"),
+            )
+            .is_kept()
+        );
+        assert!(
+            verify(
+                7,
+                "app.get('/real', h);",
+                ElementKind::Operation,
+                AnchorTarget::operation("GET", "/real"),
+            )
+            .is_kept()
+        );
+        assert!(
+            verify(
+                8,
+                "const after = 1;",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("after"),
+            )
+            .is_kept()
+        );
+
+        let stripped = strip_comments_in(
+            "const x = /secretField/// comment\nconst y = 1;",
+            AnchorLanguage::JavaScript,
+        );
+        assert_eq!(stripped, "const x = /secretField/\nconst y = 1;");
+        let stripped = strip_comments_in(
+            "const r = /a/;// comment\nconst s = /a/ /* comment */\nconst m = /a/*2;\nconst after = 1;",
+            AnchorLanguage::JavaScript,
+        );
+        assert_eq!(
+            stripped,
+            "const r = /a/;\nconst s = /a/\nconst m = /a/*2;\nconst after = 1;"
+        );
+    }
+
+    #[test]
+    fn javascript_dollar_is_an_identifier_boundary() {
+        let source = "\
+const $id = 1;
+const id$ = 2;
+const id = 3;
+const v = $404;
+const $requireAuth = 1;
+$requireAuth();
+requireAuth();
+const ok = 404;
+";
+        let (_dir, reader) = repo_with_file("dollar.js", source);
+        let rules = AnchorRules::empty();
+        let verify = |line: u32, snippet: &str, kind, target| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    kind,
+                    "/p",
+                    cite("dollar.js", line, line, snippet),
+                    target,
+                ),
+                &rules,
+            )
+        };
+        assert!(
+            !verify(
+                1,
+                "const $id = 1;",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("id"),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                2,
+                "const id$ = 2;",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("id"),
+            )
+            .is_kept()
+        );
+        assert!(
+            verify(
+                3,
+                "const id = 3;",
+                ElementKind::RequestField,
+                AnchorTarget::identifier("id"),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                4,
+                "const v = $404;",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                5,
+                "const $requireAuth = 1;",
+                ElementKind::Security,
+                AnchorTarget::security(),
+            )
+            .is_kept()
+        );
+        assert!(
+            !verify(
+                6,
+                "$requireAuth();",
+                ElementKind::Security,
+                AnchorTarget::security(),
+            )
+            .is_kept()
+        );
+        assert!(
+            verify(
+                7,
+                "requireAuth();",
+                ElementKind::Security,
+                AnchorTarget::security(),
+            )
+            .is_kept()
+        );
+        assert!(
+            verify(
+                8,
+                "const ok = 404;",
+                ElementKind::StatusCode,
+                AnchorTarget::status_code(404),
+            )
+            .is_kept()
+        );
+    }
+
+    #[test]
+    fn javascript_path_selection_and_public_helpers() {
+        assert!(is_javascript_path(Path::new("a.js")));
+        assert!(is_javascript_path(Path::new("a.ts")));
+        assert!(is_javascript_path(Path::new("a.tsx")));
+        assert!(!is_javascript_path(Path::new("a.rs")));
+        assert!(!is_rust_path(Path::new("a.js")));
+        let _ = AnchorLanguage::JavaScript;
     }
 }

@@ -29,7 +29,8 @@ Build-ready specification for **`github.com/noemaforge/nasca`** (crate/binary `n
 ┌───────────────────────────────────────────────────────────────────────┐
 │  2. nasca binary  (Rust, NO LLM calls)                                │
 │     src/core/     — 100% pure, rule-for-rule mirror of Lean models    │
-│     src/adapters/ — FrameworkAdapter trait (rust-axum, python-ha)     │
+│     src/adapters/ — FrameworkAdapter trait (rust-axum, python-ha,     │
+│                     express)                                           │
 │     src/io/       — citation reader, SQLite WAL, YAML/JSON, probe,    │
 │                     vimanam CLI runner                          │
 │     src/app.rs    — shared service layer over .nasca/state.db         │
@@ -105,6 +106,7 @@ nasca/
 │   │   ├── mod.rs                   # FrameworkAdapter trait + registry
 │   │   ├── rust_axum.rs             # Kindread / axum + serde
 │   │   ├── python_ha.rs             # Home Assistant / aiohttp HomeAssistantView
+│   │   ├── express.rs               # Express (JS/TS) routes, mounts, TS interfaces
 │   │   ├── fallback.rs              # citation-gated register-route fallback
 │   │   └── glob.rs                  # std-only --include glob matching
 │   ├── io/
@@ -132,7 +134,8 @@ nasca/
 │   ├── nasca-hearts-lean.mdx
 │   └── benchmarks/
 │       ├── kindread.mdx
-│       └── home-assistant.mdx
+│       ├── home-assistant.mdx
+│       └── express.mdx
 └── site/                            # Astro Starlight site for vimanam.dev/nasca
 ```
 
@@ -171,7 +174,7 @@ Nasca separates framework-specific scanning from the Lean-verified core via a cl
 
 ```rust
 pub trait FrameworkAdapter: Send + Sync {
-    /// Stable adapter identifier (e.g. "rust-axum", "python-ha").
+    /// Stable adapter identifier (e.g. "rust-axum", "python-ha", "express").
     fn id(&self) -> &'static str;
 
     /// Cheap auto-detection on a target repository.
@@ -225,10 +228,20 @@ pub trait FrameworkAdapter: Send + Sync {
 
    - **Type metadata is the source of truth for schema type checking (issue #89):** the `AdapterProperty` metadata comes from the adapter's Rust/Python type mapping (`String`/`&str`/`Uuid`/chrono → `string`, integers → `integer`, `f32`/`f64` → `number`, `bool` → `boolean`, `Vec<T>`/`HashSet<T>` → `array`, `HashMap<_,_>` → `object`, `Option<T>`/`#[serde(default)]` → not required, Python annotations `str`/`int`/`float`/`bool`/`list[...]`/`dict[...]`/`Optional[...]` where present). Named/generic references (`type_name`) and unmatched flattened/unknown properties are skipped as unknown.
 
-3. **Schema reachability (issue #90):** `discover --schemas reachable|all` (CLI) and `nasca_discover.schemas` (MCP, `"reachable"` default; any other value is `invalid_arguments`). In `reachable` mode App seeds the transitive, cycle-safe closure of discovered schemas from all route `schema_seeds` over `AdapterSchema::referenced_schemas()` (derived from `AdapterProperty::type_refs` and `type_name`). If any route has `schema_seed_unknown`, reachable mode fails open to keeping every discovered schema and reports `schema_fallback_all: true`, `unknown_seed_routes`, and a warning in human output (never silently missing route `$ref`s). Unreachable schema tasks are still stored as visible `TaskKind::Schema` rows with `status = excluded` and `SchemaTaskPayload.excluded_reason = "unreachable_schema"`; `discover --schemas all` re-enables previously parked rows to `pending` (completed/claimed rows are preserved). `DiscoverSummary` reports `schemas_discovered`, `schemas_reachable`, `schemas_parked`, `schemas_enqueued` (reachable count), `schema_selection`, `schema_fallback_all`, and `unknown_seed_routes`; reachable/parked counts are computed from stored schema task statuses after the discovery transaction so preserved done/claimed rows are not miscounted or tagged with a stale `excluded_reason`. `report` adds `schema_coverage` (`total`, `done`, `pending`, `claimed`, `excluded`, `reachable`, `parked`, `excluded_reasons`).
+3. **`express` (`src/adapters/express.rs`)** — JavaScript/TypeScript Express apps
+   - **Detection:** bounded walk (256 files, depth 8, 1 MB) for `package.json` containing `"express"`/`"@types/express"` or JS/TS files importing/requiring `express` or containing an `express`/`Router` token plus a route-call-shaped method.
+   - **Test-code exclusion (default; issue #86):** skips JS/TS files under `tests/`, `test/`, or `__tests__/` directory segments and files whose names contain `.test.` or `.spec.`, recording each as `AdapterExclusion { kind: TestCode, path, reason: "test_code" }`; `--include-tests` scans them. Hidden names plus `target`, `node_modules`, `vendor`, `__pycache__`, `.venv`, `dist`, `build`, `coverage`, and `__mocks__` are skipped by detection and discovery.
+   - **Lexical scanner:** std-only token-aware scanning over `.js`/`.jsx`/`.mjs`/`.cjs`/`.ts`/`.tsx`/`.mts`/`.cts` that skips `//` and `/* ... */` comments, single/double-quoted strings, template literals (with `${...}` expressions treated as opaque nesting), and recognizable regex literals while preserving byte offsets and balanced delimiters. No JS parser dependency.
+   - **Route discovery:** method calls `.get`/`.post`/`.put`/`.patch`/`.delete`/`.head`/`.options` on in-file router variables (`express()`, `express.Router()`, `Router()`, `require('express')()`, `require('express').Router()`); chained `app.route('/x').get(h).post(h)` is supported and `.all(...)` expands to the seven standard methods in deterministic order. Same-file `app.use('/prefix', router)` / `router.use('/prefix', sub)` / `app.use(router)` mounts (including nested mounts and multiple mount prefixes per router) join prefixes onto route paths. Cross-file mounts (`require('./routes')`, imported variables, router-factory calls) emit `mounted_router_unresolved` exclusions and exported routers never mounted in-file fail closed with the same reason; the adapter never guesses a cross-file prefix.
+   - **Paths and transport:** static single/double/template-literal paths; dynamic templates and computed expressions emit `dynamic_url` on `/<dynamic-url>`; regex-literal paths emit `unsupported_path` on `/<unsupported-path>`; invalid/missing paths emit `invalid_url`/`missing_path`. Every discovered route has transport `http` (no SSE/websocket classification).
+   - **Handler citations:** same-file `function h`, `async function h`, `function* h`, and `const/let/var h = async (...) => ...`/function-expression declarations are resolved and cited; inline/imported/unresolved handlers fall back to the operation citation.
+   - **Shared schema discovery (Phase 1.5):** TypeScript `interface X { ... }` and `type X = { ... }` declarations with `AdapterProperty` metadata keyed by name (`rust_name == wire_name`, mapped `string`/`number`/`boolean`/`array`/`object`/`null`, optional `?` and `| undefined`/`| null` via `required`, array `item_type`, named `type_name`/`type_refs`), declaration and per-property spans within the 16-line cap, `extends` inheritance merging, dedupe by name in sorted file order, and sorted output. Handler annotations `Request<Params, ResBody, ReqBody, Query>`/`Response<Body>` seed referenced discovered schema names; inline or unannotated JS handlers set `schema_seed_unknown` so reachable selection fails open. JSDoc `@typedef` and runtime validators (zod/joi/express-validator) are not interpreted.
+   - **Status & OK markers:** `status_symbols(code)` returns an empty slice (Express statuses are numeric `res.status(404)` and numeric literals already anchor); implicit `200` markers are `res.json(`, `res.send(`, `res.status(200)`, `res.end(`, and `res.sendStatus(200)`.
 
-4. **Fallback (`nasca_register_route` / `nasca register-route`)**
-   - Always available for unsupported frameworks (Express, Next.js, FastAPI, Rails, Go) or dynamically computed routes. Requires a valid code citation and never overrides an identical `(Method, Path)` already discovered by a deterministic adapter (`Discovery.lean`); existing routes are checked against fresh adapter discovery merged with stored route tasks, and duplicate agent registrations are rejected (see §7).
+4. **Schema reachability (issue #90):** `discover --schemas reachable|all` (CLI) and `nasca_discover.schemas` (MCP, `"reachable"` default; any other value is `invalid_arguments`). In `reachable` mode App seeds the transitive, cycle-safe closure of discovered schemas from all route `schema_seeds` over `AdapterSchema::referenced_schemas()` (derived from `AdapterProperty::type_refs` and `type_name`). If any route has `schema_seed_unknown`, reachable mode fails open to keeping every discovered schema and reports `schema_fallback_all: true`, `unknown_seed_routes`, and a warning in human output (never silently missing route `$ref`s). Unreachable schema tasks are still stored as visible `TaskKind::Schema` rows with `status = excluded` and `SchemaTaskPayload.excluded_reason = "unreachable_schema"`; `discover --schemas all` re-enables previously parked rows to `pending` (completed/claimed rows are preserved). `DiscoverSummary` reports `schemas_discovered`, `schemas_reachable`, `schemas_parked`, `schemas_enqueued` (reachable count), `schema_selection`, `schema_fallback_all`, and `unknown_seed_routes`; reachable/parked counts are computed from stored schema task statuses after the discovery transaction so preserved done/claimed rows are not miscounted or tagged with a stale `excluded_reason`. `report` adds `schema_coverage` (`total`, `done`, `pending`, `claimed`, `excluded`, `reachable`, `parked`, `excluded_reasons`).
+
+5. **Fallback (`nasca_register_route` / `nasca register-route`)**
+   - Always available for unsupported frameworks (Next.js, FastAPI, Django, Spring, Rails, Go) or dynamically computed routes. Requires a valid code citation and never overrides an identical `(Method, Path)` already discovered by a deterministic adapter (`Discovery.lean`); existing routes are checked against fresh adapter discovery merged with stored route tasks, and duplicate agent registrations are rejected (see §7).
 
 ---
 
@@ -953,6 +966,12 @@ and `--timeout-secs` conflict with `--plan-from-spec` (CLI exit `2`; MCP
 - **Live probing:** Local Home Assistant core instance on SQLite with the built-in `demo:` integration (`light.bed_light`, sensors, climate, history) + long-lived access token in `${HA_TOKEN}`.
 - **Spot-check & skill output:** Compare generated operations/fields against <https://developers.home-assistant.io/docs/api/rest/> and package the verified spec into an agent skill tree using `vimanam --output-mode skill`.
 
+### Target C: Express (`janikdotzel/demo-shop-api`)
+
+- **Surface:** Public TypeScript Express demo shop API (`janikdotzel/demo-shop-api` at commit `657d83ba73e735e0abe7e417da1580fc66fd2e8f`): 9 TypeScript interfaces and 9 local route declarations across `src/app.ts`, `src/products/product.routes.ts`, and `src/orders/order.routes.ts`; isolated shallow clone under `.scratch/express-bench`.
+- **Discovery/benchmark:** Default discovery yields 7 canonical route tasks (9 declarations collapse by canonical key because cross-file router factory mounts emit 2 `mounted_router_unresolved` exclusions instead of guessing prefixes), 9 schemas, and 4 `test_code` files; 59/59 drafted elements kept with 0 drops (45 static, 14 cited), assembled to 4 paths / 7 operations / 9 schemas and verified by `nasca verify`. See `docs/benchmarks/express.mdx`.
+- **Limits:** No live probing, Vimanam `check`, or drift diff was run for this benchmark; route drafts are minimal status-only responses and cross-file router mounts remain explicit exclusions.
+
 ---
 
 ## 11. Documentation as First-Class Citizen & `vimanam.dev/nasca`
@@ -969,7 +988,7 @@ Documentation lives inside `noemaforge/nasca` and is written alongside each buil
   - `probing.mdx`
   - `cli-and-mcp.mdx`
   - `nasca-hearts-lean.mdx`
-  - `benchmarks/kindread.mdx` & `benchmarks/home-assistant.mdx`
+  - `benchmarks/kindread.mdx`, `benchmarks/home-assistant.mdx` & `benchmarks/express.mdx`
 - **Starlight site & `vimanam.dev/nasca`:** `site/` inside `noemaforge/nasca` builds an Astro Starlight site matching Vimanam's doc quality, deployed to Cloudflare as Worker `nasca-docs` and exposed at **`vimanam.dev/nasca/`** via Worker routes `vimanam.dev/nasca` and `vimanam.dev/nasca/*` (`site/wrangler.toml`, `base: '/nasca'`, assets from `dist/nasca`, `workers_dev = false`). The rest of `vimanam.dev` keeps being served by the existing `vimanam-docs` Pages project. `npm run build` in `site/` syncs docs, builds `dist/nasca/`, and packages `dist/_worker.js` via `site/cloudflare/package.mjs`; `npm run deploy` (or CI `.github/workflows/docs.yml` with `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN`) publishes it. The cross-link from the Vimanam homepage lives in the separate `vimanam` repo (`site/cloudflare/home/index.html` nav/footer) and is deployed with that repo's Pages docs workflow.
 
 ---

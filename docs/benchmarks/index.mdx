@@ -1,12 +1,12 @@
 ---
 title: "Benchmarks"
-description: "How the Nasca benchmarks are measured, the repository commits they ran against, what an observed element means, and links to the Kindread and Home Assistant reports."
+description: "How the Nasca benchmarks are measured, the repository commits they ran against, what an observed element means, and links to the Kindread, Home Assistant, and Express reports."
 ---
 
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
 Every number in the Nasca benchmarks comes from a recorded end-to-end run on a
-real repository; nothing is estimated. Two reports are published so far:
+real repository; nothing is estimated. Three reports are published so far:
 
 <CardGrid>
   <LinkCard
@@ -18,6 +18,11 @@ real repository; nothing is estimated. Two reports are published so far:
     title="Home Assistant (scoped core REST)"
     href="./home-assistant/"
     description="12 of 12 scoped routes covered, 18 schemas drafted, 7 drops out of 185 proposed (3.78%), 4 elements upgraded by live probing, a hygiene check, and a downstream Vimanam skill tree."
+  />
+  <LinkCard
+    title="Express (demo-shop-api)"
+    href="./express/"
+    description="The Express TypeScript adapter on a public API: 9 schemas and 7 canonical routes discovered and drafted, 0 drops out of 59 proposed elements, 45 static and 14 cited elements assembled, with cross-file router mounts reported as explicit exclusions."
   />
 </CardGrid>
 
@@ -49,8 +54,10 @@ in every run, and the drop rate is `dropped / proposed` in basis points.
 |---|---|---|---|
 | Kindread (ai-ville) | `ai-ville` at `b2895739f575935fedf0779d819f536673036874` | `nasca 0.1.0`, `noemaforge/nasca` `ae98d2c` | 2.7.1, `noemaforge/vimanam` `main` at `b0cab19` |
 | Home Assistant | `home-assistant/core` at `974e452dfbf6fea1a497b79173a9abb4c988dcf7` | `nasca 0.1.0`, `noemaforge/nasca` `219806a` | 2.7.1, `noemaforge/vimanam` `main` at `b0cab19` |
+| Express (demo-shop-api) | `janikdotzel/demo-shop-api` at `657d83ba73e735e0abe7e417da1580fc66fd2e8f` | `nasca 0.1.0`, issue #94 working tree | not run (discovery/drafting/assembly/verify only) |
 
-Both runs were measured on 2026-12-17. Vimanam is selected explicitly
+The Kindread and Home Assistant runs were measured on 2026-12-17; the
+Express run was measured on 2026-12-17 UTC. Vimanam is selected explicitly
 (`--vimanam PATH`) in these runs; Nasca does not hardcode a path or version and
 reads the reported version from `--version` at runtime.
 
@@ -82,6 +89,9 @@ report totals and exclude the extra cited security-scheme element that
   probing, hygiene, and drift.
 - [Home Assistant benchmark](./home-assistant.mdx) — scoped discovery and
   drafting, probing, hygiene, and the generated Vimanam skill tree.
+- [Express benchmark](./express.mdx) — TypeScript interface schemas and
+  Express route discovery/drafting/assembly, with cross-file mount exclusions
+  and honest prefix limitations.
 
 Each report ends with a reproduction section and an honest-limits section.
 Where a number is a limitation of the draft or of discovery, the report says so

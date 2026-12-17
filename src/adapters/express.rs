@@ -1,0 +1,4922 @@
+//! Express (JavaScript / TypeScript) adapter.
+//!
+//! See `docs/implementation.md`, section 4.
+//!
+//! # Scope
+//!
+//! Express applications declare routes with method calls on an application or
+//! router object:
+//!
+//! ```js
+//! const express = require('express');
+//! const app = express();
+//! const router = express.Router();
+//!
+//! router.get('/items/:id', getItem);
+//! app.use('/api', router);
+//! ```
+//!
+//! The adapter is a deterministic, std-only lexical scanner. It skips `//`
+//! line comments, `/* ... */` block comments, `'...'`/`"..."` strings,
+//! template literals (`` `...` `` with `${...}` expressions treated as opaque
+//! nesting), and recognizable regex literals while preserving byte offsets for
+//! exact citations.
+//!
+//! ## Route discovery
+//!
+//! - Method calls `.get`, `.post`, `.put`, `.patch`, `.delete`, `.head`, and
+//!   `.options` on an in-file router variable (declared as `express()` or
+//!   `express.Router()` / `Router()`). `.all(...)` is expanded to the seven
+//!   standard methods in deterministic order.
+//! - Chained `app.route('/x').get(h).post(h)` declarations are supported.
+//! - Same-file mounting via `app.use('/prefix', router)` (including nested
+//!   mounts and `app.use(router)` with no prefix) joins mount prefixes onto
+//!   route paths. A router mounted at multiple prefixes yields one route per
+//!   mount prefix.
+//! - Cross-file mounts (`require('./routes')`, imported router variables) are
+//!   dynamic and never guessed: they emit a `mounted_router_unresolved`
+//!   exclusion. A router exported from a file and never mounted in that file
+//!   is likewise reported as `mounted_router_unresolved` for its local routes.
+//! - Static paths are single/double-quoted strings or template literals with
+//!   no `${...}` interpolation. Template literals with interpolation and
+//!   computed path expressions emit `dynamic_url`; regex-literal paths emit
+//!   `unsupported_path`. Invalid paths emit `invalid_url`.
+//! - Transport is always `http` (the adapter does not classify SSE or
+//!   websocket upgrades; those can be registered or adjusted by the agent).
+//! - Handler citations resolve same-file `function h`, `async function h`,
+//!   and `const h = async (req, res) => ...` declarations. Inline or
+//!   unresolved handlers fall back to the operation citation.
+//!
+//! ## Shared schema discovery
+//!
+//! TypeScript `interface X { ... }` and `type X = { ... }` declarations are
+//! discovered as `deterministic_static` schemas with per-property metadata
+//! (`string`, `number`, `boolean`, `array`, `object`, `null`; optional `?`
+//! and `| undefined` / `| null` mark properties not required; named types are
+//! retained as `type_name`/`type_refs`; interface `extends` chains are
+//! merged). Handler annotations `Request<Params, ResBody, ReqBody, Query>`
+//! and `Response<Body>` seed the named schemas they reference. Plain
+//! JavaScript handlers with no type annotations set `schema_seed_unknown` so
+//! reachable-only schema selection fails open. JSDoc `@typedef` and runtime
+//! validators such as zod are not interpreted (documented limitation).
+//!
+//! ## Test-code exclusion
+//!
+//! By default files under `tests/`, `test/`, or `__tests__/` directory
+//! segments and `*.test.*` / `*.spec.*` files are skipped and reported as
+//! [`AdapterExclusion::test_code`] entries; `DiscoverOptions { include_tests:
+//! true }` scans them normally. Hidden names and build/dependency directories
+//! (`node_modules`, `vendor`, `dist`, `build`, `coverage`, `target`,
+//! `__pycache__`, `.venv`) are skipped by both detection and discovery.
+//!
+//! ## Status symbols & implicit-OK markers
+//!
+//! `status_symbols(code)` returns an empty slice: Express statuses are numeric
+//! (`res.status(404)`), and the citation gate already anchors numeric literals.
+//! `implicit_ok_markers()` returns `res.json(`, `res.send(`,
+//! `res.status(200)`, `res.end(`, and `res.sendStatus(200)`.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::core::discovery::{Method, RouteKey, Transport};
+use crate::core::fragment::{Citation, SchemaType, SourceKind, is_valid_route_path};
+use crate::io::citation_reader::{
+    AnchorLanguage, MAX_SPAN_LINE_DIFF, operation_anchor_matches_in, strip_comments_in,
+};
+use crate::io::js_lex::JsLexTracker;
+
+use super::{
+    AdapterDiscovery, AdapterError, AdapterExclusion, AdapterProperty, AdapterRoute, AdapterSchema,
+    DiscoverOptions, FrameworkAdapter, GlobPattern, route_key,
+};
+
+const REASON_DYNAMIC_URL: &str = "dynamic_url";
+const REASON_UNSUPPORTED_PATH: &str = "unsupported_path";
+const REASON_INVALID_URL: &str = "invalid_url";
+const REASON_MISSING_PATH: &str = "missing_path";
+const REASON_MOUNTED_ROUTER_UNRESOLVED: &str = "mounted_router_unresolved";
+const REASON_OPERATION_SPAN_CAP: &str = "operation_citation_exceeds_span_cap";
+
+const DYNAMIC_PATH: &str = "/<dynamic-url>";
+const UNSUPPORTED_PATH: &str = "/<unsupported-path>";
+const INVALID_PATH: &str = "/<invalid-url>";
+const UNRESOLVED_MOUNT_SEGMENT: &str = "/<mounted-router-unresolved>";
+
+const METHOD_ORDER: [Method; 7] = [
+    Method::Get,
+    Method::Post,
+    Method::Put,
+    Method::Patch,
+    Method::Delete,
+    Method::Head,
+    Method::Options,
+];
+
+const MAX_DETECT_FILES: usize = 256;
+const MAX_DETECT_DEPTH: usize = 8;
+const MAX_DETECT_FILE_BYTES: u64 = 1_000_000;
+
+/// Directory names skipped by both detection and discovery.
+const SKIP_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    "vendor",
+    "__pycache__",
+    ".venv",
+    "dist",
+    "build",
+    "coverage",
+    "__mocks__",
+];
+
+const IMPLICIT_OK_MARKERS: &[&str] = &[
+    "res.json(",
+    "res.send(",
+    "res.status(200)",
+    "res.end(",
+    "res.sendStatus(200)",
+];
+
+/// Express (JavaScript / TypeScript) adapter.
+#[derive(Debug, Default)]
+pub struct ExpressAdapter;
+
+impl FrameworkAdapter for ExpressAdapter {
+    fn id(&self) -> &'static str {
+        "express"
+    }
+
+    fn detect(&self, repo: &Path) -> bool {
+        repo.is_dir() && detect_walk(repo)
+    }
+
+    fn discover_with_options(
+        &self,
+        repo: &Path,
+        includes: &[GlobPattern],
+        options: DiscoverOptions,
+    ) -> Result<AdapterDiscovery, AdapterError> {
+        discover_repo(repo, includes, options)
+    }
+
+    fn status_symbols(&self, _code: u16) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn implicit_ok_markers(&self) -> &'static [&'static str] {
+        IMPLICIT_OK_MARKERS
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Detection
+// ---------------------------------------------------------------------------
+
+struct DetectBudget {
+    files_read: usize,
+}
+
+impl DetectBudget {
+    fn new() -> Self {
+        Self { files_read: 0 }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.files_read >= MAX_DETECT_FILES
+    }
+
+    fn consume(&mut self) -> bool {
+        if self.exhausted() {
+            return false;
+        }
+        self.files_read += 1;
+        true
+    }
+}
+
+fn detect_walk(dir: &Path) -> bool {
+    detect_walk_bounded(dir, 0, &mut DetectBudget::new())
+}
+
+fn detect_walk_bounded(dir: &Path, depth: usize, budget: &mut DetectBudget) -> bool {
+    if depth > MAX_DETECT_DEPTH || budget.exhausted() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if budget.exhausted() {
+            break;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if should_skip_name(&name) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            if detect_walk_bounded(&path, depth + 1, budget) {
+                return true;
+            }
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let is_js = is_js_source_name(&name);
+        let is_package_json = name == "package.json";
+        if !is_js && !is_package_json {
+            continue;
+        }
+        let within_size = fs::metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_DETECT_FILE_BYTES);
+        if !within_size || !budget.consume() {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if is_package_json {
+            if package_json_mentions_express(&content) {
+                return true;
+            }
+        } else if js_file_mentions_express(&content) {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_skip_name(name: &str) -> bool {
+    name.starts_with('.') || SKIP_DIRS.contains(&name)
+}
+
+fn is_js_source_name(name: &str) -> bool {
+    matches!(
+        Path::new(name).extension().and_then(|ext| ext.to_str()),
+        Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts")
+    )
+}
+
+fn package_json_mentions_express(content: &str) -> bool {
+    content.contains("\"express\"") || content.contains("\"@types/express\"")
+}
+
+fn js_file_mentions_express(content: &str) -> bool {
+    let lex = lex_js(content);
+    let code = &lex.masked;
+    if lex_imports_express(&lex) {
+        return true;
+    }
+    let has_factory = contains_code_word(code, "express") || contains_code_word(code, "Router");
+    if !has_factory {
+        return false;
+    }
+    // `express()` / `Router()` plus at least one route-call-shaped method.
+    [
+        "get", "post", "put", "patch", "delete", "head", "options", "route",
+    ]
+    .iter()
+    .any(|method| contains_code_method_call(code, method))
+}
+
+fn lex_imports_express(lex: &Lexed) -> bool {
+    let bytes = lex.masked.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if start > 0 && bytes[start - 1] == b'.' {
+            continue;
+        }
+        let word = &lex.masked[start..i];
+        if word == "require" {
+            let open = skip_ws(&lex.no_comments, i);
+            if bytes.get(open) != Some(&b'(') {
+                continue;
+            }
+            let lit_pos = skip_ws(&lex.no_comments, open + 1);
+            if lex_literal_at(lex, lit_pos).and_then(|literal| literal.value.as_deref())
+                == Some("express")
+            {
+                return true;
+            }
+        } else if word == "from" {
+            let lit_pos = skip_ws(&lex.no_comments, i);
+            if lex_literal_at(lex, lit_pos).and_then(|literal| literal.value.as_deref())
+                == Some("express")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_code_word(code: &str, word: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = code[start..].find(word) {
+        let idx = start + rel;
+        let end = idx + word.len();
+        let left = idx == 0 || !is_js_ident_byte(bytes[idx - 1]);
+        let right = end == bytes.len() || !is_js_ident_byte(bytes[end]);
+        if left && right {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_code_method_call(code: &str, method: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = code[start..].find(method) {
+        let idx = start + rel;
+        let end = idx + method.len();
+        let left_ok = idx > 0 && bytes[idx - 1] == b'.';
+        let next_nonspace = bytes[end..]
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace());
+        let right_ok = next_nonspace == Some(b'(');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Repository scanning
+// ---------------------------------------------------------------------------
+
+type CollectedFiles = (Vec<(String, PathBuf)>, Vec<AdapterExclusion>);
+
+fn collect_js_files(
+    repo: &Path,
+    includes: &[GlobPattern],
+    include_tests: bool,
+) -> Result<CollectedFiles, AdapterError> {
+    let mut out = Vec::new();
+    let mut exclusions = Vec::new();
+    walk_repo(
+        repo,
+        repo,
+        includes,
+        include_tests,
+        &mut out,
+        &mut exclusions,
+    )?;
+    out.sort_by(|left, right| left.0.cmp(&right.0));
+    exclusions.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok((out, exclusions))
+}
+
+fn is_js_test_path(rel: &str) -> bool {
+    let segments: Vec<&str> = rel.split('/').collect();
+    let Some((file_name, directories)) = segments.split_last() else {
+        return false;
+    };
+    if directories
+        .iter()
+        .any(|dir| matches!(*dir, "tests" | "test" | "__tests__"))
+    {
+        return true;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    lower.contains(".test.") || lower.contains(".spec.")
+}
+
+fn walk_repo(
+    repo: &Path,
+    dir: &Path,
+    includes: &[GlobPattern],
+    include_tests: bool,
+    out: &mut Vec<(String, PathBuf)>,
+    exclusions: &mut Vec<AdapterExclusion>,
+) -> Result<(), AdapterError> {
+    let entries = fs::read_dir(dir).map_err(|err| {
+        AdapterError::new(format!(
+            "express: failed to read directory {}: {err}",
+            dir.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            AdapterError::new(format!(
+                "express: failed to read directory entry in {}: {err}",
+                dir.display()
+            ))
+        })?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if should_skip_name(&name) {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|err| {
+            AdapterError::new(format!(
+                "express: failed to inspect {}: {err}",
+                entry.path().display()
+            ))
+        })?;
+        let path = entry.path();
+        if file_type.is_dir() {
+            walk_repo(repo, &path, includes, include_tests, out, exclusions)?;
+        } else if file_type.is_file() && is_js_source_name(&name) {
+            let rel = path
+                .strip_prefix(repo)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if includes.is_empty() || includes.iter().any(|glob| glob.matches_path(&rel)) {
+                if !include_tests && is_js_test_path(&rel) {
+                    exclusions.push(AdapterExclusion::test_code(rel));
+                } else {
+                    out.push((rel, path));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Line map and citation helpers
+// ---------------------------------------------------------------------------
+
+struct LineMap {
+    line_starts: Vec<usize>,
+    lines: Vec<String>,
+}
+
+impl LineMap {
+    fn new(source: &str) -> Self {
+        let bytes = source.as_bytes();
+        let mut line_starts = Vec::new();
+        let mut lines = Vec::new();
+        let mut start = 0usize;
+        for (idx, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                line_starts.push(start);
+                let mut end = idx;
+                if end > start && bytes[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                lines.push(source[start..end].to_owned());
+                start = idx + 1;
+            }
+        }
+        if start < source.len() {
+            line_starts.push(start);
+            let mut end = source.len();
+            if end > start && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            lines.push(source[start..end].to_owned());
+        }
+        Self { line_starts, lines }
+    }
+
+    fn line_index(&self, offset: usize) -> usize {
+        if self.line_starts.is_empty() {
+            return 0;
+        }
+        let index = self.line_starts.partition_point(|start| *start <= offset);
+        index
+            .saturating_sub(1)
+            .min(self.lines.len().saturating_sub(1))
+    }
+
+    fn citation(&self, file: &str, start_line: usize, end_line: usize) -> Citation {
+        if self.lines.is_empty() {
+            return Citation {
+                file: file.to_owned(),
+                start_line: 1,
+                end_line: 1,
+                snippet: String::new(),
+            };
+        }
+        let last = self.lines.len() - 1;
+        let start = start_line.min(last);
+        let max_end = start + MAX_SPAN_LINE_DIFF as usize;
+        let end = end_line.min(max_end).min(last).max(start);
+        Citation {
+            file: file.to_owned(),
+            start_line: (start + 1) as u32,
+            end_line: (end + 1) as u32,
+            snippet: self.lines[start..=end].join("\n"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JavaScript lexical scanner
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsStringKind {
+    Single,
+    Double,
+    TemplateStatic,
+    TemplateDynamic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JsString {
+    start: usize,
+    end: usize,
+    content_start: usize,
+    content_end: usize,
+    kind: JsStringKind,
+    /// Decoded literal value; `None` for dynamic templates or unterminated
+    /// literals.
+    value: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Lexed {
+    /// Source with comments blanked (strings and regexes intact), same bytes.
+    no_comments: String,
+    /// Source with comments, strings, templates, and regexes blanked (spaces
+    /// and preserved newlines), same bytes.
+    masked: String,
+    strings: Vec<JsString>,
+    regexes: Vec<(usize, usize)>,
+}
+
+fn is_js_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
+}
+
+fn is_js_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+fn blank_range(bytes: &mut [u8], start: usize, end: usize) {
+    let len = bytes.len();
+    for byte in &mut bytes[start.min(len)..end.min(len)] {
+        if *byte != b'\n' && *byte != b'\r' {
+            *byte = b' ';
+        }
+    }
+}
+
+fn lex_js(source: &str) -> Lexed {
+    let bytes = source.as_bytes();
+    let mut masked = bytes.to_vec();
+    let mut no_comments = bytes.to_vec();
+    let mut strings = Vec::new();
+    let mut regexes = Vec::new();
+    let mut tracker = JsLexTracker::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                blank_range(&mut masked, start, i);
+                blank_range(&mut no_comments, start, i);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let start = i;
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                let end = if i + 1 < bytes.len() {
+                    i + 2
+                } else {
+                    bytes.len()
+                };
+                blank_range(&mut masked, start, end);
+                blank_range(&mut no_comments, start, end);
+                i = end;
+            }
+            quote @ (b'\'' | b'"') => {
+                if let Some((close, _)) = scan_js_quote(source, i, quote) {
+                    let content_start = i + 1;
+                    let content_end = close;
+                    let raw = &source[content_start..content_end];
+                    strings.push(JsString {
+                        start: i,
+                        end: close + 1,
+                        content_start,
+                        content_end,
+                        kind: if quote == b'\'' {
+                            JsStringKind::Single
+                        } else {
+                            JsStringKind::Double
+                        },
+                        value: decode_js_literal(raw, quote),
+                    });
+                    blank_range(&mut masked, i, close + 1);
+                    tracker.on_literal();
+                    i = close + 1;
+                    continue;
+                }
+                // Unterminated same-line quote: treat as ordinary code (JSX
+                // text like `don't` must not mask the rest of the file).
+                tracker.on_operator();
+                i += 1;
+            }
+            b'`' => {
+                let (content_end, after_end, dynamic, terminated) = scan_template(source, i);
+                let content_start = i + 1;
+                let kind = if dynamic {
+                    JsStringKind::TemplateDynamic
+                } else {
+                    JsStringKind::TemplateStatic
+                };
+                let value = if terminated && !dynamic {
+                    decode_js_literal(&source[content_start..content_end], b'`')
+                } else {
+                    None
+                };
+                strings.push(JsString {
+                    start: i,
+                    end: after_end,
+                    content_start,
+                    content_end,
+                    kind,
+                    value,
+                });
+                blank_range(&mut masked, i, after_end);
+                tracker.on_literal();
+                i = after_end.max(i + 1);
+            }
+            b'/' if tracker.regex_allowed() => {
+                if let Some(end) = scan_js_regex(source, i) {
+                    regexes.push((i, end));
+                    blank_range(&mut masked, i, end);
+                    tracker.on_literal();
+                    i = end;
+                } else {
+                    i = tracker.consume_token(source, i);
+                }
+            }
+            _ => i = tracker.consume_token(source, i),
+        }
+    }
+    Lexed {
+        no_comments: String::from_utf8(no_comments).expect("masking preserves UTF-8"),
+        masked: String::from_utf8(masked).expect("masking preserves UTF-8"),
+        strings,
+        regexes,
+    }
+}
+fn scan_js_quote(source: &str, quote_idx: usize, quote: u8) -> Option<(usize, bool)> {
+    let bytes = source.as_bytes();
+    let mut j = quote_idx + 1;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => {
+                if j + 1 >= bytes.len() {
+                    return None;
+                }
+                j += 2;
+            }
+            b'\n' | b'\r' => return None,
+            byte if byte == quote => return Some((j, true)),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Scan a template literal starting at the opening backtick, returning
+/// `(content_end, after_end, dynamic, terminated)`.
+fn scan_template(source: &str, backtick_idx: usize) -> (usize, usize, bool, bool) {
+    let (content_end, after_end, dynamic) = scan_template_inner(source, backtick_idx + 1);
+    let terminated = content_end < source.len() && after_end > content_end;
+    (content_end, after_end, dynamic, terminated)
+}
+
+fn scan_template_inner(source: &str, start: usize) -> (usize, usize, bool) {
+    let bytes = source.as_bytes();
+    let mut i = start;
+    let mut dynamic = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i = bytes.len();
+                }
+            }
+            b'`' => return (i, i + 1, dynamic),
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                dynamic = true;
+                i = skip_template_expr(source, i + 2);
+            }
+            _ => i += 1,
+        }
+    }
+    (bytes.len(), bytes.len(), dynamic)
+}
+
+fn skip_template_expr(source: &str, start: usize) -> usize {
+    let bytes = source.as_bytes();
+    let mut depth = 1usize;
+    let mut tracker = JsLexTracker::new();
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'\'' | b'"') => {
+                if let Some((close, _)) = scan_js_quote(source, i, quote) {
+                    tracker.on_literal();
+                    i = close + 1;
+                } else {
+                    tracker.on_operator();
+                    i += 1;
+                }
+            }
+            b'`' => {
+                let (_, after_end, _, _) = scan_template(source, i);
+                tracker.on_literal();
+                i = after_end.max(i + 1);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'/' if tracker.regex_allowed() => {
+                if let Some(after_end) = scan_js_regex(source, i) {
+                    tracker.on_literal();
+                    i = after_end;
+                } else {
+                    i = tracker.consume_token(source, i);
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i = tracker.consume_token(source, i);
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+                tracker.on_close_brace();
+            }
+            _ => i = tracker.consume_token(source, i),
+        }
+    }
+    bytes.len()
+}
+fn scan_js_regex(source: &str, slash_idx: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(slash_idx) != Some(&b'/') {
+        return None;
+    }
+    let mut i = slash_idx + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() || bytes[i + 1] == b'\n' {
+                    return None;
+                }
+                i += 2;
+            }
+            b'\n' | b'\r' => return None,
+            b'[' if !in_class => {
+                in_class = true;
+                i += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                i += 1;
+            }
+            b'/' if !in_class => {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                return Some(i);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn decode_js_literal(raw: &str, _quote: u8) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let escaped = chars.next()?;
+        match escaped {
+            '\n' => {}
+            '\r' => {
+                if chars.clone().next() == Some('\n') {
+                    chars.next();
+                }
+            }
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000c}'),
+            'v' => out.push('\u{000b}'),
+            '0' => out.push('\0'),
+            'x' => {
+                let mut hex = String::new();
+                for _ in 0..2 {
+                    hex.push(chars.next()?);
+                }
+                let value = u32::from_str_radix(&hex, 16).ok()?;
+                out.push(char::from_u32(value)?);
+            }
+            'u' => {
+                if chars.clone().next() == Some('{') {
+                    chars.next();
+                    let mut hex = String::new();
+                    loop {
+                        let next = chars.next()?;
+                        if next == '}' {
+                            break;
+                        }
+                        hex.push(next);
+                    }
+                    let value = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(value)?);
+                } else {
+                    let mut hex = String::new();
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    let value = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(value)?);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+fn find_matching_ts_angle_masked(masked: &str, open: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    if bytes.get(open) != Some(&b'<') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < bytes.len() {
+        if bytes[i] == b'>' && i > 0 && bytes[i - 1] == b'=' {
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_masked(masked: &str, open: usize, open_byte: u8, close_byte: u8) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    if bytes.get(open) != Some(&open_byte) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        if bytes[i] == open_byte {
+            depth += 1;
+        } else if bytes[i] == close_byte {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_ws(masked: &str, mut idx: usize) -> usize {
+    let bytes = masked.as_bytes();
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn trim_range(masked: &str, start: usize, end: usize) -> (usize, usize) {
+    let bytes = masked.as_bytes();
+    let mut s = start.min(bytes.len());
+    let mut e = end.min(bytes.len());
+    while s < e && bytes[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && bytes[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    (s, e)
+}
+
+fn split_top_level_masked(masked: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let bytes = masked.as_bytes();
+    let mut ranges = Vec::new();
+    let mut depth = 0usize;
+    let mut range_start = start;
+    let mut i = start;
+    while i < end && i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                ranges.push((range_start, i));
+                range_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    ranges.push((range_start, end.min(bytes.len())));
+    ranges
+}
+
+fn trim_whitespace_slice(text: &str, start: usize, end: usize) -> &str {
+    let bytes = text.as_bytes();
+    let mut s = start.min(bytes.len());
+    let mut e = end.min(bytes.len());
+    while s < e && bytes[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && bytes[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    &text[s..e]
+}
+
+fn is_simple_js_ident(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !is_js_ident_start(bytes[0]) {
+        return false;
+    }
+    bytes.iter().all(|byte| is_js_ident_byte(*byte))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1.5 TypeScript schema discovery
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TsTypeInfo {
+    schema_type: SchemaType,
+    optional: bool,
+    item_type: Option<SchemaType>,
+    type_name: Option<String>,
+    type_refs: Vec<String>,
+}
+
+impl TsTypeInfo {
+    fn new(schema_type: SchemaType) -> Self {
+        Self {
+            schema_type,
+            optional: false,
+            item_type: None,
+            type_name: None,
+            type_refs: Vec::new(),
+        }
+    }
+
+    fn with_refs(mut self, refs: impl IntoIterator<Item = String>) -> Self {
+        for name in refs {
+            if !self.type_refs.contains(&name) {
+                self.type_refs.push(name);
+            }
+        }
+        self
+    }
+
+    fn named(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let mut info = Self::new(SchemaType::Object);
+        info.type_name = Some(name.clone());
+        info.type_refs.push(name);
+        info
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TsPropertyInfo {
+    name: String,
+    schema_type: SchemaType,
+    required: bool,
+    citation: Citation,
+    item_type: Option<SchemaType>,
+    type_name: Option<String>,
+    type_refs: Vec<String>,
+}
+
+impl TsPropertyInfo {
+    fn to_metadata(&self) -> AdapterProperty {
+        AdapterProperty {
+            rust_name: self.name.clone(),
+            wire_name: self.name.clone(),
+            schema_type: self.schema_type,
+            required: self.required,
+            item_type: self.item_type,
+            type_name: self.type_name.clone(),
+            type_refs: self.type_refs.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TsSchemaDraft {
+    name: String,
+    bases: Vec<String>,
+    citation: Citation,
+    properties: Vec<TsPropertyInfo>,
+}
+
+fn scan_ts_schemas(lex: &Lexed, lines: &LineMap, rel: &str) -> Vec<TsSchemaDraft> {
+    let bytes = lex.masked.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &lex.masked[start..i];
+        if word != "interface" && word != "type" {
+            continue;
+        }
+        if start > 0 && bytes[start - 1] == b'.' {
+            continue;
+        }
+        let parsed = if word == "interface" {
+            parse_interface_decl(lex, lines, rel, start, i)
+        } else {
+            parse_type_alias_decl(lex, lines, rel, start, i)
+        };
+        if let Some((draft, decl_end)) = parsed {
+            out.push(draft);
+            i = decl_end.max(i);
+        }
+    }
+    out
+}
+
+fn parse_interface_decl(
+    lex: &Lexed,
+    lines: &LineMap,
+    rel: &str,
+    start: usize,
+    keyword_end: usize,
+) -> Option<(TsSchemaDraft, usize)> {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let name_start = skip_ws(masked, keyword_end);
+    if name_start >= bytes.len() || !is_js_ident_start(bytes[name_start]) {
+        return None;
+    }
+    let mut name_end = name_start + 1;
+    while name_end < bytes.len() && is_js_ident_byte(bytes[name_end]) {
+        name_end += 1;
+    }
+    let name = masked[name_start..name_end].to_owned();
+    let mut pos = skip_ws(masked, name_end);
+    if bytes.get(pos) == Some(&b'<') {
+        let close = find_matching_ts_angle_masked(masked, pos)?;
+        pos = skip_ws(masked, close + 1);
+    }
+    let mut bases = Vec::new();
+    if starts_with_keyword(masked, pos, "extends") {
+        let ext_start = skip_ws(masked, pos + "extends".len());
+        let mut depth = 0usize;
+        let mut open = ext_start;
+        while open < bytes.len() {
+            if bytes[open] == b'>' && open > 0 && bytes[open - 1] == b'=' {
+                open += 1;
+                continue;
+            }
+            match bytes[open] {
+                b'<' => depth += 1,
+                b'>' => depth = depth.saturating_sub(1),
+                b'{' if depth == 0 => break,
+                _ => {}
+            }
+            open += 1;
+        }
+        if open >= bytes.len() || bytes[open] != b'{' {
+            return None;
+        }
+        let ext_text = trim_whitespace_slice(&lex.no_comments, ext_start, open);
+        for part in split_top_level_ts(ext_text, b',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some(base) = base_type_name(part) {
+                bases.push(base);
+            }
+        }
+        pos = open;
+    }
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    let close = find_matching_masked(masked, pos, b'{', b'}')?;
+    let properties = parse_ts_members(lex, lines, rel, pos + 1, close);
+    let citation = lines.citation(rel, lines.line_index(start), lines.line_index(close));
+    Some((
+        TsSchemaDraft {
+            name,
+            bases,
+            citation,
+            properties,
+        },
+        close + 1,
+    ))
+}
+
+fn parse_type_alias_decl(
+    lex: &Lexed,
+    lines: &LineMap,
+    rel: &str,
+    start: usize,
+    keyword_end: usize,
+) -> Option<(TsSchemaDraft, usize)> {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let name_start = skip_ws(masked, keyword_end);
+    if name_start >= bytes.len() || !is_js_ident_start(bytes[name_start]) {
+        return None;
+    }
+    let mut name_end = name_start + 1;
+    while name_end < bytes.len() && is_js_ident_byte(bytes[name_end]) {
+        name_end += 1;
+    }
+    let name = masked[name_start..name_end].to_owned();
+    let mut pos = skip_ws(masked, name_end);
+    if bytes.get(pos) == Some(&b'<') {
+        let close = find_matching_ts_angle_masked(masked, pos)?;
+        pos = skip_ws(masked, close + 1);
+    }
+    if bytes.get(pos) != Some(&b'=') {
+        return None;
+    }
+    pos = skip_ws(masked, pos + 1);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    let close = find_matching_masked(masked, pos, b'{', b'}')?;
+    let mut after = close + 1;
+    while after < bytes.len() && matches!(bytes[after], b' ' | b'\t' | b'\r') {
+        after += 1;
+    }
+    match bytes.get(after).copied() {
+        Some(b';') => after += 1,
+        Some(b'\n') | None => {}
+        Some(b'|' | b'&') => {
+            // `type X = { ... } | null` / intersections are not interpreted.
+            return None;
+        }
+        Some(_) => return None,
+    }
+    let properties = parse_ts_members(lex, lines, rel, pos + 1, close);
+    let citation = lines.citation(rel, lines.line_index(start), lines.line_index(close));
+    Some((
+        TsSchemaDraft {
+            name,
+            bases: Vec::new(),
+            citation,
+            properties,
+        },
+        after,
+    ))
+}
+
+fn starts_with_keyword(text: &str, idx: usize, keyword: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some(slice) = text.get(idx..idx + keyword.len()) else {
+        return false;
+    };
+    if slice != keyword {
+        return false;
+    }
+    let end = idx + keyword.len();
+    let left_ok = idx == 0 || !is_js_ident_byte(bytes[idx - 1]);
+    let right_ok = end >= bytes.len() || !is_js_ident_byte(bytes[end]);
+    left_ok && right_ok
+}
+
+fn base_type_name(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let before_generic = trimmed.split('<').next().unwrap_or(trimmed);
+    let last = before_generic
+        .rsplit('.')
+        .next()
+        .unwrap_or(before_generic)
+        .trim();
+    is_simple_js_ident(last).then(|| last.to_owned())
+}
+
+fn parse_ts_members(
+    lex: &Lexed,
+    lines: &LineMap,
+    rel: &str,
+    body_start: usize,
+    body_end: usize,
+) -> Vec<TsPropertyInfo> {
+    let text = &lex.no_comments;
+    let bytes = text.as_bytes();
+    let mut props = Vec::new();
+    let mut i = body_start;
+    while i < body_end {
+        while i < body_end
+            && (bytes[i].is_ascii_whitespace() || bytes[i] == b';' || bytes[i] == b',')
+        {
+            i += 1;
+        }
+        if i >= body_end {
+            break;
+        }
+        let member_start = i;
+        let mut j = i;
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut brace = 0i32;
+        let mut angle = 0i32;
+        let mut seen_colon = false;
+        while j < body_end {
+            if let Some(after) = skip_local_quoted(text, j) {
+                j = after;
+                continue;
+            }
+            let byte = bytes[j];
+            if byte == b'\n' || byte == b'\r' {
+                if paren == 0 && bracket == 0 && brace == 0 && angle == 0 && seen_colon {
+                    let before = trim_whitespace_slice(text, member_start, j);
+                    let mut next = j;
+                    while next < body_end && bytes[next].is_ascii_whitespace() {
+                        next += 1;
+                    }
+                    let next_char = bytes.get(next).copied();
+                    let continues = before.ends_with(':')
+                        || before.ends_with('|')
+                        || before.ends_with('&')
+                        || before.ends_with('<')
+                        || before.ends_with('(')
+                        || before.ends_with('[')
+                        || before.ends_with('{')
+                        || before.ends_with(',')
+                        || before.ends_with("=>")
+                        || matches!(
+                            next_char,
+                            Some(b'|' | b'&' | b')' | b']' | b'}' | b';' | b',')
+                        );
+                    if !continues {
+                        break;
+                    }
+                }
+                j += 1;
+                continue;
+            }
+            if byte == b'>' && j > 0 && bytes[j - 1] == b'=' {
+                j += 1;
+                continue;
+            }
+            match byte {
+                b'(' => paren += 1,
+                b')' => paren -= 1,
+                b'[' => bracket += 1,
+                b']' => bracket -= 1,
+                b'{' => brace += 1,
+                b'}' => {
+                    if brace == 0 {
+                        break;
+                    }
+                    brace -= 1;
+                }
+                b'<' => angle += 1,
+                b'>' if angle > 0 => angle -= 1,
+                b';' | b',' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                    break;
+                }
+                b':' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                    seen_colon = true;
+                }
+                _ => {}
+            }
+            if paren < 0 || bracket < 0 {
+                break;
+            }
+            j += 1;
+        }
+        let member_end = j;
+        if let Some(prop) = parse_ts_member(lex, lines, rel, member_start, member_end) {
+            props.push(prop);
+        }
+        if j <= i {
+            i += 1;
+        } else if j < body_end && (bytes[j] == b';' || bytes[j] == b',') {
+            i = j + 1;
+        } else {
+            i = j;
+        }
+    }
+    props
+}
+
+fn skip_local_quoted(text: &str, idx: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let quote = *bytes.get(idx)?;
+    if quote != b'\'' && quote != b'"' && quote != b'`' {
+        return None;
+    }
+    let mut j = idx + 1;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => j += 2,
+            b'\n' if quote != b'`' => return None,
+            byte if byte == quote => return Some(j + 1),
+            _ => j += 1,
+        }
+    }
+    Some(bytes.len())
+}
+
+fn parse_ts_member(
+    lex: &Lexed,
+    lines: &LineMap,
+    rel: &str,
+    start: usize,
+    end: usize,
+) -> Option<TsPropertyInfo> {
+    let text = &lex.no_comments;
+    let (start, end) = trim_range(text, start, end);
+    if start >= end {
+        return None;
+    }
+    let slice = &text[start..end];
+    let bytes = slice.as_bytes();
+    let mut k = 0usize;
+    if starts_with_keyword(slice, 0, "readonly") {
+        let after = skip_ws(slice, "readonly".len());
+        if after < bytes.len()
+            && (is_js_ident_start(bytes[after]) || matches!(bytes[after], b'"' | b'\''))
+        {
+            k = after;
+        }
+    }
+    let name;
+    if matches!(bytes.get(k), Some(b'"' | b'\'')) {
+        let quote = bytes[k];
+        let name_start = k + 1;
+        let close = closing_local_quote(slice, name_start, quote)?;
+        name = slice[name_start..close].to_owned();
+        k = close + 1;
+    } else if bytes.get(k).is_some_and(|byte| is_js_ident_start(*byte)) {
+        let name_start = k;
+        k += 1;
+        while k < bytes.len() && is_js_ident_byte(bytes[k]) {
+            k += 1;
+        }
+        name = slice[name_start..k].to_owned();
+    } else {
+        return None;
+    }
+    k = skip_ws(slice, k);
+    let mut field_optional = false;
+    if bytes.get(k) == Some(&b'?') {
+        field_optional = true;
+        k = skip_ws(slice, k + 1);
+    }
+    if bytes.get(k) != Some(&b':') {
+        return None;
+    }
+    k = skip_ws(slice, k + 1);
+    if k >= slice.len() {
+        return None;
+    }
+    let type_start = start + k;
+    let ty = parse_ts_type(&text[type_start..end]);
+    let required = !field_optional && !ty.optional;
+    let citation = lines.citation(rel, lines.line_index(start), lines.line_index(end - 1));
+    Some(TsPropertyInfo {
+        name,
+        schema_type: ty.schema_type,
+        required,
+        citation,
+        item_type: ty.item_type,
+        type_name: ty.type_name,
+        type_refs: ty.type_refs,
+    })
+}
+
+fn closing_local_quote(text: &str, start: usize, quote: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut j = start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => j += 2,
+            b'\n' => return None,
+            byte if byte == quote => return Some(j),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+fn strip_outer_parens_ts(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim();
+        if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
+            return trimmed;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut depth = 0i32;
+        let mut closes_at_end = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Some(after) = skip_local_quoted(trimmed, i) {
+                i = after;
+                continue;
+            }
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closes_at_end = i == bytes.len() - 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if !closes_at_end {
+            return trimmed;
+        }
+        text = &trimmed[1..trimmed.len() - 1];
+    }
+}
+
+fn split_top_level_ts(text: &str, separator: u8) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut angle = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(text, i) {
+            i = after;
+            continue;
+        }
+        let byte = bytes[i];
+        if byte == b'>' && i > 0 && bytes[i - 1] == b'=' {
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'<' => angle += 1,
+            b'>' if angle > 0 => angle -= 1,
+            byte if byte == separator && depth == 0 && angle == 0 => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+fn find_ts_generic(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut open = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(text, i) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'<' if depth == 0 && open.is_none() => {
+                open = Some(i);
+                depth += 1;
+            }
+            b'<' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'=' => {}
+            b'>' if depth > 0 => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(start) = open
+                {
+                    if i == bytes.len() - 1 {
+                        return Some((text[..start].trim(), &text[start + 1..i]));
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_ts_union(parts: &[&str]) -> TsTypeInfo {
+    let mut optional = false;
+    let mut parsed = Vec::new();
+    let mut refs = Vec::new();
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if matches!(part, "null" | "undefined" | "void") {
+            optional = true;
+            continue;
+        }
+        let ty = parse_ts_type(part);
+        for name in &ty.type_refs {
+            if !refs.contains(name) {
+                refs.push(name.clone());
+            }
+        }
+        parsed.push(ty);
+    }
+    let mut result = if parsed.is_empty() {
+        TsTypeInfo::new(SchemaType::Null)
+    } else if parsed.len() == 1 {
+        let mut only = parsed.remove(0);
+        only.type_refs.clear();
+        only
+    } else if parsed
+        .iter()
+        .all(|ty| ty.schema_type == parsed[0].schema_type)
+    {
+        let mut merged = TsTypeInfo::new(parsed[0].schema_type);
+        if parsed[0].item_type.is_some()
+            && parsed.iter().all(|t| t.item_type == parsed[0].item_type)
+        {
+            merged.item_type = parsed[0].item_type;
+        }
+        merged
+    } else {
+        TsTypeInfo::new(SchemaType::Object)
+    };
+    result.optional |= optional;
+    result.with_refs(refs)
+}
+
+fn parse_ts_type(text: &str) -> TsTypeInfo {
+    let trimmed = strip_outer_parens_ts(text);
+    if trimmed.is_empty() {
+        return TsTypeInfo::new(SchemaType::Object);
+    }
+    if matches!(trimmed, "null" | "undefined") {
+        let mut info = TsTypeInfo::new(SchemaType::Null);
+        info.optional = true;
+        return info;
+    }
+    let union_parts = split_top_level_ts(trimmed, b'|');
+    if union_parts.len() > 1 {
+        return parse_ts_union(&union_parts);
+    }
+    let intersection_parts = split_top_level_ts(trimmed, b'&');
+    if intersection_parts.len() > 1 {
+        let mut refs = Vec::new();
+        for part in intersection_parts {
+            let ty = parse_ts_type(part);
+            for name in ty.type_refs {
+                if !refs.contains(&name) {
+                    refs.push(name);
+                }
+            }
+        }
+        return TsTypeInfo::new(SchemaType::Object).with_refs(refs);
+    }
+    if let Some(base) = trimmed.strip_suffix("[]") {
+        let inner = parse_ts_type(base);
+        let mut info = TsTypeInfo::new(SchemaType::Array);
+        info.item_type = Some(inner.schema_type);
+        return info.with_refs(inner.type_refs);
+    }
+    if let Some((base, args)) = find_ts_generic(trimmed) {
+        let last = base.rsplit('.').next().unwrap_or(base).trim();
+        let generic_args: Vec<&str> = split_top_level_ts(args, b',')
+            .into_iter()
+            .map(str::trim)
+            .filter(|arg| !arg.is_empty())
+            .collect();
+        match last {
+            "Array" | "ReadonlyArray" | "Set" | "ReadonlySet" | "Iterable" | "IterableIterator" => {
+                let mut info = TsTypeInfo::new(SchemaType::Array);
+                if let Some(first) = generic_args.first() {
+                    let inner = parse_ts_type(first);
+                    info.item_type = Some(inner.schema_type);
+                    return info.with_refs(inner.type_refs);
+                }
+                return info;
+            }
+            "Promise" | "Readonly" | "Partial" | "Required" | "Awaited" => {
+                if let Some(first) = generic_args.first() {
+                    return parse_ts_type(first);
+                }
+                return TsTypeInfo::new(SchemaType::Object);
+            }
+            "Record" | "Map" | "ReadonlyMap" | "WeakMap" | "Redis" | "Object" => {
+                let mut refs = Vec::new();
+                for arg in &generic_args {
+                    for name in parse_ts_type(arg).type_refs {
+                        if !refs.contains(&name) {
+                            refs.push(name);
+                        }
+                    }
+                }
+                return TsTypeInfo::new(SchemaType::Object).with_refs(refs);
+            }
+            _ => {
+                let mut info = TsTypeInfo::named(last.to_owned());
+                let mut refs = info.type_refs.clone();
+                for arg in &generic_args {
+                    for name in parse_ts_type(arg).type_refs {
+                        if !refs.contains(&name) {
+                            refs.push(name);
+                        }
+                    }
+                }
+                info.type_refs = refs;
+                return info;
+            }
+        }
+    }
+    match trimmed {
+        "string" | "String" | "Date" | "RegExp" | "Buffer" | "Uint8Array" => {
+            TsTypeInfo::new(SchemaType::String)
+        }
+        "number" | "Number" | "bigint" | "BigInt" => TsTypeInfo::new(SchemaType::Number),
+        "boolean" | "Boolean" => TsTypeInfo::new(SchemaType::Boolean),
+        "true" | "false" => TsTypeInfo::new(SchemaType::Boolean),
+        "any" | "unknown" | "object" | "Object" | "never" => TsTypeInfo::new(SchemaType::Object),
+        _ if trimmed.starts_with('\'') || trimmed.starts_with('"') || trimmed.starts_with('`') => {
+            TsTypeInfo::new(SchemaType::String)
+        }
+        _ if trimmed
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_digit() || byte == b'-')
+            && trimmed
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')) =>
+        {
+            TsTypeInfo::new(SchemaType::Number)
+        }
+        _ if is_simple_js_ident(trimmed) => TsTypeInfo::named(trimmed),
+        _ => TsTypeInfo::new(SchemaType::Object),
+    }
+}
+
+fn resolve_ts_schema_drafts(drafts: &[TsSchemaDraft]) -> Vec<TsSchemaDraft> {
+    let mut by_name: HashMap<&str, &TsSchemaDraft> = HashMap::new();
+    for draft in drafts {
+        by_name.entry(draft.name.as_str()).or_insert(draft);
+    }
+    fn collect(
+        name: &str,
+        by_name: &HashMap<&str, &TsSchemaDraft>,
+        visiting: &mut HashSet<String>,
+        out: &mut Vec<TsPropertyInfo>,
+    ) {
+        if !visiting.insert(name.to_owned()) {
+            return;
+        }
+        let Some(draft) = by_name.get(name) else {
+            visiting.remove(name);
+            return;
+        };
+        for base in &draft.bases {
+            collect(base, by_name, visiting, out);
+        }
+        for prop in &draft.properties {
+            if let Some(existing) = out.iter_mut().find(|p| p.name == prop.name) {
+                *existing = prop.clone();
+            } else {
+                out.push(prop.clone());
+            }
+        }
+        visiting.remove(name);
+    }
+    let mut resolved = Vec::with_capacity(drafts.len());
+    for draft in drafts {
+        let mut properties = Vec::new();
+        let mut visiting = HashSet::new();
+        for base in &draft.bases {
+            collect(base, &by_name, &mut visiting, &mut properties);
+        }
+        for prop in &draft.properties {
+            if let Some(existing) = properties.iter_mut().find(|p| p.name == prop.name) {
+                *existing = prop.clone();
+            } else {
+                properties.push(prop.clone());
+            }
+        }
+        resolved.push(TsSchemaDraft {
+            name: draft.name.clone(),
+            bases: Vec::new(),
+            citation: draft.citation.clone(),
+            properties,
+        });
+    }
+    resolved
+}
+
+impl TsSchemaDraft {
+    fn into_adapter_schema(self) -> AdapterSchema {
+        let mut schema =
+            AdapterSchema::new(self.name, SourceKind::DeterministicStatic, self.citation);
+        for property in self.properties {
+            schema
+                .property_metadata
+                .entry(property.name.clone())
+                .or_insert_with(|| property.to_metadata());
+            schema
+                .property_spans
+                .entry(property.name.clone())
+                .or_insert(property.citation);
+        }
+        schema
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declarations, imports, and handler definitions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeclKind {
+    App,
+    Router,
+    Import,
+    Function,
+    Other,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DeclAnalysis {
+    decls: HashMap<String, DeclKind>,
+    express_names: HashSet<String>,
+    router_ctors: HashSet<String>,
+    exported_names: HashSet<String>,
+}
+
+fn collect_decls(lex: &Lexed) -> DeclAnalysis {
+    let mut analysis = DeclAnalysis::default();
+    analysis.express_names.insert("express".to_owned());
+    analysis.router_ctors.insert("Router".to_owned());
+    collect_module_imports(lex, &mut analysis);
+
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &masked[start..i];
+        if start > 0 && bytes[start - 1] == b'.' {
+            continue;
+        }
+        if matches!(word, "const" | "let" | "var") {
+            let exported = preceded_by_export(masked, start);
+            let name_start = skip_ws(masked, i);
+            if name_start >= bytes.len() || !is_js_ident_start(bytes[name_start]) {
+                continue;
+            }
+            let mut name_end = name_start + 1;
+            while name_end < bytes.len() && is_js_ident_byte(bytes[name_end]) {
+                name_end += 1;
+            }
+            let name = masked[name_start..name_end].to_owned();
+            if let Some(eq) = find_top_level_assign(masked, name_end) {
+                let init = skip_ws(masked, eq + 1);
+                let kind = classify_initializer(lex, &analysis, init);
+                analysis.decls.entry(name.clone()).or_insert(kind);
+                if exported {
+                    analysis.exported_names.insert(name);
+                }
+            }
+            i = name_end;
+        } else if word == "function" {
+            let name_start = skip_ws(masked, i);
+            if name_start < bytes.len() && is_js_ident_start(bytes[name_start]) {
+                let mut name_end = name_start + 1;
+                while name_end < bytes.len() && is_js_ident_byte(bytes[name_end]) {
+                    name_end += 1;
+                }
+                let name = masked[name_start..name_end].to_owned();
+                let exported = preceded_by_export(masked, start);
+                analysis
+                    .decls
+                    .entry(name.clone())
+                    .or_insert(DeclKind::Function);
+                if exported {
+                    analysis.exported_names.insert(name);
+                }
+                i = name_end;
+            }
+        } else if word == "class" {
+            let name_start = skip_ws(masked, i);
+            if name_start < bytes.len() && is_js_ident_start(bytes[name_start]) {
+                let mut name_end = name_start + 1;
+                while name_end < bytes.len() && is_js_ident_byte(bytes[name_end]) {
+                    name_end += 1;
+                }
+                let name = masked[name_start..name_end].to_owned();
+                analysis.decls.entry(name).or_insert(DeclKind::Other);
+                i = name_end;
+            }
+        }
+    }
+    collect_exports(lex, &mut analysis);
+    analysis
+}
+
+fn preceded_by_export(masked: &str, keyword_start: usize) -> bool {
+    let bytes = masked.as_bytes();
+    let mut j = keyword_start;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    let end = j;
+    while j > 0 && is_js_ident_byte(bytes[j - 1]) {
+        j -= 1;
+    }
+    j < end && &masked[j..end] == "export"
+}
+
+fn find_top_level_assign(masked: &str, from: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'<' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'=' => {}
+            b'>' if depth > 0 => depth -= 1,
+            b';' | b'\n' | b'\r' if depth == 0 => return None,
+            b'=' if depth == 0
+                && bytes.get(i + 1) != Some(&b'=')
+                && bytes.get(i + 1) != Some(&b'>')
+                && bytes.get(i.wrapping_sub(1)) != Some(&b'=') =>
+            {
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn add_name_from_assignment_prefix(prefix: &str, analysis: &mut DeclAnalysis) {
+    let Some(eq) = prefix.rfind('=') else {
+        return;
+    };
+    let before = prefix[..eq].trim_end();
+    if let Some(open) = before.find('{') {
+        let Some(close) = before.rfind('}') else {
+            return;
+        };
+        if close > open {
+            let inside = &before[open + 1..close];
+            for part in inside.split(',') {
+                let entry = part.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                let entry = entry.strip_prefix("type ").unwrap_or(entry).trim();
+                let bound = entry
+                    .rsplit(" as ")
+                    .next()
+                    .or_else(|| entry.rsplit(':').next())
+                    .unwrap_or(entry)
+                    .trim();
+                if is_simple_js_ident(bound) {
+                    analysis.router_ctors.insert(bound.to_owned());
+                    analysis.decls.insert(bound.to_owned(), DeclKind::Import);
+                }
+            }
+        }
+        return;
+    }
+    let bytes = before.as_bytes();
+    let mut j = before.len();
+    while j > 0 && !is_js_ident_byte(bytes[j - 1]) {
+        j -= 1;
+    }
+    let end = j;
+    while j > 0 && is_js_ident_byte(bytes[j - 1]) {
+        j -= 1;
+    }
+    if j < end {
+        let name = &before[j..end];
+        if is_simple_js_ident(name) && !matches!(name, "const" | "let" | "var" | "import") {
+            analysis.express_names.insert(name.to_owned());
+            analysis.decls.insert(name.to_owned(), DeclKind::Import);
+        }
+    }
+}
+
+fn collect_module_imports(lex: &Lexed, analysis: &mut DeclAnalysis) {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    // `require('express')` assignments and destructuring.
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if &masked[start..i] != "require" || (start > 0 && bytes[start - 1] == b'.') {
+            continue;
+        }
+        let open = skip_ws(&lex.no_comments, i);
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let lit_pos = skip_ws(&lex.no_comments, open + 1);
+        let Some(lit) = lex_string_at(lex, lit_pos) else {
+            continue;
+        };
+        if lit.value.as_deref() != Some("express") {
+            continue;
+        }
+        let after_lit = skip_ws(masked, lit.end);
+        let after_call = if bytes.get(after_lit) == Some(&b')') {
+            after_lit + 1
+        } else {
+            continue;
+        };
+        let after_call = skip_ws(masked, after_call);
+        let is_router_chain = bytes.get(after_call) == Some(&b'.')
+            && starts_with_keyword(masked, skip_ws(masked, after_call + 1), "Router");
+        let stmt_start = masked[..start]
+            .rfind([';', '\n', '\r'])
+            .map_or(0, |idx| idx + 1);
+        let prefix = &masked[stmt_start..start];
+        if !is_router_chain {
+            add_name_from_assignment_prefix(prefix, analysis);
+        } else if let Some(router_open) = masked[after_call..].find('(') {
+            let _ = router_open;
+            // `require('express').Router()` assigned to a name.
+            add_router_chain_assignment(prefix, analysis);
+        }
+    }
+    // ES import declarations mentioning express.
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if &masked[start..i] != "import" || (start > 0 && bytes[start - 1] == b'.') {
+            continue;
+        }
+        let mut p = skip_ws(masked, i);
+        if starts_with_keyword(masked, p, "type") {
+            continue;
+        }
+        let clause_start = p;
+        let mut from_pos = None;
+        let mut stmt_end = bytes.len();
+        while p < bytes.len() {
+            if bytes[p] == b';' {
+                stmt_end = p + 1;
+                break;
+            }
+            if bytes[p] == b'\n' {
+                let next = skip_ws(masked, p + 1);
+                if !matches!(
+                    bytes.get(next),
+                    Some(b'{' | b'*' | b',' | b'}' | b'\'' | b'"')
+                ) {
+                    stmt_end = p + 1;
+                    break;
+                }
+            }
+            if bytes[p].is_ascii_alphabetic() || bytes[p] == b'_' || bytes[p] == b'$' {
+                let word_start = p;
+                p += 1;
+                while p < bytes.len() && is_js_ident_byte(bytes[p]) {
+                    p += 1;
+                }
+                if &masked[word_start..p] == "from" {
+                    from_pos = Some(word_start);
+                    break;
+                }
+                continue;
+            }
+            if matches!(bytes[p], b'\'' | b'"' | b'`')
+                && let Some(string) = lex_string_at(lex, p)
+            {
+                p = string.end;
+                continue;
+            }
+            p += 1;
+        }
+        let Some(from_pos) = from_pos else {
+            i = stmt_end.max(i);
+            continue;
+        };
+        let literal_pos = skip_ws(&lex.no_comments, from_pos + "from".len());
+        let Some(lit) = lex_string_at(lex, literal_pos) else {
+            i = stmt_end.max(i);
+            continue;
+        };
+        let mut end = lit.end;
+        while end < bytes.len() && bytes[end] != b';' && bytes[end] != b'\n' {
+            end += 1;
+        }
+        if bytes.get(end) == Some(&b';') {
+            end += 1;
+        }
+        let clause = &masked[clause_start..from_pos];
+        let clause = clause.trim();
+        if lit.value.as_deref() != Some("express") {
+            if let Some(open) = clause.find('{') {
+                let before = clause[..open].trim().trim_end_matches(',').trim();
+                if !before.is_empty() {
+                    if let Some(rest) = before.strip_prefix('*') {
+                        let alias = rest.trim().strip_prefix("as").map(str::trim);
+                        if let Some(alias) = alias.filter(|name| is_simple_js_ident(name)) {
+                            analysis.decls.insert(alias.to_owned(), DeclKind::Import);
+                        }
+                    } else if is_simple_js_ident(before) {
+                        analysis.decls.insert(before.to_owned(), DeclKind::Import);
+                    }
+                }
+                if let Some(close) = clause.rfind('}') {
+                    let inside = &clause[open + 1..close];
+                    for part in inside.split(',') {
+                        let entry = part.trim();
+                        if entry.is_empty() {
+                            continue;
+                        }
+                        let entry = entry.strip_prefix("type ").unwrap_or(entry).trim();
+                        let mut pieces = entry.split_whitespace();
+                        let imported = pieces.next().unwrap_or("");
+                        let bound = if pieces.next() == Some("as") {
+                            pieces.next().unwrap_or(imported)
+                        } else {
+                            imported
+                        };
+                        if is_simple_js_ident(bound) {
+                            analysis.decls.insert(bound.to_owned(), DeclKind::Import);
+                        }
+                    }
+                }
+            } else if let Some(rest) = clause.strip_prefix('*') {
+                let alias = rest.trim().strip_prefix("as").map(str::trim);
+                if let Some(alias) = alias.filter(|name| is_simple_js_ident(name)) {
+                    analysis.decls.insert(alias.to_owned(), DeclKind::Import);
+                }
+            } else if let Some(first) = clause.split(',').next() {
+                let name = first.trim();
+                if is_simple_js_ident(name) {
+                    analysis.decls.insert(name.to_owned(), DeclKind::Import);
+                }
+            }
+        } else {
+            if let Some(open) = clause.find('{') {
+                let before = clause[..open].trim().trim_end_matches(',').trim();
+                if !before.is_empty() {
+                    if let Some(rest) = before.strip_prefix("*") {
+                        let alias = rest.trim().strip_prefix("as").map(str::trim);
+                        if let Some(alias) = alias.filter(|name| is_simple_js_ident(name)) {
+                            analysis.express_names.insert(alias.to_owned());
+                            analysis.decls.insert(alias.to_owned(), DeclKind::Import);
+                        }
+                    } else if is_simple_js_ident(before) {
+                        analysis.express_names.insert(before.to_owned());
+                        analysis.decls.insert(before.to_owned(), DeclKind::Import);
+                    }
+                }
+                if let Some(close) = clause.rfind('}') {
+                    let inside = &clause[open + 1..close];
+                    for part in inside.split(',') {
+                        let entry = part.trim();
+                        if entry.is_empty() {
+                            continue;
+                        }
+                        let entry = entry.strip_prefix("type ").unwrap_or(entry).trim();
+                        let mut pieces = entry.split_whitespace();
+                        let imported = pieces.next().unwrap_or("");
+                        let bound = if pieces.next() == Some("as") {
+                            pieces.next().unwrap_or(imported)
+                        } else {
+                            imported
+                        };
+                        if imported == "Router" && is_simple_js_ident(bound) {
+                            analysis.router_ctors.insert(bound.to_owned());
+                            analysis.decls.insert(bound.to_owned(), DeclKind::Import);
+                        } else if is_simple_js_ident(bound) {
+                            analysis.decls.insert(bound.to_owned(), DeclKind::Import);
+                        }
+                    }
+                }
+            } else if let Some(rest) = clause.strip_prefix("*") {
+                let alias = rest.trim().strip_prefix("as").map(str::trim);
+                if let Some(alias) = alias.filter(|name| is_simple_js_ident(name)) {
+                    analysis.express_names.insert(alias.to_owned());
+                    analysis.decls.insert(alias.to_owned(), DeclKind::Import);
+                }
+            } else if let Some(first) = clause.split(',').next() {
+                let name = first.trim();
+                if is_simple_js_ident(name) {
+                    analysis.express_names.insert(name.to_owned());
+                    analysis.decls.insert(name.to_owned(), DeclKind::Import);
+                }
+            }
+        }
+        i = end.max(i);
+    }
+}
+
+fn add_router_chain_assignment(prefix: &str, analysis: &mut DeclAnalysis) {
+    let Some(eq) = prefix.rfind('=') else {
+        return;
+    };
+    let before = prefix[..eq].trim_end();
+    let bytes = before.as_bytes();
+    let mut j = before.len();
+    while j > 0 && !is_js_ident_byte(bytes[j - 1]) {
+        j -= 1;
+    }
+    let end = j;
+    while j > 0 && is_js_ident_byte(bytes[j - 1]) {
+        j -= 1;
+    }
+    if j < end {
+        let name = &before[j..end];
+        if is_simple_js_ident(name) && !matches!(name, "const" | "let" | "var") {
+            analysis.decls.insert(name.to_owned(), DeclKind::Router);
+        }
+    }
+}
+
+fn collect_exports(lex: &Lexed, analysis: &mut DeclAnalysis) {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if start > 0 && bytes[start - 1] == b'.' {
+            continue;
+        }
+        match &masked[start..i] {
+            "export" => {
+                let after = skip_ws(masked, i);
+                if starts_with_keyword(masked, after, "default") {
+                    let value = skip_ws(masked, after + "default".len());
+                    if starts_with_keyword(masked, value, "function")
+                        || starts_with_keyword(masked, value, "class")
+                    {
+                        continue;
+                    }
+                    record_exported_value(masked, value, analysis);
+                } else if bytes.get(after) == Some(&b'=')
+                    && bytes.get(after + 1) != Some(&b'=')
+                    && bytes.get(after + 1) != Some(&b'>')
+                {
+                    let value = skip_ws(masked, after + 1);
+                    record_exported_value(masked, value, analysis);
+                } else if bytes.get(after) == Some(&b'{')
+                    && let Some(close) = find_matching_masked(masked, after, b'{', b'}')
+                {
+                    let inside = &masked[after + 1..close];
+                    for part in inside.split(',') {
+                        let entry = part.trim();
+                        if entry.is_empty() {
+                            continue;
+                        }
+                        let entry = entry.strip_prefix("type ").unwrap_or(entry).trim();
+                        let local = entry.split_whitespace().next().unwrap_or(entry);
+                        if is_simple_js_ident(local) {
+                            analysis.exported_names.insert(local.to_owned());
+                        }
+                    }
+                    i = close + 1;
+                }
+            }
+            "module" => {
+                let after = skip_ws(masked, i);
+                if bytes.get(after) == Some(&b'.') {
+                    let prop = skip_ws(masked, after + 1);
+                    if starts_with_keyword(masked, prop, "exports") {
+                        record_export_assignment(masked, prop + "exports".len(), analysis);
+                    }
+                }
+            }
+            "exports" => {
+                let after = skip_ws(masked, i);
+                if bytes.get(after) == Some(&b'.') {
+                    let prop = skip_ws(masked, after + 1);
+                    if let Some((_, prop_end)) = parse_ident_at(masked, prop) {
+                        record_export_assignment(masked, prop_end, analysis);
+                    }
+                } else if bytes.get(after) == Some(&b'[') {
+                    record_export_assignment(masked, after, analysis);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn record_export_assignment(masked: &str, from: usize, analysis: &mut DeclAnalysis) {
+    let bytes = masked.as_bytes();
+    let mut pos = skip_ws(masked, from);
+    if bytes.get(pos) == Some(&b'[') {
+        let Some(close) = find_matching_masked(masked, pos, b'[', b']') else {
+            return;
+        };
+        pos = skip_ws(masked, close + 1);
+    }
+    if bytes.get(pos) == Some(&b'=')
+        && bytes.get(pos + 1) != Some(&b'=')
+        && bytes.get(pos + 1) != Some(&b'>')
+    {
+        let value = skip_ws(masked, pos + 1);
+        record_exported_value(masked, value, analysis);
+    }
+}
+
+fn record_exported_value(masked: &str, value: usize, analysis: &mut DeclAnalysis) {
+    let bytes = masked.as_bytes();
+    if bytes.get(value) == Some(&b'{') {
+        collect_object_export_bindings(masked, value, analysis);
+    } else if let Some((name, _)) = parse_ident_at(masked, value) {
+        analysis.exported_names.insert(name);
+    }
+}
+
+fn collect_object_export_bindings(masked: &str, open: usize, analysis: &mut DeclAnalysis) {
+    let Some(close) = find_matching_masked(masked, open, b'{', b'}') else {
+        return;
+    };
+    for (start, end) in split_top_level_masked(masked, open + 1, close) {
+        let (start, end) = trim_range(masked, start, end);
+        if start >= end {
+            continue;
+        }
+        let entry = trim_whitespace_slice(masked, start, end);
+        let entry = entry.strip_prefix("...").unwrap_or(entry).trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let value = if let Some(colon) = top_level_colon(entry) {
+            entry[colon + 1..].trim()
+        } else {
+            entry
+        };
+        if is_simple_js_ident(value) {
+            analysis.exported_names.insert(value.to_owned());
+        }
+    }
+}
+
+fn top_level_colon(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(text, i) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b':' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_ident_at(text: &str, idx: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    if idx >= bytes.len() || !is_js_ident_start(bytes[idx]) {
+        return None;
+    }
+    let mut end = idx + 1;
+    while end < bytes.len() && is_js_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    Some((text[idx..end].to_owned(), end))
+}
+
+fn lex_string_at(lex: &Lexed, idx: usize) -> Option<&JsString> {
+    lex.strings
+        .iter()
+        .find(|literal| literal.start == idx && literal.value.is_some())
+}
+
+fn find_dotted_call(masked: &str, start: usize) -> Option<(Vec<String>, usize)> {
+    let bytes = masked.as_bytes();
+    let mut pos = skip_ws(masked, start);
+    let (first, mut end) = parse_ident_at(masked, pos)?;
+    let mut parts = vec![first];
+    loop {
+        let dot = skip_ws(masked, end);
+        if bytes.get(dot) != Some(&b'.') {
+            break;
+        }
+        let next = skip_ws(masked, dot + 1);
+        let Some((part, part_end)) = parse_ident_at(masked, next) else {
+            break;
+        };
+        parts.push(part);
+        end = part_end;
+    }
+    pos = skip_ws(masked, end);
+    if bytes.get(pos) == Some(&b'(') {
+        Some((parts, pos))
+    } else {
+        None
+    }
+}
+
+fn classify_initializer(lex: &Lexed, analysis: &DeclAnalysis, init: usize) -> DeclKind {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    if init >= bytes.len() {
+        return DeclKind::Other;
+    }
+    let pos = skip_ws(masked, init);
+    if starts_with_keyword(masked, pos, "require") {
+        let open = skip_ws(masked, pos + "require".len());
+        if bytes.get(open) == Some(&b'(')
+            && let lit_pos = skip_ws(&lex.no_comments, open + 1)
+            && let Some(lit) = lex_string_at(lex, lit_pos)
+            && lit.value.as_deref() == Some("express")
+            && let Some(close) = find_matching_masked(masked, open, b'(', b')')
+        {
+            let mut after = skip_ws(masked, close + 1);
+            if bytes.get(after) == Some(&b'.') {
+                let prop = skip_ws(masked, after + 1);
+                if starts_with_keyword(masked, prop, "Router") {
+                    return DeclKind::Router;
+                }
+                if let Some((name, end)) = parse_ident_at(masked, prop)
+                    && name == "default"
+                {
+                    after = skip_ws(masked, end);
+                }
+            }
+            if bytes.get(after) == Some(&b'(') {
+                return DeclKind::App;
+            }
+        }
+        return DeclKind::Import;
+    }
+    if let Some((parts, _call_pos)) = find_dotted_call(masked, pos) {
+        if parts.len() == 1 {
+            if analysis.express_names.contains(&parts[0]) {
+                return DeclKind::App;
+            }
+            if analysis.router_ctors.contains(&parts[0]) {
+                return DeclKind::Router;
+            }
+        } else if parts.last().is_some_and(|part| part == "Router")
+            && parts
+                .first()
+                .is_some_and(|first| analysis.express_names.contains(first))
+        {
+            return DeclKind::Router;
+        } else if parts.last().is_some_and(|part| part == "default")
+            && parts
+                .first()
+                .is_some_and(|first| analysis.express_names.contains(first))
+        {
+            return DeclKind::App;
+        }
+        return DeclKind::Other;
+    }
+    if starts_with_keyword(masked, pos, "function")
+        || starts_with_keyword(masked, pos, "class")
+        || starts_arrow_function(masked, pos).is_some()
+        || starts_with_keyword(masked, pos, "async") && starts_arrow_function(masked, pos).is_some()
+    {
+        return DeclKind::Function;
+    }
+    if starts_with_keyword(masked, pos, "require") {
+        return DeclKind::Import;
+    }
+    DeclKind::Other
+}
+
+fn starts_arrow_function(masked: &str, init: usize) -> Option<(usize, usize)> {
+    let bytes = masked.as_bytes();
+    let mut p = skip_ws(masked, init);
+    if starts_with_keyword(masked, p, "async") {
+        p = skip_ws(masked, p + "async".len());
+    }
+    if p >= bytes.len() {
+        return None;
+    }
+    let param_close = if bytes[p] == b'(' {
+        p = find_matching_masked(masked, p, b'(', b')')?;
+        p
+    } else if is_js_ident_start(bytes[p]) {
+        let (_, end) = parse_ident_at(masked, p)?;
+        end - 1
+    } else {
+        return None;
+    };
+    let mut q = skip_ws(masked, param_close + 1);
+    if bytes.get(q) == Some(&b':') {
+        q = find_arrow_after_type(masked, q + 1)?;
+    }
+    if masked.get(q..q + 2) == Some("=>") {
+        Some((q, q + 2))
+    } else {
+        None
+    }
+}
+
+fn find_arrow_after_type(masked: &str, from: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut i = from;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if bytes[i + 1] == b'>' && depth == 0 => return Some(i),
+            b';' if depth == 0 => return None,
+            b'\n' if depth == 0 => {
+                let next = skip_ws(masked, i + 1);
+                if !matches!(
+                    bytes.get(next),
+                    Some(b'|' | b'&' | b')' | b']' | b'}' | b'=')
+                ) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_body_end(masked: &str, arrow_end: usize) -> usize {
+    let bytes = masked.as_bytes();
+    let body_start = skip_ws(masked, arrow_end);
+    if bytes.get(body_start) == Some(&b'{')
+        && let Some(close) = find_matching_masked(masked, body_start, b'{', b'}')
+    {
+        return close + 1;
+    }
+    let mut depth = 0i32;
+    let mut i = body_start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b';' if depth == 0 => return i + 1,
+            b'\n' if depth == 0 => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+struct HandlerDecl {
+    start: usize,
+    body_end: usize,
+    citation: Citation,
+}
+
+fn scan_handler_decls(lex: &Lexed, lines: &LineMap, rel: &str) -> HashMap<String, HandlerDecl> {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let mut handlers = HashMap::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &masked[start..i];
+        if start > 0 && bytes[start - 1] == b'.' {
+            continue;
+        }
+        if word == "function" {
+            let mut p = skip_ws(masked, i);
+            if bytes.get(p) == Some(&b'*') {
+                p = skip_ws(masked, p + 1);
+            }
+            let Some((name, name_end)) = parse_ident_at(masked, p) else {
+                continue;
+            };
+            let mut q = skip_ws(masked, name_end);
+            if bytes.get(q) == Some(&b'<')
+                && let Some(close) = find_matching_ts_angle_masked(masked, q)
+            {
+                q = skip_ws(masked, close + 1);
+            }
+            if bytes.get(q) != Some(&b'(') {
+                continue;
+            }
+            let Some(param_close) = find_matching_masked(masked, q, b'(', b')') else {
+                continue;
+            };
+            let Some(body_open) = find_body_open(masked, param_close + 1) else {
+                continue;
+            };
+            let Some(body_close) = find_matching_masked(masked, body_open, b'{', b'}') else {
+                continue;
+            };
+            let citation =
+                lines.citation(rel, lines.line_index(start), lines.line_index(body_open));
+            handlers.entry(name).or_insert(HandlerDecl {
+                start,
+                body_end: body_close + 1,
+                citation,
+            });
+            i = body_close + 1;
+            continue;
+        }
+        if matches!(word, "const" | "let" | "var") {
+            let name_start = skip_ws(masked, i);
+            let Some((name, name_end)) = parse_ident_at(masked, name_start) else {
+                continue;
+            };
+            let mut q = name_end;
+            // Skip an optional TypeScript type annotation before `=`.
+            if bytes.get(skip_ws(masked, q)) == Some(&b':') {
+                q = skip_ws(masked, q) + 1;
+                let mut depth = 0i32;
+                while q < bytes.len() {
+                    match bytes[q] {
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' | b']' | b'}' => depth -= 1,
+                        b'<' => depth += 1,
+                        b'>' if q > 0 && bytes[q - 1] == b'=' => {}
+                        b'>' if depth > 0 => depth -= 1,
+                        b'=' if depth == 0 && bytes.get(q + 1) == Some(&b'>') => {}
+                        b'=' if depth == 0 => break,
+                        b';' | b'\n' if depth == 0 => break,
+                        _ => {}
+                    }
+                    q += 1;
+                }
+            }
+            let Some(eq) = find_top_level_assign(masked, name_end) else {
+                continue;
+            };
+            let init = skip_ws(masked, eq + 1);
+            let parsed = if starts_with_keyword(masked, init, "function")
+                || starts_with_keyword(masked, init, "async")
+                    && starts_with_keyword(
+                        masked,
+                        skip_ws(masked, skip_ws(masked, init) + "async".len()),
+                        "function",
+                    ) {
+                parse_named_function_expr(masked, init)
+            } else {
+                starts_arrow_function(masked, init).map(|(arrow_start, arrow_end)| {
+                    let body_end = find_body_end(masked, arrow_end);
+                    (arrow_start, arrow_end, body_end, arrow_end)
+                })
+            };
+            if let Some((sig_start, sig_end, body_end, cite_end)) = parsed {
+                let citation = lines.citation(
+                    rel,
+                    lines.line_index(start),
+                    lines.line_index(cite_end.saturating_sub(1).max(sig_start)),
+                );
+                let _ = sig_end;
+                handlers.entry(name).or_insert(HandlerDecl {
+                    start,
+                    body_end,
+                    citation,
+                });
+                i = body_end.max(i);
+                continue;
+            }
+        }
+    }
+    handlers
+}
+
+fn parse_named_function_expr(masked: &str, init: usize) -> Option<(usize, usize, usize, usize)> {
+    let bytes = masked.as_bytes();
+    let mut p = skip_ws(masked, init);
+    if starts_with_keyword(masked, p, "async") {
+        p = skip_ws(masked, p + "async".len());
+    }
+    if !starts_with_keyword(masked, p, "function") {
+        return None;
+    }
+    p = skip_ws(masked, p + "function".len());
+    if bytes.get(p) == Some(&b'*') {
+        p = skip_ws(masked, p + 1);
+    }
+    if let Some((_, end)) = parse_ident_at(masked, p) {
+        p = skip_ws(masked, end);
+    }
+    if bytes.get(p) == Some(&b'<')
+        && let Some(close) = find_matching_ts_angle_masked(masked, p)
+    {
+        p = skip_ws(masked, close + 1);
+    }
+    if bytes.get(p) != Some(&b'(') {
+        return None;
+    }
+    let close = find_matching_masked(masked, p, b'(', b')')?;
+    let body_open = find_body_open(masked, close + 1)?;
+    let body_close = find_matching_masked(masked, body_open, b'{', b'}')?;
+    Some((init, body_open, body_close + 1, body_open))
+}
+
+fn find_body_open(masked: &str, from: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b'{' if depth <= 0 => return Some(i),
+            b';' if depth <= 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Handler schema seeds
+// ---------------------------------------------------------------------------
+
+fn extract_handler_seeds(text: &str, known_schemas: &HashSet<String>) -> (Vec<String>, bool) {
+    let bytes = text.as_bytes();
+    let mut seeds = BTreeSet::new();
+    let mut saw_typed_generic = false;
+    let mut unresolved = false;
+    let mut tracker = JsLexTracker::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(text, i) {
+            tracker.on_literal();
+            i = after;
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'/'
+            && tracker.regex_allowed()
+            && let Some(after) = scan_js_regex(text, i)
+        {
+            tracker.on_literal();
+            i = after;
+            continue;
+        }
+        if !is_js_ident_start(bytes[i]) {
+            i = tracker.consume_token(text, i);
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &text[start..i];
+        if word != "Request" && word != "Response" {
+            tracker.on_identifier(word);
+            continue;
+        }
+        let open = skip_ws(text, i);
+        if bytes.get(open) != Some(&b'<') {
+            tracker.on_identifier(word);
+            continue;
+        }
+        let Some(close) = find_matching_angle_ts(text, open) else {
+            tracker.on_identifier(word);
+            continue;
+        };
+        saw_typed_generic = true;
+        let args_text = &text[open + 1..close];
+        let arg_ranges = split_top_level_ts_ranges(args_text, 0);
+        let arg_parts: Vec<&str> = arg_ranges
+            .iter()
+            .map(|&(s, e)| args_text[s..e].trim())
+            .collect();
+        let take = if word == "Response" { 1 } else { 4 };
+        for (index, arg) in arg_parts.iter().enumerate() {
+            if scan_ts_type_arg(arg, known_schemas, &mut seeds, index < take) {
+                unresolved = true;
+            }
+        }
+        i = close + 1;
+        tracker.on_literal();
+    }
+    (
+        seeds.into_iter().collect(),
+        saw_typed_generic && !unresolved,
+    )
+}
+
+fn is_ts_builtin_type(word: &str) -> bool {
+    matches!(
+        word,
+        "any"
+            | "unknown"
+            | "never"
+            | "void"
+            | "undefined"
+            | "null"
+            | "string"
+            | "String"
+            | "number"
+            | "Number"
+            | "boolean"
+            | "Boolean"
+            | "object"
+            | "Object"
+            | "symbol"
+            | "bigint"
+            | "Array"
+            | "ReadonlyArray"
+            | "Record"
+            | "Partial"
+            | "Required"
+            | "Readonly"
+            | "Pick"
+            | "Omit"
+            | "Exclude"
+            | "Extract"
+            | "NonNullable"
+            | "Parameters"
+            | "ReturnType"
+            | "Promise"
+            | "Map"
+            | "ReadonlyMap"
+            | "WeakMap"
+            | "Set"
+            | "ReadonlySet"
+            | "WeakSet"
+            | "Date"
+            | "RegExp"
+            | "Error"
+            | "Buffer"
+            | "Uint8Array"
+            | "Function"
+            | "Request"
+            | "Response"
+            | "NextFunction"
+            | "RequestHandler"
+            | "ResponseHandler"
+            | "ErrorRequestHandler"
+            | "ParamsDictionary"
+            | "Query"
+            | "Locals"
+            | "Express"
+            | "keyof"
+            | "typeof"
+            | "infer"
+            | "extends"
+            | "readonly"
+            | "is"
+            | "asserts"
+            | "in"
+            | "out"
+            | "const"
+            | "import"
+            | "true"
+            | "false"
+    )
+}
+
+/// Scan one generic type argument, collecting known schema names as seeds and
+/// reporting whether an unresolved named type (not a built-in and not a
+/// discovered schema) appears.
+fn scan_ts_type_arg(
+    text: &str,
+    known_schemas: &HashSet<String>,
+    seeds: &mut BTreeSet<String>,
+    collect_seeds: bool,
+) -> bool {
+    let bytes = text.as_bytes();
+    let mut unresolved = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(text, i) {
+            i = after;
+            continue;
+        }
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &text[start..i];
+        let next = skip_ws(text, i);
+        let after_optional = if bytes.get(next) == Some(&b'?') {
+            skip_ws(text, next + 1)
+        } else {
+            next
+        };
+        // Object-literal property keys and function parameter names are not
+        // type references.
+        if bytes.get(after_optional) == Some(&b':') {
+            continue;
+        }
+        // Namespace segment (`models.Foo`): skip the segment that is followed
+        // by `.` and resolve the final type name.
+        if bytes.get(next) == Some(&b'.') {
+            continue;
+        }
+        if known_schemas.contains(word) {
+            if collect_seeds {
+                seeds.insert(word.to_owned());
+            }
+        } else if !is_ts_builtin_type(word) {
+            unresolved = true;
+        }
+    }
+    unresolved
+}
+
+fn split_top_level_ts_ranges(text: &str, base: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut angle = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(text, i) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'<' => angle += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'=' => {}
+            b'>' if angle > 0 => angle -= 1,
+            b',' if depth == 0 && angle == 0 => {
+                out.push((base + start, base + i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push((base + start, base + bytes.len()));
+    out
+}
+
+fn find_matching_angle_ts(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(text, i) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'<' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'=' => {}
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Route and mount scanning
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathArg {
+    Static { value: String, pos: usize },
+    Dynamic { pos: usize },
+    RegexUnsupported { pos: usize },
+    Missing { pos: usize },
+}
+
+impl PathArg {
+    fn pos(&self) -> usize {
+        match self {
+            Self::Static { pos, .. }
+            | Self::Dynamic { pos }
+            | Self::RegexUnsupported { pos }
+            | Self::Missing { pos } => *pos,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteMethod {
+    One(Method),
+    All,
+}
+
+#[derive(Debug, Clone)]
+struct RawRoute {
+    receiver: String,
+    method: RouteMethod,
+    path: PathArg,
+    call_start: usize,
+    method_dot: usize,
+    call_close: usize,
+    handler: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Prefix {
+    Static(String),
+    Dynamic,
+    Invalid,
+    Unsupported,
+}
+
+#[derive(Debug, Clone)]
+struct RawMount {
+    parent: String,
+    child: String,
+    prefix: Prefix,
+}
+
+#[derive(Debug, Clone)]
+struct UnresolvedMount {
+    prefix: Prefix,
+}
+
+struct CallScan {
+    routes: Vec<RawRoute>,
+    mounts: Vec<RawMount>,
+    unresolved_mounts: Vec<UnresolvedMount>,
+}
+
+fn lex_literal_at(lex: &Lexed, pos: usize) -> Option<&JsString> {
+    lex.strings.iter().find(|literal| literal.start == pos)
+}
+
+fn lex_literal_any_at(lex: &Lexed, pos: usize) -> Option<&JsString> {
+    lex_literal_at(lex, pos)
+}
+
+fn regex_at(lex: &Lexed, pos: usize) -> Option<(usize, usize)> {
+    lex.regexes.iter().copied().find(|(start, _)| *start == pos)
+}
+
+fn parse_path_arg(lex: &Lexed, masked: &str, start: usize, end: usize) -> PathArg {
+    let (s, e) = trim_range(&lex.no_comments, start, end);
+    if s >= e {
+        return PathArg::Missing { pos: s };
+    }
+    if let Some(literal) = lex_literal_any_at(lex, s) {
+        if literal.end <= e && lex.no_comments[literal.end..e].trim().is_empty() {
+            if let Some(value) = &literal.value {
+                return PathArg::Static {
+                    value: value.clone(),
+                    pos: s,
+                };
+            }
+            return PathArg::Dynamic { pos: s };
+        }
+        return PathArg::Dynamic { pos: s };
+    }
+    let _ = masked;
+    if let Some((_, re_end)) = regex_at(lex, s)
+        && re_end <= e
+        && lex.no_comments[re_end..e].trim().is_empty()
+    {
+        return PathArg::RegexUnsupported { pos: s };
+    }
+    PathArg::Dynamic { pos: s }
+}
+
+fn prefix_from_path_arg(arg: &PathArg) -> Prefix {
+    match arg {
+        PathArg::Static { value, .. } => {
+            if is_valid_route_path(value) {
+                Prefix::Static(value.clone())
+            } else {
+                Prefix::Invalid
+            }
+        }
+        PathArg::Dynamic { .. } => Prefix::Dynamic,
+        PathArg::RegexUnsupported { .. } => Prefix::Unsupported,
+        PathArg::Missing { .. } => Prefix::Invalid,
+    }
+}
+
+fn receiver_ident(masked: &str, dot_pos: usize) -> Option<String> {
+    let bytes = masked.as_bytes();
+    let mut j = dot_pos;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    if j == 0 || !is_js_ident_byte(bytes[j - 1]) {
+        return None;
+    }
+    let end = j;
+    while j > 0 && is_js_ident_byte(bytes[j - 1]) {
+        j -= 1;
+    }
+    Some(masked[j..end].to_owned())
+}
+
+fn relative_module_literal_in_range(lex: &Lexed, start: usize, end: usize) -> bool {
+    lex.strings.iter().any(|literal| {
+        literal.start >= start
+            && literal.start < end
+            && literal
+                .value
+                .as_deref()
+                .is_some_and(|value| value.starts_with("./") || value.starts_with("../"))
+    })
+}
+
+fn route_method_from_ident(ident: &str) -> Option<RouteMethod> {
+    match ident {
+        "get" => Some(RouteMethod::One(Method::Get)),
+        "post" => Some(RouteMethod::One(Method::Post)),
+        "put" => Some(RouteMethod::One(Method::Put)),
+        "patch" => Some(RouteMethod::One(Method::Patch)),
+        "delete" => Some(RouteMethod::One(Method::Delete)),
+        "head" => Some(RouteMethod::One(Method::Head)),
+        "options" => Some(RouteMethod::One(Method::Options)),
+        "all" => Some(RouteMethod::All),
+        _ => None,
+    }
+}
+
+fn last_nonempty_arg(masked: &str, args: &[(usize, usize)]) -> Option<(usize, usize)> {
+    args.iter().rev().find_map(|&(s, e)| {
+        let (s, e) = trim_range(masked, s, e);
+        (s < e).then_some((s, e))
+    })
+}
+
+fn scan_calls(file: &ScannedFile, analysis: &DeclAnalysis) -> CallScan {
+    let masked = &file.lex.masked;
+    let bytes = masked.as_bytes();
+    let mut scan = CallScan {
+        routes: Vec::new(),
+        mounts: Vec::new(),
+        unresolved_mounts: Vec::new(),
+    };
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'.' {
+            i += 1;
+            continue;
+        }
+        let dot = i;
+        let ident_start = skip_ws(masked, dot + 1);
+        if ident_start >= bytes.len() || !is_js_ident_start(bytes[ident_start]) {
+            i += 1;
+            continue;
+        }
+        let mut ident_end = ident_start + 1;
+        while ident_end < bytes.len() && is_js_ident_byte(bytes[ident_end]) {
+            ident_end += 1;
+        }
+        let ident = &masked[ident_start..ident_end];
+        let is_use = ident == "use";
+        let route_method = route_method_from_ident(ident);
+        let is_route = ident == "route";
+        if !is_use && route_method.is_none() && !is_route {
+            i = ident_end;
+            continue;
+        }
+        let open = skip_ws(masked, ident_end);
+        if bytes.get(open) != Some(&b'(') {
+            i = ident_end;
+            continue;
+        }
+        let Some(close) = find_matching_masked(masked, open, b'(', b')') else {
+            i = ident_end;
+            continue;
+        };
+        let receiver = receiver_ident(masked, dot);
+        if is_use {
+            if let Some(receiver) = receiver {
+                parse_use_call(file, analysis, &receiver, open, close, &mut scan);
+            }
+            i = close + 1;
+            continue;
+        }
+        let Some(receiver) = receiver else {
+            i = close + 1;
+            continue;
+        };
+        if !matches!(
+            analysis.decls.get(&receiver),
+            Some(DeclKind::App | DeclKind::Router)
+        ) {
+            i = close + 1;
+            continue;
+        }
+        if is_route {
+            let args = split_top_level_masked(masked, open + 1, close);
+            let path = match args.first().copied() {
+                Some((s, e)) => parse_path_arg(&file.lex, masked, s, e),
+                None => PathArg::Missing { pos: close },
+            };
+            let mut chain_end = close + 1;
+            let mut k = skip_ws(masked, close + 1);
+            while bytes.get(k) == Some(&b'.') {
+                let m_start = skip_ws(masked, k + 1);
+                let Some((m_name, m_end)) = parse_ident_at(masked, m_start) else {
+                    break;
+                };
+                let Some(method) = route_method_from_ident(&m_name) else {
+                    break;
+                };
+                let m_open = skip_ws(masked, m_end);
+                if bytes.get(m_open) != Some(&b'(') {
+                    break;
+                }
+                let Some(m_close) = find_matching_masked(masked, m_open, b'(', b')') else {
+                    break;
+                };
+                let method_args = split_top_level_masked(masked, m_open + 1, m_close);
+                let handler = last_nonempty_arg(masked, &method_args);
+                scan.routes.push(RawRoute {
+                    receiver: receiver.clone(),
+                    method,
+                    path: path.clone(),
+                    call_start: dot,
+                    method_dot: k,
+                    call_close: m_close,
+                    handler,
+                });
+                chain_end = m_close + 1;
+                k = skip_ws(masked, m_close + 1);
+            }
+            i = chain_end.max(close + 1);
+            continue;
+        }
+        if let Some(method) = route_method {
+            let args = split_top_level_masked(masked, open + 1, close);
+            let path = match args.first().copied() {
+                Some((s, e)) => parse_path_arg(&file.lex, masked, s, e),
+                None => PathArg::Missing { pos: close },
+            };
+            let handler = if args.len() > 1 {
+                last_nonempty_arg(masked, &args[1..])
+            } else {
+                None
+            };
+            scan.routes.push(RawRoute {
+                receiver,
+                method,
+                path,
+                call_start: dot,
+                method_dot: dot,
+                call_close: close,
+                handler,
+            });
+        }
+        i = close + 1;
+    }
+    scan
+}
+
+fn parse_use_call(
+    file: &ScannedFile,
+    analysis: &DeclAnalysis,
+    receiver: &str,
+    open: usize,
+    close: usize,
+    scan: &mut CallScan,
+) {
+    let masked = &file.lex.masked;
+    let args = split_top_level_masked(masked, open + 1, close);
+    if args.is_empty() {
+        return;
+    }
+    let (first_s, first_e) = trim_range(&file.lex.no_comments, args[0].0, args[0].1);
+    let first_is_path =
+        lex_literal_any_at(&file.lex, first_s).is_some() || regex_at(&file.lex, first_s).is_some();
+    let (prefix, target_start) = if first_is_path {
+        let path_arg = parse_path_arg(&file.lex, masked, first_s, first_e);
+        (prefix_from_path_arg(&path_arg), 1)
+    } else {
+        (Prefix::Static(String::new()), 0)
+    };
+    let mut target: Option<String> = None;
+    let mut unresolved = false;
+    for &(s, e) in args.iter().skip(target_start) {
+        let (s, e) = trim_range(masked, s, e);
+        if s >= e {
+            continue;
+        }
+        let expr = trim_whitespace_slice(masked, s, e);
+        if is_simple_js_ident(expr) {
+            match analysis.decls.get(expr) {
+                Some(DeclKind::App | DeclKind::Router) => {
+                    target = Some(expr.to_owned());
+                }
+                Some(DeclKind::Import) => unresolved = true,
+                Some(DeclKind::Function | DeclKind::Other) => {}
+                None => {
+                    let lower = expr.to_ascii_lowercase();
+                    if lower.contains("router")
+                        || lower.contains("route")
+                        || lower.contains("api")
+                        || lower.contains("controller")
+                    {
+                        unresolved = true;
+                    }
+                }
+            }
+            continue;
+        }
+        let lower = expr.to_ascii_lowercase();
+        if relative_module_literal_in_range(&file.lex, s, e)
+            || lower.contains("router")
+            || lower.contains("routes")
+        {
+            unresolved = true;
+        }
+    }
+    if let Some(child) = target {
+        scan.mounts.push(RawMount {
+            parent: receiver.to_owned(),
+            child,
+            prefix,
+        });
+    } else if unresolved {
+        scan.unresolved_mounts.push(UnresolvedMount { prefix });
+    }
+}
+
+fn combine_prefix(parent: &Prefix, edge: &Prefix) -> Option<Prefix> {
+    if matches!(parent, Prefix::Dynamic) || matches!(edge, Prefix::Dynamic) {
+        return Some(Prefix::Dynamic);
+    }
+    if matches!(parent, Prefix::Invalid) || matches!(edge, Prefix::Invalid) {
+        return Some(Prefix::Invalid);
+    }
+    if matches!(parent, Prefix::Unsupported) || matches!(edge, Prefix::Unsupported) {
+        return Some(Prefix::Unsupported);
+    }
+    let (Prefix::Static(a), Prefix::Static(b)) = (parent, edge) else {
+        return None;
+    };
+    let joined = if b.is_empty() {
+        a.clone()
+    } else if a.is_empty() {
+        b.clone()
+    } else {
+        join_route_paths(a, b)
+    };
+    if joined.len() > 256 {
+        return None;
+    }
+    Some(Prefix::Static(joined))
+}
+
+fn join_route_paths(prefix: &str, path: &str) -> String {
+    if path.is_empty() {
+        return prefix.to_owned();
+    }
+    if prefix.is_empty() || prefix == "/" {
+        return path.to_owned();
+    }
+    let base = prefix.trim_end_matches('/');
+    if path == "/" {
+        format!("{base}/")
+    } else if path.starts_with('/') {
+        format!("{base}{path}")
+    } else {
+        format!("{base}/{path}")
+    }
+}
+
+fn resolve_prefixes(
+    analysis: &DeclAnalysis,
+    mounts: &[RawMount],
+) -> (HashMap<String, Vec<Prefix>>, HashSet<String>) {
+    let mut nodes: BTreeSet<String> = BTreeSet::new();
+    for (name, kind) in &analysis.decls {
+        if matches!(kind, DeclKind::App | DeclKind::Router) {
+            nodes.insert(name.clone());
+        }
+    }
+    for mount in mounts {
+        nodes.insert(mount.parent.clone());
+        nodes.insert(mount.child.clone());
+    }
+    let mut incoming_count: HashMap<String, usize> = HashMap::new();
+    let mut outgoing: HashMap<String, Vec<(String, Prefix)>> = HashMap::new();
+    for mount in mounts {
+        if mount.parent == mount.child {
+            continue;
+        }
+        *incoming_count.entry(mount.child.clone()).or_insert(0) += 1;
+        outgoing
+            .entry(mount.parent.clone())
+            .or_default()
+            .push((mount.child.clone(), mount.prefix.clone()));
+    }
+    let mut prefixes: HashMap<String, BTreeSet<Prefix>> = HashMap::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for node in &nodes {
+        if incoming_count.get(node).copied().unwrap_or(0) == 0
+            && prefixes
+                .entry(node.clone())
+                .or_default()
+                .insert(Prefix::Static(String::new()))
+        {
+            queue.push_back(node.clone());
+        }
+    }
+    let mut budget = 4096usize;
+    while let Some(node) = queue.pop_front() {
+        if budget == 0 {
+            break;
+        }
+        let Some(parent_prefixes) = prefixes.get(&node).cloned() else {
+            continue;
+        };
+        let edges = outgoing.get(&node).cloned().unwrap_or_default();
+        for (child, edge_prefix) in edges {
+            for parent_prefix in &parent_prefixes {
+                if budget == 0 {
+                    break;
+                }
+                let Some(combined) = combine_prefix(parent_prefix, &edge_prefix) else {
+                    continue;
+                };
+                let set = prefixes.entry(child.clone()).or_default();
+                if set.len() >= 16 {
+                    continue;
+                }
+                if set.insert(combined) {
+                    budget = budget.saturating_sub(1);
+                    queue.push_back(child.clone());
+                }
+            }
+        }
+    }
+    // Exported routers with no in-file mount are impossible to resolve
+    // cross-file; mark them so their local routes fail closed.
+    let mut exported_unmounted = HashSet::new();
+    for (name, kind) in &analysis.decls {
+        if *kind == DeclKind::Router
+            && analysis.exported_names.contains(name)
+            && incoming_count.get(name).copied().unwrap_or(0) == 0
+        {
+            exported_unmounted.insert(name.clone());
+        }
+    }
+    let resolved = nodes
+        .into_iter()
+        .map(|node| {
+            let mut set = prefixes.remove(&node).unwrap_or_default();
+            if set.is_empty() {
+                set.insert(Prefix::Static(String::new()));
+            }
+            (node, set.into_iter().collect())
+        })
+        .collect();
+    (resolved, exported_unmounted)
+}
+
+struct ScannedFile {
+    rel: String,
+    lex: Lexed,
+    lines: LineMap,
+}
+
+fn expand_methods(method: RouteMethod) -> Vec<Method> {
+    match method {
+        RouteMethod::One(method) => vec![method],
+        RouteMethod::All => METHOD_ORDER.to_vec(),
+    }
+}
+
+fn push_route_exclusion(
+    exclusions: &mut Vec<AdapterExclusion>,
+    seen: &mut HashSet<RouteKey>,
+    method: Method,
+    path: &str,
+    reason: &str,
+) {
+    let (path, reason) = if is_valid_route_path(path) {
+        (path, reason)
+    } else {
+        (INVALID_PATH, REASON_INVALID_URL)
+    };
+    if seen.insert(route_key(method, path)) {
+        exclusions.push(AdapterExclusion::new(method, path, reason));
+    }
+}
+
+fn select_operation_citation(
+    file: &ScannedFile,
+    raw: &RawRoute,
+    method: Method,
+    path: &str,
+) -> Option<Citation> {
+    let lines = &file.lines;
+    let outer_start = lines.line_index(raw.call_start);
+    let outer_end = lines.line_index(raw.call_close);
+    let method_line = lines.line_index(raw.method_dot);
+    let path_line = lines.line_index(raw.path.pos());
+    let mut windows = vec![
+        (outer_start, outer_end),
+        (path_line.min(method_line), path_line.max(method_line)),
+        (path_line, outer_end),
+        (outer_start, path_line),
+        (method_line, outer_end),
+        (method_line, method_line),
+        (path_line, path_line),
+    ];
+    windows.sort_by_key(|&(start, end)| (end.saturating_sub(start), start, end));
+    windows.dedup();
+    for (start, end) in windows {
+        if end < start || end - start > MAX_SPAN_LINE_DIFF as usize {
+            continue;
+        }
+        let citation = lines.citation(&file.rel, start, end);
+        let stripped = strip_comments_in(&citation.snippet, AnchorLanguage::JavaScript);
+        if operation_anchor_matches_in(&stripped, method.as_str(), path, AnchorLanguage::JavaScript)
+        {
+            return Some(citation);
+        }
+    }
+    None
+}
+
+fn resolve_handler(
+    file: &ScannedFile,
+    raw: &RawRoute,
+    handlers: &HashMap<String, HandlerDecl>,
+    known_schemas: &HashSet<String>,
+    operation: &Citation,
+) -> (Citation, Vec<String>, bool) {
+    let Some((s, e)) = raw.handler else {
+        return (operation.clone(), Vec::new(), true);
+    };
+    let (s, e) = trim_range(&file.lex.no_comments, s, e);
+    let expr = trim_whitespace_slice(&file.lex.no_comments, s, e);
+    if is_simple_js_ident(expr) {
+        if let Some(decl) = handlers.get(expr) {
+            let slice = file
+                .lex
+                .no_comments
+                .get(decl.start..decl.body_end.min(file.lex.no_comments.len()))
+                .unwrap_or("");
+            let (seeds, known) = extract_handler_seeds(slice, known_schemas);
+            return (decl.citation.clone(), seeds, !known);
+        }
+        return (operation.clone(), Vec::new(), true);
+    }
+    let slice = file
+        .lex
+        .no_comments
+        .get(s..e.min(file.lex.no_comments.len()))
+        .unwrap_or("");
+    let (seeds, known) = extract_handler_seeds(slice, known_schemas);
+    (operation.clone(), seeds, !known)
+}
+
+fn exclusion_for_mount(prefix: &Prefix) -> (Method, String, &'static str) {
+    match prefix {
+        Prefix::Dynamic => (Method::Get, DYNAMIC_PATH.to_owned(), REASON_DYNAMIC_URL),
+        Prefix::Invalid => (Method::Get, INVALID_PATH.to_owned(), REASON_INVALID_URL),
+        Prefix::Unsupported => (
+            Method::Get,
+            UNSUPPORTED_PATH.to_owned(),
+            REASON_UNSUPPORTED_PATH,
+        ),
+        Prefix::Static(prefix) => {
+            if prefix.is_empty() || prefix == "/" {
+                (
+                    Method::Get,
+                    UNRESOLVED_MOUNT_SEGMENT.to_owned(),
+                    REASON_MOUNTED_ROUTER_UNRESOLVED,
+                )
+            } else if is_valid_route_path(prefix) {
+                (
+                    Method::Get,
+                    join_route_paths(prefix.trim_end_matches('/'), UNRESOLVED_MOUNT_SEGMENT),
+                    REASON_MOUNTED_ROUTER_UNRESOLVED,
+                )
+            } else {
+                (Method::Get, INVALID_PATH.to_owned(), REASON_INVALID_URL)
+            }
+        }
+    }
+}
+
+fn discover_repo(
+    repo: &Path,
+    includes: &[GlobPattern],
+    options: DiscoverOptions,
+) -> Result<AdapterDiscovery, AdapterError> {
+    let (files, mut exclusions) = collect_js_files(repo, includes, options.include_tests)?;
+    let mut scanned = Vec::with_capacity(files.len());
+    for (rel, path) in files {
+        let source = fs::read_to_string(&path)
+            .map_err(|err| AdapterError::new(format!("express: failed to read {rel}: {err}")))?;
+        let lines = LineMap::new(&source);
+        let lex = lex_js(&source);
+        scanned.push(ScannedFile { rel, lex, lines });
+    }
+
+    // Phase 1.5 schemas first so handler seed extraction can filter by
+    // discovered interface/type names.
+    let mut raw_drafts = Vec::new();
+    let mut seen_schema_names = HashSet::new();
+    for file in &scanned {
+        for draft in scan_ts_schemas(&file.lex, &file.lines, &file.rel) {
+            if seen_schema_names.insert(draft.name.clone()) {
+                raw_drafts.push(draft);
+            }
+        }
+    }
+    let resolved_drafts = resolve_ts_schema_drafts(&raw_drafts);
+    let known_schemas: HashSet<String> = resolved_drafts
+        .iter()
+        .map(|draft| draft.name.clone())
+        .collect();
+    let mut schemas: Vec<AdapterSchema> = resolved_drafts
+        .into_iter()
+        .map(TsSchemaDraft::into_adapter_schema)
+        .collect();
+    schemas.sort_by(|left, right| left.name.cmp(&right.name));
+
+    let mut routes = Vec::new();
+    let mut seen_routes = HashSet::new();
+    let mut seen_route_exclusions = HashSet::new();
+    for file in &scanned {
+        let analysis = collect_decls(&file.lex);
+        let handlers = scan_handler_decls(&file.lex, &file.lines, &file.rel);
+        let scan = scan_calls(file, &analysis);
+        let (prefixes, exported_unmounted) = resolve_prefixes(&analysis, &scan.mounts);
+
+        for unresolved in &scan.unresolved_mounts {
+            let (method, path, reason) = exclusion_for_mount(&unresolved.prefix);
+            push_route_exclusion(
+                &mut exclusions,
+                &mut seen_route_exclusions,
+                method,
+                &path,
+                reason,
+            );
+        }
+
+        for raw in &scan.routes {
+            let methods = expand_methods(raw.method);
+            let receiver_prefixes = prefixes
+                .get(&raw.receiver)
+                .cloned()
+                .unwrap_or_else(|| vec![Prefix::Static(String::new())]);
+            let exported_unmounted_router = exported_unmounted.contains(&raw.receiver);
+            let local_static = match &raw.path {
+                PathArg::Static { value, .. } if is_valid_route_path(value) => Some(value.clone()),
+                _ => None,
+            };
+            for prefix in &receiver_prefixes {
+                match &raw.path {
+                    PathArg::Dynamic { .. } => {
+                        for method in &methods {
+                            push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_route_exclusions,
+                                *method,
+                                DYNAMIC_PATH,
+                                REASON_DYNAMIC_URL,
+                            );
+                        }
+                        continue;
+                    }
+                    PathArg::RegexUnsupported { .. } => {
+                        for method in &methods {
+                            push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_route_exclusions,
+                                *method,
+                                UNSUPPORTED_PATH,
+                                REASON_UNSUPPORTED_PATH,
+                            );
+                        }
+                        continue;
+                    }
+                    PathArg::Missing { .. } => {
+                        for method in &methods {
+                            push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_route_exclusions,
+                                *method,
+                                INVALID_PATH,
+                                REASON_MISSING_PATH,
+                            );
+                        }
+                        continue;
+                    }
+                    PathArg::Static { .. } if local_static.is_none() => {
+                        for method in &methods {
+                            push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_route_exclusions,
+                                *method,
+                                INVALID_PATH,
+                                REASON_INVALID_URL,
+                            );
+                        }
+                        continue;
+                    }
+                    PathArg::Static { .. } => {}
+                }
+                if exported_unmounted_router {
+                    let path = local_static.as_deref().unwrap_or(INVALID_PATH);
+                    for method in &methods {
+                        push_route_exclusion(
+                            &mut exclusions,
+                            &mut seen_route_exclusions,
+                            *method,
+                            path,
+                            REASON_MOUNTED_ROUTER_UNRESOLVED,
+                        );
+                    }
+                    continue;
+                }
+                let path = match prefix {
+                    Prefix::Static(prefix) => {
+                        let joined =
+                            join_route_paths(prefix, local_static.as_deref().unwrap_or("/"));
+                        if is_valid_route_path(&joined) {
+                            joined
+                        } else {
+                            for method in &methods {
+                                push_route_exclusion(
+                                    &mut exclusions,
+                                    &mut seen_route_exclusions,
+                                    *method,
+                                    INVALID_PATH,
+                                    REASON_INVALID_URL,
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                    Prefix::Dynamic => {
+                        for method in &methods {
+                            push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_route_exclusions,
+                                *method,
+                                DYNAMIC_PATH,
+                                REASON_DYNAMIC_URL,
+                            );
+                        }
+                        continue;
+                    }
+                    Prefix::Invalid => {
+                        for method in &methods {
+                            push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_route_exclusions,
+                                *method,
+                                INVALID_PATH,
+                                REASON_INVALID_URL,
+                            );
+                        }
+                        continue;
+                    }
+                    Prefix::Unsupported => {
+                        for method in &methods {
+                            push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_route_exclusions,
+                                *method,
+                                UNSUPPORTED_PATH,
+                                REASON_UNSUPPORTED_PATH,
+                            );
+                        }
+                        continue;
+                    }
+                };
+                for method in &methods {
+                    let Some(operation_citation) =
+                        select_operation_citation(file, raw, *method, &path)
+                    else {
+                        push_route_exclusion(
+                            &mut exclusions,
+                            &mut seen_route_exclusions,
+                            *method,
+                            &path,
+                            REASON_OPERATION_SPAN_CAP,
+                        );
+                        continue;
+                    };
+                    if !seen_routes.insert(route_key(*method, &path)) {
+                        continue;
+                    }
+                    let (handler_citation, seeds, seed_unknown) =
+                        resolve_handler(file, raw, &handlers, &known_schemas, &operation_citation);
+                    routes.push(
+                        AdapterRoute::new(
+                            *method,
+                            path.clone(),
+                            Transport::Http,
+                            operation_citation,
+                            handler_citation,
+                        )
+                        .with_schema_seeds(seeds, seed_unknown),
+                    );
+                }
+            }
+        }
+    }
+
+    exclusions.retain(|exclusion| {
+        exclusion.is_test_code()
+            || !seen_routes.contains(&route_key(exclusion.method, &exclusion.path))
+    });
+    exclusions.sort_by(|left, right| {
+        (left.path.as_str(), left.reason.as_str(), left.method.rank()).cmp(&(
+            right.path.as_str(),
+            right.reason.as_str(),
+            right.method.rank(),
+        ))
+    });
+
+    Ok(AdapterDiscovery {
+        routes,
+        schemas,
+        exclusions,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::adapters::{AdapterAnchorRules, AdapterRegistry};
+    use crate::app::App;
+    use crate::core::discovery::DiscoverySource;
+    use crate::core::evidence::ElementKind;
+    use crate::core::fragment::SourceKind;
+    use crate::io::citation_reader::{AnchorRules, AnchorTarget, CitationReader, ElementRequest};
+
+    fn write_repo(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempdir().expect("tempdir");
+        for (rel, content) in files {
+            let path = dir.path().join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(&path, content).expect("write fixture");
+        }
+        let root = dir.path().to_path_buf();
+        (dir, root)
+    }
+
+    fn discover(repo: &Path, includes: &[GlobPattern]) -> AdapterDiscovery {
+        ExpressAdapter
+            .discover(repo, includes)
+            .expect("discover fixture")
+    }
+
+    fn discover_options(
+        repo: &Path,
+        includes: &[GlobPattern],
+        options: DiscoverOptions,
+    ) -> AdapterDiscovery {
+        ExpressAdapter
+            .discover_with_options(repo, includes, options)
+            .expect("discover fixture")
+    }
+
+    fn find_route<'a>(
+        discovery: &'a AdapterDiscovery,
+        method: Method,
+        path: &str,
+    ) -> &'a AdapterRoute {
+        discovery
+            .routes
+            .iter()
+            .find(|route| route.method == method && route.path == path)
+            .unwrap_or_else(|| {
+                let found: Vec<String> = discovery
+                    .routes
+                    .iter()
+                    .map(|route| format!("{} {}", route.method.as_str(), route.path))
+                    .collect();
+                panic!("missing route {} {path}; found {found:?}", method.as_str())
+            })
+    }
+
+    fn find_exclusion<'a>(
+        discovery: &'a AdapterDiscovery,
+        method: Method,
+        path: &str,
+    ) -> &'a AdapterExclusion {
+        discovery
+            .exclusions
+            .iter()
+            .find(|exclusion| exclusion.method == method && exclusion.path == path)
+            .unwrap_or_else(|| {
+                let found: Vec<String> = discovery
+                    .exclusions
+                    .iter()
+                    .map(|exclusion| {
+                        format!(
+                            "{} {} ({})",
+                            exclusion.method.as_str(),
+                            exclusion.path,
+                            exclusion.reason
+                        )
+                    })
+                    .collect();
+                panic!(
+                    "missing exclusion {} {path}; found {found:?}",
+                    method.as_str()
+                )
+            })
+    }
+
+    fn assert_citation_matches(repo: &Path, citation: &Citation) {
+        let content = fs::read_to_string(repo.join(&citation.file)).expect("read cited file");
+        let lines: Vec<&str> = content
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .collect();
+        let start = citation.start_line as usize;
+        let end = citation.end_line as usize;
+        assert!(start >= 1, "start_line must be 1-based: {citation:?}");
+        assert!(end >= start, "end_line < start_line: {citation:?}");
+        assert!(
+            end - start <= MAX_SPAN_LINE_DIFF as usize,
+            "span exceeds cap: {citation:?}"
+        );
+        assert!(end <= lines.len(), "span beyond file: {citation:?}");
+        let expected = lines[start - 1..end].join("\n");
+        assert_eq!(
+            citation.snippet, expected,
+            "snippet must match source lines exactly: {citation:?}"
+        );
+    }
+
+    fn assert_operation_citation_passes_gate(repo: &Path, route: &AdapterRoute) {
+        let reader = CitationReader::new(repo).expect("citation reader");
+        let rules = AnchorRules::empty();
+        let citation = route.operation_citation.clone();
+        let request = ElementRequest::new(
+            route.task_id(),
+            ElementKind::Operation,
+            "/paths",
+            SourceKind::LlmDraft,
+            citation,
+            AnchorTarget::operation(route.method.as_str(), &route.path),
+        );
+        let result = reader.verify_element_citation(&request, &rules);
+        assert!(
+            result.is_kept(),
+            "operation citation must pass gate for {} {}: {result:?}",
+            route.method.as_str(),
+            route.path
+        );
+    }
+
+    fn assert_all_citations(repo: &Path, discovery: &AdapterDiscovery) {
+        for route in &discovery.routes {
+            assert_eq!(route.discovery_source, DiscoverySource::AdapterStatic);
+            assert_citation_matches(repo, &route.operation_citation);
+            assert_citation_matches(repo, &route.handler_citation);
+            assert_operation_citation_passes_gate(repo, route);
+        }
+        for schema in &discovery.schemas {
+            assert_citation_matches(repo, &schema.declaration_span);
+            for span in schema.property_spans.values() {
+                assert_citation_matches(repo, span);
+            }
+        }
+    }
+
+    const SIMPLE_APP: &str = r#"const express = require('express');
+const app = express();
+
+function health(req, res) {
+  res.json({ ok: true });
+}
+
+const createUser = async (req, res) => {
+  res.status(201).json({ id: 1 });
+};
+
+async function listUsers(req, res) {
+  res.json([]);
+}
+
+app.get('/health', health);
+app.post('/users', createUser);
+app.get('/users', listUsers);
+"#;
+
+    #[test]
+    fn detects_express_package_and_js_sources() {
+        let (_dir, pkg) = write_repo(&[(
+            "package.json",
+            "{\"dependencies\":{\"express\":\"^4.18.0\"}}\n",
+        )]);
+        assert!(ExpressAdapter.detect(&pkg));
+
+        let (_dir, types_pkg) = write_repo(&[(
+            "package.json",
+            "{\"devDependencies\":{\"@types/express\":\"^4.17.21\"}}\n",
+        )]);
+        assert!(ExpressAdapter.detect(&types_pkg));
+
+        let (_dir, js_require) = write_repo(&[(
+            "src/app.js",
+            "const express = require('express');\nconst app = express();\n",
+        )]);
+        assert!(ExpressAdapter.detect(&js_require));
+
+        let (_dir, ts_import) = write_repo(&[(
+            "src/app.ts",
+            "import express from 'express';\nconst app = express();\n",
+        )]);
+        assert!(ExpressAdapter.detect(&ts_import));
+
+        let (_dir, factory_route) = write_repo(&[(
+            "server.js",
+            "const app = express();\napp.get('/health', handler);\n",
+        )]);
+        assert!(ExpressAdapter.detect(&factory_route));
+
+        let (_dir, plain_js) = write_repo(&[("src/util.js", "console.log('hello');\n")]);
+        assert!(!ExpressAdapter.detect(&plain_js));
+
+        let (_dir, comment_only) = write_repo(&[(
+            "src/comment.js",
+            "// require('express')\n// app.get('/fake', h);\n",
+        )]);
+        assert!(!ExpressAdapter.detect(&comment_only));
+
+        assert!(!ExpressAdapter.detect(Path::new("/nonexistent/nasca-express")));
+    }
+
+    #[test]
+    fn discovers_simple_routes_and_resolves_handlers() {
+        let (_dir, repo) = write_repo(&[("src/app.js", SIMPLE_APP)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.routes.len(), 3, "{:?}", discovery.routes);
+        assert!(discovery.schemas.is_empty());
+        assert!(
+            discovery.exclusions.is_empty(),
+            "{:?}",
+            discovery.exclusions
+        );
+
+        let health = find_route(&discovery, Method::Get, "/health");
+        assert_eq!(health.transport, Transport::Http);
+        assert!(health.handler_citation.snippet.contains("function health"));
+        assert!(
+            health
+                .handler_citation
+                .snippet
+                .contains("res.json({ ok: true });")
+                || health.handler_citation.snippet.contains("function health")
+        );
+
+        let create = find_route(&discovery, Method::Post, "/users");
+        assert!(create.handler_citation.snippet.contains("const createUser"));
+        let list = find_route(&discovery, Method::Get, "/users");
+        assert!(
+            list.handler_citation
+                .snippet
+                .contains("async function listUsers")
+        );
+
+        assert_all_citations(&repo, &discovery);
+        assert!(
+            health
+                .operation_citation
+                .snippet
+                .contains("app.get('/health', health)")
+        );
+    }
+
+    #[test]
+    fn mounts_same_file_routers_with_nested_prefixes_and_no_prefix() {
+        let source = r#"const express = require('express');
+const app = express();
+const api = express.Router();
+const v1 = express.Router();
+const books = express.Router();
+const shared = express.Router();
+
+function listBooks(req, res) { res.json([]); }
+function ping(req, res) { res.json({ ok: true }); }
+function health(req, res) { res.json({ ok: true }); }
+
+books.get('/all', listBooks);
+v1.get('/books', listBooks);
+api.use('/v1', v1);
+shared.get('/ping', ping);
+app.get('/health', health);
+app.use('/api', api);
+app.use(books);
+app.use('/a', shared);
+app.use('/b', shared);
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", source)]);
+        let discovery = discover(&repo, &[]);
+
+        find_route(&discovery, Method::Get, "/api/v1/books");
+        find_route(&discovery, Method::Get, "/all");
+        find_route(&discovery, Method::Get, "/a/ping");
+        find_route(&discovery, Method::Get, "/b/ping");
+        find_route(&discovery, Method::Get, "/health");
+        assert!(
+            discovery.exclusions.is_empty(),
+            "{:?}",
+            discovery.exclusions
+        );
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn supports_chained_routes_and_all_methods() {
+        let source = r#"const express = require('express');
+const app = express();
+
+function listBooks(req, res) { res.json([]); }
+function createBook(req, res) { res.status(201).json({}); }
+function anyHandler(req, res) { res.json({ ok: true }); }
+
+app.route('/books').get(listBooks).post(createBook);
+app.all('/any', anyHandler);
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", source)]);
+        let discovery = discover(&repo, &[]);
+
+        find_route(&discovery, Method::Get, "/books");
+        find_route(&discovery, Method::Post, "/books");
+        for method in METHOD_ORDER {
+            find_route(&discovery, method, "/any");
+        }
+        assert_eq!(discovery.routes.len(), 9);
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn comments_strings_templates_and_regex_paths_are_safe() {
+        let source = r#"const express = require('express');
+const app = express();
+
+/* app.get('/block-fake', handler); */
+// app.post('/line-fake', handler);
+const s = "app.get('/string-fake', handler)";
+const t = `app.put('/template-fake', handler)`;
+const re = /https?:\/\/example\.com/;
+const routeRegex = /app\.delete\('\/regex-fake', handler\)/;
+if (x) /secretField/.test(y);
+if (x) {} /404/.test(y);
+const division = a++ / b; // app.get('/division-comment-fake', handler)
+const r = /a/;// app.get('/slash-comment-fake', handler)
+const s = /a/ /* app.get('/block-comment-fake', handler) */
+const multiplied = /a/*2;
+
+function handler(req, res) { res.json({}); }
+
+app.get(`/users/${id}`, handler);
+app.get(/^\/regex\/\d+$/, handler);
+app.get('/real', handler);
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", source)]);
+        let discovery = discover(&repo, &[]);
+
+        assert_eq!(discovery.routes.len(), 1);
+        find_route(&discovery, Method::Get, "/real");
+        let dynamic = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(dynamic.reason, "dynamic_url");
+        let unsupported = find_exclusion(&discovery, Method::Get, UNSUPPORTED_PATH);
+        assert_eq!(unsupported.reason, "unsupported_path");
+        for fake in [
+            "/block-fake",
+            "/line-fake",
+            "/string-fake",
+            "/template-fake",
+            "/regex-fake",
+            "/division-comment-fake",
+            "/slash-comment-fake",
+            "/block-comment-fake",
+        ] {
+            assert!(
+                discovery.routes.iter().all(|route| route.path != fake),
+                "fake route {fake} must not be discovered"
+            );
+        }
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn unresolved_cross_file_mounts_emit_exclusions_and_exported_routers_fail_closed() {
+        let app = r#"const express = require('express');
+const app = express();
+const imported = require('./imported');
+
+app.use('/users', require('./users'));
+app.use('/imported', imported);
+app.use('/products', productRouter(deps.products));
+"#;
+        let routes = r#"const express = require('express');
+const router = express.Router();
+function listUsers(req, res) { res.json([]); }
+router.get('/list', listUsers);
+module.exports = router;
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", app), ("src/routes.js", routes)]);
+        let discovery = discover(&repo, &[]);
+
+        assert!(
+            discovery.routes.iter().all(|route| route.path != "/list"),
+            "exported unmounted router route must fail closed: {:?}",
+            discovery.routes
+        );
+        let users = find_exclusion(
+            &discovery,
+            Method::Get,
+            "/users/<mounted-router-unresolved>",
+        );
+        assert_eq!(users.reason, "mounted_router_unresolved");
+        let imported = find_exclusion(
+            &discovery,
+            Method::Get,
+            "/imported/<mounted-router-unresolved>",
+        );
+        assert_eq!(imported.reason, "mounted_router_unresolved");
+        let products = find_exclusion(
+            &discovery,
+            Method::Get,
+            "/products/<mounted-router-unresolved>",
+        );
+        assert_eq!(products.reason, "mounted_router_unresolved");
+        let exported = find_exclusion(&discovery, Method::Get, "/list");
+        assert_eq!(exported.reason, "mounted_router_unresolved");
+    }
+
+    #[test]
+    fn discovers_typescript_interfaces_with_property_metadata() {
+        let source = r#"export interface Profile {
+  bio?: string;
+  age: number | null;
+  active: boolean;
+  tags: string[];
+  meta: Record<string, unknown>;
+  role: 'admin' | 'user';
+  owner: Owner;
+}
+
+export interface UserResponse extends Profile {
+  id: string;
+}
+
+export type CreateUserRequest = {
+  name: string;
+  nickname?: string;
+  count: number;
+  items: Owner[];
+};
+"#;
+        let (_dir, repo) = write_repo(&[("src/types.ts", source)]);
+        let discovery = discover(&repo, &[]);
+
+        let names: Vec<&str> = discovery
+            .schemas
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .collect();
+        assert_eq!(names, ["CreateUserRequest", "Profile", "UserResponse"]);
+
+        let profile = discovery
+            .schemas
+            .iter()
+            .find(|schema| schema.name == "Profile")
+            .unwrap();
+        assert_eq!(profile.source_kind, SourceKind::DeterministicStatic);
+        assert!(!profile.property_metadata["bio"].required);
+        assert_eq!(
+            profile.property_metadata["bio"].schema_type,
+            SchemaType::String
+        );
+        assert!(!profile.property_metadata["age"].required);
+        assert_eq!(
+            profile.property_metadata["age"].schema_type,
+            SchemaType::Number
+        );
+        assert_eq!(
+            profile.property_metadata["active"].schema_type,
+            SchemaType::Boolean
+        );
+        assert_eq!(
+            profile.property_metadata["tags"].schema_type,
+            SchemaType::Array
+        );
+        assert_eq!(
+            profile.property_metadata["tags"].item_type,
+            Some(SchemaType::String)
+        );
+        assert_eq!(
+            profile.property_metadata["meta"].schema_type,
+            SchemaType::Object
+        );
+        assert_eq!(
+            profile.property_metadata["role"].schema_type,
+            SchemaType::String
+        );
+        assert_eq!(
+            profile.property_metadata["owner"].type_name.as_deref(),
+            Some("Owner")
+        );
+        assert_eq!(profile.property_metadata["owner"].type_refs, ["Owner"]);
+
+        let inherited = discovery
+            .schemas
+            .iter()
+            .find(|schema| schema.name == "UserResponse")
+            .unwrap();
+        assert!(inherited.property_metadata.contains_key("bio"));
+        assert!(inherited.property_metadata.contains_key("id"));
+        assert!(inherited.property_metadata["id"].required);
+
+        let create = discovery
+            .schemas
+            .iter()
+            .find(|schema| schema.name == "CreateUserRequest")
+            .unwrap();
+        assert!(!create.property_metadata["nickname"].required);
+        assert_eq!(
+            create.property_metadata["items"].schema_type,
+            SchemaType::Array
+        );
+        assert_eq!(create.property_metadata["items"].type_refs, ["Owner"]);
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn handler_request_response_generics_seed_schemas() {
+        let source = r#"import express from 'express';
+import { Request, Response } from 'express';
+
+export interface CreateRunner {
+  name: string;
+}
+
+export interface RunnerResponse {
+  id: string;
+}
+
+export async function createRunner(
+  req: Request<{}, RunnerResponse, CreateRunner>,
+  res: Response<RunnerResponse>
+) {
+  res.status(201).json({});
+}
+
+const app = express();
+app.post('/runners', createRunner);
+app.get('/plain', function plain(req, res) { res.send('ok'); });
+app.get('/inline', (req, res) => { res.json({}); });
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.ts", source)]);
+        let discovery = discover(&repo, &[]);
+
+        let create = find_route(&discovery, Method::Post, "/runners");
+        assert_eq!(
+            create.schema_seeds,
+            ["CreateRunner".to_owned(), "RunnerResponse".to_owned()]
+        );
+        assert!(!create.schema_seed_unknown);
+        assert!(
+            create
+                .handler_citation
+                .snippet
+                .contains("async function createRunner")
+        );
+
+        let plain = find_route(&discovery, Method::Get, "/plain");
+        assert!(plain.schema_seed_unknown);
+        assert!(plain.schema_seeds.is_empty());
+
+        let inline = find_route(&discovery, Method::Get, "/inline");
+        assert!(inline.schema_seed_unknown);
+        assert_eq!(inline.handler_citation, inline.operation_citation);
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn test_code_is_excluded_by_default_and_included_on_option() {
+        let production = r#"const express = require('express');
+const app = express();
+function h(req, res) { res.json({}); }
+app.get('/prod', h);
+"#;
+        let test_file = r#"const express = require('express');
+const app = express();
+function h(req, res) { res.json({}); }
+app.get('/from-test', h);
+"#;
+        let spec_file = r#"import express from 'express';
+const app = express();
+function h(req: any, res: any) { res.json({}); }
+app.post('/from-spec', h);
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/app.js", production),
+            ("tests/app.test.js", test_file),
+            ("src/app.spec.ts", spec_file),
+            ("__tests__/extra.js", test_file),
+        ]);
+
+        let default = discover(&repo, &[]);
+        assert_eq!(default.routes.len(), 1);
+        find_route(&default, Method::Get, "/prod");
+        let test_paths: Vec<(&str, &str)> = default
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.is_test_code())
+            .map(|exclusion| (exclusion.path.as_str(), exclusion.reason.as_str()))
+            .collect();
+        assert_eq!(
+            test_paths,
+            [
+                ("__tests__/extra.js", "test_code"),
+                ("src/app.spec.ts", "test_code"),
+                ("tests/app.test.js", "test_code"),
+            ]
+        );
+
+        let with_tests =
+            discover_options(&repo, &[], DiscoverOptions::new().with_include_tests(true));
+        find_route(&with_tests, Method::Get, "/prod");
+        find_route(&with_tests, Method::Get, "/from-test");
+        find_route(&with_tests, Method::Post, "/from-spec");
+        assert!(
+            with_tests
+                .exclusions
+                .iter()
+                .all(|exclusion| !exclusion.is_test_code())
+        );
+    }
+
+    #[test]
+    fn skips_dependency_build_and_hidden_directories() {
+        let app = r#"const express = require('express');
+const app = express();
+function h(req, res) { res.json({}); }
+app.get('/ok', h);
+"#;
+        let fake = r#"const express = require('express');
+const app = express();
+function h(req, res) { res.json({}); }
+app.get('/fake', h);
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/app.js", app),
+            ("node_modules/pkg/index.js", fake),
+            ("dist/index.js", fake),
+            ("build/index.js", fake),
+            ("coverage/index.js", fake),
+            ("vendor/index.js", fake),
+            (".hidden/index.js", fake),
+            ("__mocks__/index.js", fake),
+        ]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.routes.len(), 1);
+        find_route(&discovery, Method::Get, "/ok");
+        assert!(
+            discovery.exclusions.is_empty(),
+            "{:?}",
+            discovery.exclusions
+        );
+    }
+
+    #[test]
+    fn dedupes_routes_and_exclusions_deterministically() {
+        let a = r#"const express = require('express');
+const app = express();
+function h(req, res) { res.json({}); }
+app.get('/same', h);
+app.get(`/dyn/${id}`, h);
+"#;
+        let b = r#"const express = require('express');
+const app = express();
+function h(req, res) { res.json({}); }
+app.get('/same', h);
+app.get('/other', h);
+app.get(`/dyn-b/${id}`, h);
+"#;
+        let (_dir, repo) = write_repo(&[("src/a.js", a), ("src/b.js", b)]);
+        let first = discover(&repo, &[]);
+        let second = discover(&repo, &[]);
+        assert_eq!(first, second);
+        assert_eq!(first.routes.len(), 2);
+        assert_eq!(
+            first
+                .routes
+                .iter()
+                .map(|route| route.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/same", "/other"]
+        );
+        let same = find_route(&first, Method::Get, "/same");
+        assert_eq!(same.operation_citation.file, "src/a.js");
+        assert_eq!(
+            first
+                .routes
+                .iter()
+                .filter(|route| route.path == "/same")
+                .count(),
+            1
+        );
+        let dynamic_count = first
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.reason == "dynamic_url")
+            .count();
+        assert_eq!(dynamic_count, 1);
+    }
+
+    #[test]
+    fn status_symbols_and_implicit_markers_integrate_with_anchor_rules() {
+        assert!(ExpressAdapter.status_symbols(404).is_empty());
+        assert_eq!(
+            ExpressAdapter.implicit_ok_markers(),
+            [
+                "res.json(",
+                "res.send(",
+                "res.status(200)",
+                "res.end(",
+                "res.sendStatus(200)"
+            ]
+        );
+        let source = r#"const express = require('express');
+const app = express();
+function handler(req, res) {
+  if (!req.ok) res.status(404).json({ error: 'missing' });
+  res.status(201).json({ ok: true });
+}
+function ok(req, res) {
+  res.json({ ok: true });
+}
+app.post('/items', handler);
+app.get('/ok', ok);
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", source)]);
+        let registry = AdapterRegistry::with_builtin_adapters();
+        let detected = registry.detected_anchor_rules(&repo);
+        assert!(detected.implicit_ok_markers().contains(&"res.json("));
+        let reader = CitationReader::new(&repo).expect("reader");
+        let rules = detected.rules();
+
+        let status_404 = ElementRequest::new(
+            "route:POST /items",
+            ElementKind::StatusCode,
+            "/responses/404",
+            SourceKind::LlmDraft,
+            Citation {
+                file: "src/app.js".to_owned(),
+                start_line: 4,
+                end_line: 4,
+                snippet: "  if (!req.ok) res.status(404).json({ error: 'missing' });".to_owned(),
+            },
+            AnchorTarget::status_code(404),
+        );
+        assert!(
+            reader
+                .verify_element_citation(&status_404, &rules)
+                .is_kept(),
+            "numeric 404 must anchor"
+        );
+        let status_200_marker = ElementRequest::new(
+            "route:GET /ok",
+            ElementKind::StatusCode,
+            "/responses/200",
+            SourceKind::LlmDraft,
+            Citation {
+                file: "src/app.js".to_owned(),
+                start_line: 8,
+                end_line: 8,
+                snippet: "  res.json({ ok: true });".to_owned(),
+            },
+            AnchorTarget::status_code(200),
+        );
+        assert!(
+            reader
+                .verify_element_citation(&status_200_marker, &rules)
+                .is_kept(),
+            "res.json( marker must anchor implicit 200"
+        );
+        let bound = AdapterAnchorRules::new(&ExpressAdapter);
+        assert!(bound.status_symbols(404).is_empty());
+    }
+
+    #[test]
+    fn object_literal_exports_fail_closed_for_router_bindings() {
+        let cjs = r#"const express = require('express');
+const router = express.Router();
+const other = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/cjs', h);
+other.get('/renamed', h);
+module.exports = { router, api: other };
+"#;
+        let esm = r#"import express from 'express';
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/esm', h);
+export default { router };
+"#;
+        let bracket = r#"const express = require('express');
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/bracket', h);
+module.exports['router'] = router;
+"#;
+        let exports_bracket = r#"const express = require('express');
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/exports-bracket', h);
+exports['api'] = router;
+"#;
+        let ts_export = r#"import express from 'express';
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/ts-export', h);
+export = router;
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/cjs.js", cjs),
+            ("src/esm.js", esm),
+            ("src/bracket.cjs", bracket),
+            ("src/exports-bracket.cjs", exports_bracket),
+            ("src/export-equals.ts", ts_export),
+        ]);
+        let discovery = discover(&repo, &[]);
+        assert!(
+            discovery.routes.is_empty(),
+            "exported routers must fail closed: {:?}",
+            discovery.routes
+        );
+        for path in [
+            "/cjs",
+            "/renamed",
+            "/esm",
+            "/bracket",
+            "/exports-bracket",
+            "/ts-export",
+        ] {
+            let ex = find_exclusion(&discovery, Method::Get, path);
+            assert_eq!(ex.reason, "mounted_router_unresolved", "path {path}");
+        }
+    }
+
+    #[test]
+    fn bare_response_and_unresolved_request_generics_mark_seed_unknown() {
+        let known: HashSet<String> = ["Known".to_owned()].into_iter().collect();
+        let (seeds, known_flag) = extract_handler_seeds(
+            "function h(req, res) { const r = new Response('ok'); res.json({}); }",
+            &known,
+        );
+        assert!(seeds.is_empty());
+        assert!(!known_flag);
+
+        let (seeds, known_flag) = extract_handler_seeds(
+            "function h(req, res) { const re = /Response<Foo>/; res.json({}); }",
+            &known,
+        );
+        assert!(seeds.is_empty());
+        assert!(!known_flag);
+
+        let (seeds, known_flag) = extract_handler_seeds(
+            "function h(req: Request<{}, Unknown>, res: Response<{ ok: boolean }>) {}",
+            &known,
+        );
+        assert!(seeds.is_empty());
+        assert!(!known_flag);
+
+        let (seeds, known_flag) = extract_handler_seeds(
+            "function h(req: Request<{}, Known>, res: Response<{ ok: boolean }>) {}",
+            &known,
+        );
+        assert_eq!(seeds, ["Known"]);
+        assert!(known_flag);
+    }
+
+    #[test]
+    fn reachable_schema_selection_handles_unknown_and_known_seeds() {
+        let unknown_source = r#"import express from 'express';
+import { Request, Response } from 'express';
+export interface Used { id: string; }
+export interface Unused { note: string; }
+function bare(req: any, res: any) {
+  const r = new Response('ok');
+  res.json({});
+}
+function unresolved(req: Request<{}, MissingType>, res: Response<{ ok: boolean }>) {
+  res.json({});
+}
+function regexHandler(req: any, res: any) {
+  const re = /Response<Used>/;
+  res.json({});
+}
+const app = express();
+app.get('/bare', bare);
+app.get('/unresolved', unresolved);
+app.get('/regex-reflection', regexHandler);
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.ts", unknown_source)]);
+        let mut app = App::init(&repo).expect("init");
+        let summary = app.discover(&[]).expect("discover");
+        assert!(summary.schema_fallback_all);
+        assert_eq!(summary.schemas_discovered, 2);
+        assert_eq!(summary.schemas_enqueued, 2);
+        assert_eq!(summary.schemas_parked, 0);
+        assert!(
+            summary
+                .unknown_seed_routes
+                .contains(&"route:GET /bare".to_owned())
+        );
+        assert!(
+            summary
+                .unknown_seed_routes
+                .contains(&"route:GET /unresolved".to_owned())
+        );
+        assert!(
+            summary
+                .unknown_seed_routes
+                .contains(&"route:GET /regex-reflection".to_owned())
+        );
+
+        let typed_source = r#"import express from 'express';
+import { Request, Response } from 'express';
+export interface Used { id: string; }
+export interface Unused { note: string; }
+function typed(req: Request<{}, Used>, res: Response<Used>) {
+  res.json({});
+}
+const app = express();
+app.get('/typed', typed);
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.ts", typed_source)]);
+        let mut app = App::init(&repo).expect("init");
+        let summary = app.discover(&[]).expect("discover");
+        assert!(!summary.schema_fallback_all);
+        assert_eq!(summary.schemas_discovered, 2);
+        assert_eq!(summary.schemas_reachable, 1);
+        assert_eq!(summary.schemas_enqueued, 1);
+        assert_eq!(summary.schemas_parked, 1);
+        assert!(summary.unknown_seed_routes.is_empty());
+    }
+
+    #[test]
+    fn mounted_sub_app_does_not_emit_unprefixed_root_routes() {
+        let source = r#"const express = require('express');
+const app = express();
+const subApp = express();
+function inside(req, res) { res.json({}); }
+subApp.get('/inside', inside);
+app.use('/sub', subApp);
+app.get('/root', inside);
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.routes.len(), 2, "{:?}", discovery.routes);
+        find_route(&discovery, Method::Get, "/sub/inside");
+        find_route(&discovery, Method::Get, "/root");
+        assert!(
+            discovery.routes.iter().all(|route| route.path != "/inside"),
+            "mounted sub-app emitted unprefixed route: {:?}",
+            discovery.routes
+        );
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn invalid_static_mount_prefix_is_invalid_url_distinct_from_regex_mount() {
+        let source = r#"const express = require('express');
+const app = express();
+const router = express.Router();
+const rx = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/x', h);
+rx.get('/y', h);
+app.use('api', router);
+app.use(/^\/rx/, rx);
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty());
+        let invalid = find_exclusion(&discovery, Method::Get, INVALID_PATH);
+        assert_eq!(invalid.reason, "invalid_url");
+        let unsupported = find_exclusion(&discovery, Method::Get, UNSUPPORTED_PATH);
+        assert_eq!(unsupported.reason, "unsupported_path");
+        assert_ne!(INVALID_PATH, UNSUPPORTED_PATH);
+        assert!(
+            discovery
+                .exclusions
+                .iter()
+                .all(|exclusion| exclusion.reason == "invalid_url"
+                    || exclusion.reason == "unsupported_path")
+        );
+    }
+
+    #[test]
+    fn typescript_generic_constraints_with_arrow_types_are_discovered() {
+        let source = r#"export interface Generic<T extends (x: string) => void> {
+  a: T;
+}
+
+export type Alias<T extends (x: string) => void> = {
+  b: T;
+};
+"#;
+        let (_dir, repo) = write_repo(&[("src/types.ts", source)]);
+        let discovery = discover(&repo, &[]);
+        let names: Vec<&str> = discovery
+            .schemas
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .collect();
+        assert_eq!(names, ["Alias", "Generic"]);
+        for (schema_name, property_name) in [("Alias", "b"), ("Generic", "a")] {
+            let schema = discovery
+                .schemas
+                .iter()
+                .find(|schema| schema.name == schema_name)
+                .unwrap();
+            let prop = &schema.property_metadata[property_name];
+            assert_eq!(prop.type_name.as_deref(), Some("T"));
+            assert_eq!(prop.type_refs, ["T"]);
+        }
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn resolves_non_async_arrow_and_falls_back_for_unresolved_handlers() {
+        let source = r#"const express = require('express');
+const app = express();
+const syncHandler = (req, res) => res.json({ ok: true });
+app.get('/sync', syncHandler);
+app.get('/missing', importedHandler);
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", source)]);
+        let discovery = discover(&repo, &[]);
+        let sync = find_route(&discovery, Method::Get, "/sync");
+        assert!(sync.handler_citation.snippet.contains("const syncHandler"));
+        assert!(sync.schema_seed_unknown);
+        let missing = find_route(&discovery, Method::Get, "/missing");
+        assert_eq!(missing.handler_citation, missing.operation_citation);
+        assert!(missing.schema_seed_unknown);
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn route_with_operation_span_over_cap_is_excluded() {
+        let filler = "\n".repeat(20);
+        let source = format!(
+            "const express = require('express');\nconst app = express();\napp.get(\n{filler}  '/late',\n  handler\n);\nfunction handler(req, res) {{ res.json({{}}); }}\n"
+        );
+        let (_dir, repo) = write_repo(&[("src/app.js", &source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty());
+        let excluded = find_exclusion(&discovery, Method::Get, "/late");
+        assert_eq!(excluded.reason, "operation_citation_exceeds_span_cap");
+    }
+}

@@ -36,11 +36,13 @@ use crate::core::discovery::{
 use crate::core::fragment::{Citation, SchemaType, is_valid_route_path};
 use crate::io::citation_reader::AnchorRules;
 
+pub mod express;
 pub mod fallback;
 pub mod glob;
 pub mod python_ha;
 pub mod rust_axum;
 
+pub use express::ExpressAdapter;
 pub use fallback::{
     CitedElement, RegisterRouteError, RegisterRouteRequest, RegisterRouteResult, RouteVerification,
     register_route, register_verified_route, verify_route_citations,
@@ -717,8 +719,8 @@ impl AdapterRegistry {
         Self::default()
     }
 
-    /// A registry with the built-in v1 adapters (`rust-axum`, `python-ha`)
-    /// registered in that order.
+    /// A registry with the built-in adapters (`rust-axum`, `python-ha`,
+    /// `express`) registered in that order.
     #[must_use]
     pub fn with_builtin_adapters() -> Self {
         let mut registry = Self::new();
@@ -728,6 +730,9 @@ impl AdapterRegistry {
         registry
             .register(Box::new(PythonHaAdapter))
             .expect("python-ha is not yet registered");
+        registry
+            .register(Box::new(ExpressAdapter))
+            .expect("express is not yet registered");
         registry
     }
 
@@ -1270,10 +1275,13 @@ mod tests {
     fn trait_is_object_safe_and_builtin_adapters_implement_it() {
         fn takes_object_safe(_adapter: &dyn FrameworkAdapter) {}
 
-        let adapters: [Box<dyn FrameworkAdapter>; 2] =
-            [Box::new(RustAxumAdapter), Box::new(PythonHaAdapter)];
+        let adapters: [Box<dyn FrameworkAdapter>; 3] = [
+            Box::new(RustAxumAdapter),
+            Box::new(PythonHaAdapter),
+            Box::new(ExpressAdapter),
+        ];
         let ids: Vec<&'static str> = adapters.iter().map(|adapter| adapter.id()).collect();
-        assert_eq!(ids, ["rust-axum", "python-ha"]);
+        assert_eq!(ids, ["rust-axum", "python-ha", "express"]);
         for adapter in &adapters {
             takes_object_safe(adapter.as_ref());
             // Trait methods are callable through the trait object.
@@ -1285,8 +1293,11 @@ mod tests {
     #[test]
     fn registry_registers_builtins_in_deterministic_order() {
         let registry = AdapterRegistry::with_builtin_adapters();
-        assert_eq!(registry.adapter_ids(), ["rust-axum", "python-ha"]);
-        assert_eq!(registry.iter().count(), 2);
+        assert_eq!(
+            registry.adapter_ids(),
+            ["rust-axum", "python-ha", "express"]
+        );
+        assert_eq!(registry.iter().count(), 3);
     }
 
     #[test]
@@ -1743,8 +1754,8 @@ mod tests {
         assert!(empty.implicit_ok_markers().is_empty());
         assert!(empty.rules().status_symbols(404).is_empty());
 
-        // The built-in registry unions rust-axum and python-ha tables in
-        // registration order.
+        // The built-in registry unions rust-axum, python-ha, and express
+        // tables in registration order.
         let builtins = AdapterRegistry::with_builtin_adapters().anchor_rules();
         assert_eq!(
             builtins.status_symbols(404),
@@ -1762,7 +1773,12 @@ mod tests {
                 "(StatusCode::OK",
                 "self.json(",
                 "self.json_message(",
-                "web.Response("
+                "web.Response(",
+                "res.json(",
+                "res.send(",
+                "res.status(200)",
+                "res.end(",
+                "res.sendStatus(200)"
             ]
         );
     }

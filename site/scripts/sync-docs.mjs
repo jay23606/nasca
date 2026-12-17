@@ -20,7 +20,7 @@ const pages = [
   'cli-and-mcp.mdx',
   'nasca-hearts-lean.mdx',
 ];
-const benchmarks = ['index.mdx', 'kindread.mdx', 'home-assistant.mdx'];
+const benchmarks = ['index.mdx', 'kindread.mdx', 'home-assistant.mdx', 'express.mdx'];
 const releaseNotes = (await readdir(join(docsSource, 'release-notes'))).filter((name) =>
   name.endsWith('.mdx'),
 );

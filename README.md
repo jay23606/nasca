@@ -125,9 +125,9 @@ The documentation pages below are published at **[vimanam.dev/nasca](https://vim
 - **[Quickstart](https://vimanam.dev/nasca/quickstart/)** — install `nasca` and take a small axum fixture from `init` to `assemble` and `report`.
 - **[CLI and MCP reference](https://vimanam.dev/nasca/cli-and-mcp/)** — every subcommand, global flag, JSON payload shape, exit code, MCP tool and prompt, and workspace lifecycle rule.
 - **[Evidence and citations](https://vimanam.dev/nasca/evidence-and-citations/)** — evidence grades, the `DraftFragment` contract, citation gate rules 1-5, drop accounting, and the `evidence.json` sidecar.
-- **[Framework adapters](https://vimanam.dev/nasca/adapters/)** — the adapter contract, `rust-axum` and `python-ha`, includes and exclusions, and the `register-route` fallback.
+- **[Framework adapters](https://vimanam.dev/nasca/adapters/)** — the adapter contract, `rust-axum`, `python-ha`, and `express`, includes and exclusions, and the `register-route` fallback.
 - **[Live probing](https://vimanam.dev/nasca/probing/)** — probe plan TOML, the localhost lock, reconciliation, sanitization, and persistence.
-- **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — method and repo commits, plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)** and **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)** reports.
+- **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — method and repo commits, plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)**, **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)**, and **[Express](https://vimanam.dev/nasca/benchmarks/express/)** reports.
 - **[Nasca ❤️ Lean](https://vimanam.dev/nasca/nasca-hearts-lean/)** — Lean 4 models, the differential oracle, drift and axiom checks, and the theorem table.
 - **[Release notes](https://vimanam.dev/nasca/release-notes/v0-1-0/)** — what shipped in each release; see also [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -194,11 +194,24 @@ Full report: [Kindread benchmark](https://vimanam.dev/nasca/benchmarks/kindread/
 
 Full report: [Home Assistant benchmark](https://vimanam.dev/nasca/benchmarks/home-assistant/)
 
+### Express (`demo-shop-api`)
+
+| Metric | Result |
+|---|---|
+| Routes | 7 canonical route tasks done out of 9 route tasks (2 `mounted_router_unresolved` exclusions; 4 `test_code` files skipped) |
+| Schemas | 9 TypeScript interfaces discovered and drafted (`static`); 0 parked |
+| Citation-gate drops | proposed 59; kept 59; dropped 0 (0 basis points) |
+| Evidence mix | 45 `static`, 14 `cited`, 0 `inferred`, 0 `observed` |
+| Verification | `nasca verify`: 59/59 elements valid, 0 stale |
+| Caveat | Cross-file router factory mounts are excluded rather than guessed; local router paths are discovered without mount prefixes; route drafts are minimal status-only responses |
+
+Full report: [Express benchmark](https://vimanam.dev/nasca/benchmarks/express/)
+
 ## How it works
 
 1. **Init** — `nasca init` creates `.nasca/state.db` (SQLite WAL) and pins
    repo root, git SHA, and detected adapters.
-2. **Discover** — adapters (`rust-axum`, `python-ha`) enqueue shared schema
+2. **Discover** — adapters (`rust-axum`, `python-ha`, `express`) enqueue shared schema
    tasks, route tasks, and exclusions; `--include` globs scope large repos and
    test code is excluded by default (`--include-tests` opts in).
 3. **Next** — claims a batch with a configurable lease (`--lease-secs`,

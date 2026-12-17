@@ -4,6 +4,7 @@
 //! See `docs/implementation.md`, sections 2, 5, 6, 8, and 9.
 
 pub mod citation_reader;
+pub(crate) mod js_lex;
 pub mod openapi_emit;
 pub mod pointer;
 pub mod probe_plan;
