@@ -312,13 +312,57 @@ fn parser_submit_and_assemble_flags() {
 
     let cli = Cli::try_parse_from(["nasca", "assemble"]).expect("parse assemble");
     match cli.command {
-        CliCommand::Assemble(args) => assert!(!args.inline_evidence),
+        CliCommand::Assemble(args) => {
+            assert!(!args.inline_evidence);
+            assert!(!args.strict);
+            assert!(args.out.is_none());
+            assert!(args.title.is_none());
+            assert!(args.api_version.is_none());
+            assert!(args.server.is_empty());
+            assert!(!args.force);
+        }
         other => panic!("expected assemble, got {other:?}"),
     }
     let cli = Cli::try_parse_from(["nasca", "assemble", "--inline-evidence"])
         .expect("parse assemble inline");
     match cli.command {
         CliCommand::Assemble(args) => assert!(args.inline_evidence),
+        other => panic!("expected assemble, got {other:?}"),
+    }
+    let cli = Cli::try_parse_from([
+        "nasca",
+        "assemble",
+        "--inline-evidence",
+        "--strict",
+        "--out",
+        "docs/spec",
+        "--title",
+        "Widgets API",
+        "--api-version",
+        "2.3.4",
+        "--server",
+        "https://api.example.com",
+        "--server",
+        "http://localhost:8080",
+        "--force",
+    ])
+    .expect("parse assemble flags");
+    match cli.command {
+        CliCommand::Assemble(args) => {
+            assert!(args.inline_evidence);
+            assert!(args.strict);
+            assert_eq!(args.out, Some(PathBuf::from("docs/spec")));
+            assert_eq!(args.title.as_deref(), Some("Widgets API"));
+            assert_eq!(args.api_version.as_deref(), Some("2.3.4"));
+            assert_eq!(
+                args.server,
+                vec![
+                    "https://api.example.com".to_owned(),
+                    "http://localhost:8080".to_owned()
+                ]
+            );
+            assert!(args.force);
+        }
         other => panic!("expected assemble, got {other:?}"),
     }
 }

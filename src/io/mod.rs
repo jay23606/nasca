@@ -8,5 +8,6 @@ pub mod openapi_emit;
 pub mod pointer;
 pub mod probe_runner;
 pub mod program_path;
+pub mod sha256;
 pub mod store;
 pub mod vimanam;

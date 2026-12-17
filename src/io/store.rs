@@ -30,8 +30,10 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 /// Current schema version stored in `PRAGMA user_version`.
 ///
 /// v3 adds per-row verification provenance (`verified_commit`,
-/// `nasca_version`, `verified_at`) to `verified_fragments`.
-pub const SCHEMA_VERSION: i32 = 3;
+/// `nasca_version`, `verified_at`) to `verified_fragments`. v4 adds assembly
+/// metadata and emitted-output fingerprints (`spec_title`, `spec_version`,
+/// `servers_json`, `emitted_outputs_json`) to `meta`.
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// Default lease duration for claimed tasks (five minutes).
 pub const DEFAULT_LEASE_TTL_SECS: i64 = 300;
@@ -44,7 +46,11 @@ CREATE TABLE IF NOT EXISTS meta (
     repo_path TEXT PRIMARY KEY,
     git_commit TEXT NOT NULL,
     adapters_json TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    spec_title TEXT,
+    spec_version TEXT,
+    servers_json TEXT,
+    emitted_outputs_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -271,7 +277,7 @@ impl FromSql for TaskStatus {
 }
 
 /// Workspace metadata row (`meta` table).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Meta {
     /// Repository root the workspace was initialized for.
     pub repo_path: String,
@@ -281,6 +287,15 @@ pub struct Meta {
     pub adapters_json: String,
     /// Creation timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
     pub created_at: String,
+    /// Persisted OpenAPI `info.title` override from `assemble --title`.
+    pub spec_title: Option<String>,
+    /// Persisted OpenAPI `info.version` override from `assemble --api-version`.
+    pub spec_version: Option<String>,
+    /// JSON array of OpenAPI `servers[].url` values from `assemble --server`.
+    pub servers_json: Option<String>,
+    /// JSON map of output directory key -> last emitted file SHA-256 hashes,
+    /// used to recognize outputs Nasca previously wrote.
+    pub emitted_outputs_json: Option<String>,
 }
 
 /// A discovery or requeue task (`tasks` table).
@@ -543,6 +558,19 @@ impl Store {
              WHERE verified_at = ''",
             [],
         )?;
+        // Version 3 -> 4 migration: persisted assembly metadata and emitted
+        // output fingerprints on the workspace metadata row. Existing rows
+        // keep NULL (no override, no recorded outputs).
+        for column in [
+            "spec_title",
+            "spec_version",
+            "servers_json",
+            "emitted_outputs_json",
+        ] {
+            if !column_exists(&tx, "meta", column)? {
+                tx.execute_batch(&format!("ALTER TABLE meta ADD COLUMN {column} TEXT;"))?;
+            }
+        }
         if version != SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -555,40 +583,14 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM meta", [])?;
-        tx.execute(
-            "INSERT INTO meta (repo_path, git_commit, adapters_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                meta.repo_path,
-                meta.git_commit,
-                meta.adapters_json,
-                meta.created_at
-            ],
-        )?;
+        set_meta_on(&tx, meta)?;
         tx.commit()?;
         Ok(())
     }
 
     /// Read the workspace metadata row, if initialized.
     pub fn get_meta(&self) -> StoreResult<Option<Meta>> {
-        let meta = self
-            .conn
-            .query_row(
-                "SELECT repo_path, git_commit, adapters_json, created_at
-                 FROM meta LIMIT 1",
-                [],
-                |row| {
-                    Ok(Meta {
-                        repo_path: row.get(0)?,
-                        git_commit: row.get(1)?,
-                        adapters_json: row.get(2)?,
-                        created_at: row.get(3)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(meta)
+        read_meta_on(&self.conn)
     }
 
     /// Insert a task or update its discovery fields if the id already exists.
@@ -1143,23 +1145,12 @@ impl StoreTx<'_> {
 
     /// Read the workspace metadata row inside the transaction, if initialized.
     pub fn get_meta(&self) -> StoreResult<Option<Meta>> {
-        let meta = self
-            .tx
-            .query_row(
-                "SELECT repo_path, git_commit, adapters_json, created_at
-                 FROM meta LIMIT 1",
-                [],
-                |row| {
-                    Ok(Meta {
-                        repo_path: row.get(0)?,
-                        git_commit: row.get(1)?,
-                        adapters_json: row.get(2)?,
-                        created_at: row.get(3)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(meta)
+        read_meta_on(&self.tx)
+    }
+
+    /// Replace the workspace metadata row inside the transaction.
+    pub fn set_meta(&mut self, meta: &Meta) -> StoreResult<()> {
+        set_meta_on(&self.tx, meta)
     }
 
     /// Fetch a task by id inside the transaction.
@@ -1222,6 +1213,51 @@ impl StoreTx<'_> {
     ) -> StoreResult<bool> {
         finish_probe_run_on(&self.tx, id, finished_at, summary_json)
     }
+}
+
+fn read_meta_on(conn: &Connection) -> StoreResult<Option<Meta>> {
+    let meta = conn
+        .query_row(
+            "SELECT repo_path, git_commit, adapters_json, created_at,
+                    spec_title, spec_version, servers_json, emitted_outputs_json
+             FROM meta LIMIT 1",
+            [],
+            |row| {
+                Ok(Meta {
+                    repo_path: row.get(0)?,
+                    git_commit: row.get(1)?,
+                    adapters_json: row.get(2)?,
+                    created_at: row.get(3)?,
+                    spec_title: row.get(4)?,
+                    spec_version: row.get(5)?,
+                    servers_json: row.get(6)?,
+                    emitted_outputs_json: row.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(meta)
+}
+
+fn set_meta_on(conn: &Connection, meta: &Meta) -> StoreResult<()> {
+    conn.execute("DELETE FROM meta", [])?;
+    conn.execute(
+        "INSERT INTO meta (
+             repo_path, git_commit, adapters_json, created_at,
+             spec_title, spec_version, servers_json, emitted_outputs_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            meta.repo_path,
+            meta.git_commit,
+            meta.adapters_json,
+            meta.created_at,
+            meta.spec_title,
+            meta.spec_version,
+            meta.servers_json,
+            meta.emitted_outputs_json
+        ],
+    )?;
+    Ok(())
 }
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> StoreResult<bool> {
@@ -1782,6 +1818,10 @@ mod tests {
         assert_eq!(meta.git_commit, "oldsha");
         assert_eq!(meta.adapters_json, r#"["rust-axum"]"#);
         assert_eq!(meta.created_at, legacy_time);
+        assert_eq!(meta.spec_title, None);
+        assert_eq!(meta.spec_version, None);
+        assert_eq!(meta.servers_json, None);
+        assert_eq!(meta.emitted_outputs_json, None);
         let tasks = store.list_tasks(None, None).expect("list tasks");
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].id, "schema:RunSummary");
@@ -1829,6 +1869,158 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v3_meta_table_to_v4_preserving_rows() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("state.db");
+        let conn = Connection::open(&path).expect("open raw db");
+        let legacy_time = format_timestamp(1_567);
+        conn.execute_batch(
+            "CREATE TABLE meta (
+                 repo_path TEXT PRIMARY KEY,
+                 git_commit TEXT NOT NULL,
+                 adapters_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL
+             );
+             CREATE TABLE tasks (
+                 id TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL CHECK (kind IN ('schema', 'route', 'requeue')),
+                 target_key TEXT NOT NULL,
+                 transport TEXT,
+                 discovery_source TEXT,
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'claimed', 'done', 'excluded')),
+                 claim_id TEXT,
+                 claimed_at TEXT,
+                 payload_json TEXT
+             );
+             CREATE INDEX idx_tasks_kind_status ON tasks (kind, status);
+             CREATE INDEX idx_tasks_status_claimed_at ON tasks (status, claimed_at);
+             CREATE TABLE verified_fragments (
+                 task_id TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL,
+                 target_key TEXT NOT NULL,
+                 fragment_json TEXT NOT NULL,
+                 evidence_json TEXT NOT NULL,
+                 kept_element_count INTEGER NOT NULL DEFAULT 1,
+                 updated_at TEXT NOT NULL,
+                 verified_commit TEXT NOT NULL DEFAULT '',
+                 nasca_version TEXT NOT NULL DEFAULT '',
+                 verified_at TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE drops (
+                 id INTEGER PRIMARY KEY,
+                 task_id TEXT NOT NULL,
+                 element_kind TEXT NOT NULL,
+                 pointer TEXT NOT NULL,
+                 drop_reason TEXT NOT NULL,
+                 citation_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL
+             );
+             CREATE INDEX idx_drops_task_id ON drops (task_id);
+             CREATE TRIGGER drops_no_update
+             BEFORE UPDATE ON drops
+             BEGIN
+                 SELECT RAISE(ABORT, 'drops table is append-only');
+             END;
+             CREATE TRIGGER drops_no_delete
+             BEFORE DELETE ON drops
+             BEGIN
+                 SELECT RAISE(ABORT, 'drops table is append-only');
+             END;
+             CREATE TABLE probe_runs (
+                 id INTEGER PRIMARY KEY,
+                 base_url TEXT NOT NULL,
+                 started_at TEXT NOT NULL,
+                 finished_at TEXT,
+                 summary_json TEXT
+             );
+             PRAGMA user_version = 3;",
+        )
+        .expect("create full v3 schema");
+        conn.execute(
+            "INSERT INTO meta (repo_path, git_commit, adapters_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params!["/repo", "v3sha", r#"["python-ha"]"#, legacy_time],
+        )
+        .expect("seed v3 meta");
+        conn.execute(
+            "INSERT INTO verified_fragments (
+                 task_id, kind, target_key, fragment_json, evidence_json,
+                 kept_element_count, updated_at, verified_commit,
+                 nasca_version, verified_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                "schema:Thing",
+                "schema",
+                "Thing",
+                r#"{"kind":"schema"}"#,
+                r#"{"kept":[]}"#,
+                2,
+                legacy_time,
+                "deadbeef",
+                "0.1.0",
+                legacy_time
+            ],
+        )
+        .expect("seed v3 fragment");
+        drop(conn);
+
+        let mut store = Store::open(&path).expect("migrate v3 store");
+        assert_eq!(store.schema_version().expect("schema version"), 4);
+        for column in [
+            "spec_title",
+            "spec_version",
+            "servers_json",
+            "emitted_outputs_json",
+        ] {
+            assert!(
+                column_exists(&store.conn, "meta", column).expect("column check"),
+                "v3->v4 migration must add meta.{column}"
+            );
+        }
+        let meta = store.get_meta().expect("get meta").expect("meta row");
+        assert_eq!(meta.repo_path, "/repo");
+        assert_eq!(meta.git_commit, "v3sha");
+        assert_eq!(meta.adapters_json, r#"["python-ha"]"#);
+        assert_eq!(meta.created_at, legacy_time);
+        assert_eq!(meta.spec_title, None);
+        assert_eq!(meta.spec_version, None);
+        assert_eq!(meta.servers_json, None);
+        assert_eq!(meta.emitted_outputs_json, None);
+
+        let fragment = store
+            .get_verified_fragment("schema:Thing")
+            .expect("get fragment")
+            .expect("fragment row");
+        assert_eq!(fragment.kept_element_count, 2);
+        assert_eq!(fragment.verified_commit, "deadbeef");
+        assert_eq!(fragment.nasca_version, "0.1.0");
+        assert_eq!(fragment.verified_at, legacy_time);
+
+        // New v4 columns round-trip on the migrated row.
+        let mut updated = meta;
+        updated.spec_title = Some("Migrated API".to_owned());
+        updated.spec_version = Some("4.0.0".to_owned());
+        updated.servers_json = Some(r#"["https://migrated.example.com"]"#.to_owned());
+        updated.emitted_outputs_json =
+            Some(r#"{"/repo":{"openapi_sha256":"x","evidence_sha256":"y"}}"#.to_owned());
+        store.set_meta(&updated).expect("set migrated meta");
+        assert_eq!(store.get_meta().expect("get meta"), Some(updated));
+
+        // Reopening the already-v4 database is a no-op that keeps the data.
+        drop(store);
+        let reopened = Store::open(&path).expect("reopen v4 store");
+        assert_eq!(reopened.schema_version().expect("schema version"), 4);
+        assert_eq!(
+            reopened
+                .get_meta()
+                .expect("get meta")
+                .expect("meta row")
+                .spec_title,
+            Some("Migrated API".to_owned())
+        );
+    }
+
+    #[test]
     fn meta_roundtrip_and_overwrite() {
         let (_dir, mut store) = open_temp_store();
         assert_eq!(store.get_meta().expect("empty meta"), None);
@@ -1838,6 +2030,10 @@ mod tests {
             git_commit: "abc123".to_owned(),
             adapters_json: r#"["rust-axum"]"#.to_owned(),
             created_at: format_timestamp(1_700_000_000),
+            spec_title: Some("Widgets API".to_owned()),
+            spec_version: Some("2.1.0".to_owned()),
+            servers_json: Some(r#"["https://api.example.com"]"#.to_owned()),
+            emitted_outputs_json: Some(r#"{"/tmp/repo":{"openapi_sha256":"a"}}"#.to_owned()),
         };
         store.set_meta(&first).expect("set meta");
         assert_eq!(store.get_meta().expect("get meta"), Some(first));
@@ -1847,6 +2043,7 @@ mod tests {
             git_commit: "def456".to_owned(),
             adapters_json: r#"["rust-axum","python-ha"]"#.to_owned(),
             created_at: format_timestamp(1_700_000_100),
+            ..Meta::default()
         };
         store.set_meta(&second).expect("overwrite meta");
         assert_eq!(store.get_meta().expect("get meta"), Some(second));

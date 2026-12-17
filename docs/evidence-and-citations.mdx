@@ -554,9 +554,12 @@ writing anything and reports:
 ## `evidence.json` sidecar
 
 `nasca assemble` writes `openapi.yaml` and `evidence.json` atomically as a
-pair. By default `openapi.yaml` stays clean; `--inline-evidence` additionally
-attaches the same entry as `x-evidence` extensions on emitted objects. The
-sidecar shape is:
+pair. Before writing, it refuses to overwrite an existing `openapi.yaml` or
+`evidence.json` that Nasca did not write (no matching SHA-256 hash in
+`meta.emitted_outputs_json` for that output directory) unless `--force` /
+`force: true` is given; `--out` selects another directory. By default
+`openapi.yaml` stays clean; `--inline-evidence` additionally attaches the same
+entry as `x-evidence` extensions on emitted objects. The sidecar shape is:
 
 ```json
 {

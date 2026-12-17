@@ -151,6 +151,9 @@ pub fn app_error_code(err: &AppError) -> &'static str {
         AppError::Check(_) => "check_error",
         AppError::StaleCitations { .. } => "stale_citations",
         AppError::ConcurrentModification { .. } => "concurrent_modification",
+        AppError::ForeignOutput { .. } => "foreign_output",
+        AppError::InvalidServerUrl { .. } => "invalid_server_url",
+        AppError::BlankAssembleMetadata { .. } => "invalid_arguments",
     }
 }
 
@@ -343,6 +346,55 @@ pub struct AssembleArgs {
     /// (default: warn, drop stale elements, requeue their tasks, assemble the rest).
     #[serde(default)]
     pub strict: bool,
+    /// Optional output directory confined to the configured repository root
+    /// (relative path; absolute paths and `..` are rejected with
+    /// `invalid_arguments`). Defaults to the repository root.
+    #[serde(default)]
+    pub out: Option<String>,
+    /// Optional OpenAPI `info.title` override, persisted in workspace metadata
+    /// and reused by later assemblies.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional OpenAPI `info.version` override (`--api-version` in the CLI),
+    /// persisted in workspace metadata and reused by later assemblies.
+    #[serde(default)]
+    pub api_version: Option<String>,
+    /// Optional OpenAPI `servers[].url` entries. Accepts either one URL string
+    /// or an array of URL strings; each must be an absolute http/https URL and
+    /// replaces the persisted server list when supplied.
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    #[schemars(schema_with = "string_or_vec_schema")]
+    pub server: Vec<String>,
+    /// Overwrite an existing `openapi.yaml` / `evidence.json` that Nasca did
+    /// not write (no matching recorded output hash).
+    #[serde(default)]
+    pub force: bool,
+}
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        One(String),
+        Many(Vec<String>),
+    }
+    match Option::<StringOrVec>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(StringOrVec::One(value)) => Ok(vec![value]),
+        Some(StringOrVec::Many(values)) => Ok(values),
+    }
+}
+
+fn string_or_vec_schema(_generator: &mut schemars::generate::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+        ]
+    })
 }
 
 /// Arguments for `nasca_report`.
@@ -511,8 +563,14 @@ fn confine_relative_path(
     let candidate = configured.join(path);
     let canonical_root =
         std::fs::canonicalize(configured).unwrap_or_else(|_| configured.to_path_buf());
-    let canonical_candidate =
-        std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+    let absolute_candidate = if candidate.is_absolute() {
+        candidate.clone()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&candidate))
+            .unwrap_or_else(|_| candidate.clone())
+    };
+    let canonical_candidate = canonicalize_with_missing_suffix(&absolute_candidate);
     if !canonical_candidate.starts_with(&canonical_root) {
         return Err(ToolError::new(
             "invalid_arguments",
@@ -520,6 +578,30 @@ fn confine_relative_path(
         ));
     }
     Ok(candidate)
+}
+
+/// Canonicalize `path`, resolving the deepest existing ancestor and appending
+/// any not-yet-created trailing components verbatim. This catches escaping
+/// symlinks in existing parents while supporting paths that do not exist yet.
+fn canonicalize_with_missing_suffix(path: &Path) -> PathBuf {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(mut canonical) = std::fs::canonicalize(cursor) {
+            for component in suffix.iter().rev() {
+                canonical.push(component);
+            }
+            return canonical;
+        }
+        let Some(name) = cursor.file_name() else {
+            return path.to_path_buf();
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return path.to_path_buf();
+        };
+        cursor = parent;
+    }
 }
 
 fn open_existing_workspace(repo_root: &Path) -> Result<App, ToolError> {
@@ -690,10 +772,25 @@ pub fn run_assemble(
     configured_root: &Path,
     args: &AssembleArgs,
 ) -> Result<AssembleResult, ToolError> {
+    let out_dir = match args.out.as_deref() {
+        Some(out) => {
+            // Validate confinement against the configured root, then pass the
+            // relative path through: `App::assemble_with_options` resolves it
+            // against the canonical repository root.
+            let _ = confine_relative_path(configured_root, out, "out")?;
+            Some(PathBuf::from(out))
+        }
+        None => None,
+    };
     let app = open_existing_workspace(configured_root)?;
     app.assemble_with_options(&crate::app::AssembleOptions {
         inline_evidence: args.inline_evidence,
         strict: args.strict,
+        out_dir,
+        title: args.title.clone(),
+        api_version: args.api_version.clone(),
+        servers: args.server.clone(),
+        force: args.force,
     })
     .map_err(ToolError::from)
 }
@@ -971,6 +1068,7 @@ pub fn register() {
             &AssembleArgs {
                 inline_evidence: false,
                 strict: true,
+                ..AssembleArgs::default()
             },
         )
         .expect_err("strict assemble must fail on stale citation");
@@ -1655,5 +1753,112 @@ pub fn register() {
         // existing base-URL lock, whatever the server policy.
         let err = run_probe(&repo, &open, &ProbeArgs::default()).expect_err("remote plan");
         assert_ne!(err.code, "remote_not_permitted");
+    }
+
+    #[test]
+    fn tools_assemble_out_confinement_metadata_force_and_server_shapes() {
+        let (_dir, repo) = axum_repo();
+        run_init(&repo, &InitArgs::default()).expect("init");
+
+        // MCP out must stay inside the configured repository root.
+        for out in ["../escape", "/abs/escape", ""] {
+            let err = run_assemble(
+                &repo,
+                &AssembleArgs {
+                    out: Some(out.to_owned()),
+                    ..AssembleArgs::default()
+                },
+            )
+            .expect_err("out outside the root must be rejected");
+            assert_eq!(err.code, "invalid_arguments", "{out}: {}", err.message);
+        }
+
+        let assembled = run_assemble(
+            &repo,
+            &AssembleArgs {
+                out: Some("nested/out".to_owned()),
+                title: Some("Widgets API".to_owned()),
+                api_version: Some("2.3.4".to_owned()),
+                server: vec![
+                    "https://api.example.com".to_owned(),
+                    "http://localhost:8080".to_owned(),
+                ],
+                ..AssembleArgs::default()
+            },
+        )
+        .expect("assemble into nested out dir");
+        let canonical_repo = fs::canonicalize(&repo).expect("canonicalize");
+        assert_eq!(
+            assembled.openapi_path,
+            canonical_repo.join("nested/out/openapi.yaml")
+        );
+        assert_eq!(
+            assembled.evidence_path,
+            canonical_repo.join("nested/out/evidence.json")
+        );
+        assert_eq!(assembled.title, "Widgets API");
+        assert_eq!(assembled.api_version, "2.3.4");
+        assert_eq!(
+            assembled.servers,
+            vec![
+                "https://api.example.com".to_owned(),
+                "http://localhost:8080".to_owned()
+            ]
+        );
+        assert!(assembled.yaml.contains("title: \"Widgets API\""));
+        assert!(assembled.yaml.contains("version: \"2.3.4\""));
+        assert!(assembled.yaml.contains("https://api.example.com"));
+        assert!(repo.join("nested/out/openapi.yaml").is_file());
+        assert!(repo.join("nested/out/evidence.json").is_file());
+
+        // A foreign file in another output dir is refused unless force is set.
+        let foreign_dir = repo.join("foreign");
+        fs::create_dir_all(&foreign_dir).expect("create foreign dir");
+        fs::write(foreign_dir.join("openapi.yaml"), "hand-written\n").expect("foreign openapi");
+        let err = run_assemble(
+            &repo,
+            &AssembleArgs {
+                out: Some("foreign".to_owned()),
+                ..AssembleArgs::default()
+            },
+        )
+        .expect_err("foreign output must be refused");
+        assert_eq!(err.code, "foreign_output", "{}", err.message);
+        assert!(err.message.contains("--force"), "{}", err.message);
+        assert_eq!(
+            fs::read_to_string(foreign_dir.join("openapi.yaml")).expect("unchanged"),
+            "hand-written\n"
+        );
+        let forced = run_assemble(
+            &repo,
+            &AssembleArgs {
+                out: Some("foreign".to_owned()),
+                force: true,
+                ..AssembleArgs::default()
+            },
+        )
+        .expect("force overwrites foreign output");
+        assert!(forced.yaml.contains("openapi: \"3.1.0\""));
+        assert_ne!(
+            fs::read_to_string(foreign_dir.join("openapi.yaml")).expect("overwritten"),
+            "hand-written\n"
+        );
+
+        // `server` accepts either a single string or an array of strings.
+        let one: AssembleArgs =
+            serde_json::from_value(json!({"server": "https://one.example.com"}))
+                .expect("single server string");
+        assert_eq!(one.server, vec!["https://one.example.com".to_owned()]);
+        let many: AssembleArgs = serde_json::from_value(
+            json!({"server": ["https://one.example.com", "https://two.example.com"]}),
+        )
+        .expect("server array");
+        assert_eq!(
+            many.server,
+            vec![
+                "https://one.example.com".to_owned(),
+                "https://two.example.com".to_owned()
+            ]
+        );
     }
 }

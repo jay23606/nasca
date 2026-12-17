@@ -46,6 +46,7 @@ use crate::io::citation_reader::{
 };
 use crate::io::openapi_emit::{
     EmitError, EmitInput, EvidenceProvenance, PointerEvidence, SecurityScheme, emit,
+    validate_server_url,
 };
 use crate::io::pointer::{
     FragmentElement, append_token, flatten_fragment, route_pointer, schema_pointer, unescape_token,
@@ -55,6 +56,7 @@ use crate::io::probe_runner::{
     ProbeRunError, ProbeRunner, ProbeTarget, RunOptions, StepSummary, reconcile_run,
     validate_base_url,
 };
+use crate::io::sha256::sha256_hex;
 use crate::io::store::{
     DEFAULT_LEASE_TTL_SECS, DropRecord, Meta, ProbeRun, Store, StoreError, StoreTx, Task, TaskKind,
     TaskStatus, VerifiedFragment, format_timestamp, unix_now,
@@ -1356,6 +1358,27 @@ pub enum AppError {
         /// Human-readable detail (may include output-restore context).
         detail: String,
     },
+    /// An existing `openapi.yaml` or `evidence.json` in the target output
+    /// directory was not written by Nasca (no recorded hash match), and
+    /// `force` was not set.
+    ForeignOutput {
+        /// Path of the existing foreign output file.
+        path: PathBuf,
+    },
+    /// A configured `servers[].url` value is not an absolute HTTP(S) URL or
+    /// contains whitespace/control characters.
+    InvalidServerUrl {
+        /// Rejected URL text.
+        url: String,
+        /// Human-readable reason.
+        reason: String,
+    },
+    /// An `assemble` metadata override (`title` or `api_version`) was empty
+    /// or whitespace-only.
+    BlankAssembleMetadata {
+        /// Metadata field name (`title` or `api_version`).
+        field: &'static str,
+    },
 }
 
 impl AppError {
@@ -1437,6 +1460,21 @@ impl fmt::Display for AppError {
                 Ok(())
             }
             Self::ConcurrentModification { detail, .. } => f.write_str(detail),
+            Self::ForeignOutput { path } => write!(
+                f,
+                "refusing to overwrite existing output {} that Nasca did not write; \
+                 pass --force (CLI) or set force: true (MCP) to overwrite it",
+                path.display()
+            ),
+            Self::InvalidServerUrl { url, reason } => {
+                write!(f, "invalid server URL {url:?}: {reason}")
+            }
+            Self::BlankAssembleMetadata { field } => {
+                write!(
+                    f,
+                    "assemble {field} must not be blank (empty or whitespace-only)"
+                )
+            }
         }
     }
 }
@@ -1458,7 +1496,10 @@ impl std::error::Error for AppError {
             | Self::SourceKindMismatch { .. }
             | Self::InvalidStoredFragment { .. }
             | Self::StaleCitations { .. }
-            | Self::ConcurrentModification { .. } => None,
+            | Self::ConcurrentModification { .. }
+            | Self::ForeignOutput { .. }
+            | Self::InvalidServerUrl { .. }
+            | Self::BlankAssembleMetadata { .. } => None,
             Self::RegisterRoute(err) => Some(err),
             Self::Probe(err) => Some(err),
             Self::ProbeRun(err) => Some(err),
@@ -2152,39 +2193,63 @@ impl App {
     ///
     /// First initialization pins the current `HEAD` (empty outside git or
     /// when `git` is unavailable). Re-initializing an existing workspace
-    /// preserves `created_at` and never clobbers tasks or verified fragments.
-    /// When the stored `meta.git_commit` differs from the current `HEAD`, the
-    /// old commit stays pinned unless `repin` is true; [`InitOutcome`] reports
-    /// `drifted`, `previous_commit`, and `current_commit`.
+    /// preserves `created_at`, the persisted assembly metadata
+    /// (`spec_title`, `spec_version`, `servers_json`, `emitted_outputs_json`),
+    /// and never clobbers tasks or verified fragments. The metadata
+    /// read-preserve-write runs inside one `IMMEDIATE` transaction after
+    /// adapter discovery, so a concurrent `assemble` metadata update cannot be
+    /// overwritten by a stale pre-transaction read. When the stored
+    /// `meta.git_commit` differs from the current `HEAD`, the old commit stays
+    /// pinned unless `repin` is true; [`InitOutcome`] reports `drifted`,
+    /// `previous_commit`, and `current_commit`.
     pub fn init_with_options(
         repo_root: impl AsRef<Path>,
         repin: bool,
     ) -> Result<InitOutcome, AppError> {
         let repo_root = fs::canonicalize(repo_root.as_ref())?;
         let mut store = Store::open_workspace(&repo_root)?;
-        let previous_meta = store.get_meta()?;
-        let previous_commit = previous_meta.as_ref().map(|meta| meta.git_commit.clone());
         let current_commit = git_head(&repo_root);
-        let drifted = previous_meta
-            .as_ref()
-            .is_some_and(|meta| meta.git_commit != current_commit);
-        let pinned_commit = if drifted && !repin {
-            previous_commit.clone().unwrap_or_default()
-        } else {
-            current_commit.clone()
-        };
         let registry = AdapterRegistry::with_builtin_adapters();
         let detected = registry.detect_all(&repo_root);
         let adapters_json = serde_json::to_string(&detected)?;
-        let meta = Meta {
-            repo_path: repo_root.to_string_lossy().into_owned(),
-            git_commit: pinned_commit.clone(),
-            adapters_json,
-            created_at: previous_meta
-                .map(|meta| meta.created_at)
-                .unwrap_or_else(|| format_timestamp(unix_now())),
-        };
-        store.set_meta(&meta)?;
+        #[cfg(test)]
+        run_before_init_meta_tx_hook();
+        let now = format_timestamp(unix_now());
+        let (previous_commit, drifted, pinned_commit, repinned) = store.with_transaction(|tx| {
+            let previous_meta = tx.get_meta()?;
+            let previous_commit = previous_meta.as_ref().map(|meta| meta.git_commit.clone());
+            let drifted = previous_meta
+                .as_ref()
+                .is_some_and(|meta| meta.git_commit != current_commit);
+            let pinned_commit = if drifted && !repin {
+                previous_commit.clone().unwrap_or_default()
+            } else {
+                current_commit.clone()
+            };
+            let meta = Meta {
+                repo_path: repo_root.to_string_lossy().into_owned(),
+                git_commit: pinned_commit.clone(),
+                adapters_json: adapters_json.clone(),
+                created_at: previous_meta
+                    .as_ref()
+                    .map(|meta| meta.created_at.clone())
+                    .unwrap_or_else(|| now.clone()),
+                spec_title: previous_meta
+                    .as_ref()
+                    .and_then(|meta| meta.spec_title.clone()),
+                spec_version: previous_meta
+                    .as_ref()
+                    .and_then(|meta| meta.spec_version.clone()),
+                servers_json: previous_meta
+                    .as_ref()
+                    .and_then(|meta| meta.servers_json.clone()),
+                emitted_outputs_json: previous_meta
+                    .as_ref()
+                    .and_then(|meta| meta.emitted_outputs_json.clone()),
+            };
+            tx.set_meta(&meta)?;
+            Ok((previous_commit, drifted, pinned_commit, drifted && repin))
+        })?;
         let app = Self {
             repo_root: Some(repo_root),
             store: Some(store),
@@ -2195,7 +2260,7 @@ impl App {
             current_commit,
             pinned_commit,
             drifted,
-            repinned: drifted && repin,
+            repinned,
         })
     }
 
@@ -2842,11 +2907,16 @@ impl App {
         self.assemble_with_options(&AssembleOptions {
             inline_evidence,
             strict: false,
+            ..AssembleOptions::default()
         })
     }
 
     /// Assemble with explicit [`AssembleOptions`] (inline evidence, strict
-    /// stale-citation failure).
+    /// stale-citation failure, output directory, metadata overrides, force).
+    ///
+    /// A relative `options.out_dir` resolves against the repository root. When
+    /// omitted, outputs are written to the repository root (backward
+    /// compatible default).
     pub fn assemble_with_options(
         &self,
         options: &AssembleOptions,
@@ -2855,7 +2925,12 @@ impl App {
             .repo_root
             .clone()
             .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?;
-        self.assemble_into_with_options(&repo_root, options)
+        let out_dir = match &options.out_dir {
+            Some(out) if out.is_absolute() => out.clone(),
+            Some(out) => repo_root.join(out),
+            None => repo_root.clone(),
+        };
+        self.assemble_into_with_options(&out_dir, options)
     }
 
     /// Assemble the verified fragments into `openapi.yaml` and
@@ -2942,6 +3017,7 @@ impl App {
             &AssembleOptions {
                 inline_evidence,
                 strict: false,
+                ..AssembleOptions::default()
             },
         )
     }
@@ -2977,10 +3053,23 @@ impl App {
             .clone()
             .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?;
         let store = self.require_store()?;
+        let initial_meta = store.get_meta()?;
+        // Validate metadata/overrides and the persisted server list before
+        // touching outputs or the store.
+        let _ = resolve_assemble_metadata(&repo_root, options, initial_meta.as_ref())?;
         let store_path = store.path().to_path_buf();
         let openapi_path = out_dir.join(OPENAPI_FILENAME);
         let evidence_path = out_dir.join(EVIDENCE_FILENAME);
+        let out_dir_key = output_dir_key(out_dir);
         let output_snapshot = OutputSnapshot::capture(&openapi_path, &evidence_path)?;
+        check_foreign_outputs(
+            &output_snapshot,
+            &out_dir_key,
+            initial_meta.as_ref(),
+            &openapi_path,
+            &evidence_path,
+            options.force,
+        )?;
         let mut writer = Store::open(&store_path)?;
         let mut outputs_committed = false;
         let mut attempts = 0usize;
@@ -3013,19 +3102,33 @@ impl App {
                     &evidence_path,
                 ));
             }
-            let prepared = match build_assembly_outputs(&plan.report, options, &repo_root, out_dir)
-            {
-                Ok(prepared) => prepared,
-                Err(err) => {
-                    return Err(restore_output_on_error(
-                        err,
-                        outputs_committed,
-                        &output_snapshot,
-                        &openapi_path,
-                        &evidence_path,
-                    ));
-                }
-            };
+            let metadata =
+                match resolve_assemble_metadata(&repo_root, options, plan.snapshot_meta.as_ref()) {
+                    Ok(metadata) => metadata,
+                    Err(err) => {
+                        return Err(restore_output_on_error(
+                            err,
+                            outputs_committed,
+                            &output_snapshot,
+                            &openapi_path,
+                            &evidence_path,
+                        ));
+                    }
+                };
+            let prepared =
+                match build_assembly_outputs(&plan.report, options, &metadata, &repo_root, out_dir)
+                {
+                    Ok(prepared) => prepared,
+                    Err(err) => {
+                        return Err(restore_output_on_error(
+                            err,
+                            outputs_committed,
+                            &output_snapshot,
+                            &openapi_path,
+                            &evidence_path,
+                        ));
+                    }
+                };
             let staged =
                 match stage_assembled_outputs(out_dir, &prepared.yaml, &prepared.evidence_json) {
                     Ok(staged) => staged,
@@ -3054,7 +3157,33 @@ impl App {
             }
             outputs_committed = true;
             let now = format_timestamp(unix_now());
-            let tx_result = writer.with_transaction(|tx| apply_assembly_plan_tx(tx, &plan, &now));
+            let updated_meta = match build_updated_meta(
+                &repo_root,
+                plan.snapshot_meta.as_ref(),
+                &metadata,
+                &out_dir_key,
+                &prepared.yaml,
+                &prepared.evidence_json,
+                &now,
+            ) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    return Err(restore_output_on_error(
+                        err,
+                        outputs_committed,
+                        &output_snapshot,
+                        &openapi_path,
+                        &evidence_path,
+                    ));
+                }
+            };
+            let tx_result = writer.with_transaction(|tx| {
+                let outcome = apply_assembly_plan_tx(tx, &plan, &now)?;
+                if outcome == ApplyAssemblyOutcome::Applied {
+                    tx.set_meta(&updated_meta)?;
+                }
+                Ok(outcome)
+            });
             match tx_result {
                 Ok(ApplyAssemblyOutcome::Applied) => return Ok(prepared.into_result()),
                 Ok(ApplyAssemblyOutcome::Conflict) => {
@@ -3854,7 +3983,7 @@ pub struct VerifyResult {
 }
 
 /// Options for [`App::assemble_with_options`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AssembleOptions {
     /// Attach `x-evidence` extensions directly in `openapi.yaml`.
     #[serde(default)]
@@ -3863,6 +3992,26 @@ pub struct AssembleOptions {
     /// any stored citation no longer verifies.
     #[serde(default)]
     pub strict: bool,
+    /// Output directory for `openapi.yaml` + `evidence.json`. Relative paths
+    /// resolve against the repository root; `None` keeps the repository root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_dir: Option<PathBuf>,
+    /// OpenAPI `info.title` override (falls back to persisted `meta.spec_title`,
+    /// then the Cargo package name / repository directory name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// OpenAPI `info.version` override (falls back to persisted
+    /// `meta.spec_version`, then `0.1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    /// OpenAPI `servers[].url` entries (non-empty overrides persisted
+    /// `meta.servers_json`; each must be an absolute http/https URL).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<String>,
+    /// Overwrite existing `openapi.yaml`/`evidence.json` even when Nasca did
+    /// not write them (no matching recorded output hash).
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Structured result of [`App::assemble`] / [`App::assemble_into`].
@@ -3876,6 +4025,12 @@ pub struct AssembleResult {
     pub yaml: String,
     /// Rendered evidence sidecar JSON (identical to the written file).
     pub evidence_json: String,
+    /// Effective OpenAPI `info.title`.
+    pub title: String,
+    /// Effective OpenAPI `info.version`.
+    pub api_version: String,
+    /// Effective OpenAPI `servers[].url` entries (empty when omitted).
+    pub servers: Vec<String>,
     /// Number of distinct OpenAPI path keys emitted.
     pub paths: usize,
     /// Number of operation fragments emitted.
@@ -5683,12 +5838,250 @@ fn commit_staged_assembled_outputs(
     Ok(())
 }
 
+/// Default OpenAPI `info.version` when neither a flag nor workspace metadata
+/// supplies one.
+pub const DEFAULT_API_VERSION: &str = "0.1.0";
+
+/// Default OpenAPI `info.title` when neither a flag, metadata, Cargo package
+/// name, nor repository directory name supplies one.
+pub const DEFAULT_OPENAPI_TITLE: &str = "Nasca API";
+
+/// Effective OpenAPI metadata resolved for one assembly pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssembleMetadata {
+    title: String,
+    api_version: String,
+    servers: Vec<String>,
+}
+
+/// Parse `[package].name` from `<repo>/Cargo.toml`, when present and valid.
+fn cargo_package_name(repo_root: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Manifest {
+        package: Option<PackageSection>,
+    }
+    #[derive(Deserialize)]
+    struct PackageSection {
+        name: Option<String>,
+    }
+    let text = fs::read_to_string(repo_root.join("Cargo.toml")).ok()?;
+    let manifest: Manifest = toml::from_str(&text).ok()?;
+    let name = manifest.package?.name?;
+    let trimmed = name.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn default_openapi_title(repo_root: &Path) -> String {
+    cargo_package_name(repo_root)
+        .or_else(|| {
+            repo_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| DEFAULT_OPENAPI_TITLE.to_owned())
+}
+
+fn parse_meta_servers(meta: Option<&Meta>) -> Vec<String> {
+    meta.and_then(|meta| meta.servers_json.as_deref())
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .unwrap_or_default()
+}
+
+fn reject_blank_assemble_metadata(field: &'static str, value: &str) -> Result<(), AppError> {
+    if value.trim().is_empty() {
+        return Err(AppError::BlankAssembleMetadata { field });
+    }
+    Ok(())
+}
+
+fn resolve_assemble_metadata(
+    repo_root: &Path,
+    options: &AssembleOptions,
+    meta: Option<&Meta>,
+) -> Result<AssembleMetadata, AppError> {
+    let title = options
+        .title
+        .clone()
+        .or_else(|| meta.and_then(|meta| meta.spec_title.clone()))
+        .unwrap_or_else(|| default_openapi_title(repo_root));
+    reject_blank_assemble_metadata("title", &title)?;
+    let api_version = options
+        .api_version
+        .clone()
+        .or_else(|| meta.and_then(|meta| meta.spec_version.clone()))
+        .unwrap_or_else(|| DEFAULT_API_VERSION.to_owned());
+    reject_blank_assemble_metadata("api_version", &api_version)?;
+    let servers = if options.servers.is_empty() {
+        parse_meta_servers(meta)
+    } else {
+        options.servers.clone()
+    };
+    for url in &servers {
+        validate_server_url(url).map_err(|reason| AppError::InvalidServerUrl {
+            url: url.clone(),
+            reason,
+        })?;
+    }
+    Ok(AssembleMetadata {
+        title,
+        api_version,
+        servers,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+struct EmittedOutputRecord {
+    #[serde(default)]
+    openapi_sha256: String,
+    #[serde(default)]
+    evidence_sha256: String,
+}
+
+fn parse_emitted_outputs(meta: Option<&Meta>) -> BTreeMap<String, EmittedOutputRecord> {
+    meta.and_then(|meta| meta.emitted_outputs_json.as_deref())
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, EmittedOutputRecord>>(raw).ok())
+        .unwrap_or_default()
+}
+
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push("..");
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => normalized.push(component.as_os_str()),
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+/// Stable key for an output directory in `meta.emitted_outputs_json`:
+/// absolute, lexically normalized, with the deepest existing ancestor
+/// canonicalized so symlinked temp/repo paths resolve consistently.
+fn output_dir_key(out_dir: &Path) -> String {
+    let absolute = if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(out_dir))
+            .unwrap_or_else(|_| out_dir.to_path_buf())
+    };
+    let absolute = normalize_path_lexically(&absolute);
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = absolute.as_path();
+    let mut resolved = absolute.clone();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(cursor) {
+            let mut path = canonical;
+            for part in suffix.iter().rev() {
+                path.push(part);
+            }
+            resolved = path;
+            break;
+        }
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+    resolved.to_string_lossy().into_owned()
+}
+
+fn check_foreign_outputs(
+    snapshot: &OutputSnapshot,
+    out_dir_key: &str,
+    meta: Option<&Meta>,
+    openapi_path: &Path,
+    evidence_path: &Path,
+    force: bool,
+) -> Result<(), AppError> {
+    if force {
+        return Ok(());
+    }
+    let recorded = parse_emitted_outputs(meta);
+    let record = recorded.get(out_dir_key);
+    let check = |entry: &OutputSnapshotEntry, path: &Path, expected: Option<&str>| {
+        let OutputSnapshotEntry::Existing(bytes) = entry else {
+            return Ok(());
+        };
+        let sha256 = sha256_hex(bytes);
+        if expected.is_some_and(|expected| !expected.is_empty() && expected == sha256) {
+            return Ok(());
+        }
+        Err(AppError::ForeignOutput {
+            path: path.to_path_buf(),
+        })
+    };
+    check(
+        &snapshot.openapi,
+        openapi_path,
+        record.map(|record| record.openapi_sha256.as_str()),
+    )?;
+    check(
+        &snapshot.evidence,
+        evidence_path,
+        record.map(|record| record.evidence_sha256.as_str()),
+    )?;
+    Ok(())
+}
+
+fn build_updated_meta(
+    repo_root: &Path,
+    snapshot_meta: Option<&Meta>,
+    metadata: &AssembleMetadata,
+    out_dir_key: &str,
+    yaml: &str,
+    evidence_json: &str,
+    now: &str,
+) -> Result<Meta, AppError> {
+    let mut meta = match snapshot_meta.cloned() {
+        Some(meta) => meta,
+        None => Meta {
+            repo_path: repo_root.to_string_lossy().into_owned(),
+            git_commit: git_head(repo_root),
+            adapters_json: "[]".to_owned(),
+            created_at: now.to_owned(),
+            ..Meta::default()
+        },
+    };
+    let mut outputs = parse_emitted_outputs(snapshot_meta);
+    outputs.insert(
+        out_dir_key.to_owned(),
+        EmittedOutputRecord {
+            openapi_sha256: sha256_hex(yaml.as_bytes()),
+            evidence_sha256: sha256_hex(evidence_json.as_bytes()),
+        },
+    );
+    meta.spec_title = Some(metadata.title.clone());
+    meta.spec_version = Some(metadata.api_version.clone());
+    meta.servers_json = Some(serde_json::to_string(&metadata.servers)?);
+    meta.emitted_outputs_json = Some(serde_json::to_string(&outputs)?);
+    Ok(meta)
+}
+
 /// Result of building assembled output strings before writing them.
 struct PreparedAssembly {
     openapi_path: PathBuf,
     evidence_path: PathBuf,
     yaml: String,
     evidence_json: String,
+    title: String,
+    api_version: String,
+    servers: Vec<String>,
     paths: usize,
     routes: usize,
     schemas: usize,
@@ -5706,6 +6099,9 @@ impl PreparedAssembly {
             evidence_path: self.evidence_path,
             yaml: self.yaml,
             evidence_json: self.evidence_json,
+            title: self.title,
+            api_version: self.api_version,
+            servers: self.servers,
             paths: self.paths,
             routes: self.routes,
             schemas: self.schemas,
@@ -5723,6 +6119,7 @@ impl PreparedAssembly {
 fn build_assembly_outputs(
     report: &ReverifyReport,
     options: &AssembleOptions,
+    metadata: &AssembleMetadata,
     repo_root: &Path,
     out_dir: &Path,
 ) -> Result<PreparedAssembly, AppError> {
@@ -5783,6 +6180,9 @@ fn build_assembly_outputs(
     };
     let input = EmitInput::new(&schemas, &routes, &evidence)
         .with_security_schemes(&security_schemes)
+        .with_title(metadata.title.clone())
+        .with_version(metadata.api_version.clone())
+        .with_servers(metadata.servers.clone())
         .with_inline_evidence(options.inline_evidence)
         .with_provenance(provenance);
     let output = emit(&input)?;
@@ -5798,6 +6198,9 @@ fn build_assembly_outputs(
         evidence_path: out_dir.join(EVIDENCE_FILENAME),
         yaml: output.yaml,
         evidence_json: output.evidence_json,
+        title: metadata.title.clone(),
+        api_version: metadata.api_version.clone(),
+        servers: metadata.servers.clone(),
         paths,
         routes: operations,
         schemas: schema_count,
@@ -5934,6 +6337,11 @@ thread_local! {
     /// optimistic apply detects it and retries without losing the update.
     static AFTER_ASSEMBLY_PLAN_HOOK:
         std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Test-only seam invoked by `init_with_options` after adapter discovery
+    /// and before its metadata read-modify-write transaction, so tests can
+    /// commit a concurrent assemble metadata update deterministically.
+    static BEFORE_INIT_META_TX_HOOK:
+        std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -5946,6 +6354,21 @@ fn set_after_assembly_plan_hook(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 fn run_after_assembly_plan_hook() {
     let hook = AFTER_ASSEMBLY_PLAN_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_before_init_meta_tx_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_INIT_META_TX_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn run_before_init_meta_tx_hook() {
+    let hook = BEFORE_INIT_META_TX_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -7961,6 +8384,56 @@ class ApiStatusView(HomeAssistantView):
         assert_eq!(
             serde_json::from_str::<DraftFragment>(&row.fragment_json).expect("roundtrip"),
             schema_fragment
+        );
+    }
+
+    #[test]
+    fn init_preserves_assembly_metadata_committed_before_meta_transaction() {
+        let (_dir, repo) = axum_repo();
+        App::init(&repo).expect("initial init");
+        let repo_for_hook = repo.clone();
+        set_before_init_meta_tx_hook(move || {
+            let app = App::open(&repo_for_hook).expect("open concurrent connection");
+            let assembled = app
+                .assemble_with_options(&AssembleOptions {
+                    title: Some("Concurrent API".to_owned()),
+                    api_version: Some("7.8.9".to_owned()),
+                    servers: vec!["https://concurrent.example.com".to_owned()],
+                    ..AssembleOptions::default()
+                })
+                .expect("concurrent assemble");
+            assert_eq!(assembled.title, "Concurrent API");
+        });
+
+        let app = App::init(&repo).expect("re-init after concurrent assemble");
+        let meta = app
+            .store()
+            .expect("store")
+            .get_meta()
+            .expect("get meta")
+            .expect("meta row");
+        assert_eq!(meta.spec_title.as_deref(), Some("Concurrent API"));
+        assert_eq!(meta.spec_version.as_deref(), Some("7.8.9"));
+        assert_eq!(
+            meta.servers_json.as_deref(),
+            Some(r#"["https://concurrent.example.com"]"#)
+        );
+        assert!(
+            meta.emitted_outputs_json
+                .as_deref()
+                .is_some_and(|raw| raw.contains("openapi_sha256")),
+            "emitted output fingerprints must survive re-init: {:?}",
+            meta.emitted_outputs_json
+        );
+
+        let reused = app
+            .assemble_with_options(&AssembleOptions::default())
+            .expect("assemble after re-init reuses metadata");
+        assert_eq!(reused.title, "Concurrent API");
+        assert_eq!(reused.api_version, "7.8.9");
+        assert_eq!(
+            reused.servers,
+            vec!["https://concurrent.example.com".to_owned()]
         );
     }
 
@@ -12285,7 +12758,10 @@ async fn get_runs() -> Json<RunSummary> {
 
         crate::io::store::fail_next_commit();
         let err = app
-            .assemble(false)
+            .assemble_with_options(&AssembleOptions {
+                force: true,
+                ..AssembleOptions::default()
+            })
             .expect_err("injected commit failure must fail assembly");
         assert!(
             err.to_string().contains("injected commit failure"),

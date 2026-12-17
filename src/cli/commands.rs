@@ -12,7 +12,7 @@
 //! - `nasca next [--kind schema|route|requeue] [--batch N]`
 //! - `nasca submit <FILE|-> --claim-id ID`
 //! - `nasca verify`
-//! - `nasca assemble [--inline-evidence] [--strict]`
+//! - `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]`
 //! - `nasca check [--spec PATH] [--vimanam PATH]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
 //! - `nasca report`
@@ -185,7 +185,7 @@ pub struct SubmitArgs {
 #[derive(Debug, Args)]
 pub struct VerifyArgs {}
 
-/// Arguments for `nasca assemble [--inline-evidence] [--strict]`.
+/// Arguments for `nasca assemble`.
 #[derive(Debug, Args)]
 pub struct AssembleArgs {
     /// Attach `x-evidence` extensions directly in `openapi.yaml`.
@@ -196,6 +196,33 @@ pub struct AssembleArgs {
     /// stale elements, requeue their tasks, and assemble the rest).
     #[arg(long = "strict")]
     pub strict: bool,
+
+    /// Output directory for `openapi.yaml` and `evidence.json` (created if
+    /// missing). Relative paths resolve against the repository root; defaults
+    /// to the repository root itself.
+    #[arg(long = "out", value_name = "DIR")]
+    pub out: Option<PathBuf>,
+
+    /// OpenAPI `info.title` (persisted in workspace metadata and reused by
+    /// later assemblies; defaults to the Cargo package name or repository
+    /// directory name).
+    #[arg(long = "title", value_name = "TITLE")]
+    pub title: Option<String>,
+
+    /// OpenAPI `info.version` (persisted in workspace metadata and reused by
+    /// later assemblies; defaults to `0.1.0`).
+    #[arg(long = "api-version", value_name = "VERSION")]
+    pub api_version: Option<String>,
+
+    /// OpenAPI `servers[].url` entry; repeatable. Must be an absolute
+    /// http/https URL. When supplied, replaces the persisted server list.
+    #[arg(long = "server", value_name = "URL")]
+    pub server: Vec<String>,
+
+    /// Overwrite an existing `openapi.yaml` / `evidence.json` that Nasca did
+    /// not write (no matching recorded output hash).
+    #[arg(long = "force")]
+    pub force: bool,
 }
 
 /// Arguments for `nasca check [--spec PATH] [--vimanam PATH]`.
@@ -437,6 +464,9 @@ impl From<AppError> for CliError {
             AppError::Check(_) => "check_error",
             AppError::StaleCitations { .. } => "stale_citations",
             AppError::ConcurrentModification { .. } => "concurrent_modification",
+            AppError::ForeignOutput { .. } => "foreign_output",
+            AppError::InvalidServerUrl { .. } => "invalid_server_url",
+            AppError::BlankAssembleMetadata { .. } => "invalid_arguments",
         };
         Self::new(code, err.to_string())
     }
@@ -543,7 +573,7 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
         }
         Command::Assemble(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
-            let result = run_assemble(&repo, args.inline_evidence, args.strict)?;
+            let result = run_assemble(&repo, &args)?;
             if json {
                 print_json(&result)?;
             } else {
@@ -715,15 +745,16 @@ fn run_verify(repo: &Path) -> Result<VerifyResult, CliError> {
     Ok(app.verify()?)
 }
 
-fn run_assemble(
-    repo: &Path,
-    inline_evidence: bool,
-    strict: bool,
-) -> Result<crate::app::AssembleResult, CliError> {
+fn run_assemble(repo: &Path, args: &AssembleArgs) -> Result<crate::app::AssembleResult, CliError> {
     let app = App::open(repo)?;
     Ok(app.assemble_with_options(&AssembleOptions {
-        inline_evidence,
-        strict,
+        inline_evidence: args.inline_evidence,
+        strict: args.strict,
+        out_dir: args.out.clone(),
+        title: args.title.clone(),
+        api_version: args.api_version.clone(),
+        servers: args.server.clone(),
+        force: args.force,
     })?)
 }
 

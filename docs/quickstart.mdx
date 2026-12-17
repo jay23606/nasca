@@ -220,8 +220,13 @@ nasca report
   `openapi.yaml` plus an `evidence.json` sidecar mapping canonical JSON
   Pointers to `static`, `cited`, `observed:N`, or `inferred` grades. Pass
   `--inline-evidence` to attach `x-evidence` extensions in `openapi.yaml` as
-  well. In this schema-only example the assembled document has one component
-  schema (`RunSummary`) and four evidence elements.
+  well. Use `--out DIR` to write somewhere other than the repository root,
+  `--title` / `--api-version` / repeatable `--server URL` to set `info` and
+  `servers` (persisted in workspace metadata for later runs), and `--force`
+  only if you intend to overwrite a hand-written `openapi.yaml` or
+  `evidence.json` (Nasca refuses to overwrite files it did not write). In this
+  schema-only example the assembled document has one component schema
+  (`RunSummary`) and four evidence elements.
 - `nasca report` reads the workspace database only and prints deterministic
   route coverage, drop rate, evidence mix, hygiene/requeue statistics, and
   probe-run totals. After the schema submission, the fixture report shows four

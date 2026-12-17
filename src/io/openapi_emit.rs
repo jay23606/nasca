@@ -282,6 +282,8 @@ pub struct EmitInput<'a> {
     pub evidence: &'a [PointerEvidence],
     /// Extra security schemes to lift alongside route-declared requirements.
     pub security_schemes: &'a [SecurityScheme],
+    /// OpenAPI `servers[].url` entries (empty omits the `servers` block).
+    pub servers: Vec<String>,
     /// OpenAPI `info.title` (defaults to `"Nasca API"`).
     pub title: Option<String>,
     /// OpenAPI `info.version` (defaults to `"0.1.0"`).
@@ -316,6 +318,18 @@ impl<'a> EmitInput<'a> {
     #[must_use]
     pub fn with_security_schemes(mut self, security_schemes: &'a [SecurityScheme]) -> Self {
         self.security_schemes = security_schemes;
+        self
+    }
+
+    /// Supply OpenAPI `servers[].url` entries (relative URLs and non-HTTP(S)
+    /// schemes are rejected at emission time).
+    #[must_use]
+    pub fn with_servers<I, S>(mut self, servers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.servers = servers.into_iter().map(Into::into).collect();
         self
     }
 
@@ -423,6 +437,13 @@ pub enum EmitError {
         /// Component name.
         name: String,
     },
+    /// A `servers[].url` entry is not an absolute HTTP(S) URL.
+    InvalidServerUrl {
+        /// Rejected URL text.
+        url: String,
+        /// Human-readable reason.
+        reason: String,
+    },
 }
 
 impl fmt::Display for EmitError {
@@ -453,6 +474,9 @@ impl fmt::Display for EmitError {
             Self::InvalidHeaderName { name } => {
                 write!(f, "blank api_key header name for security scheme {name:?}")
             }
+            Self::InvalidServerUrl { url, reason } => {
+                write!(f, "invalid server URL {url:?}: {reason}")
+            }
         }
     }
 }
@@ -470,6 +494,44 @@ impl From<FragmentError> for EmitError {
     fn from(err: FragmentError) -> Self {
         Self::Fragment(err)
     }
+}
+
+/// Validate one OpenAPI `servers[].url` entry: it must be an absolute
+/// HTTP or HTTPS URL with a host, with no whitespace or control characters.
+///
+/// The raw string is checked before parsing because WHATWG URL parsing strips
+/// leading/trailing ASCII whitespace, removes tabs/newlines, and treats
+/// extra slashes after `http:` as authority slashes (`http:///host`).
+pub fn validate_server_url(url: &str) -> Result<(), String> {
+    if let Some(ch) = url.chars().find(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(format!(
+            "server URL must not contain whitespace or control characters (found {ch:?})"
+        ));
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err("server URL must be an absolute http or https URL".to_owned());
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(format!(
+            "unsupported scheme {scheme:?}: expected an absolute http or https URL"
+        ));
+    }
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+        return Err("server URL must include a host".to_owned());
+    }
+    let parsed = url::Url::parse(url).map_err(|err| err.to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "unsupported scheme {other:?}: expected an absolute http or https URL"
+            ));
+        }
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("server URL must include a host".to_owned());
+    }
+    Ok(())
 }
 
 /// JSON Schema 2020-12 `type` list for a schema type: appends `"null"` when
@@ -498,6 +560,12 @@ pub fn emit(input: &EmitInput<'_>) -> Result<EmitOutput, EmitError> {
     }
     for route in input.routes {
         route.validate()?;
+    }
+    for url in &input.servers {
+        validate_server_url(url).map_err(|reason| EmitError::InvalidServerUrl {
+            url: url.clone(),
+            reason,
+        })?;
     }
 
     let mut schema_names = BTreeSet::new();
@@ -540,8 +608,16 @@ pub fn emit(input: &EmitInput<'_>) -> Result<EmitOutput, EmitError> {
                 ("version".to_owned(), Yaml::Str(version)),
             ]),
         ),
-        ("paths".to_owned(), paths),
     ];
+    if !input.servers.is_empty() {
+        let servers = input
+            .servers
+            .iter()
+            .map(|url| Yaml::Map(vec![("url".to_owned(), Yaml::Str(url.clone()))]))
+            .collect();
+        root.push(("servers".to_owned(), Yaml::Seq(servers)));
+    }
+    root.push(("paths".to_owned(), paths));
     if let Some(components) = components {
         root.push(("components".to_owned(), components));
     }
@@ -3197,5 +3273,54 @@ components:
         assert_eq!(quoted, "\"a\\u2028b\\u2029c\\ufffed\\uffffe\"");
         assert!(!quoted.contains('\u{2028}'));
         assert!(!quoted.contains('\u{fffe}'));
+    }
+
+    #[test]
+    fn emits_servers_block_and_rejects_invalid_server_urls() {
+        let output = emit(
+            &EmitInput::new(&[], &[], &[])
+                .with_servers(["https://api.example.com/v1", "http://localhost:8080"]),
+        )
+        .expect("emit servers");
+        assert!(
+            output.yaml.contains(
+                "servers:\n  - url: \"https://api.example.com/v1\"\n  - url: \"http://localhost:8080\"\n"
+            ),
+            "{}",
+            output.yaml
+        );
+        let without = emit(&EmitInput::new(&[], &[], &[])).expect("emit without servers");
+        assert!(!without.yaml.contains("servers:"), "{}", without.yaml);
+
+        for invalid in [
+            "api.example.com",
+            "/relative/path",
+            "ftp://example.com",
+            "http:example.com",
+            "http://",
+            "http:///",
+            "http:///example.com",
+            "https:///path",
+            "http://\\example.com",
+            "",
+            "   ",
+            " https://api.example.com",
+            "https://api.example.com ",
+            "https://api.example.com\t/v1",
+            "https://api.example.com\n",
+            "https://api.example.com/v1\r",
+            "https://api.example.com/\u{0000}v1",
+            "https://api.example.com/\u{0007}v1",
+        ] {
+            let err = emit(&EmitInput::new(&[], &[], &[]).with_servers([invalid]))
+                .expect_err("invalid server URL must fail");
+            assert!(
+                matches!(err, EmitError::InvalidServerUrl { ref url, .. } if url == invalid),
+                "{invalid:?}: {err:?}"
+            );
+        }
+        assert!(validate_server_url("https://api.example.com/v1").is_ok());
+        assert!(validate_server_url("http://localhost:8080").is_ok());
+        assert!(validate_server_url("HTTPS://API.EXAMPLE.COM/V1").is_ok());
     }
 }
