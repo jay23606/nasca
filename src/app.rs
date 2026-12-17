@@ -55,6 +55,9 @@ use crate::io::pointer::{
     FragmentElement, append_token, flatten_fragment, is_static_fallback_route,
     route_fragment_pointer, schema_pointer, unescape_token,
 };
+use crate::io::probe_plan::{
+    DEFAULT_PROBE_BASE_URL, DEFAULT_PROBE_PLAN_FILENAME, generate_probe_plan_with_base_url,
+};
 use crate::io::probe_runner::{
     BaseUrlPolicy, EvidenceUpdate, ExistingEvidence, ProbeError, ProbePlan, ProbeRequeue,
     ProbeRunError, ProbeRunner, ProbeTarget, RunOptions, StepSummary, reconcile_run,
@@ -1397,6 +1400,12 @@ pub enum AppError {
         /// Metadata field name (`title` or `api_version`).
         field: &'static str,
     },
+    /// `probe --plan-from-spec` refused to overwrite an existing probe plan
+    /// file without `force`.
+    OutputExists {
+        /// Path of the existing output file.
+        path: PathBuf,
+    },
 }
 
 impl AppError {
@@ -1497,6 +1506,12 @@ impl fmt::Display for AppError {
                     "assemble {field} must not be blank (empty or whitespace-only)"
                 )
             }
+            Self::OutputExists { path } => write!(
+                f,
+                "refusing to overwrite existing probe plan {}; pass --force (CLI) \
+                 or set force: true (MCP) to overwrite it",
+                path.display()
+            ),
         }
     }
 }
@@ -1522,7 +1537,8 @@ impl std::error::Error for AppError {
             | Self::ConcurrentModification { .. }
             | Self::ForeignOutput { .. }
             | Self::InvalidServerUrl { .. }
-            | Self::BlankAssembleMetadata { .. } => None,
+            | Self::BlankAssembleMetadata { .. }
+            | Self::OutputExists { .. } => None,
             Self::RegisterRoute(err) => Some(err),
             Self::Probe(err) => Some(err),
             Self::ProbeRun(err) => Some(err),
@@ -2069,6 +2085,50 @@ pub struct ProbeAppResult {
     pub requeues_enqueued: usize,
     /// Validated probe plan `base_url`.
     pub base_url: String,
+}
+
+/// Options for [`App::probe_plan_from_spec`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProbePlanOptions {
+    /// Output file path. Relative paths resolve against the repository root
+    /// (default: `nasca.probe.toml`); absolute paths are accepted by the CLI.
+    pub out: Option<PathBuf>,
+    /// Overwrite an existing output file.
+    pub force: bool,
+    /// Optional base_url override (defaults to `http://127.0.0.1:8080`);
+    /// validated against the localhost-only safety lock.
+    pub base_url: Option<String>,
+}
+
+impl ProbePlanOptions {
+    /// Override the generated plan's `base_url` (must still be localhost).
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
+}
+
+/// Structured result of [`App::probe_plan_from_spec`] /
+/// `nasca probe --plan-from-spec` / `nasca_probe { plan_from_spec: true }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbePlanResult {
+    /// Path of the written probe plan TOML.
+    pub path: PathBuf,
+    /// Generated TOML document.
+    pub toml: String,
+    /// Base URL written into the plan.
+    pub base_url: String,
+    /// Total emitted steps (ready + commented).
+    pub steps: usize,
+    /// Steps emitted uncommented.
+    pub ready_steps: usize,
+    /// Steps emitted commented out.
+    pub commented_steps: usize,
+    /// Whether an `[auth]` block was emitted.
+    pub auth_configured: bool,
+    /// Whether an existing output file was overwritten.
+    pub overwritten: bool,
 }
 
 /// Result status of [`App::check`].
@@ -3717,6 +3777,83 @@ impl App {
             updates_skipped,
             requeues_enqueued,
             base_url,
+        })
+    }
+
+    /// Generate a `nasca.probe.toml` skeleton from the assembled spec data.
+    ///
+    /// The source of truth is the same re-verified, kept-pointer-pruned
+    /// fragment set that [`App::assemble_into_with_options`] emits to
+    /// `openapi.yaml`: stored fragments are validated and re-verified against
+    /// the working tree read-only (no store mutation, no assembly output
+    /// written) and then fed to the probe-plan generator. A workspace without
+    /// verified fragments or without route operations fails with
+    /// [`AppError::Probe`] (`probe_error`).
+    ///
+    /// The output defaults to `<repo>/nasca.probe.toml`. An existing output
+    /// file is refused with [`AppError::OutputExists`] unless `options.force`
+    /// is set. Writes are atomic: the document is staged to a sibling temp
+    /// file and committed into place only after the full document is written;
+    /// without `force`, a no-clobber link/rename prevents an existing file
+    /// from being replaced.
+    pub fn probe_plan_from_spec(
+        &self,
+        options: &ProbePlanOptions,
+    ) -> Result<ProbePlanResult, AppError> {
+        let repo_root = self
+            .repo_root
+            .clone()
+            .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?;
+        let store = self.require_store()?;
+        let out_rel = options
+            .out
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_PROBE_PLAN_FILENAME));
+        let out_path = if out_rel.is_absolute() {
+            out_rel
+        } else {
+            repo_root.join(out_rel)
+        };
+
+        check_probe_plan_output_path(&out_path, options.force)?;
+
+        let fragments = store.list_verified_fragments()?;
+        if fragments.is_empty() {
+            return Err(AppError::Probe(ProbeError::InvalidPlan {
+                message: "cannot generate probe plan: workspace has no verified fragments; \
+                          run discover, draft, and submit fragments first"
+                    .to_owned(),
+            }));
+        }
+
+        // Re-verify read-only against the working tree, matching what
+        // `nasca assemble` would emit, and collect the effective pruned
+        // fragments without mutating the store or writing openapi.yaml.
+        let report = reverify_stored_rows(store, &repo_root)?;
+        let EffectiveFragments {
+            schemas, routes, ..
+        } = collect_effective_fragments(&report)?;
+        let schema_map: BTreeMap<String, SchemaFragment> = schemas
+            .into_iter()
+            .map(|schema| (schema.name.clone(), schema))
+            .collect();
+        let base_url = options
+            .base_url
+            .clone()
+            .unwrap_or_else(|| DEFAULT_PROBE_BASE_URL.to_owned());
+        let generated = generate_probe_plan_with_base_url(&routes, &schema_map, &base_url)
+            .map_err(AppError::Probe)?;
+        let overwritten = write_probe_plan_atomic(&out_path, &generated.toml, options.force)?;
+
+        Ok(ProbePlanResult {
+            path: out_path,
+            toml: generated.toml,
+            base_url: generated.base_url,
+            steps: generated.steps,
+            ready_steps: generated.ready_steps,
+            commented_steps: generated.commented_steps,
+            auth_configured: generated.auth_configured,
+            overwritten,
         })
     }
 
@@ -5874,6 +6011,108 @@ fn temporary_backup(out_dir: &Path, filename: &str) -> PathBuf {
     out_dir.join(format!(".{filename}.bak-{}-{seq}", std::process::id()))
 }
 
+/// Fail fast when a generated probe plan target is a directory or already
+/// exists without `force`.
+fn check_probe_plan_output_path(path: &Path, force: bool) -> Result<(), AppError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.is_dir() {
+                return Err(AppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("probe plan output path {} is a directory", path.display()),
+                )));
+            }
+            if !force {
+                return Err(AppError::OutputExists {
+                    path: path.to_path_buf(),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(AppError::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to inspect probe plan output {}: {err}",
+                path.display()
+            ),
+        ))),
+    }
+}
+
+/// Atomically write a generated probe plan.
+///
+/// Without `force`, the final commit is a no-clobber hard link from the
+/// sibling temp file, so a race that creates the target after the early check
+/// still fails with [`AppError::OutputExists`] instead of overwriting it.
+/// With `force`, the temp file is atomically renamed over the target.
+fn write_probe_plan_atomic(path: &Path, contents: &str, force: bool) -> Result<bool, AppError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(DEFAULT_PROBE_PLAN_FILENAME);
+    let seq = ASSEMBLE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{filename}.tmp-{}-{seq}", std::process::id()));
+
+    let _guard = ASSEMBLE_OUTPUT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let existed = match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.is_dir() {
+                return Err(AppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("probe plan output path {} is a directory", path.display()),
+                )));
+            }
+            if !force {
+                return Err(AppError::OutputExists {
+                    path: path.to_path_buf(),
+                });
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(AppError::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to inspect probe plan output {}: {err}",
+                    path.display()
+                ),
+            )));
+        }
+    };
+
+    if let Err(err) = fs::write(&tmp_path, contents.as_bytes()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+
+    if force {
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+    } else if let Err(err) = fs::hard_link(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(AppError::OutputExists {
+                path: path.to_path_buf(),
+            });
+        }
+        return Err(err.into());
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(existed)
+}
+
 /// Commit both assembled outputs as an all-or-nothing pair.
 ///
 /// Existing regular-file targets are moved to sibling backup paths before the
@@ -6293,15 +6532,20 @@ impl PreparedAssembly {
     }
 }
 
-/// Build the OpenAPI YAML and evidence sidecar strings from a re-verification
-/// report without touching the filesystem or store.
-fn build_assembly_outputs(
-    report: &ReverifyReport,
-    options: &AssembleOptions,
-    metadata: &AssembleMetadata,
-    repo_root: &Path,
-    out_dir: &Path,
-) -> Result<PreparedAssembly, AppError> {
+/// Effective kept-pointer-pruned fragments and pointer evidence from one
+/// re-verification report.
+struct EffectiveFragments {
+    schemas: Vec<SchemaFragment>,
+    routes: Vec<RouteFragment>,
+    evidence: Vec<PointerEvidence>,
+}
+
+/// Collect the effective kept-pointer-pruned schemas, routes, and pointer
+/// evidence from a re-verification report.
+///
+/// Shared by assembly emission and probe-plan generation so both derive from
+/// the same re-verified, pruned fragment data.
+fn collect_effective_fragments(report: &ReverifyReport) -> Result<EffectiveFragments, AppError> {
     let mut schemas: Vec<SchemaFragment> = Vec::new();
     let mut routes: Vec<RouteFragment> = Vec::new();
     let mut evidence: Vec<PointerEvidence> = Vec::new();
@@ -6346,7 +6590,27 @@ fn build_assembly_outputs(
             }
         }
     }
+    Ok(EffectiveFragments {
+        schemas,
+        routes,
+        evidence,
+    })
+}
 
+/// Build the OpenAPI YAML and evidence sidecar strings from a re-verification
+/// report without touching the filesystem or store.
+fn build_assembly_outputs(
+    report: &ReverifyReport,
+    options: &AssembleOptions,
+    metadata: &AssembleMetadata,
+    repo_root: &Path,
+    out_dir: &Path,
+) -> Result<PreparedAssembly, AppError> {
+    let EffectiveFragments {
+        schemas,
+        routes,
+        evidence,
+    } = collect_effective_fragments(report)?;
     let security_schemes: Vec<SecurityScheme> = routes
         .iter()
         .filter_map(|route| route.security.as_ref())
@@ -13572,6 +13836,153 @@ async fn static_fallback() -> Response { Response::default() }
             evidence["elements"].get("/paths/GET ~1*").is_none(),
             "legacy fallback pointer must not be emitted: {evidence}"
         );
+    }
+
+    #[test]
+    fn probe_plan_from_spec_generated_plan_runs_unedited_and_upgrades_get_runs() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let (schema_result, route_result) = submit_t43_schema_and_route(&mut app);
+        assert_eq!(schema_result.dropped, 0);
+        assert_eq!(route_result.dropped, 0);
+        let assembled = app.assemble(false).expect("assemble");
+        assert_eq!(assembled.routes, 1);
+
+        let server =
+            super::probe_tests::TestServer::start(|_| (200, r#"{"id":"run","seed":7}"#.to_owned()));
+        let generated = app
+            .probe_plan_from_spec(&ProbePlanOptions::default().with_base_url(&server.base_url))
+            .expect("generate probe plan");
+        assert_eq!(generated.path, repo.join("nasca.probe.toml"));
+        assert_eq!(generated.base_url, server.base_url);
+        assert_eq!(generated.steps, 1);
+        assert_eq!(generated.ready_steps, 1);
+        assert_eq!(generated.commented_steps, 0);
+        assert!(generated.auth_configured);
+        assert!(!generated.overwritten);
+        assert!(
+            generated.toml.contains("base_url = \""),
+            "{}",
+            generated.toml
+        );
+        assert!(generated.toml.contains("[auth]"), "{}", generated.toml);
+        assert!(generated.toml.contains("save = { run_id = \"$.id\" }"));
+        assert_eq!(
+            fs::read_to_string(repo.join("nasca.probe.toml")).expect("read plan"),
+            generated.toml
+        );
+
+        // Run the generated file exactly as written (no edits to the TOML).
+        let run = app
+            .probe_with_env(
+                Path::new("nasca.probe.toml"),
+                &ProbeOptions::default(),
+                &|name| (name == "NASCA_PROBE_TOKEN").then(|| "test-token".to_owned()),
+            )
+            .expect("run generated plan");
+        assert_eq!(run.steps.len(), 1);
+        assert_eq!(run.steps[0].status, Some(200));
+        assert!(run.steps[0].status_matched);
+        assert_eq!(run.mismatched, 0);
+        assert!(run.confirmed >= 1);
+        assert!(run.updates_applied >= 1);
+
+        let route_row = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("route:GET /api/runs")
+            .expect("route row")
+            .expect("exists");
+        let evidence: FragmentEvidence =
+            serde_json::from_str(&route_row.evidence_json).expect("evidence");
+        let status = append_token(
+            &append_token(&route_pointer("GET", "/api/runs"), "responses"),
+            "200",
+        );
+        let record = evidence
+            .kept
+            .iter()
+            .find(|record| record.pointer == status)
+            .expect("status record");
+        assert!(
+            record.evidence.starts_with("observed:"),
+            "expected observed status upgrade, got {:?}",
+            record.evidence
+        );
+        let requests = server.finish();
+        assert_eq!(requests, vec!["GET /api/runs HTTP/1.1"]);
+    }
+
+    #[test]
+    fn probe_plan_from_spec_no_overwrite_force_determinism_and_empty_workspace() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        let empty_err = app
+            .probe_plan_from_spec(&ProbePlanOptions::default())
+            .expect_err("no fragments");
+        assert!(matches!(empty_err, AppError::Probe(_)), "{empty_err:?}");
+        assert!(
+            empty_err.to_string().contains("no verified fragments"),
+            "{empty_err}"
+        );
+
+        app.discover(&[]).expect("discover");
+        let _ = submit_t43_schema_and_route(&mut app);
+        let first = app
+            .probe_plan_from_spec(&ProbePlanOptions::default())
+            .expect("first generation");
+        assert!(first.toml.contains("base_url = \"http://127.0.0.1:8080\""));
+        assert!(!first.overwritten);
+        let first_bytes = fs::read(repo.join("nasca.probe.toml")).expect("read plan");
+
+        let err = app
+            .probe_plan_from_spec(&ProbePlanOptions::default())
+            .expect_err("existing output must not be overwritten");
+        assert!(matches!(err, AppError::OutputExists { .. }), "{err:?}");
+        assert_eq!(
+            fs::read(repo.join("nasca.probe.toml")).expect("unchanged plan"),
+            first_bytes
+        );
+
+        let forced = app
+            .probe_plan_from_spec(&ProbePlanOptions {
+                force: true,
+                ..ProbePlanOptions::default()
+            })
+            .expect("forced regeneration");
+        assert!(forced.overwritten);
+        assert_eq!(forced.toml, first.toml);
+        assert_eq!(
+            fs::read(repo.join("nasca.probe.toml")).expect("plan after force"),
+            first_bytes
+        );
+
+        let custom = app
+            .probe_plan_from_spec(&ProbePlanOptions {
+                out: Some(PathBuf::from("plans/generated.probe.toml")),
+                force: false,
+                base_url: None,
+            })
+            .expect("nested output path");
+        assert_eq!(custom.path, repo.join("plans/generated.probe.toml"));
+        assert!(
+            custom
+                .toml
+                .starts_with("# Generated by `nasca probe --plan-from-spec`")
+        );
+        assert!(repo.join("plans/generated.probe.toml").is_file());
+
+        // An output path that is a directory is an I/O error, even with force.
+        fs::create_dir(repo.join("plan-dir")).expect("create directory");
+        let dir_err = app
+            .probe_plan_from_spec(&ProbePlanOptions {
+                out: Some(PathBuf::from("plan-dir")),
+                force: true,
+                base_url: None,
+            })
+            .expect_err("directory output path");
+        assert!(matches!(dir_err, AppError::Io(_)), "{dir_err:?}");
     }
 }
 

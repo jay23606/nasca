@@ -39,7 +39,8 @@ use serde_json::Value;
 
 use crate::app::{
     App, AppError, AssembleResult, CheckResult, DiscoverSummary, NextBatch, ProbeAppResult,
-    ProbeOptions, RegisterRouteInput, RegisterRouteResult, RenewResult, Report, SubmitResult,
+    ProbeOptions, ProbePlanOptions, ProbePlanResult, RegisterRouteInput, RegisterRouteResult,
+    RenewResult, Report, SubmitResult,
 };
 use crate::cli::commands::InitResult;
 use crate::core::discovery::Transport;
@@ -158,6 +159,7 @@ pub fn app_error_code(err: &AppError) -> &'static str {
         AppError::ForeignOutput { .. } => "foreign_output",
         AppError::InvalidServerUrl { .. } => "invalid_server_url",
         AppError::BlankAssembleMetadata { .. } => "invalid_arguments",
+        AppError::OutputExists { .. } => "output_exists",
     }
 }
 
@@ -488,6 +490,19 @@ pub struct ProbeArgs {
     #[serde(default)]
     #[schemars(range(min = 1))]
     pub timeout_secs: Option<u64>,
+    /// Generate a `nasca.probe.toml` skeleton from the assembled spec instead
+    /// of executing a plan. Mutually exclusive with `config` (except its
+    /// default), `allow_remote`, `confirm_remote`, `check_unauthenticated`,
+    /// and `timeout_secs`.
+    #[serde(default)]
+    pub plan_from_spec: bool,
+    /// Output path for `plan_from_spec`, relative to the configured repository
+    /// root (default: `nasca.probe.toml`). Absolute paths and `..` are rejected.
+    #[serde(default)]
+    pub out: Option<String>,
+    /// Overwrite an existing probe plan file with `plan_from_spec`.
+    #[serde(default)]
+    pub force: bool,
 }
 
 impl Default for ProbeArgs {
@@ -498,6 +513,9 @@ impl Default for ProbeArgs {
             confirm_remote: false,
             check_unauthenticated: false,
             timeout_secs: None,
+            plan_from_spec: false,
+            out: None,
+            force: false,
         }
     }
 }
@@ -896,7 +914,18 @@ pub fn run_check(
     app.check(&options).map_err(ToolError::from)
 }
 
-/// `nasca_probe`: execute a probe plan, reconcile verdicts, and persist the run.
+/// Result of `nasca_probe`: either a live probe run or a generated plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ProbeToolResult {
+    /// Live probe execution result.
+    Run(ProbeAppResult),
+    /// Plan-from-spec generation result.
+    Plan(ProbePlanResult),
+}
+
+/// `nasca_probe`: execute a probe plan, reconcile verdicts, and persist the
+/// run, or generate a probe plan skeleton with `plan_from_spec: true`.
 ///
 /// Remote probing over MCP needs the server-start flag
 /// `nasca mcp --allow-remote-probes`; without it a call setting
@@ -906,12 +935,49 @@ pub fn run_probe(
     configured_root: &Path,
     policy: &ServerPolicy,
     args: &ProbeArgs,
-) -> Result<ProbeAppResult, ToolError> {
+) -> Result<ProbeToolResult, ToolError> {
     if args.timeout_secs == Some(0) {
         return Err(ToolError::new(
             "invalid_arguments",
             "timeout_secs must be at least 1",
         ));
+    }
+    if args.plan_from_spec {
+        if args.allow_remote
+            || args.confirm_remote
+            || args.check_unauthenticated
+            || args.timeout_secs.is_some()
+        {
+            return Err(ToolError::new(
+                "invalid_arguments",
+                "plan_from_spec cannot be combined with allow_remote, confirm_remote, \
+                 check_unauthenticated, or timeout_secs",
+            ));
+        }
+        if let Some(config) = args.config.as_deref()
+            && config != crate::cli::commands::DEFAULT_PROBE_CONFIG
+        {
+            return Err(ToolError::new(
+                "invalid_arguments",
+                "config cannot be combined with plan_from_spec; use out to choose the output path",
+            ));
+        }
+        let out = match args.out.as_deref() {
+            Some(out) => {
+                let _ = confine_relative_path(configured_root, out, "out")?;
+                Some(PathBuf::from(out))
+            }
+            None => None,
+        };
+        let app = open_existing_workspace(configured_root)?;
+        let result = app
+            .probe_plan_from_spec(&ProbePlanOptions {
+                out,
+                force: args.force,
+                base_url: None,
+            })
+            .map_err(ToolError::from)?;
+        return Ok(ProbeToolResult::Plan(result));
     }
     if (args.allow_remote || args.confirm_remote) && !policy.allow_remote_probes {
         return Err(ToolError::new(
@@ -919,6 +985,12 @@ pub fn run_probe(
             "remote probing over MCP is disabled: restart the server with \
              `nasca mcp --allow-remote-probes` to let allow_remote/confirm_remote take effect \
              (localhost probing needs neither)",
+        ));
+    }
+    if args.out.is_some() || args.force {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "out and force are only valid with plan_from_spec",
         ));
     }
     // Accept both advertised default (`Some("nasca.probe.toml")`) and an
@@ -943,7 +1015,9 @@ pub fn run_probe(
         policy: BaseUrlPolicy::new(args.allow_remote, args.confirm_remote),
     };
     let mut app = open_existing_workspace(configured_root)?;
-    app.probe(config, &options).map_err(ToolError::from)
+    app.probe(config, &options)
+        .map(ProbeToolResult::Run)
+        .map_err(ToolError::from)
 }
 
 /// `nasca_report`: read the workspace scorecard.
@@ -2070,5 +2144,165 @@ async fn test_route() {}
         )
         .expect_err("unknown claim");
         assert_eq!(unknown.code, "claim_not_active");
+    }
+
+    #[test]
+    fn tools_probe_plan_from_spec_generates_confined_plan_and_validates_conflicts() {
+        let (_dir, repo) = axum_repo();
+        run_init(&repo, &InitArgs::default()).expect("init");
+        run_discover(&repo, &DiscoverArgs::default()).expect("discover");
+        let policy = ServerPolicy::default();
+
+        let empty = run_probe(
+            &repo,
+            &policy,
+            &ProbeArgs {
+                plan_from_spec: true,
+                ..ProbeArgs::default()
+            },
+        )
+        .expect_err("empty workspace");
+        assert_eq!(empty.code, "probe_error", "{}", empty.message);
+        assert!(
+            empty.message.contains("no verified fragments"),
+            "{}",
+            empty.message
+        );
+        assert!(!repo.join("nasca.probe.toml").exists());
+
+        let schema_batch = run_next(&repo, &NextArgs::default()).expect("claim schema");
+        run_submit(
+            &repo,
+            &SubmitArgs {
+                claim_id: schema_batch.claim_id,
+                fragment: minimal_schema_fragment(AXUM_SOURCE),
+            },
+        )
+        .expect("submit schema");
+        let route_batch = run_next(&repo, &NextArgs::default()).expect("claim route");
+        assert_eq!(route_batch.tasks[0].task_id, "route:GET /api/runs");
+        let route_fragment = json!({
+            "kind": "route",
+            "task_id": "route:GET /api/runs",
+            "method": "GET",
+            "path": "/api/runs",
+            "transport": "http",
+            "operation_citation": citation_json(AXUM_SOURCE, "src/server.rs", ".route(\"/api/runs\""),
+            "handler_citation": citation_json(AXUM_SOURCE, "src/server.rs", "async fn get_runs()"),
+            "responses": {
+                "200": {
+                    "content_type": "application/json",
+                    "schema_ref": "RunSummary",
+                    "citation": citation_json(AXUM_SOURCE, "src/server.rs", "Json(summary)"),
+                }
+            }
+        });
+        let submitted = run_submit(
+            &repo,
+            &SubmitArgs {
+                claim_id: route_batch.claim_id,
+                fragment: route_fragment,
+            },
+        )
+        .expect("submit route");
+        assert_eq!(submitted.dropped, 0, "{submitted:?}");
+
+        let generated = run_probe(
+            &repo,
+            &policy,
+            &ProbeArgs {
+                plan_from_spec: true,
+                ..ProbeArgs::default()
+            },
+        )
+        .expect("generate plan");
+        let ProbeToolResult::Plan(plan) = generated else {
+            panic!("expected plan result");
+        };
+        assert_eq!(plan.path, repo.join("nasca.probe.toml"));
+        assert_eq!(plan.base_url, "http://127.0.0.1:8080");
+        assert_eq!(plan.steps, 1);
+        assert_eq!(plan.ready_steps, 1);
+        assert!(!plan.overwritten);
+        assert!(plan.toml.contains("name = \"get-api-runs\""));
+        assert!(repo.join("nasca.probe.toml").is_file());
+
+        let existing = run_probe(
+            &repo,
+            &policy,
+            &ProbeArgs {
+                plan_from_spec: true,
+                ..ProbeArgs::default()
+            },
+        )
+        .expect_err("no overwrite");
+        assert_eq!(existing.code, "output_exists", "{}", existing.message);
+
+        let custom = run_probe(
+            &repo,
+            &policy,
+            &ProbeArgs {
+                plan_from_spec: true,
+                out: Some("plans/custom.probe.toml".to_owned()),
+                force: true,
+                ..ProbeArgs::default()
+            },
+        )
+        .expect("custom out");
+        let ProbeToolResult::Plan(custom_plan) = custom else {
+            panic!("expected plan result");
+        };
+        assert_eq!(custom_plan.path, repo.join("plans/custom.probe.toml"));
+        assert!(!custom_plan.overwritten);
+        assert!(custom_plan.toml.contains("expect_status = [200]"));
+
+        for out in ["../escape.toml", "/abs/escape.toml", ""] {
+            let err = run_probe(
+                &repo,
+                &policy,
+                &ProbeArgs {
+                    plan_from_spec: true,
+                    out: Some(out.to_owned()),
+                    ..ProbeArgs::default()
+                },
+            )
+            .expect_err("escaping out");
+            assert_eq!(err.code, "invalid_arguments", "{out}: {}", err.message);
+        }
+
+        for args in [
+            ProbeArgs {
+                plan_from_spec: true,
+                config: Some("other.toml".to_owned()),
+                ..ProbeArgs::default()
+            },
+            ProbeArgs {
+                plan_from_spec: true,
+                allow_remote: true,
+                ..ProbeArgs::default()
+            },
+            ProbeArgs {
+                plan_from_spec: true,
+                confirm_remote: true,
+                ..ProbeArgs::default()
+            },
+            ProbeArgs {
+                plan_from_spec: true,
+                check_unauthenticated: true,
+                ..ProbeArgs::default()
+            },
+            ProbeArgs {
+                plan_from_spec: true,
+                timeout_secs: Some(3),
+                ..ProbeArgs::default()
+            },
+            ProbeArgs {
+                out: Some("x.toml".to_owned()),
+                ..ProbeArgs::default()
+            },
+        ] {
+            let err = run_probe(&repo, &policy, &args).expect_err("conflicting arguments");
+            assert_eq!(err.code, "invalid_arguments", "{}", err.message);
+        }
     }
 }

@@ -536,7 +536,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Verify citations | `nasca verify` | — | Re-verify stored kept elements against the working tree without writing; report stale citations, observed resets, and tasks that would be requeued |
 | Assemble spec | `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]` | `nasca_assemble` (`inline_evidence`, `strict`, `out`, `title`, `api_version`, `server` string-or-array, `force`) | Re-verify citations, drop/requeue stale elements by default (fail with `--strict`), refuse foreign `openapi.yaml`/`evidence.json` unless `--force`/`force`, emit OpenAPI 3.1.0 `openapi.yaml` + `evidence.json` with provenance and configured title/version/servers |
 | Hygiene check | `nasca check [--spec PATH] [--vimanam PATH]` | `nasca_check` | Run `vimanam surface`, ingest Contract v2 JSON, enqueue `requeue` tasks |
-| Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]` | `nasca_probe` | Execute probe plan, persist `probe_runs`, upgrade kept `cited`/`static` → `observed(n)`, enqueue mismatches |
+| Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`; `nasca probe --plan-from-spec [--out PATH] [--force]` | `nasca_probe` (`config`, `allow_remote`, `confirm_remote`, `check_unauthenticated`, `timeout_secs`; or `plan_from_spec`, `out`, `force`) | Execute probe plan, persist `probe_runs`, upgrade kept `cited`/`static` → `observed(n)`, enqueue mismatches; `--plan-from-spec`/`plan_from_spec: true` instead generates a `nasca.probe.toml` skeleton from the assembled spec (mutually exclusive with plan execution; existing output fails with `output_exists` unless forced) |
 | Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene & probe stats |
 | MCP server | `nasca mcp [--repo PATH] [--allow-remote-probes] [--vimanam-bin PATH]` | *(server entrypoint)* | Serve tools and the `nasca_spec_repo` MCP prompt over `rmcp` stdio |
 
@@ -591,7 +591,18 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   `lease_secs`; returns `RenewResult` or `claim_not_active`). `nasca_probe` is
   wired to `App::probe` and returns the same structured
   `ProbeAppResult` as `nasca probe --json` (default config
-  `nasca.probe.toml` resolved against the configured repository root).
+  `nasca.probe.toml` resolved against the configured repository root). With
+  `plan_from_spec: true` it instead calls `App::probe_plan_from_spec` and
+  returns the same structured `ProbePlanResult` as
+  `nasca probe --plan-from-spec --json` (`path`, `toml`, `base_url`, `steps`,
+  `ready_steps`, `commented_steps`, `auth_configured`, `overwritten`); `out`
+  is confined to the configured repository root like `nasca_assemble.out`
+  (absolute paths and `..` fail with `invalid_arguments`), and an existing
+  plan fails with `output_exists` unless `force` is true. `plan_from_spec`
+  cannot be combined with `config` (other than its default), `allow_remote`,
+  `confirm_remote`, `check_unauthenticated`, or `timeout_secs`
+  (`invalid_arguments`); `out` and `force` are likewise only valid with
+  `plan_from_spec`.
   Unless the server was started with `nasca mcp --allow-remote-probes`, a
   `nasca_probe` call that sets `allow_remote` or `confirm_remote` fails with
   `remote_not_permitted` before the plan is read or any request is sent;
@@ -616,7 +627,10 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   return `probe_error` for plan load/validation failures (including a remote
   host refused without both `--allow-remote` and `--confirm-remote`) and
   `probe_run_error` for preflight failures such as a missing `[auth]`
-  environment variable.
+  environment variable. `probe --plan-from-spec` / `nasca_probe` with
+  `plan_from_spec: true` refuses an existing output unless forced with
+  `output_exists` (`probe_error` for empty/unusable specs,
+  `invalid_stored_fragment` for malformed stored fragments).
 
 ### MCP prompt `nasca_spec_repo` (T4.7)
 
@@ -762,6 +776,92 @@ method = "DELETE"
 path = "/api/runs/{{run_id}}"
 expect_status = [200, 204]
 ```
+
+### Generating a Plan from the Assembled Spec (`#88`)
+
+`nasca probe --plan-from-spec [--out PATH] [--force]` (MCP:
+`nasca_probe { "plan_from_spec": true, "out"?: "...", "force"?: true }`)
+writes a reviewable `nasca.probe.toml` skeleton instead of executing a plan.
+It is mutually exclusive with normal probe execution: `--config` (other than
+its default), `--allow-remote`, `--confirm-remote`, `--check-unauthenticated`,
+and `--timeout-secs` conflict with `--plan-from-spec` (CLI exit `2`; MCP
+`invalid_arguments`), and `--out`/`--force` require `--plan-from-spec`.
+
+- **Source of truth (no new dependency):** the plan is generated from the
+  same effective data `nasca assemble` emits to `openapi.yaml`: stored
+  verified fragments are re-verified read-only against the working tree and
+  pruned to their kept pointers (no store mutation and no `openapi.yaml`
+  write). `yaml-rust2` 0.13.2 was checked as the latest maintained pure-Rust
+  YAML parser on crates.io (2026-11-21) but was not added; deriving from the
+  emitter's own internal data avoids a second parser dependency and keeps
+  generation equivalent to the assembled spec. An empty workspace (no
+  verified fragments) or a spec with no route operations fails with
+  `probe_error`; malformed stored fragments fail with
+  `invalid_stored_fragment`.
+- **Output and safety:** `base_url = "http://127.0.0.1:8080"` is still
+  validated against the localhost-only policy (remote hosts are never
+  generated). The default output is `<repo>/nasca.probe.toml`; relative
+  `--out` paths resolve against the repository root and absolute paths are
+  accepted by the CLI (MCP confines `out` to the repository root). An existing
+  file is refused with `output_exists` unless `--force`/`force: true` is
+  given. Writes are atomic: the document is staged to a sibling temp file and
+  committed by no-clobber hard link (or atomic rename with `force`).
+- **Auth:** when any verified route security scheme exists, the
+  lexicographically first scheme emits `[auth]` with `${ENV_VAR}` templates
+  only: `bearer`/`oauth2`/`openIdConnect` → `Authorization: Bearer
+  ${NASCA_PROBE_TOKEN}`, `api_key` → `header_name` (else scheme name): `${NASCA_PROBE_TOKEN}`,
+  `basic` → `Basic ${NASCA_PROBE_TOKEN}`, `digest` → `Digest
+  ${NASCA_PROBE_TOKEN}`. Conflicting verified schemes for one name fail with
+  `probe_error`.
+- **Ready GET steps:** a `GET` on the ordinary `http` transport is emitted
+  active when it has no required non-path parameters, has no unsupported
+  placeholder form, and every path placeholder (`{id}`, `:id`, `<id>`) is
+  either absent or chained from an earlier ready `GET`. Any non-empty segment
+  shaped `{...}`, `<...>`, or `:...` is recognized as a placeholder (including
+  hyphens/dots such as `{user-id}`/`{file.name}`); the raw inner name is used
+  to match declared path parameters and `sanitize_identifier` produces the
+  variable name. Constrained forms (`{id:[0-9]+}`, `<int:id>`) extract the
+  parameter name; catch-all/wildcard forms (`{*rest}`) are recognized and
+  force the step commented with an `unsupported path placeholder` TODO instead
+  of being emitted as a literal static path. Path-parameter variable names
+  derive from the nearest static path segment before the placeholder
+  (`/api/runs/{id}` → `run_id`; non-`id` names keep their sanitized name);
+  colliding placeholder identities get deterministic `_2`, `_3`, ... variable
+  suffixes, and rendered paths use `{{var}}`. Provider id-field matching tries
+  the raw and sanitized parameter name against raw and sanitized field names
+  before falling back to the first ranked id field. A provider matches when its canonical path
+  equals the canonical path prefix before the placeholder (so `/api/runs`
+  supplies `/api/runs/{id}` and `/api/runs/{id}/config`), and its primary
+  documented 2xx response schema has an id-like field (`id`, `uuid`, `key`,
+  `*_id`, or camelCase `*Id`). Save hints only use an exact 2xx or `2XX`
+  response — `4xx`/`5xx`/`default` never contribute saves — preferring a
+  top-level id-like field (`$.id`) and otherwise looking for
+  `items`/`data`/`results` array fields (or any array field whose item object
+  has an id-like field), emitting `$.items[0].id`. Because a scalar `$ref`
+  schema does not reveal an array-wrapped response body, a list endpoint
+  whose schema is a scalar `$ref` can only be saved when that schema itself
+  has an id-like field; array-wrapped `$.items[0].id` hints require an array
+  field in the drafted schema.
+- **Commented steps:** `POST`/`PUT`/`PATCH`/`DELETE` steps are emitted
+  commented out by default (`# [[steps]]` plus TODO comments), with a JSON
+  body generated from the cited request schema (`""`, `0`, `false`, `[]`,
+  recursive nested objects / `{}`); non-HTTP transports, `GET`s with required
+  non-path parameters, unsupported placeholders, and unchained path-parameter
+  `GET`s are also commented out with TODO comments instead of guessed values.
+  `expect_status` uses the documented exact 2xx codes (sorted, deduped); a
+  `2XX` range expands to `[200]`; when no exact 2xx entry exists the fallback
+  is directly `[200]`; `4xx`/`5xx` exact codes and `default` are ignored and
+  never enter `expect_status`. The generated document is parsed and validated
+  even when `ready_steps == 0` (so invalid `[auth]` header names fail
+  generation before writing).
+- **Ordering and determinism:** steps are sorted by path then method rank
+  (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`), then stable
+  topological ordering keeps chain providers before dependents. Names are
+  stable method+path slugs (`get-api-runs`, `get-api-runs-id-config`) with
+  `-N` suffixes on collision; duplicate operations dedupe; output contains no
+  timestamps and is byte-identical across repeated runs.
+- **Result (`ProbePlanResult`):** `path`, `toml`, `base_url`, `steps`,
+  `ready_steps`, `commented_steps`, `auth_configured`, `overwritten`.
 
 ### Probe Rules
 

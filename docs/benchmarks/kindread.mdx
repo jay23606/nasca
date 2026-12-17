@@ -1149,3 +1149,132 @@ static-fallback tests) rather than by a full 24-route Kindread re-draft.
   (all `hygiene` counters were 0). Live probing against the same copy
   upgrades 257 elements to `observed:1` and leaves one `requeue:RunMetrics`
   task; see **Probing** above.
+
+## Issue #88 re-check: `nasca probe --plan-from-spec` (scripted subset)
+
+**Date:** 2026-12-18. Measured with the issue #88 working tree (built with
+`cargo build --locked`) against a fresh copy of Kindread (`ai-ville`) at
+`b2895739f575935fedf0779d819f536673036874` under the gitignored
+`.scratch/kindread-plan-check/` (copied without `.git`, `target/`,
+`node_modules/`, or `.nasca`). This is a **scripted subset** of the benchmark:
+14 referenced schemas and the 11 discovered GET routes were drafted
+programmatically from their claim payload source spans; the full 156-schema /
+24-route MCP drafting run was not repeated. All numbers below are measured.
+
+### Commands
+
+```bash
+cd /home/nryn/work/nasca
+cargo build --locked
+
+rm -rf .scratch/kindread-plan-check
+mkdir -p .scratch/kindread-plan-check
+rsync -a --exclude '.git' --exclude 'target' --exclude 'node_modules' \
+  --exclude '.nasca' /home/nryn/work/ai-ville/ .scratch/kindread-plan-check/
+
+./target/debug/nasca init --repo .scratch/kindread-plan-check --json
+./target/debug/nasca discover --repo .scratch/kindread-plan-check --json
+
+# Scripted subset: claims task batches, submits the 14 schemas, submits the
+# 11 GET routes from claim payload spans, assembles, runs --plan-from-spec.
+python3 .scratch/kindread_plan_check.py
+
+# Equivalent nested commands emitted by the script:
+./target/debug/nasca assemble --repo .scratch/kindread-plan-check --json
+./target/debug/nasca probe --repo .scratch/kindread-plan-check \
+  --plan-from-spec --out nasca.probe.toml --json
+```
+
+### Discovery
+
+Default discovery on the fresh copy reported:
+
+```json
+{
+  "adapters_used": ["rust-axum"],
+  "schemas_enqueued": 156,
+  "routes_enqueued": 24,
+  "exclusions": 2,
+  "exclusions_by_reason": { "route_service": 2, "test_code": 52 },
+  "tasks_total": 182
+}
+```
+
+The 24 route tasks are 23 HTTP/SSE/WebSocket operations plus the
+`GET /*` static-fallback task (`transport: static_fallback`); there is no
+`POST /chat/completions` task by default. The actual lives route in the source
+is `GET /api/runs/{id}/lives` (there is no `/api/lives` route in this copy).
+
+### Scripted drafting and assembly
+
+The script claimed the schema and route batches, then submitted:
+
+- **14 referenced schemas:** `CreateRunRequest`, `JsonRpcRequest`,
+  `LifeRecord`, `OperatorPreset`, `PauseResponse`, `ProbeModelRequest`,
+  `ReplayBundle`, `ReplayRoster`, `ReplayStreamFrame`, `RunConfig`,
+  `RunMetrics`, `RunSummary`, `SetModelPoolRequest`, `UpsertPresetRequest`.
+  Proposed **307**, kept **307**, dropped **0** at submission.
+- **11 GET route fragments:** each with the route declaration citation, handler
+  citation, `Path(id)` parameter citation where present, response citation and
+  `$ref` schema name where the handler returns one, and `require_gate` security
+  (`gatePasscode`, `api_key`, header `x-gate-passcode`) on
+  `GET /api/operator/state`. Proposed **30**, kept **30**, dropped **0** at
+  submission.
+
+Total submitted elements: **337 proposed / 337 kept / 0 dropped** (no drop
+retries were needed). `nasca assemble` emitted **11 paths, 11 operations,
+14 schemas, 337 evidence elements** (`openapi.yaml` 21,310 bytes,
+`evidence.json` 74,669 bytes). Assembly's read-only re-verification flagged one
+stale schema property, `/components/schemas/ReplayStreamFrame/properties/kind`
+(`anchorMismatch`: the enum's `kind` exists only inside
+`#[serde(tag = "kind")]`, not as a Rust field identifier), and enqueued
+`requeue:ReplayStreamFrame`; all 11 routes and the plan were unaffected.
+
+### Generated probe plan
+
+`nasca probe --plan-from-spec` wrote
+`.scratch/kindread-plan-check/nasca.probe.toml` (1,812 bytes) with
+`steps: 11`, `ready_steps: 10`, `commented_steps: 1`,
+`auth_configured: true` (`[auth]` `x-gate-passcode =
+${NASCA_PROBE_TOKEN}` from the drafted operator-state security). Every
+discovered GET route has a step:
+
+| GET route | Step state | Reason / save hint |
+|---|---|---|
+| `/healthz` | ready | `expect_status = [200]` |
+| `/api/health` | ready | `expect_status = [200]` |
+| `/api/runs` | ready | `expect_status = [200]`; `save = { run_id = "$.id" }` |
+| `/api/runs/{id}/config` | ready | chained `{{run_id}}` from `/api/runs` |
+| `/api/runs/{id}/replay` | ready | chained `{{run_id}}` |
+| `/api/runs/{id}/replay/stream` | ready | chained `{{run_id}}`; response modelled as `2XX` (scripted subset) → `expect_status = [200]` |
+| `/api/runs/{id}/roster` | ready | chained `{{run_id}}` |
+| `/api/runs/{id}/metrics` | ready | chained `{{run_id}}` |
+| `/api/runs/{id}/lives` | ready | chained `{{run_id}}`; `save = { agent_id = "$.agent_id" }` |
+| `/api/operator/state` | ready | `[auth]` header emitted; `expect_status = [200]` |
+| `/ws/runs/{id}` | commented | TODO reports transport websocket unsupported by the HTTP probe runner and unresolved `{{run_id}}` (no `/ws/runs` provider) |
+
+### #88 limitations (measured scope)
+
+- **Subset only.** Only 14 schemas and the 11 GET routes were drafted; the
+  other schema and route tasks were claimed for payload inspection and left
+  undrafted. Full 156-schema / 24-route drafting, drop-rate accounting,
+  evidence mix, live probing, and hygiene are not restated by this run; a full
+  re-run of the MCP drafting benchmark remains a benchmark note.
+- **Scalar `$ref` list responses.** `GET /api/runs` references the scalar
+  `RunSummary` schema and `GET /api/runs/{id}/lives` references the scalar
+  `LifeRecord` schema, while the live bodies are arrays. Plan generation cannot
+  statically infer an array wrapper from a scalar `$ref`, so it emits saves
+  drawn from fields that exist in the schema (`$.id`, `$.agent_id`) rather
+  than `$.items[0].id` / `$[0]...`; a live probe of those two steps would need
+  an array-aware schema or a hand-edited save path. This limitation is
+  documented in the plan-generation docs and `src/io/probe_plan.rs`.
+- **Streaming and WebSocket responses.** `GET /api/runs/{id}/replay/stream`
+  has no anchorable `200` literal or implicit-OK marker in its handler; the
+  scripted subset therefore modelled its response as `2XX` (the baseline draft
+  used `default`). Both map to `expect_status = [200]` in plan generation.
+  `GET /ws/runs/{id}` has a `default` response and stays commented because the
+  probe runner has no WebSocket transport and no provider for `/ws/runs`.
+- **One stale schema property at assembly.** As noted above,
+  `ReplayStreamFrame.properties.kind` is dropped at assembly re-verification
+  because its only source token is inside a `serde` tag string; the
+  scripted schema draft did not include a field line for that synthesized key.

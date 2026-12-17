@@ -617,6 +617,19 @@ impl ProbePlan {
         Self::from_toml_str_with_policy(&input, policy)
     }
 
+    /// Validate a generated probe plan document without requiring an active
+    /// `[[steps]]` entry.
+    ///
+    /// Unlike the normal plan constructors, this accepts a skeleton whose
+    /// steps are all commented out so generation can still parse and validate
+    /// `base_url`, `[auth]` header/template syntax, and any active steps
+    /// before writing the file.
+    pub(crate) fn validate_document(input: &str) -> Result<(), ProbeError> {
+        let raw: RawProbePlan = toml::from_str(input).map_err(ProbeError::Parse)?;
+        validate_plan_parts(raw, BaseUrlPolicy::LOCAL_ONLY, false)?;
+        Ok(())
+    }
+
     /// Re-parse the validated base URL as a [`url::Url`].
     pub fn base_url_url(&self) -> Result<Url, ProbeError> {
         Url::parse(&self.base_url).map_err(|err| ProbeError::InvalidBaseUrl {
@@ -625,41 +638,52 @@ impl ProbePlan {
     }
 
     fn from_raw(raw: RawProbePlan, policy: BaseUrlPolicy) -> Result<Self, ProbeError> {
-        validate_base_url(&raw.base_url, policy)?;
-        let auth = raw.auth.map(validate_auth).transpose()?;
-
-        if raw.steps.is_empty() {
-            return Err(ProbeError::InvalidPlan {
-                message: "probe plan must define at least one [[steps]] entry".to_string(),
-            });
-        }
-
-        let mut seen_names = BTreeSet::new();
-        let mut saved_vars = BTreeSet::new();
-        let mut steps = Vec::with_capacity(raw.steps.len());
-
-        for (index, raw_step) in raw.steps.into_iter().enumerate() {
-            let display_name = if raw_step.name.trim().is_empty() {
-                None
-            } else {
-                Some(raw_step.name.clone())
-            };
-            let step = validate_step(raw_step, &seen_names, &saved_vars).map_err(|message| {
-                ProbeError::InvalidStep {
-                    index,
-                    name: display_name,
-                    message,
-                }
-            })?;
-            seen_names.insert(step.name.clone());
-            for variable in step.save.keys() {
-                saved_vars.insert(variable.clone());
-            }
-            steps.push(step);
-        }
-
-        Self::new(raw.base_url, auth, steps, policy)
+        let (base_url, auth, steps) = validate_plan_parts(raw, policy, true)?;
+        Self::new(base_url, auth, steps, policy)
     }
+}
+
+/// Parse-time validation shared by [`ProbePlan::from_raw`] and
+/// [`ProbePlan::validate_document`].
+fn validate_plan_parts(
+    raw: RawProbePlan,
+    policy: BaseUrlPolicy,
+    require_steps: bool,
+) -> Result<(String, Option<AuthConfig>, Vec<Step>), ProbeError> {
+    validate_base_url(&raw.base_url, policy)?;
+    let auth = raw.auth.map(validate_auth).transpose()?;
+
+    if require_steps && raw.steps.is_empty() {
+        return Err(ProbeError::InvalidPlan {
+            message: "probe plan must define at least one [[steps]] entry".to_string(),
+        });
+    }
+
+    let mut seen_names = BTreeSet::new();
+    let mut saved_vars = BTreeSet::new();
+    let mut steps = Vec::with_capacity(raw.steps.len());
+
+    for (index, raw_step) in raw.steps.into_iter().enumerate() {
+        let display_name = if raw_step.name.trim().is_empty() {
+            None
+        } else {
+            Some(raw_step.name.clone())
+        };
+        let step = validate_step(raw_step, &seen_names, &saved_vars).map_err(|message| {
+            ProbeError::InvalidStep {
+                index,
+                name: display_name,
+                message,
+            }
+        })?;
+        seen_names.insert(step.name.clone());
+        for variable in step.save.keys() {
+            saved_vars.insert(variable.clone());
+        }
+        steps.push(step);
+    }
+
+    Ok((raw.base_url, auth, steps))
 }
 
 /// Default timeout for one HTTP exchange (connect, response headers, and body).

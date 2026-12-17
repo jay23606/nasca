@@ -75,12 +75,18 @@ order:
 7. `nasca_assemble` (optionally `{"inline_evidence": true}`) emits
    `openapi.yaml` + `evidence.json`; `nasca_report` prints coverage, drop
    rate, evidence mix, hygiene, and probe stats.
-8. Optional: `nasca_probe` (default plan `nasca.probe.toml` under the repo
-   root) runs a local probe, returns the same summary as
-   `nasca probe --json`, upgrades confirmed kept elements to `observed(n)`,
-   and enqueues requeue tasks for mismatches. Remote hosts require both
-   `allow_remote` and `confirm_remote`, and the server must have been started
-   with `nasca mcp --allow-remote-probes`; otherwise the call fails with
+8. Optional: `nasca_probe` with `{"plan_from_spec": true}` (optional
+   `out` relative path, default `nasca.probe.toml`, and `force` to overwrite;
+   an existing plan otherwise fails with `output_exists`) generates a
+   reviewable probe-plan skeleton from the assembled spec — ready GET steps,
+   chained path parameters, auth env-template block, and commented
+   state-changing steps with generated bodies — without executing requests.
+   Then `nasca_probe` (default plan `nasca.probe.toml` under the repo root)
+   runs a local probe, returns the same summary as `nasca probe --json`,
+   upgrades confirmed kept elements to `observed(n)`, and enqueues requeue
+   tasks for mismatches. Remote hosts require both `allow_remote` and
+   `confirm_remote`, and the server must have been started with
+   `nasca mcp --allow-remote-probes`; otherwise the call fails with
    `remote_not_permitted`. Report that to the user: only they can restart the
    server with that flag.
 

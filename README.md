@@ -80,6 +80,7 @@ Optional verification one-liners:
 nasca check                     # runs vimanam surface dynamically; degrades cleanly if unavailable
 nasca check --vimanam /path/to/vimanam
 NASCA_VIMANAM_BIN=/path/to/vimanam nasca check
+nasca probe --plan-from-spec            # generate a probe-plan skeleton from the assembled spec
 nasca probe --config nasca.probe.toml   # localhost-only unless --allow-remote --confirm-remote
 ```
 

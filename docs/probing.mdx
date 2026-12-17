@@ -16,6 +16,59 @@ reconciliation semantics, and persistence. For the command flags and payload
 shapes, see the [CLI and MCP reference](./cli-and-mcp.mdx). For verdict
 handling, see [Reconciliation](#reconciliation) below.
 
+## Generating a plan from the assembled spec
+
+`nasca probe --plan-from-spec [--out nasca.probe.toml] [--force]` (MCP:
+`nasca_probe { "plan_from_spec": true, "out"?: "...", "force"?: true }`)
+writes a reviewable `nasca.probe.toml` skeleton from the assembled spec's
+effective data — the same re-verified, kept-pointer-pruned fragments
+`nasca assemble` emits to `openapi.yaml` (read-only, no YAML parser needed).
+It does not run a probe and conflicts with `--config` (when supplied
+explicitly), `--allow-remote`, `--confirm-remote`, `--check-unauthenticated`,
+and `--timeout-secs`; `--out` and `--force` require `--plan-from-spec`.
+
+- **Ready steps:** every ordinary-HTTP `GET` with no required parameters and
+  no unsupported placeholder form is active, with `expect_status` from its
+  documented exact 2xx response codes (`2XX` expands to `[200]`; when no exact
+  2xx exists the fallback is directly `[200]`; `4xx`/`5xx`/`default` are
+  ignored) and a `save` hint from its primary documented 2xx response only
+  (never `4xx`/`5xx`/`default`) when that schema has an id-like field (`id`,
+  `uuid`, `key`, `*_id`): `$.id` for an object, or
+  `$.items[0].id`/`$.data[0].id`/`$.results[0].id` for a list wrapper. A
+  collection route whose drafted schema is a scalar `$ref` (not an array
+  schema) cannot be statically recognized as an array-wrapped list response,
+  so it may save a scalar id field but not `$.items[0].id`; document/review
+  that limitation when drafting list endpoints as scalar refs.
+- **Chains:** path placeholders are any non-empty `{...}`/`<...>`/`:...`
+  segment (hyphens and dots included, e.g. `{user-id}` → `{{user_id}}`);
+  constrained forms (`{id:[0-9]+}`, `<int:id>`) extract the parameter name,
+  and catch-all/wildcard forms (`{*rest}`) force the step commented with an
+  `unsupported path placeholder` TODO instead of a literal static path.
+  Supported placeholders (`{id}` → `{{run_id}}`) are chained from an earlier
+  ready `GET` whose canonical path equals the prefix before the placeholder
+  (for example `GET /api/runs` supplies `GET /api/runs/{{run_id}}/config`).
+  Unchained path-parameter `GET`s are emitted commented out with TODO
+  placeholders instead of guessed values.
+- **Commented state-changing steps:** `POST`/`PUT`/`PATCH`/`DELETE` steps are
+  commented out with a JSON body generated from the cited request schema
+  (`""`, `0`, `false`, `[]`, nested objects / `{}`) and their documented 2xx
+  `expect_status`.
+- **Auth:** when a verified security scheme exists, an `[auth]` block uses an
+  env template only: `bearer` → `Authorization` with
+  `${NASCA_PROBE_TOKEN}` prefixed by `Bearer `; `api_key` → `header_name` or
+  the scheme name with `${NASCA_PROBE_TOKEN}`.
+- **Safety and output:** `base_url` remains the localhost default
+  `http://127.0.0.1:8080`; an existing file is never overwritten without
+  `--force` (error `output_exists`), and writes are atomic. Ordering is
+  deterministic (path, method rank, chain providers first) and repeated runs
+  are byte-identical.
+
+```bash
+nasca probe --plan-from-spec                 # writes nasca.probe.toml
+nasca probe --plan-from-spec --force         # overwrite an existing plan
+nasca probe --plan-from-spec --out plans/probe.toml
+```
+
 ## Probe plan TOML schema
 
 The plan parser (`src/io/probe_runner.rs`) rejects unknown fields at every

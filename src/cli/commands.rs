@@ -18,6 +18,7 @@
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
 //! - `nasca report`
 //! - `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`
+//! - `nasca probe --plan-from-spec [--out PATH] [--force]`
 //! - `nasca mcp [--repo PATH] [--allow-remote-probes] [--vimanam-bin PATH]` (serves the stdio MCP tools + `nasca_spec_repo` prompt)
 //!
 //! # Repository selection
@@ -54,7 +55,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{
     App, AppError, AssembleOptions, CheckResult, CheckStatus, GitExcludeStatus, ProbeAppResult,
-    ProbeOptions, RegisterRouteInput, RegisterRouteResult, Report, VerifyResult,
+    ProbeOptions, ProbePlanOptions, ProbePlanResult, RegisterRouteInput, RegisterRouteResult,
+    Report, VerifyResult,
 };
 use crate::core::discovery::Transport;
 use crate::core::fragment::Citation;
@@ -400,6 +402,30 @@ pub struct ProbeArgs {
     /// Per-exchange timeout in seconds (default: 10).
     #[arg(long = "timeout-secs", value_name = "N", value_parser = parse_timeout_secs)]
     pub timeout_secs: Option<u64>,
+
+    /// Generate a probe-plan skeleton from the assembled spec instead of
+    /// executing a plan. Mutually exclusive with --config and the execution
+    /// flags above.
+    #[arg(
+        long = "plan-from-spec",
+        conflicts_with_all = [
+            "config",
+            "allow_remote",
+            "confirm_remote",
+            "check_unauthenticated",
+            "timeout_secs"
+        ]
+    )]
+    pub plan_from_spec: bool,
+
+    /// Output path for --plan-from-spec (relative to the repository root
+    /// unless absolute; default: nasca.probe.toml).
+    #[arg(long = "out", value_name = "PATH", requires = "plan_from_spec")]
+    pub out: Option<PathBuf>,
+
+    /// Overwrite an existing probe plan file with --plan-from-spec.
+    #[arg(long = "force", requires = "plan_from_spec")]
+    pub force: bool,
 }
 
 /// Arguments for `nasca mcp [--repo PATH] [--allow-remote-probes] [--vimanam-bin PATH]`.
@@ -504,6 +530,7 @@ impl From<AppError> for CliError {
             AppError::ForeignOutput { .. } => "foreign_output",
             AppError::InvalidServerUrl { .. } => "invalid_server_url",
             AppError::BlankAssembleMetadata { .. } => "invalid_arguments",
+            AppError::OutputExists { .. } => "output_exists",
         };
         Self::new(code, err.to_string())
     }
@@ -686,20 +713,34 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
         }
         Command::Probe(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
-            let mut run = RunOptions::default();
-            if let Some(secs) = args.timeout_secs {
-                run.timeout = Duration::from_secs(secs);
-            }
-            run.check_unauthenticated = args.check_unauthenticated;
-            let options = ProbeOptions {
-                run,
-                policy: BaseUrlPolicy::new(args.allow_remote, args.confirm_remote),
-            };
-            let result = run_probe(&repo, &args.config, &options)?;
-            if json {
-                print_json(&result)?;
+            if args.plan_from_spec {
+                let options = ProbePlanOptions {
+                    out: args.out,
+                    force: args.force,
+                    base_url: None,
+                };
+                let result = run_probe_plan_from_spec(&repo, &options)?;
+                if json {
+                    print_json(&result)?;
+                } else {
+                    print_probe_plan_human(&result)?;
+                }
             } else {
-                print_probe_human(&result)?;
+                let mut run = RunOptions::default();
+                if let Some(secs) = args.timeout_secs {
+                    run.timeout = Duration::from_secs(secs);
+                }
+                run.check_unauthenticated = args.check_unauthenticated;
+                let options = ProbeOptions {
+                    run,
+                    policy: BaseUrlPolicy::new(args.allow_remote, args.confirm_remote),
+                };
+                let result = run_probe(&repo, &args.config, &options)?;
+                if json {
+                    print_json(&result)?;
+                } else {
+                    print_probe_human(&result)?;
+                }
             }
         }
         Command::Mcp(args) => {
@@ -869,6 +910,14 @@ fn run_probe(
 ) -> Result<ProbeAppResult, CliError> {
     let mut app = App::open(repo)?;
     Ok(app.probe(config, options)?)
+}
+
+fn run_probe_plan_from_spec(
+    repo: &Path,
+    options: &ProbePlanOptions,
+) -> Result<ProbePlanResult, CliError> {
+    let app = App::open(repo)?;
+    Ok(app.probe_plan_from_spec(options)?)
 }
 
 fn run_mcp(repo: &Path, policy: crate::mcp::tools::ServerPolicy) -> Result<(), CliError> {
@@ -1177,6 +1226,22 @@ fn print_register_route_human(result: &RegisterRouteResult) -> Result<(), CliErr
         result.operation_citation.start_line,
         result.operation_citation.end_line,
     ))
+}
+
+fn print_probe_plan_human(result: &ProbePlanResult) -> Result<(), CliError> {
+    let mut out = format!(
+        "probe plan: {}\nbase url: {}\nsteps: {} (ready: {}, commented: {})\nauth: {}\n",
+        result.path.display(),
+        result.base_url,
+        result.steps,
+        result.ready_steps,
+        result.commented_steps,
+        if result.auth_configured { "yes" } else { "no" },
+    );
+    if result.overwritten {
+        out.push_str("overwritten: yes\n");
+    }
+    write_stdout(&out)
 }
 
 fn print_probe_human(result: &ProbeAppResult) -> Result<(), CliError> {
