@@ -35,6 +35,40 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
 
+  package:
+    name: Published crate layout (package + test in the unpacked crate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
+        with:
+          toolchain: stable
+
+      - name: Cache Rust dependencies and build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # `cargo package` runs its own verification build of the packaged
+      # sources; --allow-dirty keeps the check usable from a dirty working
+      # tree (the published layout is what is under test, not the tree state).
+      - run: cargo package --allow-dirty
+
+      # Unpack the .crate and run the full test suite inside it: this is what
+      # `cargo install nasca` / a crates.io consumer sees. The packaged layout
+      # ships formal/oracle/*.json (embedded by src/core/formal_oracle.rs via
+      # include_str!) but not the Lean proofs or scripts/formal tooling.
+      - name: Unpack the packaged crate and run its tests
+        run: |
+          rm -rf pkg && mkdir pkg
+          tar xzf target/package/nasca-0.1.0.crate -C pkg --strip-components=1
+          cd pkg
+          cargo test --locked
+
   msrv:
     name: cargo build --locked (MSRV 1.96)
     runs-on: ubuntu-latest

@@ -504,7 +504,17 @@ pub struct RouteTaskPayload {
 ///   finding code).
 /// - `http_status` + `response_json` carry live-probe mismatch evidence (T5.3);
 ///   `response_json` is sanitized response JSON, never a secret.
+/// - `pointer`, `element_kind`, `expected`, and `observed` carry the exact
+///   probe-mismatch element details from
+///   [`crate::io::probe_runner::ProbeRequeue`].
+/// - `canonical_task_id` and `canonical_kind` identify the owning canonical
+///   `route:...`/`schema:...` task (`"route"` or `"schema"`), so a requeue
+///   claim can be mapped back to the fragment task the corrected submission
+///   answers. `source_kind` carries the canonical schema task's draft source
+///   kind when known (schema requeues only).
 /// - `hygiene_finding` carries the vimanam Contract v2 finding code (T5.5).
+/// - All probe fields are optional with serde defaults and are omitted from
+///   JSON when absent, so rows written before T5.4 stay backward-compatible.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequeuePayload {
     /// Owning task id.
@@ -519,6 +529,29 @@ pub struct RequeuePayload {
     /// Sanitized response JSON for a probe mismatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_json: Option<String>,
+    /// Canonical RFC 6901 pointer of the mismatching element, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<String>,
+    /// Stable model spelling of the mismatching element kind, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_kind: Option<String>,
+    /// What the draft expected, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    /// What the live response showed, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<String>,
+    /// Owning canonical fragment task id (`route:...` or `schema:...`), when
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_task_id: Option<String>,
+    /// Kind of the owning canonical task (`"route"` or `"schema"`), when
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_kind: Option<String>,
+    /// Draft source kind of the owning canonical schema task, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<SourceKind>,
     /// vimanam Contract v2 hygiene finding code, when requeued by `check`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hygiene_finding: Option<String>,
@@ -544,10 +577,64 @@ impl RequeuePayload {
             reason: reason.into(),
             http_status: None,
             response_json: None,
+            pointer: None,
+            element_kind: None,
+            expected: None,
+            observed: None,
+            canonical_task_id: None,
+            canonical_kind: None,
+            source_kind: None,
             hygiene_finding: None,
             source_spans: TaskSourceSpans::default(),
             schema_index: Vec::new(),
         }
+    }
+
+    /// Map a probe reconciliation mismatch onto a requeue payload.
+    ///
+    /// `io` cannot depend on `app`, so the runner exposes
+    /// [`crate::io::probe_runner::ProbeRequeue`] and this helper (in `app`)
+    /// performs the mapping: the requeue task id/target key/reason/status/
+    /// sanitized response and element details are copied, while
+    /// `canonical_task_id` is the owning fragment task id and
+    /// `canonical_kind` is derived from its `route:`/`schema:` prefix.
+    /// `source_kind` is left `None` here because the runner does not carry it;
+    /// callers that know the canonical schema task's source kind can set it
+    /// with [`Self::with_source_kind`].
+    #[must_use]
+    pub fn from_probe_requeue(requeue: &crate::io::probe_runner::ProbeRequeue) -> Self {
+        let canonical_kind = requeue
+            .task_id
+            .split_once(':')
+            .and_then(|(prefix, _)| match prefix {
+                "route" => Some(TaskKind::Route.as_str().to_owned()),
+                "schema" => Some(TaskKind::Schema.as_str().to_owned()),
+                _ => None,
+            });
+        Self {
+            task_id: requeue.requeue_task_id(),
+            target_key: requeue.target_key.clone(),
+            reason: requeue.verdict.clone(),
+            http_status: requeue.http_status,
+            response_json: requeue.response_json_string(),
+            pointer: requeue.pointer.clone(),
+            element_kind: requeue.element_kind.clone(),
+            expected: requeue.expected.clone(),
+            observed: requeue.observed.clone(),
+            canonical_task_id: Some(requeue.task_id.clone()),
+            canonical_kind,
+            source_kind: None,
+            hygiene_finding: None,
+            source_spans: TaskSourceSpans::default(),
+            schema_index: Vec::new(),
+        }
+    }
+
+    /// Set the owning canonical schema task's draft source kind.
+    #[must_use]
+    pub fn with_source_kind(mut self, source_kind: SourceKind) -> Self {
+        self.source_kind = Some(source_kind);
+        self
     }
 }
 
@@ -648,10 +735,19 @@ pub struct ClaimPayload {
     /// Framework operation/view name carried by route payloads, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_name: Option<String>,
-    /// Requeue evidence (reason, status, response, hygiene finding) carried
-    /// by `requeue` payloads, when known.
+    /// Requeue evidence (reason, status, response, pointer/element details,
+    /// canonical ids, source kind, hygiene finding) carried by `requeue`
+    /// payloads, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requeue: Option<RequeuePayload>,
+    /// Owning canonical fragment task id surfaced from a `requeue` payload
+    /// (`route:...` or `schema:...`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_task_id: Option<String>,
+    /// Kind of the owning canonical task (`"route"` or `"schema"`) surfaced
+    /// from a `requeue` payload, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_kind: Option<String>,
     /// Self-contained route/handler/schema source spans.
     pub source_spans: TaskSourceSpans,
     /// Verified component schema index available for `$ref` resolution.
@@ -941,7 +1037,7 @@ pub fn build_claim_payload_with_schema_index(
         Some(TaskPayload::Requeue(payload)) => (
             payload.source_spans.clone(),
             payload.schema_index.clone(),
-            None,
+            payload.source_kind,
             None,
             None,
             Some(payload.clone()),
@@ -955,6 +1051,12 @@ pub fn build_claim_payload_with_schema_index(
             None,
         ),
     };
+    let canonical_task_id = requeue
+        .as_ref()
+        .and_then(|payload| payload.canonical_task_id.clone());
+    let canonical_kind = requeue
+        .as_ref()
+        .and_then(|payload| payload.canonical_kind.clone());
     let schema_index = schema_index
         .map(|index| index.to_vec())
         .unwrap_or(stored_index);
@@ -971,6 +1073,8 @@ pub fn build_claim_payload_with_schema_index(
         security,
         view_name,
         requeue,
+        canonical_task_id,
+        canonical_kind,
         source_spans,
         schema_index,
     })
@@ -978,6 +1082,11 @@ pub fn build_claim_payload_with_schema_index(
 
 /// Build the verified `$ref` schema index from stored verified schema
 /// fragments, sorted by schema name.
+///
+/// Only schemas whose declaration pointer (`/components/schemas/<name>`) was
+/// kept by the citation gate are advertised; a row whose schema declaration
+/// was dropped (or whose `evidence_json` cannot be parsed) is omitted so no
+/// route or schema is invited to `$ref` a schema that will not be emitted.
 #[must_use]
 pub fn schema_index_from_verified_fragments(
     fragments: &[VerifiedFragment],
@@ -987,12 +1096,28 @@ pub fn schema_index_from_verified_fragments(
         if FragmentKind::parse(&fragment.kind) != Ok(FragmentKind::Schema) {
             continue;
         }
+        let Ok(evidence) = serde_json::from_str::<FragmentEvidence>(&fragment.evidence_json) else {
+            continue;
+        };
+        let parsed_schema = match serde_json::from_str::<DraftFragment>(&fragment.fragment_json) {
+            Ok(DraftFragment::Schema(schema)) => Some(schema),
+            _ => None,
+        };
+        let name = parsed_schema
+            .as_ref()
+            .map_or_else(|| fragment.target_key.clone(), |schema| schema.name.clone());
+        let declaration_pointer = schema_pointer(&name);
+        if !evidence
+            .kept
+            .iter()
+            .any(|kept| kept.pointer == declaration_pointer)
+        {
+            continue;
+        }
         let mut entry = SchemaIndexEntry::new(fragment.target_key.clone())
             .with_task_id(fragment.task_id.clone());
-        if let Ok(DraftFragment::Schema(schema)) =
-            serde_json::from_str::<DraftFragment>(&fragment.fragment_json)
-        {
-            entry.name = schema.name;
+        entry.name = name;
+        if let Some(schema) = parsed_schema {
             entry.citation = Some(schema.citation);
             entry.source_kind = Some(schema.source_kind);
         }
@@ -1844,7 +1969,7 @@ impl App {
 
     /// Submit a validated `DraftFragment` for a task claimed under
     /// `claim_id`, verify every citation, and store the kept fragment, drops,
-    /// and task completion atomically.
+    /// and — only when every element passed — the task completion atomically.
     ///
     /// # Claim resolution
     ///
@@ -1900,12 +2025,32 @@ impl App {
     /// `kept_element_count`) or dropped (appended to `drops` with its exact
     /// [`DropReason`]) — never both, never neither.
     ///
+    /// # Drop handling and task status
+    ///
+    /// A submission with `dropped == 0` completes the lease: the task is
+    /// marked `done` and [`SubmitResult::task_status`] reports `"done"`. A
+    /// submission with `dropped > 0` does **not** complete the lease: the
+    /// partial verified fragment (upserted under the canonical task id,
+    /// replacing any previous draft) and every drop are still stored — so no
+    /// evidence is lost — but the task stays `claimed` under the same
+    /// `claim_id` and lease, and `task_status` reports `"claimed"`. This
+    /// keeps the retry loop usable: the agent fixes the cited citations and
+    /// resubmits the corrected fragment with the **same** `claim_id` without
+    /// re-claiming (a fresh `nasca_next` would fail with
+    /// [`AppError::TaskNotClaimed`], since the task is no longer pending). If
+    /// the agent dies mid-retry, the ordinary stale-lease reclaim resets the
+    /// task to `pending` for the next claimer. Assembling a workspace that
+    /// still holds such partial fragments is safe and documented: stored
+    /// drafts are pruned to the kept pointer set, so dropped elements never
+    /// reach `openapi.yaml`/`evidence.json` (see [`App::assemble_into`]).
+    ///
     /// # Atomicity
     ///
-    /// The verified-fragment upsert, drop appends, and task completion commit
-    /// in one transaction ([`Store::submit_fragment`]); a wrong or stale
-    /// claim rolls everything back so no fragment row, drop row, or task
-    /// state changes.
+    /// The verified-fragment upsert, drop appends, and the task-status
+    /// change (completion for clean submissions, lease verification for
+    /// drop-heavy ones) commit in one transaction ([`Store::submit_fragment`]
+    /// / [`Store::stage_fragment`]); a wrong or stale claim rolls everything
+    /// back so no fragment row, drop row, or task state changes.
     pub fn submit_fragment(
         &mut self,
         claim_id: &str,
@@ -2033,19 +2178,38 @@ impl App {
             .into_iter()
             .map(|dropped| dropped.into_drop_record(now.clone()))
             .collect();
+        // A drop-heavy submission does NOT complete the lease: the partial
+        // verified fragment and its drops are still stored atomically (so no
+        // evidence is lost), but the task stays claimed under the same
+        // claim_id so the agent can resubmit a corrected fragment without
+        // re-claiming, and a stale-lease reclaim recovers the task to
+        // `pending` if the agent dies mid-retry. Only a clean submission
+        // (`dropped == 0`) marks the task done.
+        let complete = dropped_count == 0;
         let store = self.require_store_mut()?;
         if submit_task_id == task_id {
-            store.submit_fragment(&row, &drop_records, &task_id, claim_id)?;
+            if complete {
+                store.submit_fragment(&row, &drop_records, &task_id, claim_id)?;
+            } else {
+                store.stage_fragment(&row, &drop_records, &task_id, claim_id)?;
+            }
         } else {
             // Requeue completion: the fragment row stays under its canonical
             // task id (replacing the previous verified draft), while the
-            // requeue task itself is marked done under the same claim checks.
+            // requeue task itself completes — or, with drops, stays claimed
+            // for a corrected resubmit — under the same claim checks.
             store.with_transaction(|tx| {
                 tx.upsert_verified_fragment(&row)?;
                 for drop in &drop_records {
                     tx.append_drop(drop)?;
                 }
-                if !tx.mark_done_for_claim(&submit_task_id, claim_id)? {
+                if complete {
+                    if !tx.mark_done_for_claim(&submit_task_id, claim_id)? {
+                        return Err(StoreError::InvalidValue(format!(
+                            "task {submit_task_id:?} is not claimed by {claim_id:?}"
+                        )));
+                    }
+                } else if !tx.claim_held(&submit_task_id, claim_id)? {
                     return Err(StoreError::InvalidValue(format!(
                         "task {submit_task_id:?} is not claimed by {claim_id:?}"
                     )));
@@ -2062,6 +2226,11 @@ impl App {
             proposed: proposed_count,
             kept: kept_count,
             dropped: dropped_count,
+            task_status: if complete {
+                TaskStatus::Done.as_str().to_owned()
+            } else {
+                TaskStatus::Claimed.as_str().to_owned()
+            },
             kept_elements,
             drops,
         })
@@ -2117,8 +2286,11 @@ impl App {
     /// duplicate schema/operation, conflicting security scheme, inadmissible
     /// evidence), and [`AppError::Io`] if the output files cannot be written.
     /// `openapi.yaml` and `evidence.json` are written to sibling temporary
-    /// files first and renamed into place; no final files are written unless
-    /// emission succeeds, and temporary files are cleaned up on failure.
+    /// files first and committed as a pair: existing regular-file outputs are
+    /// backed up to sibling temp paths, the new files are renamed in, and any
+    /// failure restores the old pair. No final files are written unless
+    /// emission and both renames succeed, and temporary/backup files are
+    /// cleaned up on failure.
     pub fn assemble_into(
         &self,
         out_dir: &Path,
@@ -2660,6 +2832,12 @@ pub struct SubmitResult {
     pub kept: usize,
     /// Number of dropped elements appended to `drops`.
     pub dropped: usize,
+    /// Status of the submitted task after this submission: `"done"` when
+    /// `dropped == 0` (the lease completed), or `"claimed"` when
+    /// `dropped > 0` (the task stays claimed under the same `claim_id` and
+    /// lease so a corrected fragment can be resubmitted; the partial
+    /// verified fragment and drops were still stored).
+    pub task_status: String,
     /// Kept elements with their pointer, kind, evidence grade, and citation.
     pub kept_elements: Vec<KeptElementRecord>,
     /// Dropped elements with their pointer, kind, exact reason, and citation.
@@ -3181,8 +3359,94 @@ fn temporary_sibling(out_dir: &Path, filename: &str) -> PathBuf {
     out_dir.join(format!(".{filename}.tmp-{}-{seq}", std::process::id()))
 }
 
-/// Write both assembled outputs to sibling temp files first, then rename
-/// them into place; remove any temporary files if writing or renaming fails.
+fn temporary_backup(out_dir: &Path, filename: &str) -> PathBuf {
+    let seq = ASSEMBLE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    out_dir.join(format!(".{filename}.bak-{}-{seq}", std::process::id()))
+}
+
+/// Commit both assembled outputs as an all-or-nothing pair.
+///
+/// Existing regular-file targets are moved to sibling backup paths before the
+/// new files are renamed into place. If either rename fails, the newly placed
+/// file (if any) is removed and the backups are restored, so the previous
+/// `openapi.yaml`/`evidence.json` pair is preserved. Non-file targets (for
+/// example a directory blocking `evidence.json`) are left in place untouched
+/// so the rename fails and rolls back. All temporary and backup paths are
+/// cleaned up on success and on the rollback paths.
+fn commit_assembled_outputs(
+    out_dir: &Path,
+    openapi_tmp: &Path,
+    evidence_tmp: &Path,
+    openapi_path: &Path,
+    evidence_path: &Path,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let openapi_backup = temporary_backup(out_dir, OPENAPI_FILENAME);
+    let evidence_backup = temporary_backup(out_dir, EVIDENCE_FILENAME);
+    let mut openapi_backed_up = false;
+    let mut evidence_backed_up = false;
+
+    // Back up existing regular-file outputs. Leave non-file blockers
+    // untouched so the final rename fails instead of moving/deleting them.
+    if openapi_path.is_file() {
+        if let Err(err) = rename(openapi_path, &openapi_backup) {
+            let _ = fs::remove_file(openapi_tmp);
+            let _ = fs::remove_file(evidence_tmp);
+            return Err(err);
+        }
+        openapi_backed_up = true;
+    }
+    if evidence_path.is_file() {
+        if let Err(err) = rename(evidence_path, &evidence_backup) {
+            if openapi_backed_up {
+                let _ = rename(&openapi_backup, openapi_path);
+            }
+            let _ = fs::remove_file(openapi_tmp);
+            let _ = fs::remove_file(evidence_tmp);
+            return Err(err);
+        }
+        evidence_backed_up = true;
+    }
+
+    if let Err(err) = rename(openapi_tmp, openapi_path) {
+        if openapi_backed_up {
+            let _ = rename(&openapi_backup, openapi_path);
+        }
+        if evidence_backed_up {
+            let _ = rename(&evidence_backup, evidence_path);
+        }
+        let _ = fs::remove_file(openapi_tmp);
+        let _ = fs::remove_file(evidence_tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = rename(evidence_tmp, evidence_path) {
+        // Compensate: remove the just-placed openapi output and restore both
+        // backups so the old pair is intact.
+        let _ = fs::remove_file(openapi_path);
+        if openapi_backed_up {
+            let _ = rename(&openapi_backup, openapi_path);
+        }
+        if evidence_backed_up {
+            let _ = rename(&evidence_backup, evidence_path);
+        }
+        let _ = fs::remove_file(openapi_tmp);
+        let _ = fs::remove_file(evidence_tmp);
+        return Err(err);
+    }
+
+    if openapi_backed_up {
+        let _ = fs::remove_file(&openapi_backup);
+    }
+    if evidence_backed_up {
+        let _ = fs::remove_file(&evidence_backup);
+    }
+    Ok(())
+}
+
+/// Write both assembled outputs to sibling temp files first, then commit the
+/// pair atomically with backup/restore rollback; remove any temporary files
+/// if writing or renaming fails.
 fn write_assembled_outputs(
     out_dir: &Path,
     openapi_path: &Path,
@@ -3202,17 +3466,16 @@ fn write_assembled_outputs(
         let _ = fs::remove_file(&evidence_tmp);
         return Err(err.into());
     }
-    if let Err(err) = fs::rename(&openapi_tmp, openapi_path) {
-        let _ = fs::remove_file(&openapi_tmp);
-        let _ = fs::remove_file(&evidence_tmp);
-        return Err(err.into());
-    }
-    if let Err(err) = fs::rename(&evidence_tmp, evidence_path) {
-        let _ = fs::remove_file(&openapi_tmp);
-        let _ = fs::remove_file(&evidence_tmp);
-        return Err(err.into());
-    }
-    Ok(())
+    let mut rename = |from: &Path, to: &Path| fs::rename(from, to);
+    commit_assembled_outputs(
+        out_dir,
+        &openapi_tmp,
+        &evidence_tmp,
+        openapi_path,
+        evidence_path,
+        &mut rename,
+    )
+    .map_err(AppError::from)
 }
 
 /// Prune a stored draft down to the elements that passed the citation gate,
@@ -4113,6 +4376,113 @@ class ApiStatusView(HomeAssistantView):
     }
 
     #[test]
+    fn requeue_payload_roundtrips_probe_fields_and_accepts_legacy_json() {
+        let full = TaskPayload::Requeue(RequeuePayload {
+            http_status: Some(200),
+            response_json: Some("{\"id\":\"run\"}".to_owned()),
+            pointer: Some("/components/schemas/RunSummary/properties/id".to_owned()),
+            element_kind: Some("requestField".to_owned()),
+            expected: Some("int".to_owned()),
+            observed: Some("string".to_owned()),
+            canonical_task_id: Some("schema:RunSummary".to_owned()),
+            canonical_kind: Some("schema".to_owned()),
+            source_kind: Some(SourceKind::LlmDraft),
+            ..RequeuePayload::new("requeue:RunSummary", "RunSummary", "typeMismatch")
+        });
+        let json = full.to_json().expect("serialize");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json value");
+        assert_eq!(
+            value["pointer"],
+            "/components/schemas/RunSummary/properties/id"
+        );
+        assert_eq!(value["element_kind"], "requestField");
+        assert_eq!(value["expected"], "int");
+        assert_eq!(value["observed"], "string");
+        assert_eq!(value["canonical_task_id"], "schema:RunSummary");
+        assert_eq!(value["canonical_kind"], "schema");
+        assert_eq!(value["source_kind"], "llm_draft");
+        assert_eq!(TaskPayload::from_json(&json).expect("deserialize"), full);
+
+        // A legacy row carrying only the pre-T5.4 fields still deserializes,
+        // with every new optional field defaulting to None.
+        let legacy = serde_json::json!({
+            "kind": "requeue",
+            "task_id": "requeue:GET /health",
+            "target_key": "GET /health",
+            "reason": "missing-operation-description",
+            "http_status": 200,
+            "response_json": "{}",
+        });
+        let parsed =
+            TaskPayload::from_json(&legacy.to_string()).expect("legacy requeue payload parses");
+        let TaskPayload::Requeue(payload) = parsed else {
+            panic!("expected requeue payload");
+        };
+        assert_eq!(payload.pointer, None);
+        assert_eq!(payload.element_kind, None);
+        assert_eq!(payload.expected, None);
+        assert_eq!(payload.observed, None);
+        assert_eq!(payload.canonical_task_id, None);
+        assert_eq!(payload.canonical_kind, None);
+        assert_eq!(payload.source_kind, None);
+    }
+
+    #[test]
+    fn requeue_payload_maps_probe_requeue_fields() {
+        use crate::io::probe_runner::ProbeRequeue;
+
+        let probe = ProbeRequeue {
+            task_id: "schema:RunSummary".to_owned(),
+            target_key: "RunSummary".to_owned(),
+            pointer: Some("/components/schemas/RunSummary/properties/id".to_owned()),
+            element_kind: Some("requestField".to_owned()),
+            verdict: "typeMismatch".to_owned(),
+            expected: Some("int".to_owned()),
+            observed: Some("string".to_owned()),
+            http_status: Some(200),
+            response_json: Some(serde_json::json!({ "id": "run", "token": "secret" })),
+        };
+        let payload = RequeuePayload::from_probe_requeue(&probe)
+            .with_source_kind(SourceKind::DeterministicStatic);
+        assert_eq!(payload.task_id, "requeue:RunSummary");
+        assert_eq!(payload.target_key, "RunSummary");
+        assert_eq!(payload.reason, "typeMismatch");
+        assert_eq!(payload.http_status, Some(200));
+        let response = payload.response_json.as_deref().expect("response json");
+        assert!(response.contains("\"id\":\"run\""), "{response}");
+        assert_eq!(
+            payload.pointer.as_deref(),
+            Some("/components/schemas/RunSummary/properties/id")
+        );
+        assert_eq!(payload.element_kind.as_deref(), Some("requestField"));
+        assert_eq!(payload.expected.as_deref(), Some("int"));
+        assert_eq!(payload.observed.as_deref(), Some("string"));
+        assert_eq!(
+            payload.canonical_task_id.as_deref(),
+            Some("schema:RunSummary")
+        );
+        assert_eq!(payload.canonical_kind.as_deref(), Some("schema"));
+        assert_eq!(payload.source_kind, Some(SourceKind::DeterministicStatic));
+
+        // A route-target probe requeue derives canonical_kind route and leaves
+        // source_kind unset by default.
+        let route_probe = ProbeRequeue {
+            task_id: "route:GET /api/runs/{id}".to_owned(),
+            target_key: "GET /api/runs/{id}".to_owned(),
+            verdict: "unexpectedStatus".to_owned(),
+            ..probe
+        };
+        let route_payload = RequeuePayload::from_probe_requeue(&route_probe);
+        assert_eq!(route_payload.task_id, "requeue:GET /api/runs/{id}");
+        assert_eq!(
+            route_payload.canonical_task_id.as_deref(),
+            Some("route:GET /api/runs/{id}")
+        );
+        assert_eq!(route_payload.canonical_kind.as_deref(), Some("route"));
+        assert_eq!(route_payload.source_kind, None);
+    }
+
+    #[test]
     fn claim_payload_passes_through_requeue_payload_json() {
         let mut store = Store::open(":memory:").expect("open store");
         let index = schema_index();
@@ -4123,6 +4493,9 @@ class ApiStatusView(HomeAssistantView):
         );
         with_payload.discovery_source = Some("agent_registered".to_owned());
         let requeue = RequeuePayload {
+            canonical_task_id: Some("route:POST /api/runs".to_owned()),
+            canonical_kind: Some("route".to_owned()),
+            source_kind: Some(SourceKind::LlmDraft),
             source_spans: TaskSourceSpans::for_route(
                 span(
                     "sim/src/server.rs",
@@ -4160,7 +4533,14 @@ class ApiStatusView(HomeAssistantView):
         assert_eq!(claim.kind, TaskKind::Requeue);
         assert_eq!(claim.target_key, "POST /api/runs");
         assert_eq!(claim.transport, None);
-        assert_eq!(claim.source_kind, None);
+        // The requeue arm surfaces canonical ids and the canonical schema
+        // source_kind (when present in the payload).
+        assert_eq!(claim.source_kind, Some(SourceKind::LlmDraft));
+        assert_eq!(
+            claim.canonical_task_id.as_deref(),
+            Some("route:POST /api/runs")
+        );
+        assert_eq!(claim.canonical_kind.as_deref(), Some("route"));
         assert_eq!(
             claim.discovery_source,
             Some(DiscoverySource::AgentRegistered)
@@ -4177,6 +4557,9 @@ class ApiStatusView(HomeAssistantView):
         assert_eq!(
             claim.requeue,
             Some(RequeuePayload {
+                canonical_task_id: Some("route:POST /api/runs".to_owned()),
+                canonical_kind: Some("route".to_owned()),
+                source_kind: Some(SourceKind::LlmDraft),
                 source_spans: TaskSourceSpans::for_route(
                     span(
                         "sim/src/server.rs",
@@ -4201,6 +4584,8 @@ class ApiStatusView(HomeAssistantView):
         assert_eq!(bare.source_spans, TaskSourceSpans::default());
         assert!(bare.schema_index.is_empty());
         assert_eq!(bare.requeue, None);
+        assert_eq!(bare.canonical_task_id, None);
+        assert_eq!(bare.canonical_kind, None);
     }
 
     #[test]
@@ -4411,6 +4796,24 @@ class ApiStatusView(HomeAssistantView):
         ));
     }
 
+    fn schema_evidence_with_kept(name: &str, kept: &[&str]) -> String {
+        serde_json::to_string(&FragmentEvidence {
+            task_id: format!("schema:{name}"),
+            kind: "schema".to_owned(),
+            target_key: name.to_owned(),
+            kept: kept
+                .iter()
+                .map(|pointer| KeptElementRecord {
+                    pointer: (*pointer).to_owned(),
+                    element_kind: "requestField".to_owned(),
+                    evidence: "static".to_owned(),
+                    citation: None,
+                })
+                .collect(),
+        })
+        .expect("evidence json")
+    }
+
     #[test]
     fn schema_index_from_verified_fragments_extracts_names_and_spans() {
         let schema_fragment = DraftFragment::Schema(SchemaFragment {
@@ -4428,7 +4831,10 @@ class ApiStatusView(HomeAssistantView):
                 kind: "schema".to_owned(),
                 target_key: "RunSummary".to_owned(),
                 fragment_json: schema_json,
-                evidence_json: "{}".to_owned(),
+                evidence_json: schema_evidence_with_kept(
+                    "RunSummary",
+                    &["/components/schemas/RunSummary"],
+                ),
                 kept_element_count: 1,
                 updated_at: "2026-01-01T00:00:00Z".to_owned(),
             },
@@ -4437,7 +4843,10 @@ class ApiStatusView(HomeAssistantView):
                 kind: "schema".to_owned(),
                 target_key: "CreateRunRequest".to_owned(),
                 fragment_json: "{}".to_owned(),
-                evidence_json: "{}".to_owned(),
+                evidence_json: schema_evidence_with_kept(
+                    "CreateRunRequest",
+                    &["/components/schemas/CreateRunRequest"],
+                ),
                 kept_element_count: 1,
                 updated_at: "2026-01-01T00:00:00Z".to_owned(),
             },
@@ -4467,6 +4876,69 @@ class ApiStatusView(HomeAssistantView):
             Some(span("sim/src/domain.rs", 120, "pub struct RunSummary {"))
         );
         assert_eq!(index[1].source_kind, Some(SourceKind::DeterministicStatic));
+    }
+
+    #[test]
+    fn schema_index_excludes_schema_whose_declaration_was_dropped() {
+        // LlmDraft schema whose declaration citation failed: only the
+        // property pointer was kept, so the schema must not be advertised.
+        let dropped_declaration = DraftFragment::Schema(SchemaFragment {
+            task_id: "schema:LlmDraft".to_owned(),
+            name: "LlmDraft".to_owned(),
+            source_kind: SourceKind::LlmDraft,
+            citation: span("sim/src/domain.rs", 1, "pub struct LlmDraft {"),
+            description: None,
+            properties: BTreeMap::new(),
+        });
+        let kept_schema = DraftFragment::Schema(SchemaFragment {
+            task_id: "schema:Kept".to_owned(),
+            name: "Kept".to_owned(),
+            source_kind: SourceKind::DeterministicStatic,
+            citation: span("sim/src/domain.rs", 10, "pub struct Kept {"),
+            description: None,
+            properties: BTreeMap::new(),
+        });
+        let fragments = vec![
+            VerifiedFragment {
+                task_id: "schema:LlmDraft".to_owned(),
+                kind: "schema".to_owned(),
+                target_key: "LlmDraft".to_owned(),
+                fragment_json: serde_json::to_string(&dropped_declaration).expect("json"),
+                evidence_json: schema_evidence_with_kept(
+                    "LlmDraft",
+                    &["/components/schemas/LlmDraft/properties/id"],
+                ),
+                kept_element_count: 1,
+                updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            },
+            VerifiedFragment {
+                task_id: "schema:Kept".to_owned(),
+                kind: "schema".to_owned(),
+                target_key: "Kept".to_owned(),
+                fragment_json: serde_json::to_string(&kept_schema).expect("json"),
+                evidence_json: schema_evidence_with_kept("Kept", &["/components/schemas/Kept"]),
+                kept_element_count: 1,
+                updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            },
+            // Malformed evidence fails closed: not advertised.
+            VerifiedFragment {
+                task_id: "schema:Broken".to_owned(),
+                kind: "schema".to_owned(),
+                target_key: "Broken".to_owned(),
+                fragment_json: "{}".to_owned(),
+                evidence_json: "not json".to_owned(),
+                kept_element_count: 1,
+                updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            },
+        ];
+        let index = schema_index_from_verified_fragments(&fragments);
+        assert_eq!(
+            index
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Kept"]
+        );
     }
 
     #[test]
@@ -4978,8 +5450,13 @@ class ApiStatusView(HomeAssistantView):
             description: None,
             properties: BTreeMap::new(),
         });
-        let row = verified_fragment_from_draft(&fragment, "{}", 1, "2026-01-01T00:00:00Z")
-            .expect("verified fragment row");
+        let row = verified_fragment_from_draft(
+            &fragment,
+            schema_evidence_with_kept("RunSummary", &["/components/schemas/RunSummary"]),
+            1,
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("verified fragment row");
         app.store_mut()
             .expect("store")
             .upsert_verified_fragment(&row)
@@ -6124,6 +6601,176 @@ class ApiStatusView(HomeAssistantView):
     }
 
     #[test]
+    fn submit_drop_heavy_task_stays_claimed_for_same_claim_resubmit() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+
+        // First submission drops one element: the partial fragment + drop are
+        // stored, but the lease is NOT completed.
+        let mut response_citation = cite_t43("src/server.rs", "Json(summary)");
+        response_citation.snippet = "    not the real line".to_owned();
+        let bad = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            response_citation,
+        );
+        let partial = app
+            .submit_fragment(&route_batch.claim_id, &DraftFragment::Route(Box::new(bad)))
+            .expect("drop-heavy submit");
+        assert_eq!(partial.dropped, 1);
+        assert_eq!(partial.task_status, "claimed");
+        {
+            let store = app.store().expect("store");
+            // Evidence is not lost: the partial fragment row and drop row are
+            // stored even though the task stays claimed.
+            assert!(
+                store
+                    .get_verified_fragment("route:GET /api/runs")
+                    .expect("get fragment")
+                    .is_some()
+            );
+            assert_eq!(store.count_drops().expect("drops"), 1);
+            let task = store
+                .get_task("route:GET /api/runs")
+                .expect("get task")
+                .expect("task row");
+            assert_eq!(task.status, TaskStatus::Claimed);
+            assert_eq!(
+                task.claim_id.as_deref(),
+                Some(route_batch.claim_id.as_str())
+            );
+        }
+
+        // The retry loop the MCP prompt/skill describe: resubmit the
+        // corrected fragment for the same claimed task with the SAME
+        // claim_id — no re-claim needed, no TaskNotClaimed.
+        let corrected = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            cite_t43("src/server.rs", "Json(summary)"),
+        );
+        let done = app
+            .submit_fragment(
+                &route_batch.claim_id,
+                &DraftFragment::Route(Box::new(corrected)),
+            )
+            .expect("corrected resubmit under the same claim");
+        assert_eq!(done.dropped, 0);
+        assert_eq!(done.kept, 2);
+        assert_eq!(done.task_status, "done");
+        let task = app
+            .store()
+            .expect("store")
+            .get_task("route:GET /api/runs")
+            .expect("get task")
+            .expect("task row");
+        assert_eq!(task.status, TaskStatus::Done);
+        assert_eq!(task.claim_id, None);
+        // The drop audit trail survives the corrected resubmit.
+        assert_eq!(app.store().expect("store").count_drops().expect("drops"), 1);
+    }
+
+    #[test]
+    fn submit_drop_heavy_task_is_recovered_by_stale_lease_reclaim() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        let mut response_citation = cite_t43("src/server.rs", "Json(summary)");
+        response_citation.snippet = "    not the real line".to_owned();
+        let bad = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            response_citation,
+        );
+        let partial = app
+            .submit_fragment(&route_batch.claim_id, &DraftFragment::Route(Box::new(bad)))
+            .expect("drop-heavy submit");
+        assert_eq!(partial.task_status, "claimed");
+
+        // Simulate the agent dying mid-retry: the lease ages out and the
+        // ordinary stale-lease reclaim resets the drop-heavy task to pending
+        // (a far-future clock makes the current claimed_at stale).
+        let now = unix_now() + 10_000;
+        let reclaimed = app
+            .store_mut()
+            .expect("store")
+            .reclaim_stale_claims_at(300, now)
+            .expect("reclaim stale claims");
+        assert_eq!(reclaimed, 1);
+        {
+            let task = app
+                .store()
+                .expect("store")
+                .get_task("route:GET /api/runs")
+                .expect("get task")
+                .expect("task row");
+            assert_eq!(task.status, TaskStatus::Pending);
+            assert_eq!(task.claim_id, None);
+        }
+
+        // The next claimer leases the recovered task and completes it.
+        let second_batch = app
+            .next(Some(TaskKind::Route), 10)
+            .expect("re-claim recovered task");
+        assert_eq!(second_batch.tasks.len(), 1);
+        assert_eq!(second_batch.tasks[0].task_id, "route:GET /api/runs");
+        let done = app
+            .submit_fragment(
+                &second_batch.claim_id,
+                &DraftFragment::Route(Box::new(t43_minimal_route(
+                    cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+                    cite_t43("src/server.rs", "Json(summary)"),
+                ))),
+            )
+            .expect("complete recovered task");
+        assert_eq!(done.dropped, 0);
+        assert_eq!(done.task_status, "done");
+    }
+
+    #[test]
+    fn submit_drop_heavy_resubmit_with_wrong_claim_is_rejected() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        let mut response_citation = cite_t43("src/server.rs", "Json(summary)");
+        response_citation.snippet = "    not the real line".to_owned();
+        let bad = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            response_citation,
+        );
+        app.submit_fragment(&route_batch.claim_id, &DraftFragment::Route(Box::new(bad)))
+            .expect("drop-heavy submit");
+        let (fragments_before, drops_before) = {
+            let store = app.store().expect("store");
+            (
+                store.count_verified_fragments().expect("fragments"),
+                store.count_drops().expect("drops"),
+            )
+        };
+
+        // A stale/wrong claim cannot stage even a partial fragment: the lease
+        // check runs in the same transaction, so nothing persists.
+        let corrected = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            cite_t43("src/server.rs", "Json(summary)"),
+        );
+        let err = app
+            .submit_fragment("wrong-claim", &DraftFragment::Route(Box::new(corrected)))
+            .expect_err("wrong claim must not stage");
+        assert!(matches!(
+            err,
+            AppError::TaskNotClaimed { ref status, .. } if status == "claimed"
+        ));
+        let store = app.store().expect("store");
+        assert_eq!(
+            store.count_verified_fragments().expect("fragments"),
+            fragments_before
+        );
+        assert_eq!(store.count_drops().expect("drops"), drops_before);
+    }
+
+    #[test]
     fn submit_drops_comment_only_anchor_and_description_without_parent() {
         let (_dir, repo) = t43_axum_repo();
         let mut app = App::init(&repo).expect("init workspace");
@@ -6870,7 +7517,14 @@ class ApiStatusView(HomeAssistantView):
             .get_task("requeue:GET /api/runs")
             .expect("get requeue")
             .expect("requeue row");
-        assert_eq!(requeue_row.status, TaskStatus::Done);
+        // The drop-heavy submission stored the partial fragment and drops but
+        // did NOT complete the requeue lease, so the agent can resubmit the
+        // corrected fragment under the same claim_id.
+        assert_eq!(requeue_row.status, TaskStatus::Claimed);
+        assert_eq!(
+            requeue_row.claim_id.as_deref(),
+            Some(requeue_batch.claim_id.as_str())
+        );
     }
 
     #[test]
@@ -7392,27 +8046,92 @@ fn require_write_gate() -> bool {
                 .filter_map(Result::ok)
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .filter(|name| {
-                    name.starts_with(".openapi.yaml.tmp") || name.starts_with(".evidence.json.tmp")
+                    name.starts_with(".openapi.yaml.tmp")
+                        || name.starts_with(".evidence.json.tmp")
+                        || name.starts_with(".openapi.yaml.bak")
+                        || name.starts_with(".evidence.json.bak")
                 })
                 .collect()
         };
 
+        // First assemble a good pair so rollback has an old pair to preserve.
+        app.assemble(false).expect("initial assemble");
+        let old_openapi = fs::read(repo.join(OPENAPI_FILENAME)).expect("old openapi");
+        let old_evidence = fs::read(repo.join(EVIDENCE_FILENAME)).expect("old evidence");
+
         // Make the final evidence rename fail (a directory blocks rename to
-        // `evidence.json`): temp siblings must be cleaned up.
+        // `evidence.json`): the old openapi.yaml must be restored, the
+        // blocking directory left untouched, and temp siblings cleaned up.
+        fs::remove_file(repo.join(EVIDENCE_FILENAME)).expect("remove old evidence");
         fs::create_dir(repo.join(EVIDENCE_FILENAME)).expect("blocking directory");
         let err = app.assemble(false).expect_err("rename failure must error");
         assert!(matches!(err, AppError::Io(_)));
+        assert_eq!(
+            fs::read(repo.join(OPENAPI_FILENAME)).expect("restored openapi"),
+            old_openapi,
+            "old openapi.yaml must be restored after second-rename failure"
+        );
+        assert!(repo.join(EVIDENCE_FILENAME).is_dir());
         assert!(
             temp_entries(&repo).is_empty(),
             "temp files leaked after failure: {:?}",
             temp_entries(&repo)
         );
+        let _ = old_evidence;
 
         fs::remove_dir(repo.join(EVIDENCE_FILENAME)).expect("remove blocker");
         app.assemble(false).expect("assemble succeeds");
         assert!(temp_entries(&repo).is_empty());
         assert!(repo.join(OPENAPI_FILENAME).is_file());
         assert!(repo.join(EVIDENCE_FILENAME).is_file());
+    }
+
+    #[test]
+    fn assemble_commit_restores_old_pair_when_second_rename_fails() {
+        let dir = tempdir().expect("tempdir");
+        let out_dir = dir.path();
+        let openapi_path = out_dir.join(OPENAPI_FILENAME);
+        let evidence_path = out_dir.join(EVIDENCE_FILENAME);
+        fs::write(&openapi_path, b"old-openapi").expect("old openapi");
+        fs::write(&evidence_path, b"old-evidence").expect("old evidence");
+
+        let openapi_tmp = out_dir.join(".new-openapi.tmp");
+        let evidence_tmp = out_dir.join(".new-evidence.tmp");
+        fs::write(&openapi_tmp, b"new-openapi").expect("new openapi");
+        fs::write(&evidence_tmp, b"new-evidence").expect("new evidence");
+
+        let mut calls = 0;
+        let mut rename = |from: &Path, to: &Path| {
+            if from == evidence_tmp && to == evidence_path {
+                calls += 1;
+                return Err(std::io::Error::other("injected evidence rename failure"));
+            }
+            fs::rename(from, to)
+        };
+        let err = commit_assembled_outputs(
+            out_dir,
+            &openapi_tmp,
+            &evidence_tmp,
+            &openapi_path,
+            &evidence_path,
+            &mut rename,
+        )
+        .expect_err("second rename failure must roll back");
+        assert!(err.to_string().contains("injected"));
+        assert_eq!(calls, 1);
+        assert_eq!(fs::read(&openapi_path).expect("openapi"), b"old-openapi");
+        assert_eq!(fs::read(&evidence_path).expect("evidence"), b"old-evidence");
+        for entry in fs::read_dir(out_dir).expect("read out dir") {
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                !name.starts_with('.'),
+                "temp/backup file leaked after rollback: {name}"
+            );
+        }
     }
 
     const UNSUPPORTED_ROUTE_SOURCE: &str = "pub struct Note {\n    pub id: String,\n}\n\npub fn register() {\n    let router = make();\n    router.route(\"/api/notes\", get(list_notes));\n}\n\nasync fn list_notes() -> Json<Vec<Note>> {\n    todo!()\n}\n";
@@ -7438,7 +8157,7 @@ fn require_write_gate() -> bool {
         };
         let row = verified_fragment_from_draft(
             &DraftFragment::Schema(schema),
-            "{}",
+            schema_evidence_with_kept("Note", &["/components/schemas/Note"]),
             1,
             "2026-01-01T00:00:00Z",
         )
@@ -7912,9 +8631,11 @@ async fn get_runs() -> Json<RunSummary> {
         let report = app.report().expect("final report");
         let coverage = &report.route_coverage;
         assert_eq!(coverage.total, 2);
-        assert_eq!(coverage.done, 1);
+        // The route submission dropped 2 elements, so it stays claimed under
+        // its lease (retryable) rather than done — see App::submit_fragment.
+        assert_eq!(coverage.done, 0);
         assert_eq!(coverage.pending, 0);
-        assert_eq!(coverage.claimed, 0);
+        assert_eq!(coverage.claimed, 1);
         assert_eq!(coverage.excluded, 1);
         assert_eq!(coverage.excluded_reasons.len(), 1);
         assert_eq!(coverage.excluded_reasons.get("route_service"), Some(&1));

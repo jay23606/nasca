@@ -11,12 +11,23 @@ repository = "https://github.com/noemaforge/nasca"
 homepage = "https://vimanam.dev/nasca"
 keywords = ["openapi", "citations", "provenance", "cli", "mcp"]
 categories = ["command-line-utilities", "development-tools"]
-# Keep Python bytecode caches (scripts/formal tooling) and repository-only
-# trees (Lean proofs, CI workflows, docs site) out of the published crate.
+# Keep Python bytecode caches and repository-only trees out of the published
+# crate: Lean proofs, oracle exporter, CI workflows, docs site, and the
+# formal check scripts (which need the excluded Lean tree and git history).
+# formal/oracle/, formal/models.toml, and formal/README.md stay packaged so
+# src/core/formal_oracle.rs's include_str! vectors and the model map ship with
+# the crate.
 exclude = [
     "**/__pycache__",
     "**/*.pyc",
-    "/formal",
+    "/formal/NascaProofs",
+    "/formal/NascaProofs.lean",
+    "/formal/OracleExport",
+    "/formal/.lake",
+    "/formal/lakefile.toml",
+    "/formal/lake-manifest.json",
+    "/formal/lean-toolchain",
+    "/scripts",
     "/.github",
     "/site",
 ]

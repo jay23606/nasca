@@ -964,6 +964,43 @@ impl Store {
             })
         })
     }
+
+    /// Atomically store a partially verified fragment (a submission with
+    /// drops) and append its drops while leaving the task **claimed** under
+    /// `claim_id`.
+    ///
+    /// The lease is intentionally untouched: a drop-heavy submission stays
+    /// claimed so the agent can resubmit a corrected fragment under the same
+    /// claim, and a stale-lease reclaim ([`Store::reclaim_stale_claims_at`])
+    /// still recovers the task to `pending` if the agent dies. Unlike
+    /// [`Store::submit_fragment`], `task_id` names the task whose claim is
+    /// verified (the completed canonical or requeue task) and may differ from
+    /// `fragment.task_id`, which stays the canonical task the fragment row is
+    /// attributed to. If `task_id` is not currently claimed under `claim_id`,
+    /// returns [`StoreError::InvalidValue`] and persists nothing.
+    pub fn stage_fragment(
+        &mut self,
+        fragment: &VerifiedFragment,
+        drops: &[DropRecord],
+        task_id: &str,
+        claim_id: &str,
+    ) -> StoreResult<SubmitOutcome> {
+        self.with_transaction(|tx| {
+            tx.upsert_verified_fragment(fragment)?;
+            for drop in drops {
+                tx.append_drop(drop)?;
+            }
+            if !tx.claim_held(task_id, claim_id)? {
+                return Err(StoreError::InvalidValue(format!(
+                    "task {task_id:?} is not claimed by {claim_id:?}"
+                )));
+            }
+            Ok(SubmitOutcome {
+                task_id: task_id.to_owned(),
+                drops_appended: drops.len(),
+            })
+        })
+    }
 }
 
 /// Transaction-scoped store operations used by [`Store::with_transaction`].
@@ -988,6 +1025,22 @@ impl StoreTx<'_> {
     /// Mark a claimed task `excluded` inside the transaction.
     pub fn mark_excluded_for_claim(&mut self, task_id: &str, claim_id: &str) -> StoreResult<bool> {
         finish_task_on(&self.tx, task_id, TaskStatus::Excluded, claim_id)
+    }
+
+    /// Whether `task_id` is currently `claimed` under `claim_id`, leaving the
+    /// lease untouched.
+    ///
+    /// Used by [`Store::stage_fragment`]: a partial (drop-heavy) submission
+    /// stays claimed, so only the lease holder check is performed — no status
+    /// transition.
+    pub fn claim_held(&self, task_id: &str, claim_id: &str) -> StoreResult<bool> {
+        let held: i64 = self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks
+              WHERE id = ?1 AND claim_id = ?2 AND status = 'claimed')",
+            params![task_id, claim_id],
+            |row| row.get(0),
+        )?;
+        Ok(held != 0)
     }
 
     /// Upsert a verified fragment inside the transaction.
@@ -1753,6 +1806,95 @@ mod tests {
             .expect("task exists");
         assert_eq!(done.status, TaskStatus::Done);
         assert_eq!(done.claim_id, None);
+    }
+
+    #[test]
+    fn stage_fragment_persists_partial_evidence_and_keeps_the_lease() {
+        let (_dir, mut store) = open_temp_store();
+        let task_id = "route:POST /api/runs";
+        store
+            .enqueue_task(&Task::pending(task_id, TaskKind::Route, "POST /api/runs"))
+            .expect("enqueue");
+        let batch = store.claim_batch_at(None, 1, 300, 1_000).expect("claim");
+        let fragment = VerifiedFragment {
+            task_id: task_id.to_owned(),
+            kind: "route".to_owned(),
+            target_key: "POST /api/runs".to_owned(),
+            fragment_json: r#"{"kind":"route"}"#.to_owned(),
+            evidence_json: r#"{"operation":"cited"}"#.to_owned(),
+            kept_element_count: 1,
+            updated_at: format_timestamp(1_000),
+        };
+        let drops = vec![DropRecord::new(
+            task_id,
+            "statusCode",
+            "/paths/~1api~1runs/post/responses/200",
+            "snippetMismatch",
+            "{}",
+            format_timestamp(1_000),
+        )];
+
+        // A wrong claim rolls the staging back completely.
+        let err = store
+            .stage_fragment(&fragment, &drops, task_id, "wrong-claim")
+            .expect_err("wrong claim must roll back");
+        assert!(matches!(err, StoreError::InvalidValue(_)));
+        assert_eq!(
+            store
+                .get_verified_fragment(task_id)
+                .expect("get fragment after rollback"),
+            None
+        );
+        assert_eq!(store.count_drops().expect("drops after rollback"), 0);
+
+        // Staging under the live claim stores the partial fragment and drop
+        // but leaves the task claimed under its lease.
+        let outcome = store
+            .stage_fragment(&fragment, &drops, task_id, &batch.claim_id)
+            .expect("stage partial fragment");
+        assert_eq!(outcome.task_id, task_id);
+        assert_eq!(outcome.drops_appended, 1);
+        assert_eq!(
+            store.get_verified_fragment(task_id).expect("get fragment"),
+            Some(fragment.clone())
+        );
+        assert_eq!(store.count_drops().expect("drops"), 1);
+        let still_claimed = store
+            .get_task(task_id)
+            .expect("get task")
+            .expect("task exists");
+        assert_eq!(still_claimed.status, TaskStatus::Claimed);
+        assert_eq!(
+            still_claimed.claim_id.as_deref(),
+            Some(batch.claim_id.as_str())
+        );
+        assert!(still_claimed.claimed_at.is_some());
+
+        // Staging may also be attributed to a different claimed task than the
+        // fragment's canonical task (the requeue-completion path).
+        let requeue_id = "requeue:POST /api/runs";
+        store
+            .enqueue_task(&Task::pending(
+                requeue_id,
+                TaskKind::Requeue,
+                "POST /api/runs",
+            ))
+            .expect("enqueue requeue");
+        let requeue_batch = store
+            .claim_batch_at(None, 1, 300, 1_100)
+            .expect("claim requeue");
+        let outcome = store
+            .stage_fragment(&fragment, &drops, requeue_id, &requeue_batch.claim_id)
+            .expect("stage for requeue task");
+        assert_eq!(outcome.task_id, requeue_id);
+        assert_eq!(
+            store
+                .get_task(requeue_id)
+                .expect("get requeue")
+                .expect("requeue exists")
+                .status,
+            TaskStatus::Claimed
+        );
     }
 
     #[test]

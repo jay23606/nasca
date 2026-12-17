@@ -55,6 +55,13 @@ python3 -I ../scripts/formal/check-model-drift.py
 | `models.toml` | Which Rust each model reads, with a `read_digest` fingerprint (see "Keeping the models in step with the Rust"). |
 | `../scripts/formal/` | Axiom-audit, oracle-staleness and model-drift checks. |
 
+> **Published crate layout.** `cargo package` ships `formal/oracle/` (the
+> vectors embedded by `src/core/formal_oracle.rs`), `formal/models.toml` and
+> this README, but not the Lean proofs, `OracleExport/`, the Lake files, or
+> `scripts/formal/` (the axiom-audit/oracle/drift checks need the Lean tree
+> and git history, so they are repository-only). Every command above is meant
+> to run from a repository checkout, not from the unpacked crate.
+
 ## What is proved
 
 The definitions are the Rust, rule for rule and in the Rust's match order.

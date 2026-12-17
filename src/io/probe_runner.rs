@@ -3,12 +3,12 @@
 //! See `docs/implementation.md`, section 9.
 //!
 //! This module owns the probe-plan parser and the localhost safety lock
-//! (T5.1) and the ordered HTTP runner with environment-variable expansion of
+//! (T5.1), the ordered HTTP runner with environment-variable expansion of
 //! `[auth]`, `{{var}}` capture/substitution, bounded response handling, and
-//! sanitized run summaries (T5.2). Verdict reconciliation against
-//! `src/core/probe.rs` belongs to T5.3; [`ProbeRunResult`] exposes the raw
-//! in-memory response JSON and saved values for that stage while its
-//! `Serialize` implementation emits only the sanitized [`ProbeRunSummary`].
+//! sanitized run summaries (T5.2), and verdict reconciliation against
+//! `src/core/probe.rs` (T5.3). [`ProbeRunResult`] exposes the raw in-memory
+//! response JSON and saved values for reconciliation while its `Serialize`
+//! implementation emits only the sanitized [`ProbeRunSummary`].
 //!
 //! # `nasca.probe.toml` rules
 //!
@@ -18,7 +18,7 @@
 //!   root). Only `127.0.0.1`, `localhost`, and `[::1]` are allowed by default;
 //!   any other host is refused unless both [`BaseUrlPolicy::allow_remote`] and
 //!   [`BaseUrlPolicy::confirm_remote`] are set (the CLI pairs `--allow-remote`
-//!   with an explicit confirmation flag).
+//!   with `--confirm-remote`).
 //! - **Auth:** optional `[auth]` table; `header` and `value` must be supplied
 //!   together. Header values use `${ENV_VAR}` templates only: a value with no
 //!   environment reference, a malformed placeholder, or a literal `$` is
@@ -29,8 +29,8 @@
 //!   unique, and trimmed. Methods are canonicalized case-insensitively to the
 //!   standard HTTP verbs in [`Method`]. Paths must start with `/`, must not
 //!   start with `//`, and must not contain `\` (so the base host cannot be
-//!   bypassed by URL resolution). The T5.2 runner must additionally re-check
-//!   the resolved URL origin after joining and percent-encode substituted
+//!   bypassed by URL resolution). The T5.2 runner additionally re-checks the
+//!   resolved URL origin after joining and percent-encodes substituted
 //!   placeholder segments.
 //!   `json` and raw `body` are mutually exclusive. `expect_status` defaults to
 //!   `[200]` and must contain HTTP status codes in `100..=599`.
@@ -2239,7 +2239,14 @@ pub struct EvidenceUpdate {
 ///   directly to the stable `RequeuePayload.reason` code: `typeMismatch`,
 ///   `missingRequired`, `undocumentedField`, or `unexpectedStatus`;
 /// - `RequeuePayload.http_status` = [`Self::http_status`];
-/// - `RequeuePayload.response_json` = [`Self::response_json_string`].
+/// - `RequeuePayload.response_json` = [`Self::response_json_string`];
+/// - `RequeuePayload.pointer` = [`Self::pointer`];
+/// - `RequeuePayload.element_kind` = [`Self::element_kind`];
+/// - `RequeuePayload.expected` = [`Self::expected`];
+/// - `RequeuePayload.observed` = [`Self::observed`];
+/// - `RequeuePayload.canonical_task_id` = [`Self::task_id`];
+/// - `RequeuePayload.canonical_kind` / `source_kind` are populated by the
+///   caller from the canonical task payload (`with_source_kind` in `app`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeRequeue {
     /// Fragment task id owning the mismatching element (`route:...` or
@@ -2383,9 +2390,13 @@ pub fn json_value_to_presence(value: Option<&serde_json::Value>) -> ObservedPres
 ///   element is confirmed. Parsed JSON is never used on non-JSON routes (the
 ///   T5.2 runner still attempts JSON parsing on any non-empty body; T5.3
 ///   simply ignores that parsed body unless the route is JSON).
-/// - Empty or unparseable bodies on JSON routes confirm the status and, when
-///   the draft expects a body, requeue the response as `typeMismatch` with
-///   observed `invalid-json` and no captured response JSON.
+/// - Empty or unparseable bodies on JSON routes requeue the response as
+///   `typeMismatch` with observed `invalid-json` and no captured response JSON
+///   when the draft expects a body (no status `EvidenceUpdate` is emitted for
+///   that pointer); when no body is expected the status is confirmed.
+/// - Non-object JSON bodies and dangling `$ref` responses requeue the
+///   `/responses/{status}` pointer (`typeMismatch` / `undocumentedField`) and
+///   likewise emit no status `EvidenceUpdate` for that pointer.
 /// - JSON responses reconcile field-by-field against the drafted response
 ///   schema (shared `$ref` schema or inline properties), including nested
 ///   object properties and, when a non-empty array is observed, the first
@@ -2595,14 +2606,13 @@ impl Reconciler {
         let Some(response) = &step.response_json else {
             // Empty or unparseable body on a JSON route. `StepOutcome` exposes
             // only parsed JSON (`response_json: None`) plus the observed
-            // Content-Type for both cases, so handle them deterministically:
-            // confirm the matched status and, when the draft expects a body,
-            // requeue the response as `invalid-json` with no response JSON.
-            self.confirm_status(target, matched_key, draft);
+            // Content-Type for both cases, so handle them deterministically.
             let expects_body = draft.schema_ref.is_some()
                 || !draft.properties.is_empty()
                 || observed_content_type.is_some_and(is_json_media_type);
             if expects_body {
+                // Requeue the response status pointer instead of confirming
+                // it: this body mismatch must not upgrade the same pointer.
                 self.mismatched += 1;
                 self.requeues.push(ProbeRequeue {
                     task_id: target.route_task_id.to_owned(),
@@ -2618,11 +2628,12 @@ impl Reconciler {
                     http_status: Some(status),
                     response_json: None,
                 });
+            } else {
+                self.confirm_status(target, matched_key, draft);
             }
             return;
         };
 
-        self.confirm_status(target, matched_key, draft);
         self.reconcile_fields(status, target, matched_key, draft, response);
     }
 
@@ -2645,6 +2656,11 @@ impl Reconciler {
     }
 
     /// Reconcile every field of a JSON response against the drafted schema.
+    ///
+    /// The status element is confirmed only when the body reaches field
+    /// reconciliation: a body-level mismatch that requeues the
+    /// `/responses/{status}` pointer (non-object body, dangling `$ref`) never
+    /// emits a confirming `EvidenceUpdate` for that same pointer.
     fn reconcile_fields(
         &mut self,
         status: u16,
@@ -2658,7 +2674,7 @@ impl Reconciler {
             serde_json::Value::Object(map) => map,
             _ => {
                 // A non-object JSON body: requeue the response body as a type
-                // mismatch.
+                // mismatch, without confirming the status pointer.
                 let sanitized = self.sanitized_response.clone();
                 self.mismatched += 1;
                 self.requeues.push(ProbeRequeue {
@@ -2680,7 +2696,8 @@ impl Reconciler {
 
         if let Some(schema_name) = draft.schema_ref.as_deref() {
             let Some(schema) = target.schemas.get(schema_name) else {
-                // Dangling ref at probe time: requeue as undocumented.
+                // Dangling ref at probe time: requeue as undocumented, without
+                // confirming the status pointer.
                 let sanitized = self.sanitized_response.clone();
                 self.mismatched += 1;
                 self.requeues.push(ProbeRequeue {
@@ -2698,6 +2715,7 @@ impl Reconciler {
                 });
                 return;
             };
+            self.confirm_status(target, matched_key, draft);
             let base = schema_pointer(schema_name);
             let schema_task = schema.task_id.as_str();
             self.reconcile_properties(
@@ -2709,6 +2727,7 @@ impl Reconciler {
                 SchemaOrigin::Shared,
             );
         } else {
+            self.confirm_status(target, matched_key, draft);
             let target_key = target.route.target_key();
             self.reconcile_properties(
                 object,
@@ -3120,7 +3139,7 @@ mod tests {
 
     const BLUEPRINT_PLAN: &str = r#"
 base_url = "http://127.0.0.1:8080"
-# Refuses non-localhost unless `--allow-remote` is passed.
+# Refuses non-localhost unless `--allow-remote` and `--confirm-remote` are passed.
 
 [auth]
 # Optional header expansion from environment variables only (never hardcoded secrets)
@@ -5600,9 +5619,11 @@ expect_status = [200]
             &[t53_target(&route, &schema)],
             &ExistingEvidence::new(),
         );
-        // Status is confirmed; the unparseable/empty JSON body is requeued.
-        assert_eq!(result.confirmed, 1);
+        // The unparseable/empty JSON body is requeued and the same status
+        // pointer is NOT also confirmed/upgraded.
+        assert_eq!(result.confirmed, 0);
         assert_eq!(result.mismatched, 1);
+        assert!(result.updates.is_empty(), "{:?}", result.updates);
         let requeue = result
             .requeues
             .iter()
@@ -5616,6 +5637,25 @@ expect_status = [200]
             requeue.pointer.as_deref(),
             Some("/paths/GET ~1api~1runs~1{id}/responses/200")
         );
+    }
+
+    #[test]
+    fn reconcile_json_body_without_expected_body_confirms_status() {
+        let schema = t53_schema();
+        let mut route = t53_route(None, Transport::Http);
+        let response = route.responses.get_mut("200").expect("response");
+        response.schema_ref = None;
+        response.properties.clear();
+        let step = t53_step("get-run", "/api/runs/{{run_id}}", 200, true, None);
+        let result = reconcile_run(
+            &t53_run(vec![step]),
+            &[t53_target(&route, &schema)],
+            &ExistingEvidence::new(),
+        );
+        assert_eq!(result.mismatched, 0);
+        assert_eq!(result.confirmed, 1);
+        assert_eq!(result.updates.len(), 1);
+        assert_eq!(result.updates[0].element_kind, "statusCode");
     }
 
     #[test]
@@ -5638,6 +5678,10 @@ expect_status = [200]
             &ExistingEvidence::new(),
         );
         assert_eq!(result.mismatched, 1);
+        // Body-level requeues must not also confirm/upgrade the same status
+        // pointer.
+        assert_eq!(result.confirmed, 0);
+        assert!(result.updates.is_empty(), "{:?}", result.updates);
         let requeue = result
             .requeues
             .iter()
@@ -5663,6 +5707,8 @@ expect_status = [200]
             &ExistingEvidence::new(),
         );
         assert_eq!(result.mismatched, 1);
+        assert_eq!(result.confirmed, 0);
+        assert!(result.updates.is_empty(), "{:?}", result.updates);
         let requeue = result
             .requeues
             .iter()

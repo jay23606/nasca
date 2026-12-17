@@ -56,9 +56,14 @@ order:
    self-contained `source_spans` and `schema_index`; draft a typed
    `DraftFragment` JSON object (`kind: "schema"` or `kind: "route"`).
 4. `nasca_submit` with the returned `claim_id` and the fragment. The result
-   reports `proposed == kept + dropped`, `kept_elements`, and `drops[]` with
-   exact `drop_reason`s. Fix citations against real source and resubmit; never
-   fabricate citations or elements. If the lease expires, claim the task again.
+   reports `proposed == kept + dropped`, `task_status`, `kept_elements`, and
+   `drops[]` with exact `drop_reason`s. When `dropped > 0`, `task_status` is
+   `"claimed"`: the task stays claimed under the same `claim_id` (the partial
+   verified fragment and drops are stored), so fix the citations against real
+   source and resubmit the corrected fragment with the **same** `claim_id` —
+   no re-claim. Only if the lease expired and the resubmit fails with
+   `task_not_claimed`, claim the task again. `dropped == 0` marks the task
+   `done` (`task_status: "done"`). Never fabricate citations or elements.
 5. For routes missed by adapters (unsupported frameworks or dynamic paths),
    call `nasca_register_route` with a citation-gated operation span, then
    claim and draft the enqueued route task normally.

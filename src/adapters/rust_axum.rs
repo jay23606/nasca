@@ -1865,7 +1865,9 @@ impl TypeInfo {
 ///
 /// The Phase 1.5 `AdapterSchema` contract carries only the name and citation,
 /// so the typed metadata is used by the adapter's own mapping decisions and
-/// tests until a later contract extension can surface it.
+/// tests until a later contract extension can surface it. Kept (with
+/// `allow(dead_code)`) for the T3.10 typed-schema contract extension; remove
+/// the attribute once that surfaces these fields in production.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PropertyInfo {
@@ -1912,6 +1914,8 @@ impl PropertyInfo {
 
 /// Wire shape of a discovered schema, used by the adapter's mapping logic and
 /// tests. `AdapterSchema` itself only carries the name and property citations.
+/// Kept for the T3.10 typed-schema contract extension; remove the
+/// `allow(dead_code)` once that surfaces shape metadata in production.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SchemaShape {
@@ -1927,6 +1931,8 @@ struct SchemaDraft {
     name: String,
     citation: Citation,
     properties: Vec<PropertyInfo>,
+    /// Retained for tests and the T3.10 typed-schema contract extension;
+    /// remove the attribute when production code reads the shape.
     #[allow(dead_code)]
     shape: SchemaShape,
 }

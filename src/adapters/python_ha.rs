@@ -1962,6 +1962,10 @@ struct RawSchemaField {
 }
 
 /// Which Python construct produced a schema draft.
+///
+/// Used by adapter tests and retained for the T3.10 typed-schema contract
+/// extension; remove the `allow(dead_code)` once production mapping surfaces
+/// the origin.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaOrigin {
@@ -1974,7 +1978,8 @@ enum SchemaOrigin {
 ///
 /// The Phase 1.5 `AdapterSchema` contract carries only spans, so the typed
 /// metadata is used by the adapter's own mapping logic and tests until a later
-/// contract extension can surface it.
+/// contract extension can surface it. Kept (with `allow(dead_code)`) through
+/// T3.10; remove the attribute once that surfaces these fields in production.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PyPropertyInfo {
@@ -2002,6 +2007,10 @@ impl PyPropertyInfo {
 }
 
 /// One discovered Phase 1.5 schema before conversion to [`AdapterSchema`].
+///
+/// `origin` and `source_line` are read by adapter tests and kept for the T3.10
+/// typed-schema contract extension; remove the `allow(dead_code)` once that
+/// surfaces them in production.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PySchemaDraft {

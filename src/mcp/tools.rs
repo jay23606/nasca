@@ -10,11 +10,15 @@
 //! `.nasca/state.db` (SQLite WAL with a busy timeout makes concurrent tool
 //! calls safe, matching the CLI and parallel subagents). `nasca_init` is the
 //! explicit initialization entrypoint: it calls [`App::init`] on the configured
-//! root or on an optional `repo` path (relative paths resolve against the
-//! configured root, absolute paths are used as-is). Every other tool opens
-//! the existing workspace with [`App::open`] and returns a structured
-//! `workspace_not_initialized` tool error before touching the filesystem when
-//! `.nasca/state.db` does not exist yet.
+//! root or on an optional `repo` path. `repo` must be a relative path confined
+//! to the configured root (absolute paths, `..` traversal, and escaping
+//! symlinks are rejected with `invalid_arguments`). Nested relative paths are
+//! allowed and initialize a workspace below the configured root, but every
+//! other tool always opens the configured root itself, so a nested `repo`
+//! initializes a separate workspace that the other tools do not target. Every
+//! other tool opens the existing workspace with [`App::open`] and returns a
+//! structured `workspace_not_initialized` tool error before touching the
+//! filesystem when `.nasca/state.db` does not exist yet.
 //!
 //! # Error results
 //!
@@ -170,8 +174,10 @@ pub fn success_result<T: Serialize>(value: &T) -> Result<CallToolResult, ToolErr
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct InitArgs {
     /// Optional repository path to initialize. Defaults to the repository
-    /// root configured at server startup; relative paths resolve against that
-    /// root and absolute paths are used as-is.
+    /// root configured at server startup. Must be a relative path confined to
+    /// that root (absolute paths and `..` traversal are rejected); nested
+    /// paths are allowed but initialize a separate workspace below the root,
+    /// while every other tool targets the configured root.
     #[serde(default)]
     pub repo: Option<String>,
 }
@@ -268,8 +274,10 @@ pub struct RegisterRouteArgs {
     /// Repo-relative file containing the route registration citation.
     pub file: String,
     /// First cited line (1-based) of the operation citation.
+    #[schemars(range(min = 1))]
     pub start_line: u32,
     /// Last cited line (1-based, inclusive) of the operation citation.
+    #[schemars(range(min = 1))]
     pub end_line: u32,
     /// Verbatim source snippet at `[start_line..=end_line]`.
     pub snippet: String,
@@ -278,9 +286,11 @@ pub struct RegisterRouteArgs {
     pub handler_file: Option<String>,
     /// Optional handler citation first line (1-based).
     #[serde(default)]
+    #[schemars(range(min = 1))]
     pub handler_start_line: Option<u32>,
     /// Optional handler citation last line (1-based, inclusive).
     #[serde(default)]
+    #[schemars(range(min = 1))]
     pub handler_end_line: Option<u32>,
     /// Optional handler citation verbatim source snippet.
     #[serde(default)]

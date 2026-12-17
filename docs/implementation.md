@@ -114,7 +114,7 @@ nasca/
 │   │   ├── pointer.rs               # canonical RFC 6901 pointer identity seam
 │   │   ├── openapi_emit.rs          # sole OpenAPI 3.1.0 YAML + evidence.json writer
 │   │   ├── vimanam.rs               # shells out to `vimanam` 2.7.0 CLI
-│   │   └── probe_runner.rs          # ordered HTTP runner + variable capture
+│   │   └── probe_runner.rs          # ordered HTTP runner + variable capture + verdict reconciliation
 │   ├── cli/
 │   │   ├── mod.rs
 │   │   └── commands.rs
@@ -333,6 +333,8 @@ pub trait FrameworkAdapter: Send + Sync {
 
 Every failed element is dropped, logged to `.nasca/state.db` (`drops` table) with its exact `DropReason`, and returned immediately in the tool/CLI response so the agent sees what failed and why.
 
+**Drop-heavy submissions stay claimed (retry loop).** When `dropped > 0`, `submit` still stores the partial verified fragment and its drops atomically, but it does **not** mark the task `done`: the task stays `claimed` under the same `claim_id`/lease and `SubmitResult.task_status` is `"claimed"`. The agent can therefore fix the dropped citations and resubmit the corrected fragment for the same claimed task with the **same** `claim_id` without re-claiming (a fresh `next` cannot re-claim this task because it is not pending; submitting with a different or expired claim id fails with `task_not_claimed`). If the agent dies mid-retry, the ordinary stale-lease reclaim resets the task to `pending` for the next claimer. Only a clean submission (`dropped == 0`) marks the task `done` (`task_status: "done"`). Assembling a workspace that still holds such partial fragments is safe: stored drafts are pruned to the kept pointer set (see §5 "Canonical JSON Pointer identity" and `App::assemble_into`), so dropped elements — including a schema whose declaration was dropped (also excluded from the verified `$ref` schema index) — never reach `openapi.yaml`/`evidence.json`.
+
 ### Canonical JSON Pointer identity (`src/io/pointer.rs`)
 
 `core::merge` treats `Pointer = u64` as opaque; `io::pointer` defines the ONE
@@ -401,10 +403,10 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Discover | `nasca discover [REPO] [--include GLOB...]` | `nasca_discover` | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + exclusions |
 | Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N]` | `nasca_next` | Lease next batch with source spans + verified `$ref` schema index |
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
-| Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, return counts |
+| Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, return counts + `task_status` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
 | Assemble spec | `nasca assemble [--inline-evidence]` | `nasca_assemble` | Emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` sidecar |
 | Hygiene check | `nasca check` | `nasca_check` | Run `vimanam 2.7.0`, ingest Contract v2 JSON, enqueue `requeue` tasks |
-| Live probe | `nasca probe --config nasca.probe.toml [--allow-remote]` | `nasca_probe` | Execute probe plan, upgrade `cited` → `observed`, enqueue mismatches |
+| Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated]` | `nasca_probe` | Execute probe plan, upgrade `cited` → `observed`, enqueue mismatches |
 | Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene & probe stats |
 | MCP server | `nasca mcp [--repo PATH]` | *(server entrypoint)* | Serve tools and the `nasca_spec_repo` MCP prompt over `rmcp` stdio |
 
@@ -417,14 +419,24 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   frames; logs and startup errors go to stderr.
 - **Workspace lifecycle:** `nasca_init` is the explicit initialization
   entrypoint and calls `App::init` on the configured root or on an optional
-  `repo` path argument. `repo` must be a relative path that stays inside the
+  `repo` path argument. `repo` must be a relative path confined to the
   configured repository root (absolute paths, `..` traversal, and escaping
-  symlinks are rejected with `invalid_arguments`; the initialized workspace
-  must be the configured root, since every other tool opens the root). Every other tool calls `App::open` against
-  the existing `.nasca/state.db` and does not auto-init; when the workspace is
-  missing it returns a structured `workspace_not_initialized` tool error
-  telling the caller to run `nasca_init`. Connections are opened per call
-  (SQLite WAL + busy timeout), so concurrent tool calls are safe.
+  symlinks are rejected with `invalid_arguments`). Nested relative paths are
+  allowed and initialize a workspace below the configured root, but every
+  other tool always opens the configured root, so a nested `repo` initializes
+  a separate workspace that the other tools do not target. Every other tool
+  calls `App::open` against the existing `.nasca/state.db` and does not
+  auto-init; when the workspace is missing it returns a structured
+  `workspace_not_initialized` tool error telling the caller to run
+  `nasca_init`. Connections are opened per call (SQLite WAL + busy timeout),
+  so concurrent tool calls are safe.
+  - **CLI difference:** unlike the MCP server, CLI subcommands other than
+    `nasca init` call `App::open` (via `Store::open_workspace`), which creates
+    `.nasca/state.db` and its schema on demand without a `meta` row, so CLI
+    commands can operate on a repo before `nasca init`; only `nasca init` pins
+    the workspace metadata. The MCP path instead requires an existing
+    `.nasca/state.db` and returns `workspace_not_initialized` until
+    `nasca_init` runs.
 - **Tool results:** Success results place the exact CLI `--json` payload in
   `structuredContent` and its JSON text in `content[0].text`. Malformed tool
   arguments, `App` failures, and missing workspaces return tool-level MCP
@@ -454,7 +466,9 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   agent from `nasca_init` (when `workspace_not_initialized`) and
   `nasca_discover` through the `nasca_next` -> read `source_spans`/`schema_index`
   -> draft typed `DraftFragment` JSON (schema then route) -> `nasca_submit` with
-  `claim_id` -> fix `drops[]` loop, with `nasca_register_route` for missed or
+  `claim_id` -> fix `drops[]` loop (a drop-heavy submission stays claimed under
+  the same `claim_id`; the corrected fragment is resubmitted with that claim,
+  without a new `nasca_next`), with `nasca_register_route` for missed or
   dynamic routes, `nasca_assemble` (optionally `inline_evidence: true`), and
   `nasca_report`. It restates the §5 citation rules (repo-relative `file:line`,
   15-line span cap, verbatim snippet, comment stripping, identifier anchors,
@@ -534,7 +548,7 @@ Nasca targets **Vimanam `2.7.0`** directly:
 
 ```toml
 base_url = "http://127.0.0.1:8080"
-# Refuses non-localhost unless `--allow-remote` is passed.
+# Refuses non-localhost unless BOTH `--allow-remote` and `--confirm-remote` are passed.
 
 [auth]
 # Optional header expansion from environment variables only (never hardcoded secrets)
@@ -564,7 +578,7 @@ expect_status = [200, 204]
 
 ### Probe Rules
 
-- **Localhost safety lock:** Only `127.0.0.1`, `localhost`, and `[::1]` are allowed by default; remote hosts require `--allow-remote` and an explicit confirmation flag.
+- **Localhost safety lock:** Only `127.0.0.1`, `localhost`, and `[::1]` are allowed by default; remote hosts require both `--allow-remote` and `--confirm-remote`.
 - **Origin-only `base_url`:** `base_url` must be an origin with no path component other than empty or `/` (for example `http://127.0.0.1:8080` or `http://127.0.0.1:8080/`); any other path such as `/base` is rejected with `InvalidBaseUrl` so step paths are always joined at the origin root instead of silently discarding a base path. Plans can only be built through constructors that validate `base_url` against the stored policy, and the runner revalidates that policy before sending any request.
 - **Sanitized output:** Run and step summaries, `Serialize` output, and `Debug` formatting never include expanded `[auth]` values, response bodies, or saved variable values.
 - **Unauthenticated auth check:** For routes citing `security` (e.g. `bearer`), optionally run an unauthenticated probe first to confirm `401`/`403` and upgrade the security element to `observed`.
@@ -572,6 +586,7 @@ expect_status = [200, 204]
 - **Verdicts (`src/core/probe.rs`):**
   - `confirmed` → increments `observed` count; never requeues.
   - `typeMismatch` / `missingRequired` / `undocumentedField` / `unexpectedStatus` → never sets `observed`; creates a `requeue` task containing the real HTTP status and sanitized response JSON so the Nexus agent can fix the draft with real code + live evidence.
+  - Body-level mismatches that requeue the `/responses/{status}` pointer — invalid/empty JSON when a body is expected, non-object JSON bodies, and dangling `$ref` responses — emit **no** status `EvidenceUpdate` for that pointer (a mismatch never also confirms it).
 - **Non-JSON routes:** `sse` (`text/event-stream`) and binary responses (e.g. `image/jpeg`) are verified on status code + `Content-Type` header only, without attempting JSON parsing.
 
 ---

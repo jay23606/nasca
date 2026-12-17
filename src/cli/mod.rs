@@ -9,6 +9,16 @@
 //! `report`, and `mcp`. `--json` and `--repo PATH` are global flags. Later
 //! tasks add `check` and `probe`; no placeholders are registered here.
 //!
+//! # Workspace creation vs MCP
+//!
+//! `init` writes the pinned workspace metadata through [`App::init`]. Every
+//! other CLI subcommand opens the workspace with [`App::open`], which via
+//! `Store::open_workspace` creates `.nasca/state.db` and its schema on demand
+//! without a `meta` row, so CLI commands can run before `init`. The MCP server
+//! does not auto-create: its tools (other than `nasca_init`) refuse a missing
+//! `.nasca/state.db` with a structured `workspace_not_initialized` tool error
+//! and require an explicit `nasca_init`.
+//!
 //! # Exit codes
 //!
 //! - `0` — success (including `--help`/`--version`).

@@ -196,7 +196,7 @@ impl NascaServer {
     /// Verify citations for a DraftFragment payload and store kept elements.
     #[tool(
         name = "nasca_submit",
-        description = "Verify citations in a DraftFragment JSON payload (object or JSON string) for a claim_id from nasca_next, store kept elements, log drops, and return counts."
+        description = "Verify citations in a DraftFragment JSON payload (object or JSON string) for a claim_id from nasca_next, store kept elements, log drops, and return counts. When dropped > 0 the task stays claimed under the same claim_id (task_status \"claimed\") so the corrected fragment can be resubmitted; dropped == 0 marks it done."
     )]
     async fn nasca_submit(
         &self,
@@ -495,7 +495,7 @@ Workflow:
    - Status codes: 200 may cite an explicit 200/status symbol OR an adapter implicit-OK marker (for example Json(, IntoResponse, (StatusCode::OK, self.json(, self.json_message(, web.Response(). Non-200 statuses (201, 204, 400, 401, 404, 422, ...) MUST cite the numeric literal or the framework status symbol (for example StatusCode::CREATED or HTTPStatus.NOT_FOUND); implicit-OK markers never justify non-200 codes.
    - security must cite the actual auth guard, middleware call, or requires_auth declaration.
    - summary and description are optional inferred free text with no citation; they are kept as inferred only when attached to a parent element that passed verification.
-5. Submit and handle drops. Call nasca_submit with {"claim_id":"<claim_id from nasca_next>","fragment":<DraftFragment object>}. The result reports proposed/kept/dropped counts, kept_elements, and drops[] with pointer, element_kind, drop_reason (fileMissing, rangeInvalid, spanTooWide, snippetMismatch, anchorMismatch), and citation. If dropped > 0, inspect every drop reason, fix the citation against the real source, and resubmit the corrected fragment for the same claimed task (if the lease expired, claim it again with nasca_next). Never fabricate citations or smuggle symbols to make a drop pass; omit an element only when the code truly does not support it.
+5. Submit and handle drops. Call nasca_submit with {"claim_id":"<claim_id from nasca_next>","fragment":<DraftFragment object>}. The result reports proposed/kept/dropped counts, task_status ("done" or "claimed"), kept_elements, and drops[] with pointer, element_kind, drop_reason (fileMissing, rangeInvalid, spanTooWide, snippetMismatch, anchorMismatch), and citation. If dropped > 0, task_status is "claimed": the task stays claimed under the same claim_id, the partial verified fragment and drops are stored, and you must inspect every drop reason, fix the citation against the real source, and resubmit the corrected fragment with the SAME claim_id (no nasca_next re-claim; only if the lease expired and a resubmit fails with task_not_claimed, claim the task again with nasca_next). Never fabricate citations or smuggle symbols to make a drop pass; omit an element only when the code truly does not support it. When dropped == 0, task_status is "done" and the task is complete.
 6. Missing or dynamic routes. If adapters missed a route or the framework is unsupported, call nasca_register_route with {"method":"...","path":"/...","file":"...","start_line":N,"end_line":N,"snippet":"..."} plus optional handler_file/handler_start_line/handler_end_line/handler_snippet and transport (http, sse, websocket, static_fallback). Its operation citation goes through the same citation gate, and it refuses duplicates or routes already found deterministically. Then claim the new route task with nasca_next and draft it normally.
 7. Repeat the claim -> read spans -> draft -> submit cycle until no pending schema, route, or requeue tasks remain (respecting max_tasks if supplied).
 8. Assemble and report. Call nasca_assemble with {} to write openapi.yaml plus the evidence.json sidecar, or with {"inline_evidence":true} to attach x-evidence extensions inside openapi.yaml. Then call nasca_report for route coverage, drop rate, evidence mix, hygiene, and probe stats. nasca_check and nasca_probe may return a structured not_implemented tool error; report that and do not invent their results.
@@ -601,6 +601,9 @@ mod tests {
             "source_kind",
             "workspace_not_initialized",
             "OpenAPI YAML",
+            // Drop-retry semantics: a drop-heavy submission stays claimed.
+            "task_status",
+            "SAME claim_id",
         ] {
             assert!(
                 default_text.contains(token),

@@ -654,7 +654,7 @@ fn print_next_human(batch: &crate::app::NextBatch) -> Result<(), CliError> {
 
 fn print_submit_human(result: &crate::app::SubmitResult) -> Result<(), CliError> {
     let mut out = format!(
-        "task: {}\nclaim id: {}\nkind: {}\ntarget: {}\nproposed: {}\nkept: {}\ndropped: {}\n",
+        "task: {}\nclaim id: {}\nkind: {}\ntarget: {}\nproposed: {}\nkept: {}\ndropped: {}\ntask status: {}\n",
         result.task_id,
         result.claim_id,
         result.kind.as_str(),
@@ -662,7 +662,16 @@ fn print_submit_human(result: &crate::app::SubmitResult) -> Result<(), CliError>
         result.proposed,
         result.kept,
         result.dropped,
+        result.task_status,
     );
+    if result.task_status == "claimed" {
+        // Drop-heavy submissions keep the lease so the corrected fragment is
+        // resubmitted under the same claim id (see App::submit_fragment).
+        out.push_str(
+            "  the task is still claimed under this claim id; fix the dropped \
+             citations and resubmit with the same --claim-id\n",
+        );
+    }
     for drop in &result.drops {
         out.push_str(&format!(
             "  dropped {} {}: {}\n",

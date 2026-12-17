@@ -1490,8 +1490,9 @@ mod tests {
         );
 
         let mut registry = AdapterRegistry::new();
-        // python-ha's implicit-200 markers are still empty until T3.9, so
-        // use a local adapter table to exercise the combined rules path.
+        // Register a minimal local adapter to exercise custom-adapter
+        // registration and the combined-rules path independently of the
+        // built-in adapter tables.
         struct MarkerAdapter;
         impl FrameworkAdapter for MarkerAdapter {
             fn id(&self) -> &'static str {
