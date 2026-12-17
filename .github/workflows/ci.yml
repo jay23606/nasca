@@ -19,6 +19,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Two commits so the release-config diff below can see HEAD^.
+          fetch-depth: 2
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
@@ -31,6 +33,24 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Detect release configuration changes
+        id: release-config
+        run: |
+          # PR checkout is a merge commit: its first parent is the PR base.
+          changed_files="$(git diff --name-only HEAD^ HEAD -- Cargo.toml Cargo.lock dist-workspace.toml .github/workflows scripts/require-green-ci.py scripts/test_require_green_ci.py scripts/generate-release.py)"
+          if [ -n "$changed_files" ]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check release packaging configuration
+        if: github.event_name == 'push' || steps.release-config.outputs.changed == 'true'
+        shell: bash
+        run: |
+          DIST_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("dist-workspace.toml", "rb"))["dist"]["cargo-dist-version"])')"
+          curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/axodotdev/cargo-dist/releases/download/v${DIST_VERSION}/cargo-dist-installer.sh" | sh
+          python3 scripts/generate-release.py --check
+          dist plan --output-format=json
+
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
@@ -42,6 +62,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Two commits so the release-config diff below can see HEAD^.
+          fetch-depth: 2
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
@@ -76,6 +98,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Two commits so the release-config diff below can see HEAD^.
+          fetch-depth: 2
 
       - name: Setup Rust (MSRV)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10

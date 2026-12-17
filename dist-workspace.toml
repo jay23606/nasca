@@ -1,0 +1,47 @@
+# Regenerate the release workflow with: python3 scripts/generate-release.py
+# (cargo-dist 0.34.0). The generator snapshots the worktree, drops the
+# `allow-dirty = ["ci"]` exemption while running dist, then narrows the tag
+# trigger to `v*`; check the result with scripts/generate-release.py --check.
+#
+# crates.io publishing is intentionally NOT a dist job: `cargo publish` stays a
+# manual, token-based step documented in RELEASING.md.
+
+[workspace]
+members = ["cargo:."]
+
+# Config for 'dist'
+[dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# Permit the generator to rewrite the checked-in CI workflow
+allow-dirty = ["ci"]
+# dist itself does not run on PRs; ci.yml runs the packaging check for
+# release/configuration changes (see "Check release packaging configuration").
+pr-run-mode = "skip"
+# The installers to generate for each app
+installers = ["shell", "powershell", "homebrew"]
+# Publish the Homebrew formula to a self-hosted tap on each release
+publish-jobs = ["homebrew"]
+# Tap repo that receives the generated formula (-> `brew install noemaforge/tap/nasca`)
+tap = "noemaforge/homebrew-tap"
+formula = "nasca"
+# Checksum format for release artifacts
+checksum = "sha256"
+# Generate GitHub build-provenance attestations for release artifacts
+github-attestations = true
+# Target platforms to build apps for (Rust target-triple syntax)
+targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+# Path that installers should place binaries in
+install-path = "CARGO_HOME"
+# Where to host releases
+hosting = "github"
+# Whether to install an updater program
+install-updater = false
+
+[dist.github-action-commits]
+"actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
+"actions/attest" = "1e69f48acb82d1966a394da916b4c1698aa569d6"

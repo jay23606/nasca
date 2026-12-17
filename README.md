@@ -31,8 +31,10 @@ repository today:
 cargo install --git https://github.com/noemaforge/nasca --locked
 ```
 
-From a local clone, `cargo install --path . --locked`. crates.io, prebuilt
-binaries, and shell completions are not available yet; the
+The crate is also on crates.io (`cargo install nasca`), and from a local clone
+use `cargo install --path . --locked`. Prebuilt archives, shell/PowerShell
+installers, and the Homebrew formula arrive with the next release (v0.1.1);
+shell completions are not available yet. The
 [Installation guide](https://vimanam.dev/nasca/installation/) covers every
 option and how to verify the binary.
 
@@ -111,7 +113,7 @@ arguments `include` globs and `max_tasks`). The thin skill wrapper lives at
 
 The documentation pages below are published at **[vimanam.dev/nasca](https://vimanam.dev/nasca/)**:
 
-- **[Installation](https://vimanam.dev/nasca/installation/)** — install from the public repository or a local clone today; crates.io, prebuilt binaries, and shell completions are not available yet.
+- **[Installation](https://vimanam.dev/nasca/installation/)** — install from crates.io, the public repository, or a local clone; prebuilt installers arrive with the next release, and shell completions are not available yet.
 - **[Quickstart](https://vimanam.dev/nasca/quickstart/)** — build from source and take a small axum fixture from `init` to `assemble` and `report`.
 - **[CLI and MCP reference](https://vimanam.dev/nasca/cli-and-mcp/)** — every subcommand, global flag, JSON payload shape, exit code, MCP tool and prompt, and workspace lifecycle rule.
 - **[Evidence and citations](https://vimanam.dev/nasca/evidence-and-citations/)** — evidence grades, the `DraftFragment` contract, citation gate rules 1-5, drop accounting, and the `evidence.json` sidecar.
@@ -250,7 +252,7 @@ Committed oracle vectors replay under `cargo test --lib formal_oracle`.
   or `cargo install --path . --locked` from a clone (Rust 1.96+, edition 2024, binary
   `nasca` 0.1.0). See the
   [Installation guide](https://vimanam.dev/nasca/installation/).
-- **crates.io:** the crate is named `nasca` in `Cargo.toml`, but is not
-  published there yet; build from source.
+- **crates.io:** `nasca` 0.1.0 is published; `cargo install nasca` works.
+  Prebuilt installers come with the next release.
 - **Status:** early development; the docs site tracks the shipped surface.
 - **License:** Apache-2.0; see [`LICENSE`](LICENSE).

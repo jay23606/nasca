@@ -1,6 +1,6 @@
 ---
 title: "Installation"
-description: "Install the Nasca binary from the public repository or a local clone today; crates.io, prebuilt binaries, and shell completions are not available yet."
+description: "Install the Nasca binary from crates.io, the public repository, or a local clone; prebuilt installers arrive with the next release, and shell completions are not available yet."
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -13,7 +13,8 @@ external tool, not a dependency.
 <Aside type="note">
 The examples below use Unix shell syntax and paths (`~/.cargo/bin`,
 `./target/release/nasca`). On Windows, Cargo installs to `%USERPROFILE%\
-.cargo\bin` and the binary is `nasca.exe`; CI currently exercises Linux only.
+.cargo\bin` and the binary is `nasca.exe`; CI exercises Linux, while the release
+workflow also builds Windows and macOS artifacts.
 </Aside>
 
 ## Install from the public repository
@@ -48,22 +49,29 @@ cargo build --release --locked
 
 ## Install from crates.io
 
-<Aside type="caution" title="Not published yet">
-`nasca` 0.1.0 is not on crates.io yet, so these commands do not work today.
-Once 0.1.0 is published they will:
+`nasca` 0.1.0 is published on crates.io:
 
 ```bash
 cargo install nasca
 cargo binstall nasca   # uses a prebuilt binary when one exists, else builds
 ```
-</Aside>
+
+`cargo binstall` can only use prebuilt artifacts from releases that ship them,
+so it falls back to building from source until the next release.
 
 ## Prebuilt binaries
 
-Prebuilt platform archives and a shell installer are planned for the v0.1.0
-GitHub release (built with cargo-dist). They are **not available yet**, so
-there is no download URL to give: the source installs above are the only
-supported path until that release exists.
+The v0.1.0 GitHub release has a single Linux x86_64 binary. Starting with
+**v0.1.1**, the cargo-dist release workflow ships prebuilt archives for macOS
+(Apple Silicon and Intel), Linux (aarch64 and x86_64), and Windows (x86_64),
+plus a shell installer and a PowerShell installer, with SHA-256 checksums.
+These are **not available for v0.1.0**, so use a source install above until
+v0.1.1 is published. When it is, download from the
+[GitHub releases page](https://github.com/noemaforge/nasca/releases).
+
+The [Homebrew tap](https://github.com/noemaforge/homebrew-tap) formula is also
+updated automatically from v0.1.1; after that,
+`brew install noemaforge/tap/nasca` installs the prebuilt binary.
 
 ## Shell completions
 

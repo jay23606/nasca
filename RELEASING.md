@@ -1,19 +1,26 @@
 # Releasing Nasca
 
-Checklist for cutting a `nasca` release. Everything is manual today;
-`cargo-dist` will automate the GitHub release assets once it is wired into CI.
+Two paths exist today:
 
-## 0. Preconditions
+- **v0.1.0 (already shipped)** was released by hand: local build, manual
+  crates.io publish, and a hand-made GitHub release with one Linux binary.
+- **v0.1.1 and later** are built and published by the cargo-dist release
+  workflow on tag push. crates.io publishing is still manual.
 
-- [ ] `version` in `Cargo.toml` matches the release and `Cargo.lock` is up to
-      date (`cargo build --locked` succeeds).
+## Automated releases (v0.1.1 and later)
+
+### 0. Preconditions
+
+- [ ] `version` in `Cargo.toml` is bumped and `Cargo.lock` is up to date
+      (`cargo build --locked` succeeds).
 - [ ] `CHANGELOG.md` has an entry for the version under its heading.
 - [ ] `docs/release-notes/vX-Y-Z.mdx` covers features, fixes, and known limits
       (it is published at `https://vimanam.dev/nasca/release-notes/vX-Y-Z/`).
-- [ ] Release prep (version, `CHANGELOG.md`, release notes) is expected to be
-      uncommitted at this point; `main` is up to date with `origin/main`.
+- [ ] `main` is up to date with `origin/main`, and the previous release's CI
+      was green on the commit you are about to tag.
+- [ ] The `HOMEBREW_TAP_TOKEN` repository secret exists (see below).
 
-## 1. Verify
+### 1. Verify
 
 ```bash
 cargo fmt --check
@@ -21,35 +28,74 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo publish --dry-run --locked
 (cd site && npm ci --no-audit --no-fund && npm run build)
+python3 scripts/generate-release.py --check   # release workflow is current
+dist plan                                    # optional local plan of the artifacts
 ```
 
-## 2. Commit and tag
+`dist plan` needs cargo-dist 0.34.0 on `PATH`; it lists the five target
+archives, the shell/PowerShell installers, and `nasca.rb` without building
+anything.
+
+### 2. Commit and tag
 
 ```bash
 git add -A
-git commit -m "release: v0.1.0"
-git tag -fa v0.1.0 -m "nasca 0.1.0"
+git commit -m "release: v0.1.1"
+git tag -a v0.1.1 -m "nasca 0.1.1"
 git push origin main
-git push origin v0.1.0
+git push origin v0.1.1
 ```
 
-Release prep may already have created a local annotated tag `v0.1.0` (it is
-**not** pushed). `-f` moves it onto the release commit; skip the `tag` line if
-no tag exists yet.
+Pushing the tag is the release trigger: `.github/workflows/release.yml` runs
+on `v*` tags.
 
-Never move a tag that has already been pushed or used for a GitHub release.
+### 3. What the release workflow does
 
-## 3. Publish to crates.io
+- Builds and uploads archives for
+  `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+  `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, and
+  `x86_64-pc-windows-msvc`, with SHA-256 checksums.
+- Generates the shell installer, the PowerShell installer, and the Homebrew
+  formula (`nasca.rb`).
+- Creates the GitHub release and attaches every artifact to it.
+- Publishes the generated formula to `noemaforge/homebrew-tap` (the job is
+  skipped for prereleases). After that, `brew install noemaforge/tap/nasca`
+  installs the prebuilt binary.
+
+It does **not** publish to crates.io. That stays a separate manual step (see
+below), so a version can never reach crates.io without a human deciding to.
+
+> **Green-CI guard.** The plan job runs `scripts/require-green-ci.py` before any
+> dist command, so the tagged commit must have a successful full `CI` run on
+> `main` (all four jobs: stable tests, MSRV, Lean checks, packaged crate).
+
+### Required repository secret
+
+The Homebrew publish job authenticates with `HOMEBREW_TAP_TOKEN`:
+
+```bash
+gh secret list -R noemaforge/nasca   # empty today: the secret is NOT set
+```
+
+Create a token with write access to `noemaforge/homebrew-tap` (a fine-grained
+PAT scoped to that repository, or a classic PAT with `repo`), then:
+
+```bash
+gh secret set HOMEBREW_TAP_TOKEN -R noemaforge/nasca
+```
+
+Without the secret the build and GitHub release still succeed, but
+`publish-homebrew-formula` fails, the `announce` job is skipped, and the tap
+keeps the old formula.
+
+### 4. Publish to crates.io (manual)
 
 Create a token at <https://crates.io/settings/tokens> (scopes: `publish-new`,
 `publish-update`) and either run `cargo login` (stores it in
 `~/.cargo/credentials.toml`) or export `CARGO_REGISTRY_TOKEN` for the session.
 Never commit the token.
 
-Confirm the name is still free, then publish:
-
 ```bash
-curl -s https://crates.io/api/v1/crates/nasca   # 404 / "does not exist" = free
 cargo publish --dry-run --locked
 cargo publish --locked
 ```
@@ -58,34 +104,42 @@ Publishing is effectively irreversible: a published version cannot be
 overwritten or reused, and yanking only hides it. Double-check the version and
 the packaged file list (`cargo package --list --locked`) first.
 
-## 4. GitHub release
+### 5. After the release
 
-The release binary is built locally until `cargo-dist` is configured:
+- [ ] Check the GitHub release assets (all five targets, installers, `.rb`,
+      checksums).
+- [ ] Check the crates.io page and the docs.rs build.
+- [ ] Check that the tap formula points at the new release:
+      `gh api repos/noemaforge/homebrew-tap/contents/Formula/nasca.rb`.
+- [ ] Check that the docs deployment picked up the release notes.
+- [ ] Announce and close the tracking issue.
+
+### Regenerating the release workflow
+
+`.github/workflows/release.yml` is generated. Do not hand-edit it:
+
+```bash
+python3 scripts/generate-release.py          # rewrite
+python3 scripts/generate-release.py --check  # CI check (the packaging job in `ci.yml` runs it for release/configuration changes)
+```
+
+The generator runs cargo-dist 0.34.0 in an isolated snapshot, then narrows the
+tag trigger to `v*`. Configuration lives in `dist-workspace.toml`; a
+`dist-workspace.toml` change is also a reason to regenerate.
+
+## Manual release record (v0.1.0)
+
+v0.1.0 predates the workflow: the binary was built locally, the crate was
+published with `cargo publish`, and the GitHub release was created by hand:
 
 ```bash
 cargo build --release --locked
-strip target/release/nasca   # optional; shrinks the asset
-# Plain-markdown notes: strip the MDX frontmatter and Starlight components.
-sed '1,/^---$/d; /^---$/d' docs/release-notes/v0-1-0.mdx \
-  | sed 's/<[A-Z][A-Za-z]*[^>]*>//g' > /tmp/nasca-release-notes.md
-# Replace the asset triple with your build target.
-gh release create v0.1.0 \
-  --title "Nasca 0.1.0" \
-  --notes-file /tmp/nasca-release-notes.md \
+# Plain-markdown notes (strip the MDX frontmatter).
+sed '1,/^---$/d; /^---$/d; /^import /d' docs/release-notes/v0-1-0.mdx > /tmp/nasca-release-notes.md
+gh release create v0.1.0 --title "Nasca 0.1.0" --notes-file /tmp/nasca-release-notes.md \
   target/release/nasca#nasca-x86_64-unknown-linux-gnu
 ```
 
-`--notes-file` must be plain Markdown, not the MDX page: GitHub shows MDX
-frontmatter as text and does not render `<Badge>` components. The asset
-triple `path#asset-name` uses this maintainer's Linux target
-(`x86_64-unknown-linux-gnu`); substitute the platform you built.
-
-Once cargo-dist is added, pushing the tag runs the release workflow instead:
-it builds the platform archives and shell installer and attaches them to the
-release, so do not create the release by hand then.
-
-## 5. After the release
-
-- [ ] Check the crates.io page and the docs.rs build.
-- [ ] Check that the docs deployment picked up the release notes.
-- [ ] Announce and close the tracking issue.
+The release notes file must be plain Markdown, not the MDX page: GitHub shows
+MDX frontmatter as text and does not render `<Badge>` components. Do not repeat
+this by hand for v0.1.1: push the tag and let the workflow do it.
