@@ -31,7 +31,15 @@ function rewriteRepoLinks() {
           const target = posix.normalize(posix.join(posix.dirname(sourceRepoPath), match[1]));
           if (target.startsWith('docs/') && target.endsWith('.mdx')) {
             const slug = target.slice('docs/'.length).replace(/\.mdx$/, '');
-            node.url = (slug === 'index' ? '/nasca/' : `/nasca/${slug}/`) + hash;
+            // `index.mdx` pages render at their directory route (`benchmarks/index.mdx`
+            // is `/nasca/benchmarks/`), so strip a trailing `/index` segment.
+            const route =
+              slug === 'index'
+                ? ''
+                : slug.endsWith('/index')
+                  ? slug.slice(0, -'/index'.length)
+                  : slug;
+            node.url = `/nasca/${route ? `${route}/` : ''}${hash}`;
           } else {
             node.url = `https://github.com/noemaforge/nasca/blob/main/${target}${hash}`;
           }
@@ -84,6 +92,9 @@ export default defineConfig({
         },
       ],
       customCss: ['./src/styles/custom.css'],
+      components: {
+        EditLink: './src/components/EditLink.astro',
+      },
       social: [
         {
           icon: 'github',
@@ -91,6 +102,9 @@ export default defineConfig({
           href: 'https://github.com/noemaforge/nasca',
         },
       ],
+      editLink: {
+        baseUrl: 'https://github.com/noemaforge/nasca/edit/main/docs/',
+      },
       expressiveCode: {
         themes: ['github-dark-default', 'github-light-default'],
         styleOverrides: {
@@ -101,28 +115,42 @@ export default defineConfig({
       },
       sidebar: [
         {
-          label: 'Getting started',
-          items: [{ label: 'Quickstart', slug: 'quickstart' }],
+          label: 'Start here',
+          items: [
+            { label: 'Installation', slug: 'installation' },
+            { label: 'Quickstart', slug: 'quickstart' },
+          ],
+        },
+        {
+          label: 'Drafting & citations',
+          items: [
+            { label: 'Evidence and citations', slug: 'evidence-and-citations' },
+            { label: 'Framework adapters', slug: 'adapters' },
+          ],
+        },
+        {
+          label: 'Verification',
+          items: [
+            { label: 'Live probing', slug: 'probing' },
+            { label: 'Nasca ❤️ Lean', slug: 'nasca-hearts-lean' },
+          ],
         },
         {
           label: 'Reference',
-          items: [
-            { label: 'CLI and MCP reference', slug: 'cli-and-mcp' },
-            { label: 'Evidence and citations', slug: 'evidence-and-citations' },
-            { label: 'Framework adapters', slug: 'adapters' },
-            { label: 'Live probing', slug: 'probing' },
-          ],
+          items: [{ label: 'CLI and MCP reference', slug: 'cli-and-mcp' }],
+        },
+        {
+          label: 'Release notes',
+          collapsed: true,
+          items: [{ autogenerate: { directory: 'release-notes' } }],
         },
         {
           label: 'Benchmarks',
           items: [
+            { label: 'Overview & methodology', slug: 'benchmarks' },
             { label: 'Kindread benchmark', slug: 'benchmarks/kindread' },
             { label: 'Home Assistant benchmark', slug: 'benchmarks/home-assistant' },
           ],
-        },
-        {
-          label: 'Formal',
-          items: [{ label: 'Nasca Hearts Lean', slug: 'nasca-hearts-lean' }],
         },
       ],
     }),

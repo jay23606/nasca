@@ -1,0 +1,82 @@
+---
+title: "Installation"
+description: "Install the Nasca binary from the public repository or a local clone today; crates.io, prebuilt binaries, and shell completions are not available yet."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Nasca is a single Rust binary named `nasca` (version `0.1.0`). Building it
+needs **Rust 1.96 or newer** (edition 2024); nothing else is required at
+runtime. SQLite is bundled through `rusqlite`, and Vimanam is an optional
+external tool, not a dependency.
+
+<Aside type="note">
+The examples below use Unix shell syntax and paths (`~/.cargo/bin`,
+`./target/release/nasca`). On Windows, Cargo installs to `%USERPROFILE%\
+.cargo\bin` and the binary is `nasca.exe`; CI currently exercises Linux only.
+</Aside>
+
+## Install from the public repository
+
+The repository is public, so Cargo can build and install the latest `main`
+directly. This works today:
+
+```bash
+cargo install --git https://github.com/noemaforge/nasca --locked
+```
+
+`--locked` builds with the committed `Cargo.lock`. Cargo installs the binary
+into `~/.cargo/bin`, which is normally already on your `PATH`.
+
+## Install from a local clone
+
+Use a checkout when you want to work on Nasca or pin your own commit:
+
+```bash
+git clone https://github.com/noemaforge/nasca
+cd nasca
+cargo install --path . --locked
+```
+
+If you do not want to install it globally, build it and use the binary in
+place:
+
+```bash
+cargo build --release --locked
+./target/release/nasca --version
+```
+
+## Install from crates.io
+
+<Aside type="caution" title="Not published yet">
+`nasca` 0.1.0 is not on crates.io yet, so these commands do not work today.
+Once 0.1.0 is published they will:
+
+```bash
+cargo install nasca
+cargo binstall nasca   # uses a prebuilt binary when one exists, else builds
+```
+</Aside>
+
+## Prebuilt binaries
+
+Prebuilt platform archives and a shell installer are planned for the v0.1.0
+GitHub release (built with cargo-dist). They are **not available yet**, so
+there is no download URL to give: the source installs above are the only
+supported path until that release exists.
+
+## Shell completions
+
+Shell completions are **not yet available**: the CLI does not ship completion
+scripts for bash, zsh, or fish. Generate them yourself from `nasca --help`, or
+track the repository for a future `clap_complete` addition.
+
+## Verify the install
+
+```bash
+nasca --version   # nasca 0.1.0
+nasca --help      # every subcommand: init, discover, next, submit, assemble, check, register-route, report, probe, mcp
+```
+
+The [Quickstart](./quickstart.mdx) takes it from there: initialize a
+workspace, discover tasks, and assemble your first citation-backed spec.

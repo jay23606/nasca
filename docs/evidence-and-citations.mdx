@@ -3,7 +3,7 @@ title: "Evidence and Citations"
 description: "Evidence grades and merge semantics, the DraftFragment contract, citation gate rules 1-5, drop accounting, the evidence.json sidecar, and worked citation examples."
 ---
 
-# Evidence and Citations
+import { Badge } from '@astrojs/starlight/components';
 
 Every element Nasca emits carries an evidence grade and, except for inferred
 text annotations, a verified `file:line` citation. The deterministic Rust core
@@ -12,11 +12,13 @@ citation gate (`src/io/citation_reader.rs`) enforce this without any model
 calls; the Lean models in `formal/` prove the pure decision rules.
 
 For a hands-on first citation, see the [Quickstart](./quickstart.mdx). For the
-architecture blueprint, see the [implementation plan](./implementation.md).
+rules the gate enforces, see [Citation gate rules](#citation-gate-rules).
 
 ## Evidence grades
 
-The grade vocabulary is `inferred`, `cited`, `static`, and `observed:N`.
+The grade vocabulary is <Badge text="inferred" variant="note" />,
+<Badge text="cited" variant="success" />, <Badge text="static" variant="default" />,
+and <Badge text="observed:N" variant="tip" />.
 `Evidence::as_str` produces these exact spellings for logs, stored fragment
 evidence, and `evidence.json`; the oracle encodes `Observed(n)` as the pair
 `["observed", n]`.
@@ -561,9 +563,9 @@ assembly, and probes. Every reference token escapes `~` as `~0` and `/` as
 not collision-free, callers that map pointer strings to `u64` keep a
 bidirectional `PointerRegistry` and reject a collision between two distinct
 spellings (`PointerError::Collision`) rather than silently merging elements.
-The full pointer contract is in the
-[implementation plan](./implementation.md), section 5, and
-`src/io/pointer.rs`.
+The full pointer contract is in
+[`src/io/pointer.rs`](https://github.com/noemaforge/nasca/blob/main/src/io/pointer.rs)
+and the [canonical pointer scheme](#canonical-pointer-scheme) above.
 
 ## Worked examples
 
@@ -649,7 +651,7 @@ fragment stays stored, and `task_status` stays `"claimed"` under the same
 (for example a `nickname` field or a `"nickname":` dict key) and resubmit
 under that same `claim_id`.
 
-### `rename_all` wire-name anchoring (resolved in T3.10)
+### `rename_all` wire-name anchoring
 
 The `rust-axum` schema scanner honors `#[serde(rename_all = "...")]` and keys
 discovered `property_spans` and `property_metadata` by the effective wire
@@ -701,9 +703,8 @@ continue to anchor on the property name itself, and older payloads without
 - [Adapters](./adapters.mdx)
 - [Probing](./probing.mdx)
 - [CLI and MCP reference](./cli-and-mcp.mdx)
-- [Nasca Hearts Lean](./nasca-hearts-lean.mdx)
+- [Nasca ❤️ Lean](./nasca-hearts-lean.mdx)
 - [README](../README.md)
-- [Implementation blueprint](./implementation.md)
 - [Formal models and theorem table](../formal/README.md)
 - [Kindread benchmark](./benchmarks/kindread.mdx) and
   [Home Assistant benchmark](./benchmarks/home-assistant.mdx)

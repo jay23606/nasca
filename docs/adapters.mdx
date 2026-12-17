@@ -3,8 +3,6 @@ title: "Framework Adapters"
 description: "The FrameworkAdapter trait, registry and detection, glob includes, discovery merge semantics, the built-in rust-axum and python-ha adapters, fallback register-route, and how to write a new adapter."
 ---
 
-# Framework Adapters
-
 Nasca separates framework-specific static scanning (`src/adapters/`) from the
 pure, Lean-verified core (`src/core/`). Adapters deterministically discover
 Phase 1.5 shared schemas, Phase 2 routes, and deliberate route exclusions.
@@ -14,8 +12,7 @@ is enforced by construction and proved in `formal/NascaProofs/Discovery.lean`.
 This page covers the adapter contract, glob scoping, registry merge semantics,
 the two built-in adapters, the citation-gated fallback route, and how to add
 a new adapter. For evidence grades and the citation gate, see
-[Evidence and Citations](./evidence-and-citations.mdx); for the blueprint, see
-the [implementation plan](./implementation.md).
+[Evidence and Citations](./evidence-and-citations.mdx).
 
 ## `FrameworkAdapter` trait
 
@@ -197,7 +194,7 @@ registration order whose canonical key, discovery source, and transport match
 the core merge winner; the core merge first chooses the winning transport.
 These rules are mirrored in `formal/NascaProofs/Discovery.lean` and replayed
 through the committed `formal/oracle/Discovery.json` vectors by
-`cargo test --lib formal_oracle`; see [Nasca Hearts Lean](./nasca-hearts-lean.mdx).
+`cargo test --lib formal_oracle`; see [Nasca ❤️ Lean](./nasca-hearts-lean.mdx).
 
 ## `rust-axum` adapter
 
@@ -586,9 +583,8 @@ can never override a deterministic adapter route or emit `observed` evidence.
 - [Probing](./probing.mdx)
 - [Quickstart](./quickstart.mdx)
 - [CLI and MCP reference](./cli-and-mcp.mdx)
-- [Nasca Hearts Lean](./nasca-hearts-lean.mdx)
+- [Nasca ❤️ Lean](./nasca-hearts-lean.mdx)
 - [README](../README.md)
-- [Implementation blueprint](./implementation.md)
 - [Formal models and theorem table](../formal/README.md)
 - [Kindread benchmark](./benchmarks/kindread.mdx) and
   [Home Assistant benchmark](./benchmarks/home-assistant.mdx)

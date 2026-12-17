@@ -3,7 +3,7 @@ title: "Live Probing"
 description: "Probe plan TOML schema, localhost safety lock, environment-only auth expansion, ordered execution and variable capture, verdict reconciliation, sanitization, and persistence."
 ---
 
-# Live Probing
+import { Aside } from '@astrojs/starlight/components';
 
 `nasca probe` executes an explicit TOML probe plan against a running server,
 verifies drafted elements against live responses, upgrades only confirmed
@@ -13,8 +13,8 @@ kept, pruned verified fragments only.
 
 This page documents the implemented plan format, safety lock, execution and
 reconciliation semantics, and persistence. For the command flags and payload
-shapes, see the [CLI and MCP reference](./cli-and-mcp.mdx). For the
-blueprint, see the [implementation plan](./implementation.md), section 9.
+shapes, see the [CLI and MCP reference](./cli-and-mcp.mdx). For verdict
+handling, see [Reconciliation](#reconciliation) below.
 
 ## Probe plan TOML schema
 
@@ -120,6 +120,12 @@ Notes on the grammar:
 ## Localhost safety lock
 
 The default policy is localhost-only (`BaseUrlPolicy::LOCAL_ONLY`):
+
+<Aside type="caution" title="Remote hosts need two flags">
+Any host other than `127.0.0.1`, `localhost`, or `[::1]` is refused unless both
+`--allow-remote` and `--confirm-remote` are set (or both policy flags are passed
+through `App`/MCP).
+</Aside>
 
 - **Allowed hosts by default:** exactly `127.0.0.1`, `localhost` (domain
   compared case-insensitively), and IPv6 loopback `::1` written as `[::1]` in
@@ -509,9 +515,9 @@ For complete measured probe plans, boot procedures, steps, requeues, evidence
 mixes, and caveats, see the benchmark reports rather than duplicating their
 scorecards here:
 
-- [Kindread benchmark](./benchmarks/kindread.mdx), **Probing (T6.2)** section.
-- [Home Assistant benchmark](./benchmarks/home-assistant.mdx), **Probing
-  (T6.6)** section.
+- [Kindread benchmark](./benchmarks/kindread.mdx), **Probing** section.
+- [Home Assistant benchmark](./benchmarks/home-assistant.mdx), **Probing**
+  section.
 
 ## Related pages
 
@@ -519,9 +525,8 @@ scorecards here:
 - [Adapters](./adapters.mdx)
 - [Quickstart](./quickstart.mdx)
 - [CLI and MCP reference](./cli-and-mcp.mdx)
-- [Nasca Hearts Lean](./nasca-hearts-lean.mdx)
+- [Nasca ❤️ Lean](./nasca-hearts-lean.mdx)
 - [README](../README.md)
-- [Implementation blueprint](./implementation.md)
 - [Formal models and theorem table](../formal/README.md)
 - [Kindread benchmark](./benchmarks/kindread.mdx) and
   [Home Assistant benchmark](./benchmarks/home-assistant.mdx)

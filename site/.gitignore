@@ -5,4 +5,5 @@ dist/
 src/content/docs/*.mdx
 !src/content/docs/index.mdx
 src/content/docs/benchmarks/
+src/content/docs/release-notes/
 .wrangler/

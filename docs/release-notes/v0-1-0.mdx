@@ -1,0 +1,112 @@
+---
+title: "Nasca 0.1.0"
+description: "The first release: a citation-gated OpenAPI 3.1.0 generator with a zero-LLM Rust core, a CLI and stdio MCP server, framework adapters, live probing, and Vimanam hygiene checks."
+sidebar:
+  label: "0.1.0"
+  order: 1
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Nasca 0.1.0 is the first release. It turns source code into an OpenAPI 3.1.0
+document plus an `evidence.json` sidecar, with every emitted element citing a
+verified `file:line` span. The binary makes no model calls: a coding agent
+drafts typed `DraftFragment` JSON over the CLI or MCP, and the deterministic
+Rust core verifies, drops, and emits.
+
+For the full list, see the [0.1.0 changelog entry](https://github.com/noemaforge/nasca/blob/main/CHANGELOG.md#010).
+
+Install 0.1.0 from the public repository today with
+`cargo install --git https://github.com/noemaforge/nasca --locked`; see
+[Installation](../installation.mdx) for crates.io and prebuilt binary status.
+
+## Citation-backed OpenAPI 3.1.0 generation
+
+<Badge text="New" variant="success" />
+
+`nasca assemble` is the sole emitter. It writes a clean `openapi.yaml` and an
+`evidence.json` sidecar mapping canonical JSON Pointers to `static`, `cited`,
+`observed:N`, or `inferred` grades. `--inline-evidence` also attaches
+`x-evidence` extensions to the OpenAPI document.
+
+## Deterministic citation gate
+
+<Badge text="New" variant="success" />
+
+Agents never write raw OpenAPI YAML. Every submitted element is checked for
+repository confinement, line range and the 16-line span cap, verbatim snippet,
+comment stripping, and element-aware anchors. Drops are logged and accounted
+for (`proposed = kept + dropped`), and a task with drops stays claimed under
+the same `claim_id` for a corrected resubmission.
+
+## CLI and stdio MCP server
+
+<Badge text="New" variant="success" />
+
+The `nasca` command line and the `nasca mcp` stdio server share one application
+service layer and emit the same structured payloads. Subcommands: `init`,
+`discover`, `next`, `register-route`, `submit`, `assemble`, `check`, `probe`,
+`report`, and `mcp`. The MCP server exposes the matching `nasca_*` tools plus
+the `nasca_spec_repo` prompt.
+
+## Framework adapters
+
+<Badge text="New" variant="success" />
+
+Built-in `rust-axum` and `python-ha` adapters discover shared schemas, routes,
+and deliberate exclusions, with `--include` globs for large repositories. A
+citation-gated `register-route` fallback covers missed or dynamic routes.
+
+## Live probing
+
+<Badge text="New" variant="success" />
+
+`nasca probe` executes an explicit TOML probe plan, upgrades only confirmed
+elements to `observed:N`, and enqueues sanitized requeues for mismatches. It is
+localhost-only by default; a remote host needs both `--allow-remote` and
+`--confirm-remote`. Auth values expand from the environment, never from the
+plan file.
+
+## Vimanam hygiene checks
+
+<Badge text="New" variant="success" />
+
+`nasca check` runs the external Vimanam `surface` check when a compatible
+binary is available (explicit `--vimanam`, then `NASCA_VIMANAM_BIN`, then
+`PATH`) and turns findings into requeue tasks. Without a compatible binary it
+exits successfully with a degraded warning and zero requeues. Vimanam remains
+an optional external tool, not a crate dependency.
+
+## Report and evidence accounting
+
+<Badge text="New" variant="success" />
+
+`nasca report` reads the workspace database only and prints deterministic route
+coverage, drop rate, evidence mix, hygiene/requeue statistics, and probe-run
+totals, as text or `--json`.
+
+## Formal trust boundary
+
+<Badge text="New" variant="success" />
+
+Lean 4 models mirror the pure decision core (evidence merge, citation verdicts,
+discovery merge, pointer assembly, and probe reconciliation), and a committed
+differential oracle replays under `cargo test --lib formal_oracle`.
+
+## Known limits
+
+- Built-in discovery covers Rust `axum` and Python Home Assistant views; other
+  frameworks need the citation-gated `register-route` fallback and agent
+  drafting.
+- The binary never drafts text itself: you need an MCP-capable agent (or
+  hand-written fragments) to fill tasks. Nasca verifies and emits.
+- Discovery is heuristic. Some registrations are excluded (for example
+  `.route_service`), scoped globs can miss helper-based or constant-URL views,
+  and whole-repo scans can pick up test-fixture routes.
+- Probing is explicit: only steps in `nasca.probe.toml` run, localhost is
+  locked unless both `--allow-remote` and `--confirm-remote` are passed, and
+  only confirmed elements upgrade to `observed`.
+- Hygiene needs a compatible Vimanam binary providing `surface`; without one,
+  `nasca check` reports a degraded warning rather than findings.
+- 0.1.0 is not on crates.io yet, and there are no prebuilt binaries or shell
+  completions: install from source.

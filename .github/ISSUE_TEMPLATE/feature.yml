@@ -1,0 +1,47 @@
+name: Feature request
+description: Suggest a new capability or improvement
+title: "[feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem / motivation
+      description: What are you trying to do, and where does Nasca fall short today? Concrete use cases help a lot.
+      placeholder: e.g. "I want to draft fragments from a Python framework other than Home Assistant" or "my probe plan needs array-rooted responses".
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: What would you like Nasca to do? If it is a new flag, sketch the name and behavior.
+      placeholder: |
+        nasca register-route --new-flag value
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches, workarounds you are using now, or related tools.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Discovery / adapters
+        - Citation gate / evidence
+        - Assembly / OpenAPI emission
+        - Probing / Vimanam check
+        - CLI
+        - MCP server
+        - Documentation
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Anything else — example inputs, expected output, links, or benchmark numbers.

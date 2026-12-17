@@ -3,8 +3,6 @@ title: "CLI and MCP Reference"
 description: "Command-line flags, JSON payload shapes, exit codes, MCP tools and prompts, workspace lifecycle, and Vimanam configuration for Nasca."
 ---
 
-# CLI and MCP Reference
-
 Nasca has two co-equal surfaces over the same application service layer
 (`src/app.rs`): the `nasca` command line and the `nasca mcp` stdio server.
 Both delegate to the same operations and emit the same structured payloads, so
@@ -800,8 +798,8 @@ same payload as the corresponding CLI `--json` result.
 | `nasca_register_route` | Required: `method`, `path`, `file`, `start_line`, `end_line`, `snippet`. Optional: `handler_file`, `handler_start_line`, `handler_end_line`, `handler_snippet` (all four together), `transport` (`http`, `sse`, `websocket`, `static_fallback`; alias `static-fallback`) | `RegisterRouteResult` | Same citation gate and duplicate/override checks as the CLI; partial handler citation fields or non-positive line values return `invalid_arguments`. |
 | `nasca_submit` | Required: `claim_id` string, `fragment` (DraftFragment JSON object or a string containing the fragment JSON) | `SubmitResult` | Non-object/non-string `fragment` returns `invalid_arguments`; drops keep the task claimed under `claim_id` with `task_status: "claimed"`. |
 | `nasca_assemble` | `inline_evidence` boolean default `false` | `AssembleResult` | Writes `openapi.yaml` and `evidence.json` under the configured repository root. |
-| `nasca_check` | `spec` string, `vimanam` string, `timeout_secs` integer at least `1` | `CheckResult` | Runs the real external `vimanam surface` check; empty `spec`/`vimanam` or zero `timeout_secs` returns `invalid_arguments`. Missing/incompatible binary returns a successful `degraded` result with zero requeues. |
-| `nasca_probe` | `config` string default `nasca.probe.toml`, `allow_remote` boolean, `confirm_remote` boolean, `check_unauthenticated` boolean, `timeout_secs` integer at least `1` | `ProbeAppResult` | Default config resolves against the configured repository root; empty `config` or zero `timeout_secs` returns `invalid_arguments`. Remote refusal is `probe_error`; missing auth env is `probe_run_error`. |
+| `nasca_check` | `spec` string, `vimanam` string, `timeout_secs` integer at least `1` | `CheckResult` | Runs the real external `vimanam surface` check; empty `spec`/`vimanam` or zero `timeout_secs` returns `invalid_arguments`. `spec` must be a relative path inside the configured repository root: absolute paths and `..` return `invalid_arguments` (the CLI `--spec` still accepts absolute paths). `vimanam` may be any executable implementing the `surface` subcommand. Missing/incompatible binary returns a successful `degraded` result with zero requeues. |
+| `nasca_probe` | `config` string default `nasca.probe.toml`, `allow_remote` boolean, `confirm_remote` boolean, `check_unauthenticated` boolean, `timeout_secs` integer at least `1` | `ProbeAppResult` | Default config resolves against the configured repository root; empty `config` or zero `timeout_secs` returns `invalid_arguments`. `allow_remote` and `confirm_remote` are supplied by the calling agent over MCP (there is no interactive human confirmation), and both are still required to permit a remote base URL. Remote refusal is `probe_error`; missing auth env is `probe_run_error`. |
 | `nasca_report` | none | `Report` | Reads the deterministic scorecard from the workspace store. |
 
 ### Prompt `nasca_spec_repo`
@@ -849,7 +847,10 @@ Example `prompts/get` arguments:
 ## Vimanam configuration
 
 Vimanam is an external, configurable binary, not a Rust crate dependency.
-Nasca never hardcodes a binary path or required version.
+Nasca never hardcodes a binary path or required version. The selected binary
+need not be the Vimanam product itself: any executable that implements the
+`surface` subcommand and emits the expected Contract v2 JSON can be supplied
+through `--vimanam` or the MCP `vimanam` argument.
 
 **Binary selection precedence:**
 
@@ -907,7 +908,6 @@ Vimanam binary installed.
 
 - [Quickstart](./quickstart.mdx)
 - [README](../README.md)
-- [Implementation blueprint](./implementation.md)
 - [Kindread benchmark](./benchmarks/kindread.mdx) and
   [Home Assistant benchmark](./benchmarks/home-assistant.mdx)
 - [Formal verification](../formal/README.md)

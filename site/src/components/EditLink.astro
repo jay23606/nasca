@@ -1,0 +1,35 @@
+---
+import { Icon } from '@astrojs/starlight/components';
+
+// Starlight appends the content-collection path (`src/content/docs/<page>.mdx`)
+// to `editLink.baseUrl`, which points at the repository's `docs/` directory.
+// The synced pages live directly under `docs/`, so drop the collection prefix
+// from the generated URL. Pages with an explicit frontmatter `editUrl` (the
+// site-owned landing page) do not carry this prefix and are left untouched.
+const { editUrl } = Astro.locals.starlightRoute;
+const href = editUrl?.href.replace(
+  '/edit/main/docs/src/content/docs/',
+  '/edit/main/docs/',
+);
+---
+
+{href && (
+  <a href={href} class="sl-flex print:hidden">
+    <Icon name="pencil" size="1.2em" />
+    {Astro.locals.t('page.editLink')}
+  </a>
+)}
+
+<style>
+  @layer starlight.core {
+    a {
+      gap: 0.5rem;
+      align-items: center;
+      text-decoration: none;
+      color: var(--sl-color-gray-3);
+    }
+    a:hover {
+      color: var(--sl-color-white);
+    }
+  }
+</style>

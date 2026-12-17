@@ -1,9 +1,7 @@
 ---
-title: "Nasca Hearts Lean"
+title: "Nasca ❤️ Lean"
 description: "Why Lean guards Nasca's trust boundary, the toolchain pin and module map, the differential oracle, drift and axiom checks, model boundaries, and the contribution rule for core edits."
 ---
-
-# Nasca Hearts Lean
 
 Nasca's trust boundary is a small set of pure decision functions: merge
 evidence grades, decide whether a citation is kept or dropped, merge
@@ -16,8 +14,9 @@ ordinary Rust outside the proof boundary.
 This page explains why the Lean layer exists, how the models map to Rust,
 how the differential oracle keeps them in step, what the proofs do **not**
 cover, and how to run the checks. The full specification and theorem tables
-live in the [formal README](../formal/README.md); the architecture blueprint
-is the [implementation plan](./implementation.md).
+live in the [formal README](../formal/README.md); the decisions mirrored in
+Rust are documented in [Evidence and Citations](./evidence-and-citations.mdx)
+and the [CLI and MCP reference](./cli-and-mcp.mdx).
 
 ## Why Lean: the trust boundary
 
@@ -304,8 +303,6 @@ definitions, proofs, and oracle vectors must move with it.
 - [Quickstart](./quickstart.mdx)
 - [CLI and MCP reference](./cli-and-mcp.mdx)
 - [README](../README.md)
-- [Implementation blueprint](./implementation.md)
-- [Task index](./tasks.md)
 - [Nasca skill wrapper](../skills/nasca/SKILL.md)
 - [Kindread benchmark](./benchmarks/kindread.mdx) and
   [Home Assistant benchmark](./benchmarks/home-assistant.mdx)

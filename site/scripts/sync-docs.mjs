@@ -12,6 +12,7 @@ const docsSource = join(repoRoot, 'docs');
 const contentDocs = join(siteRoot, 'src/content/docs');
 
 const pages = [
+  'installation.mdx',
   'quickstart.mdx',
   'evidence-and-citations.mdx',
   'adapters.mdx',
@@ -19,9 +20,13 @@ const pages = [
   'cli-and-mcp.mdx',
   'nasca-hearts-lean.mdx',
 ];
-const benchmarks = ['kindread.mdx', 'home-assistant.mdx'];
+const benchmarks = ['index.mdx', 'kindread.mdx', 'home-assistant.mdx'];
+const releaseNotes = (await readdir(join(docsSource, 'release-notes'))).filter((name) =>
+  name.endsWith('.mdx'),
+);
 
 await mkdir(join(contentDocs, 'benchmarks'), { recursive: true });
+await mkdir(join(contentDocs, 'release-notes'), { recursive: true });
 
 // Remove previously generated copies (index.mdx is site-owned, not synced).
 for (const name of await readdir(contentDocs)) {
@@ -29,8 +34,10 @@ for (const name of await readdir(contentDocs)) {
     await rm(join(contentDocs, name));
   }
 }
-for (const name of await readdir(join(contentDocs, 'benchmarks'))) {
-  await rm(join(contentDocs, 'benchmarks', name), { recursive: true, force: true });
+for (const dir of ['benchmarks', 'release-notes']) {
+  for (const name of await readdir(join(contentDocs, dir))) {
+    await rm(join(contentDocs, dir, name), { recursive: true, force: true });
+  }
 }
 
 for (const name of pages) {
@@ -39,7 +46,10 @@ for (const name of pages) {
 for (const name of benchmarks) {
   await cp(join(docsSource, 'benchmarks', name), join(contentDocs, 'benchmarks', name));
 }
+for (const name of releaseNotes) {
+  await cp(join(docsSource, 'release-notes', name), join(contentDocs, 'release-notes', name));
+}
 
 console.log(
-  `synced ${pages.length} docs pages and ${benchmarks.length} benchmark pages into site/src/content/docs`,
+  `synced ${pages.length} docs pages, ${benchmarks.length} benchmark pages, and ${releaseNotes.length} release notes into site/src/content/docs`,
 );

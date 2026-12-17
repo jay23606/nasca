@@ -2,6 +2,7 @@
 title: "Citation-backed OpenAPI 3.1.0"
 description: "Generate a citation-backed OpenAPI 3.1.0 spec and evidence.json sidecar from source code with a deterministic Rust core and a zero-LLM CLI and MCP server."
 template: splash
+editUrl: https://github.com/noemaforge/nasca/edit/main/site/src/content/docs/index.mdx
 hero:
   title: "Nasca"
   tagline: "Draw the lines on the ground: point Nasca at a codebase with no API spec and get an OpenAPI 3.1.0 document plus an evidence.json sidecar where every element cites the file:line it came from."
@@ -11,11 +12,13 @@ hero:
       icon: right-arrow
       variant: primary
     - text: "View benchmarks"
-      link: "/nasca/benchmarks/kindread/"
+      link: "/nasca/benchmarks/"
       variant: secondary
 ---
 
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+import InstallSwitcher from '../../components/InstallSwitcher.astro';
+import Mermaid from '../../components/Mermaid.astro';
 
 <div class="nasca-meta not-content">
   <span class="nasca-pill">v0.1.0</span>
@@ -28,6 +31,25 @@ be trusted without provenance. Nasca keeps `nasca` free of model calls: your
 coding agent drafts typed `DraftFragment` JSON over MCP or CLI, while a
 deterministic Rust core verifies every citation, drops anything that fails,
 and emits the OpenAPI document itself.
+
+<div class="nasca-metric-strip not-content">
+  <div class="nasca-metric-cell">
+    <span class="nasca-metric-value is-accent">0.30%</span>
+    <span class="nasca-metric-label">citation-gate drop rate on Kindread: 6 dropped of 1,976 proposed, all <code>anchorMismatch</code></span>
+  </div>
+  <div class="nasca-metric-cell">
+    <span class="nasca-metric-value">25 / 28</span>
+    <span class="nasca-metric-label">route tasks covered across 24 paths on Kindread (3 excluded, 0 missed)</span>
+  </div>
+  <div class="nasca-metric-cell">
+    <span class="nasca-metric-value">257</span>
+    <span class="nasca-metric-label">elements upgraded to <code>observed:1</code> by live probing, citations preserved</span>
+  </div>
+  <div class="nasca-metric-cell">
+    <span class="nasca-metric-value">12 / 12</span>
+    <span class="nasca-metric-label">scoped Home Assistant routes covered; 3.78% drop rate (7 of 185)</span>
+  </div>
+</div>
 
 <CardGrid>
   <LinkCard
@@ -48,9 +70,17 @@ and emits the OpenAPI document itself.
   <LinkCard
     title="Benchmarks"
     description="Measured end-to-end runs on Kindread and the Home Assistant core REST API, from discovery through probing."
-    href="/nasca/benchmarks/kindread/"
+    href="/nasca/benchmarks/"
   />
 </CardGrid>
+
+## Install
+
+<InstallSwitcher />
+
+Prebuilt binaries and crates.io are not available yet; the
+[Installation](/nasca/installation/) page covers every option and how to
+verify the binary.
 
 ## Why Nasca
 
@@ -67,6 +97,23 @@ and emits the OpenAPI document itself.
   core, checked by a differential oracle under `cargo test`.
 
 ## How it works
+
+<Mermaid
+  caption="Nasca pipeline: an agent drafts typed fragments, the citation gate keeps or drops each element, the emitter is the sole writer of openapi.yaml and evidence.json, and probing or Vimanam checks feed requeues back to the agent"
+  code={`flowchart LR
+    AGENT["Coding agent<br/>CLI or MCP"] --> FRAG["DraftFragment<br/>schema or route JSON"]
+    FRAG --> GATE{"Citation gate<br/>confinement · span · snippet · anchor"}
+    GATE -->|kept| EMIT["Emitter<br/>sole writer"]
+    GATE -->|dropped| RETRY["Same claim_id<br/>fix and resubmit"]
+    RETRY --> FRAG
+    EMIT --> OAS["openapi.yaml<br/>OpenAPI 3.1.0"]
+    EMIT --> EV["evidence.json<br/>static · cited · observed:N · inferred"]
+    OAS --> PROBE["nasca probe<br/>localhost lock · observed:N"]
+    OAS --> VIM["nasca check<br/>vimanam surface"]
+    PROBE --> EV
+    VIM --> REQ["Requeue tasks<br/>back to the agent"]
+    REQ --> AGENT`}
+/>
 
 1. **Init** — `nasca init` creates `.nasca/state.db` (SQLite WAL) and pins
    repo root, git SHA, and detected adapters.
@@ -103,9 +150,12 @@ Every number on the benchmark pages comes from a recorded end-to-end run.
 
 ## Explore the reference
 
+- [Installation](/nasca/installation/) — every way to install `nasca` today and what is not available yet.
 - [Quickstart](/nasca/quickstart/) — the complete `init -> discover -> next -> submit -> assemble -> report` walkthrough.
 - [CLI and MCP reference](/nasca/cli-and-mcp/) — commands, payloads, MCP tools and the `nasca_spec_repo` prompt.
 - [Evidence and citations](/nasca/evidence-and-citations/) — grades, gate rules, drop accounting, sidecar.
 - [Framework adapters](/nasca/adapters/) — `rust-axum`, `python-ha`, plugin contract, fallback register-route.
 - [Live probing](/nasca/probing/) — probe plan schema, localhost lock, reconciliation, sanitization.
-- [Nasca Hearts Lean](/nasca/nasca-hearts-lean/) — Lean 4 models, theorem table, oracle and drift checks.
+- [Benchmarks](/nasca/benchmarks/) — method, repo commits, what "observed" means, and the Kindread and Home Assistant reports.
+- [Nasca ❤️ Lean](/nasca/nasca-hearts-lean/) — Lean 4 models, theorem table, oracle and drift checks.
+- [Release notes](/nasca/release-notes/v0-1-0/) — what shipped in Nasca 0.1.0.

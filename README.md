@@ -1,5 +1,12 @@
 # Nasca
 
+[![CI](https://github.com/noemaforge/nasca/actions/workflows/ci.yml/badge.svg)](https://github.com/noemaforge/nasca/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-vimanam.dev%2Fnasca-047857)](https://vimanam.dev/nasca/)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![MSRV](https://img.shields.io/badge/MSRV-1.96-blue.svg)](Cargo.toml)
+<!-- [![crates.io](https://img.shields.io/crates/v/nasca.svg)](https://crates.io/crates/nasca) -->
+<!-- [![Release](https://img.shields.io/github/v/release/noemaforge/nasca)](https://github.com/noemaforge/nasca/releases) -->
+
 **Nasca draws the lines on the ground; Vimanam flies over them.**
 
 Point Nasca at a codebase with no API spec and get an **OpenAPI 3.1.0**
@@ -12,17 +19,22 @@ model-generated OpenAPI cannot be trusted without provenance. Nasca keeps
 JSON over MCP or CLI, while a deterministic Rust core verifies every
 citation, drops anything that fails, and emits the OpenAPI document itself.
 
-- **Zero LLM calls in the binary.** No model client, no API key.
-- **Deterministic citation gate.** Agents never write raw OpenAPI YAML;
-  `nasca` checks repo-relative `file:line` spans and verbatim snippets, and
-  accounts for every element (`proposed = kept + dropped`).
-- **Evidence sidecar.** `openapi.yaml` stays clean; `evidence.json` maps
-  canonical JSON Pointers to `static`, `cited`, `observed:N`, or `inferred`
-  grades.
-- **Vimanam integration, not a hard dependency.** Optional structural hygiene
-  via a configurable `vimanam` binary; Nasca works standalone without it.
-- **Formal trust boundary.** Lean 4 proofs in [`formal/`](formal/README.md)
-  mirror the pure Rust core, checked by a differential oracle under `cargo test`.
+Read the **[Nasca documentation](https://vimanam.dev/nasca/)** for the
+quickstart, the CLI and MCP reference, and the measured benchmarks.
+
+## Install
+
+Nasca is a single Rust binary (Rust 1.96+). Install it from the public
+repository today:
+
+```bash
+cargo install --git https://github.com/noemaforge/nasca --locked
+```
+
+From a local clone, `cargo install --path . --locked`. crates.io, prebuilt
+binaries, and shell completions are not available yet; the
+[Installation guide](https://vimanam.dev/nasca/installation/) covers every
+option and how to verify the binary.
 
 ## Quickstart
 
@@ -40,42 +52,9 @@ From the root of the repository you want to spec:
 
 ```bash
 nasca init                      # creates .nasca/state.db and pins repo root + git SHA
-nasca discover                  # scans with built-in adapters, enqueues schema/route tasks
+nasca discover                  # enqueues schema, route, and exclusion tasks
 nasca next --kind schema --batch 1   # prints a claim_id and self-contained source_spans
-```
-
-Read the claimed task's `source_spans` and have your agent draft a typed
-`DraftFragment` (`schema` or `route`, never raw OpenAPI YAML). For the axum
-fixture in `tests/cli.rs` (`src/server.rs`, `RunSummary`), a minimal schema
-fragment looks like this — in a real repo take the exact file, lines, and
-snippet from the claimed task:
-
-```json
-{
-  "kind": "schema",
-  "task_id": "schema:RunSummary",
-  "name": "RunSummary",
-  "source_kind": "deterministic_static",
-  "citation": {"file": "src/server.rs", "start_line": 5, "end_line": 5, "snippet": "pub struct RunSummary {"},
-  "description": "Summary metadata for a run.",
-  "properties": {
-    "id": {
-      "schema_type": "string",
-      "required": true,
-      "citation": {"file": "src/server.rs", "start_line": 6, "end_line": 6, "snippet": "    pub id: String,"}
-    },
-    "seed": {
-      "schema_type": "integer",
-      "required": true,
-      "citation": {"file": "src/server.rs", "start_line": 7, "end_line": 7, "snippet": "    pub seed: u64,"}
-    }
-  }
-}
-```
-
-Submit it with the printed `claim_id`, then assemble and report:
-
-```bash
+# draft a typed DraftFragment (schema or route, never raw OpenAPI YAML)
 nasca submit - --claim-id "$CLAIM_ID" < fragment.json
 nasca assemble                  # writes openapi.yaml + evidence.json
 nasca report                    # coverage, drop rate, evidence mix, hygiene, probes
@@ -83,7 +62,11 @@ nasca report                    # coverage, drop rate, evidence mix, hygiene, pr
 
 If `submit` reports drops, the task stays claimed under the same `claim_id`:
 fix the dropped citations against the real source and resubmit with the same
-`--claim-id`; no new `next` is needed. A clean submission marks the task `done`.
+`--claim-id`; no new `next` is needed.
+
+The [Quickstart](https://vimanam.dev/nasca/quickstart/) walks a small axum
+fixture through the full fragment walkthrough, including a verified
+`RunSummary` schema fragment.
 
 Optional verification one-liners:
 
@@ -98,9 +81,8 @@ nasca probe --config nasca.probe.toml   # localhost-only unless --allow-remote -
 explicit `--vimanam PATH` (or the MCP `vimanam` argument), then
 `NASCA_VIMANAM_BIN`, then `vimanam` on `PATH`. Capability is probed at runtime
 (`--version` is reported only; a functional `surface` subcommand is required).
-A vimanam build providing `surface` — current release line 2.7.x from `main` —
-is enough. If no compatible binary is found, `check` exits successfully with a
-degraded warning and zero requeues.
+If no compatible binary is found, `check` exits successfully with a degraded
+warning and zero requeues.
 
 ## MCP for Nexus agents
 
@@ -124,6 +106,20 @@ This generic shape maps into `nexus claude`, `nexus codex`, and
 `nasca_probe`, `nasca_report`. Built-in prompt: `nasca_spec_repo` (optional
 arguments `include` globs and `max_tasks`). The thin skill wrapper lives at
 [`skills/nasca/SKILL.md`](skills/nasca/SKILL.md).
+
+## Documentation
+
+The documentation pages below are published at **[vimanam.dev/nasca](https://vimanam.dev/nasca/)**:
+
+- **[Installation](https://vimanam.dev/nasca/installation/)** — install from the public repository or a local clone today; crates.io, prebuilt binaries, and shell completions are not available yet.
+- **[Quickstart](https://vimanam.dev/nasca/quickstart/)** — build from source and take a small axum fixture from `init` to `assemble` and `report`.
+- **[CLI and MCP reference](https://vimanam.dev/nasca/cli-and-mcp/)** — every subcommand, global flag, JSON payload shape, exit code, MCP tool and prompt, and workspace lifecycle rule.
+- **[Evidence and citations](https://vimanam.dev/nasca/evidence-and-citations/)** — evidence grades, the `DraftFragment` contract, citation gate rules 1-5, drop accounting, and the `evidence.json` sidecar.
+- **[Framework adapters](https://vimanam.dev/nasca/adapters/)** — the adapter contract, `rust-axum` and `python-ha`, includes and exclusions, and the `register-route` fallback.
+- **[Live probing](https://vimanam.dev/nasca/probing/)** — probe plan TOML, the localhost lock, reconciliation, sanitization, and persistence.
+- **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — method and repo commits, plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)** and **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)** reports.
+- **[Nasca ❤️ Lean](https://vimanam.dev/nasca/nasca-hearts-lean/)** — Lean 4 models, the differential oracle, drift and axiom checks, and the theorem table.
+- **[Release notes](https://vimanam.dev/nasca/release-notes/v0-1-0/)** — what shipped in each release; see also [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Evidence grades
 
@@ -162,11 +158,11 @@ linked reports.
 | Routes | 25 covered / 28 route tasks (25 done, 0 pending, 0 claimed, 3 excluded); 25 operations across 24 paths |
 | Schemas | 156 discovered / 156 drafted and done; 14 component schemas referenced by route `$ref`s |
 | Citation-gate drops | proposed 1,976; kept 1,970; dropped 6 (0.30%, 30 basis points); all `anchorMismatch` |
-| Evidence mix | T6.1 baseline: 1,693 `static`, 251 `cited`, 26 `inferred`, 0 `observed`; after T6.2 probing: 1,467 `static`, 220 `cited`, 26 `inferred`, 257 `observed` |
+| Evidence mix | Baseline: 1,693 `static`, 251 `cited`, 26 `inferred`, 0 `observed`; after live probing: 1,467 `static`, 220 `cited`, 26 `inferred`, 257 `observed` |
 | Probing | 7 of 25 operations probed live across 2 probe runs; 257 of 1,970 report elements at `observed:1` |
 | Hygiene | 145 findings (`unused-component-schema` 142, `missing-response-schema` 3); `requeues_enqueued: 145` |
 
-Full report: [`docs/benchmarks/kindread.mdx`](docs/benchmarks/kindread.mdx)
+Full report: [Kindread benchmark](https://vimanam.dev/nasca/benchmarks/kindread/)
 
 ### Home Assistant (scoped core REST)
 
@@ -175,13 +171,13 @@ Full report: [`docs/benchmarks/kindread.mdx`](docs/benchmarks/kindread.mdx)
 | Routes | 12/12 discovered routes covered (12 done, 0 pending, 0 claimed; 10 excluded, 22 route tasks total); all `http` |
 | Schemas | 18 discovered / 18 drafted and done; 1 referenced by a route (`CalendarEvent`); 92 static schema elements |
 | Citation-gate drops | proposed 185; kept 178; dropped 7 (3.78%, 378 basis points); all `param`/`anchorMismatch` |
-| Evidence mix | T6.5 baseline: 92 `static`, 73 `cited`, 13 `inferred`, 0 `observed`; after T6.6 probing: 92 `static`, 69 `cited`, 13 `inferred`, 4 `observed` |
+| Evidence mix | Baseline: 92 `static`, 73 `cited`, 13 `inferred`, 0 `observed`; after live probing: 92 `static`, 69 `cited`, 13 `inferred`, 4 `observed` |
 | Probing | 8 of 12 drafted routes probed live across 10 plan steps (9 reconciled, 1 bootstrap step skipped); 4 of 178 elements at `observed:1`; 8 probe requeues |
 | Hygiene | 24 findings (`missing-response-schema` 7, `unused-component-schema` 17), `requeues_enqueued: 24`; 27 pending requeues after probe + check |
 
-Full report: [`docs/benchmarks/home-assistant.mdx`](docs/benchmarks/home-assistant.mdx)
+Full report: [Home Assistant benchmark](https://vimanam.dev/nasca/benchmarks/home-assistant/)
 
-## How it works (6-step pipeline)
+## How it works
 
 1. **Init** — `nasca init` creates `.nasca/state.db` (SQLite WAL) and pins
    repo root, git SHA, and detected adapters.
@@ -190,9 +186,9 @@ Full report: [`docs/benchmarks/home-assistant.mdx`](docs/benchmarks/home-assista
 3. **Next** — claims a batch with a lease, `source_spans`, and the verified
    `$ref` schema index; schemas are claimed before routes.
 4. **Draft + submit** — agents draft typed `DraftFragment` JSON; the citation
-   gate verifies repo confinement, range and 16-line span cap (`end_line - start_line <= 15`), verbatim snippet,
-   comment stripping, and element anchors, logging drops and keeping failed
-   tasks claimed for retry.
+   gate verifies repo confinement, range and 16-line span cap
+   (`end_line - start_line <= 15`), verbatim snippet, comment stripping, and
+   element anchors, logging drops and keeping failed tasks claimed for retry.
 5. **Assemble** — the sole emitter writes OpenAPI 3.1.0 `openapi.yaml` and
    `evidence.json` (optional `--inline-evidence` adds `x-evidence`).
 6. **Verify** — `nasca report` summarizes coverage and evidence;
@@ -250,10 +246,11 @@ Committed oracle vectors replay under `cargo test --lib formal_oracle`.
 
 ## Installation, status, and license
 
-- **Build from source:** `cargo build --release` or `cargo install --path .`
-  (Rust 1.96+, edition 2024, binary `nasca` 0.1.0).
+- **Install:** `cargo install --git https://github.com/noemaforge/nasca --locked`
+  or `cargo install --path . --locked` from a clone (Rust 1.96+, edition 2024, binary
+  `nasca` 0.1.0). See the
+  [Installation guide](https://vimanam.dev/nasca/installation/).
 - **crates.io:** the crate is named `nasca` in `Cargo.toml`, but is not
-  published there yet (`cargo search nasca` finds no exact match); build from source.
-- **Status:** early development; see [`docs/tasks.md`](docs/tasks.md) and the
-  [implementation blueprint](docs/implementation.md).
+  published there yet; build from source.
+- **Status:** early development; the docs site tracks the shipped surface.
 - **License:** Apache-2.0; see [`LICENSE`](LICENSE).

@@ -533,6 +533,65 @@ struct RecordedEntry {
     citation: Option<Citation>,
 }
 
+/// Deterministic HTTP reason phrase for a response status key, used as the
+/// default `description` when a draft carries none. Exact codes use their
+/// registered phrase; status range keys (`2XX`) and any other three-character
+/// code fall back to the phrase for their class.
+#[must_use]
+pub fn status_reason_phrase(status: &str) -> &'static str {
+    match status {
+        "200" => "OK",
+        "201" => "Created",
+        "202" => "Accepted",
+        "204" => "No Content",
+        "301" => "Moved Permanently",
+        "302" => "Found",
+        "304" => "Not Modified",
+        "400" => "Bad Request",
+        "401" => "Unauthorized",
+        "403" => "Forbidden",
+        "404" => "Not Found",
+        "405" => "Method Not Allowed",
+        "409" => "Conflict",
+        "410" => "Gone",
+        "412" => "Precondition Failed",
+        "413" => "Content Too Large",
+        "415" => "Unsupported Media Type",
+        "418" => "I'm a teapot",
+        "422" => "Unprocessable Content",
+        "429" => "Too Many Requests",
+        "500" => "Internal Server Error",
+        "501" => "Not Implemented",
+        "502" => "Bad Gateway",
+        "503" => "Service Unavailable",
+        "504" => "Gateway Timeout",
+        "default" => "Default response",
+        other => status_class_phrase(other).unwrap_or("Response"),
+    }
+}
+
+/// Class phrase for a three-character status key whose first byte selects the
+/// class: a numeric code (`599`, `100`) or a range (`2XX`). Anything else is
+/// `None` and callers fall back to the generic `Response` phrase.
+fn status_class_phrase(status: &str) -> Option<&'static str> {
+    let bytes = status.as_bytes();
+    if bytes.len() != 3
+        || !bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || *byte == b'X')
+    {
+        return None;
+    }
+    match bytes[0] {
+        b'1' => Some("Informational"),
+        b'2' => Some("Successful"),
+        b'3' => Some("Redirection"),
+        b'4' => Some("Client Error"),
+        b'5' => Some("Server Error"),
+        _ => None,
+    }
+}
+
 fn citation_key(citation: &Citation) -> (&str, u32, u32) {
     (&citation.file, citation.start_line, citation.end_line)
 }
@@ -930,7 +989,7 @@ impl Emitter<'_> {
             let response_ptr = append_token(&responses_ptr, status);
             responses.push((
                 status.clone(),
-                self.build_response(&response_ptr, response)?,
+                self.build_response(&response_ptr, status, response)?,
             ));
         }
         entries.push(("responses".to_owned(), Yaml::Map(responses)));
@@ -1035,6 +1094,7 @@ impl Emitter<'_> {
     fn build_response(
         &mut self,
         pointer: &str,
+        status: &str,
         response: &ResponseDraft,
     ) -> Result<Yaml, EmitError> {
         self.record_structural(pointer, Evidence::Cited, &response.citation)?;
@@ -1043,11 +1103,19 @@ impl Emitter<'_> {
             self.record_description(&description_pointer)?;
         }
         // OpenAPI 3.1 requires a response `description` string; when the draft
-        // carries none we emit an empty placeholder that is not an evidence
-        // element.
+        // carries none we emit the HTTP reason phrase for the status (for
+        // example `"OK"` for 200) as a deterministic, non-inferred default.
+        // The default is not an evidence element: only an explicitly drafted
+        // description is recorded as `inferred`.
+        let default_description = status_reason_phrase(status);
         let mut entries = vec![(
             "description".to_owned(),
-            Yaml::Str(response.description.clone().unwrap_or_default()),
+            Yaml::Str(
+                response
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| default_description.to_owned()),
+            ),
         )];
         if !response.headers.is_empty() {
             let headers_ptr = append_token(pointer, "headers");
@@ -1817,7 +1885,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/RunSummary"
         "401":
-          description: ""
+          description: "Unauthorized"
       security:
         - operatorPasscode: []
   "/api/runs/{id}":
@@ -1831,7 +1899,7 @@ paths:
             type: "string"
       responses:
         "200":
-          description: ""
+          description: "OK"
           headers:
             X-Request-Id:
               description: "Correlation id."
@@ -3013,6 +3081,21 @@ components:
         let err = emit(&EmitInput::new(&[], &[], &[]).with_security_schemes(&[scheme]))
             .expect_err("blank header");
         assert!(matches!(err, EmitError::InvalidHeaderName { ref name } if name == "shared"));
+    }
+
+    #[test]
+    fn status_reason_phrase_covers_exact_codes_ranges_classes_and_default() {
+        let cases = [
+            ("200", "OK"),
+            ("2XX", "Successful"),
+            ("default", "Default response"),
+            ("599", "Server Error"),
+            ("100", "Informational"),
+            ("zzz", "Response"),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(status_reason_phrase(status), expected, "status {status}");
+        }
     }
 
     #[test]

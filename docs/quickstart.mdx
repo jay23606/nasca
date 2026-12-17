@@ -3,7 +3,8 @@ title: "Quickstart"
 description: "Install Nasca from source and turn a small axum fixture into a citation-backed OpenAPI 3.1.0 spec and evidence.json sidecar end to end."
 ---
 
-# Quickstart
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+import InstallSwitcher from '../../components/InstallSwitcher.astro';
 
 **Nasca draws the lines on the ground; Vimanam flies over them.**
 
@@ -12,10 +13,15 @@ This page walks a fresh checkout through the complete workflow:
 tiny Rust `axum` fixture whose `RunSummary` schema fragment is verified end to
 end, with every element citing a real `file:line` in the repository.
 
-## Build from source
+## Install
 
 Nasca is a single Rust binary named `nasca` (version `0.1.0`, Rust `1.96+`,
-edition 2024). It is not published on crates.io yet, so build from source:
+edition 2024). Pick an install path; only the first two work today:
+
+<InstallSwitcher />
+
+If you would rather not install it, build a release binary and put it on your
+`PATH` for this session:
 
 ```bash
 git clone https://github.com/noemaforge/nasca
@@ -25,7 +31,7 @@ export PATH="$PWD/target/release:$PATH"
 nasca --version   # nasca 0.1.0
 ```
 
-`cargo install --path .` works too. The binary makes zero LLM calls and needs
+The binary makes zero LLM calls and needs
 no API key; your coding agent (or you) supplies typed `DraftFragment` JSON,
 while Nasca verifies citations and emits OpenAPI 3.1.0 itself.
 
@@ -75,20 +81,38 @@ is `pub seed: u64,`.
 
 From the root of the repository you want to spec:
 
-```bash
-nasca init
-nasca discover
-nasca next --kind schema --batch 1
-```
+<Steps>
 
-- `nasca init` creates `.nasca/state.db` and pins the canonical repository
-  root, current git commit, and detected adapters.
-- `nasca discover` runs the built-in adapters (`rust-axum`, `python-ha`) and
-  enqueues schema tasks, route tasks, and route exclusions.
-- `nasca next` leases pending tasks and prints a claim id. Tasks are claimed
-  schema-first; `--kind route` or `--kind requeue` filters to another kind, and
-  `--batch N` claims more than one task. Add `--json` to any command for
-  machine-readable output.
+1. **Initialize the workspace.**
+
+   ```bash
+   nasca init
+   ```
+
+   Creates `.nasca/state.db` and pins the canonical repository root, current
+   git commit, and detected adapters.
+
+2. **Discover tasks.**
+
+   ```bash
+   nasca discover
+   ```
+
+   Runs the built-in adapters (`rust-axum`, `python-ha`) and enqueues schema
+   tasks, route tasks, and route exclusions.
+
+3. **Claim a task.**
+
+   ```bash
+   nasca next --kind schema --batch 1
+   ```
+
+   Leases pending tasks and prints a claim id. Tasks are claimed schema-first;
+   `--kind route` or `--kind requeue` filters to another kind, and `--batch N`
+   claims more than one task. Add `--json` to any command for machine-readable
+   output.
+
+</Steps>
 
 For this fixture, `nasca next --kind schema --batch 1` claims
 `schema:RunSummary` and prints a `claim id:` line:
@@ -154,17 +178,33 @@ passes the citation gate end to end:
 Save it as `fragment.json` and submit it. Use `-` as the file argument to read
 the fragment from stdin:
 
+<Tabs>
+<TabItem label="CLI">
+
 ```bash
 nasca submit fragment.json --claim-id "$CLAIM_ID"
 ```
 
+</TabItem>
+<TabItem label="MCP">
+
+Call `nasca_submit` with `claim_id` and the fragment object (or a string
+containing its JSON) as `fragment`.
+
+</TabItem>
+</Tabs>
+
 A clean submission marks the task `done` and reports `proposed: 4`,
 `kept: 4`, `dropped: 0` (the schema declaration, two properties, and the
-inferred description). If `submit` reports drops, the task stays claimed under
-the same `claim_id`: fix the dropped citations against the real source and
-resubmit with that same `--claim-id`. No new `nasca next` is needed. A
-drop-heavy submission still stores the kept elements and records the drops, so
+inferred description).
+
+<Aside type="note" title="Drops keep the task claimed">
+If `submit` reports drops, the task stays claimed under the same `claim_id`:
+fix the dropped citations against the real source and resubmit with that same
+`--claim-id`. No new `nasca next` is needed. A drop-heavy submission still
+stores the kept elements and records the drops, so
 `proposed = kept + dropped` is always accounted for.
+</Aside>
 
 ## Assemble and report
 
@@ -205,15 +245,22 @@ nasca probe --config nasca.probe.toml
 `openapi.yaml` (assembled on demand when missing) and enqueues requeue tasks
 for findings. It never hardcodes a binary path or version: selection is
 explicit `--vimanam PATH`, then `NASCA_VIMANAM_BIN`, then `vimanam` on `PATH`.
-Capability is probed at runtime; if no compatible binary is found, `check`
-exits successfully with a degraded warning and zero requeues. The paths above
-are illustrative placeholders, not a project requirement.
+The paths above are illustrative placeholders, not a project requirement.
+
+<Aside type="note" title="Check degrades cleanly">
+Capability is probed at runtime. If no compatible binary is found, `check`
+exits successfully with a degraded warning and zero requeues.
+</Aside>
 
 `nasca probe` executes an explicit TOML probe plan, upgrades confirmed kept
-evidence to `observed:N`, and enqueues requeues for mismatches. Localhost
-(`127.0.0.1`, `localhost`, `[::1]`) is allowed by default; a remote host
-requires both `--allow-remote` and `--confirm-remote`. A minimal plan looks
-like:
+evidence to `observed:N`, and enqueues requeues for mismatches.
+
+<Aside type="caution" title="Remote probing needs two flags">
+Localhost (`127.0.0.1`, `localhost`, `[::1]`) is allowed by default. A remote
+host requires both `--allow-remote` and `--confirm-remote`.
+</Aside>
+
+A minimal plan looks like:
 
 ```toml
 base_url = "http://127.0.0.1:8080"
@@ -260,8 +307,9 @@ configuration rules.
   [Home Assistant benchmark](./benchmarks/home-assistant.mdx) — measured
   end-to-end runs on real repositories, from discovery through probing,
   hygiene checks, and downstream skill-tree/diff commands.
-- [Implementation blueprint](./implementation.md) — architecture, citation
-  gate rules, SQLite state schema, probe plan rules, and CLI/MCP design.
+- [Evidence and citations](./evidence-and-citations.mdx) and the
+  [CLI and MCP reference](./cli-and-mcp.mdx) — the citation gate rules,
+  payload shapes, and command surface in depth.
 - [Formal verification](../formal/README.md) — Lean 4 proofs mirroring the
   pure Rust core, with the committed differential oracle replayed by
   `cargo test --lib formal_oracle`.

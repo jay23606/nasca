@@ -342,13 +342,14 @@ pub struct ReportArgs {}
 /// Arguments for `nasca_check`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct CheckArgs {
-    /// Optional spec file relative to the configured repository root (default:
+    /// Optional spec file confined to the configured repository root (default:
     /// assembled `openapi.yaml`, assembled on demand when missing). Absolute
-    /// paths are also accepted.
+    /// paths and `..` traversal are rejected with `invalid_arguments`.
     #[serde(default)]
     pub spec: Option<String>,
-    /// Optional `vimanam` binary path or name (default: `NASCA_VIMANAM_BIN`,
-    /// then `vimanam` on `PATH`).
+    /// Optional executable to use as `vimanam` (a path or a name on `PATH`;
+    /// default: `NASCA_VIMANAM_BIN`, then `vimanam` on `PATH`). Any executable
+    /// that implements the `surface` subcommand can be supplied.
     #[serde(default)]
     pub vimanam: Option<String>,
     /// Optional per-invocation timeout in seconds (must be >= 1).
@@ -369,9 +370,14 @@ pub struct ProbeArgs {
     #[serde(default = "default_probe_config")]
     pub config: Option<String>,
     /// Permit a remote base_url host (must be paired with `confirm_remote`).
+    ///
+    /// Over MCP both flags are supplied by the calling agent, not a human:
+    /// the two-flag remote lock is the agent's explicit choice.
     #[serde(default)]
     pub allow_remote: bool,
     /// Explicitly confirm remote probing (paired with `allow_remote`).
+    ///
+    /// See `allow_remote`: over MCP there is no interactive human confirmation.
     #[serde(default)]
     pub confirm_remote: bool,
     /// Also send an unauthenticated copy of each step to verify security guards.
@@ -396,16 +402,28 @@ impl Default for ProbeArgs {
 }
 
 fn resolve_init_root(configured: &Path, repo: Option<&str>) -> Result<PathBuf, ToolError> {
-    let Some(repo) = repo else {
-        return Ok(configured.to_path_buf());
-    };
-    if repo.trim().is_empty() {
+    match repo {
+        Some(repo) => confine_relative_path(configured, repo, "repo"),
+        None => Ok(configured.to_path_buf()),
+    }
+}
+
+/// Confine a caller-supplied path to the configured repository root.
+///
+/// Rejects empty values, absolute paths, `..` traversal, and symlinks that
+/// resolve outside the root. Returns the (non-canonicalized) confined path.
+fn confine_relative_path(
+    configured: &Path,
+    value: &str,
+    field: &str,
+) -> Result<PathBuf, ToolError> {
+    if value.trim().is_empty() {
         return Err(ToolError::new(
             "invalid_arguments",
-            "repo path must not be empty",
+            format!("{field} path must not be empty"),
         ));
     }
-    let path = Path::new(repo);
+    let path = Path::new(value);
     if path.is_absolute()
         || path.components().any(|component| {
             matches!(
@@ -418,7 +436,7 @@ fn resolve_init_root(configured: &Path, repo: Option<&str>) -> Result<PathBuf, T
     {
         return Err(ToolError::new(
             "invalid_arguments",
-            "repo must be a relative path inside the configured repository root",
+            format!("{field} must be a relative path inside the configured repository root"),
         ));
     }
     let candidate = configured.join(path);
@@ -429,7 +447,7 @@ fn resolve_init_root(configured: &Path, repo: Option<&str>) -> Result<PathBuf, T
     if !canonical_candidate.starts_with(&canonical_root) {
         return Err(ToolError::new(
             "invalid_arguments",
-            "repo must stay inside the configured repository root",
+            format!("{field} must stay inside the configured repository root"),
         ));
     }
     Ok(candidate)
@@ -606,13 +624,7 @@ pub fn run_check(configured_root: &Path, args: &CheckArgs) -> Result<CheckResult
     }
     let mut options = VimanamOptions::default();
     if let Some(spec) = args.spec.as_deref() {
-        if spec.trim().is_empty() {
-            return Err(ToolError::new(
-                "invalid_arguments",
-                "spec must not be empty",
-            ));
-        }
-        options = options.with_spec(PathBuf::from(spec));
+        options = options.with_spec(confine_relative_path(configured_root, spec, "spec")?);
     }
     if let Some(vimanam) = args.vimanam.as_deref() {
         if vimanam.trim().is_empty() {
@@ -1118,6 +1130,28 @@ pub fn register() {
         )
         .expect_err("zero timeout");
         assert_eq!(zero_timeout.code, "invalid_arguments");
+
+        // `spec` is confined to the configured repository root.
+        for spec in ["../outside.yaml", "/etc/openapi.yaml"] {
+            let err = run_check(
+                &repo,
+                &CheckArgs {
+                    spec: Some(spec.to_owned()),
+                    ..CheckArgs::default()
+                },
+            )
+            .expect_err("escaping spec");
+            assert_eq!(err.code, "invalid_arguments", "{spec}");
+        }
+        let missing = run_check(
+            &repo,
+            &CheckArgs {
+                spec: Some("does-not-exist.yaml".to_owned()),
+                ..CheckArgs::default()
+            },
+        )
+        .expect_err("missing confined spec");
+        assert_eq!(missing.code, "io_error", "{}", missing.message);
 
         assert_eq!(
             ProbeArgs::default().config.as_deref(),
