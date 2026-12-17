@@ -16,9 +16,9 @@
 //! `nasca_init`, `nasca_discover`, `nasca_next`, `nasca_register_route`,
 //! `nasca_submit`, `nasca_assemble`, `nasca_check`, `nasca_probe`, and
 //! `nasca_report`. `nasca_probe` executes a probe plan through `App::probe`;
-//! `nasca_check` remains an explicit placeholder until T5.6 and returns a
-//! structured `not_implemented` tool error rather than crashing or claiming
-//! success.
+//! `nasca_check` runs `vimanam surface` through `App::check`, enqueueing
+//! requeue tasks for actionable hygiene findings and returning a successful
+//! degraded result when vimanam is missing or too old.
 //!
 //! Tool calls parse their JSON arguments into typed schemars-derived parameter
 //! structs. Malformed arguments become structured `invalid_arguments` tool
@@ -220,17 +220,17 @@ impl NascaServer {
         success_result(&result)
     }
 
-    /// Reserved hygiene check tool (vimanam integration lands in T5.6).
+    /// Run external `vimanam surface` hygiene checks and enqueue requeues.
     #[tool(
         name = "nasca_check",
-        description = "Reserved: run vimanam 2.7.0 hygiene checks and enqueue requeue tasks (wired in T5.6; currently returns a structured not_implemented tool error)."
+        description = "Run the configured vimanam binary's `surface` subcommand (resolved from explicit `vimanam`, then NASCA_VIMANAM_BIN, then `vimanam` on PATH; capability is probed at runtime) on the assembled openapi.yaml (assembled on demand when missing), report sorted/deduplicated hygiene findings, and enqueue one requeue task per affected route/schema. A missing or incompatible vimanam returns a successful degraded status with a warning and zero requeues. Optional spec, vimanam binary path, and timeout_secs (>= 1)."
     )]
     async fn nasca_check(
         &self,
-        _params: Parameters<CheckArgs>,
+        params: Parameters<CheckArgs>,
     ) -> Result<CallToolResult, ToolError> {
-        let value = run_check()?;
-        success_result(&value)
+        let result = run_check(&self.repo_root, &params.0)?;
+        success_result(&result)
     }
 
     /// Execute a live probe plan, upgrade cited→observed, and enqueue mismatches.
@@ -499,7 +499,7 @@ Workflow:
 5. Submit and handle drops. Call nasca_submit with {"claim_id":"<claim_id from nasca_next>","fragment":<DraftFragment object>}. The result reports proposed/kept/dropped counts, task_status ("done" or "claimed"), kept_elements, and drops[] with pointer, element_kind, drop_reason (fileMissing, rangeInvalid, spanTooWide, snippetMismatch, anchorMismatch), and citation. If dropped > 0, task_status is "claimed": the task stays claimed under the same claim_id, the partial verified fragment and drops are stored, and you must inspect every drop reason, fix the citation against the real source, and resubmit the corrected fragment with the SAME claim_id (no nasca_next re-claim; only if the lease expired and a resubmit fails with task_not_claimed, claim the task again with nasca_next). Never fabricate citations or smuggle symbols to make a drop pass; omit an element only when the code truly does not support it. When dropped == 0, task_status is "done" and the task is complete.
 6. Missing or dynamic routes. If adapters missed a route or the framework is unsupported, call nasca_register_route with {"method":"...","path":"/...","file":"...","start_line":N,"end_line":N,"snippet":"..."} plus optional handler_file/handler_start_line/handler_end_line/handler_snippet and transport (http, sse, websocket, static_fallback). Its operation citation goes through the same citation gate, and it refuses duplicates or routes already found deterministically. Then claim the new route task with nasca_next and draft it normally.
 7. Repeat the claim -> read spans -> draft -> submit cycle until no pending schema, route, or requeue tasks remain (respecting max_tasks if supplied).
-8. Assemble and report. Call nasca_assemble with {} to write openapi.yaml plus the evidence.json sidecar, or with {"inline_evidence":true} to attach x-evidence extensions inside openapi.yaml. Then call nasca_report for route coverage, drop rate, evidence mix, hygiene, and probe stats. Optionally call nasca_probe with {"config":"nasca.probe.toml"} (or your plan path) to run a live probe plan; it returns the same structured summary as `nasca probe --json`, upgrades confirmed elements to observed(n), and enqueues requeue tasks for mismatches (remote hosts require both allow_remote and confirm_remote). nasca_check still returns a structured not_implemented tool error; report that and do not invent its results.
+8. Assemble and report. Call nasca_assemble with {} to write openapi.yaml plus the evidence.json sidecar, or with {"inline_evidence":true} to attach x-evidence extensions inside openapi.yaml. Then call nasca_report for route coverage, drop rate, evidence mix, hygiene, and probe stats. Optionally call nasca_check with {} to run vimanam surface on openapi.yaml (assembled on demand if missing) and enqueue requeue tasks for hygiene findings; the binary is resolved from explicit vimanam, NASCA_VIMANAM_BIN, or PATH and capability is probed at runtime, so when vimanam is missing, lacks a functional surface subcommand, or surface is unavailable it returns a successful degraded status with a warning and zero requeues. Optionally call nasca_probe with {"config":"nasca.probe.toml"} (or your plan path) to run a live probe plan; it returns the same structured summary as `nasca probe --json`, upgrades confirmed elements to observed(n), and enqueues requeue tasks for mismatches (remote hosts require both allow_remote and confirm_remote).
 
 Evidence grades: static (adapter-derived schema verified with source_kind deterministic_static), cited (verified citation-bearing element), inferred (summary/description kept only under a verified parent), observed(N) (upgraded only by a live probe)."#;
 

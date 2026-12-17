@@ -12,13 +12,11 @@
 //! - `nasca next [--kind schema|route|requeue] [--batch N]`
 //! - `nasca submit <FILE|-> --claim-id ID`
 //! - `nasca assemble [--inline-evidence]`
+//! - `nasca check [--spec PATH] [--vimanam PATH]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
 //! - `nasca report`
 //! - `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`
 //! - `nasca mcp [--repo PATH]` (serves the stdio MCP tools + `nasca_spec_repo` prompt)
-//!
-//! `check` (T5.6) is intentionally not registered here as a placeholder so
-//! `nasca --help` never advertises an unimplemented command.
 //!
 //! # Repository selection
 //!
@@ -53,12 +51,14 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{
-    App, AppError, ProbeAppResult, ProbeOptions, RegisterRouteInput, RegisterRouteResult, Report,
+    App, AppError, CheckResult, CheckStatus, ProbeAppResult, ProbeOptions, RegisterRouteInput,
+    RegisterRouteResult, Report,
 };
 use crate::core::discovery::Transport;
 use crate::core::fragment::Citation;
 use crate::io::probe_runner::{BaseUrlPolicy, RunOptions};
 use crate::io::store::{StoreError, TaskKind};
+use crate::io::vimanam::VimanamOptions;
 
 /// Top-level `nasca` command line.
 #[derive(Debug, Parser)]
@@ -95,6 +95,8 @@ pub enum Command {
     Submit(SubmitArgs),
     /// Emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` from verified fragments.
     Assemble(AssembleArgs),
+    /// Run `vimanam surface` hygiene checks and enqueue requeue tasks.
+    Check(CheckArgs),
     /// Register a citation-gated fallback route missed by deterministic adapters.
     RegisterRoute(RegisterRouteArgs),
     /// Print route coverage, drop rate, evidence mix, hygiene, and probe stats.
@@ -176,6 +178,20 @@ pub struct AssembleArgs {
     /// Attach `x-evidence` extensions directly in `openapi.yaml`.
     #[arg(long = "inline-evidence")]
     pub inline_evidence: bool,
+}
+
+/// Arguments for `nasca check [--spec PATH] [--vimanam PATH]`.
+#[derive(Debug, Args)]
+pub struct CheckArgs {
+    /// Spec file to check (relative to the repository root unless absolute).
+    /// Defaults to `<repo>/openapi.yaml`, assembled on demand when missing.
+    #[arg(long = "spec", value_name = "PATH")]
+    pub spec: Option<PathBuf>,
+
+    /// Path to the `vimanam` CLI binary (default: `NASCA_VIMANAM_BIN`, then
+    /// `vimanam` on `PATH`).
+    #[arg(long = "vimanam", value_name = "PATH")]
+    pub vimanam: Option<PathBuf>,
 }
 
 /// Route transport accepted by `nasca register-route --transport`.
@@ -375,6 +391,7 @@ impl From<AppError> for CliError {
             AppError::RegisterRoute(_) => "register_route_error",
             AppError::Probe(_) => "probe_error",
             AppError::ProbeRun(_) => "probe_run_error",
+            AppError::Check(_) => "check_error",
         };
         Self::new(code, err.to_string())
     }
@@ -477,6 +494,22 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
                 print_json(&result)?;
             } else {
                 print_assemble_human(&result)?;
+            }
+        }
+        Command::Check(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let mut options = VimanamOptions::default();
+            if let Some(spec) = args.spec {
+                options = options.with_spec(spec);
+            }
+            if let Some(vimanam) = args.vimanam {
+                options = options.with_binary(vimanam);
+            }
+            let result = run_check(&repo, &options)?;
+            if json {
+                print_json(&result)?;
+            } else {
+                print_check_human(&result)?;
             }
         }
         Command::RegisterRoute(args) => {
@@ -614,6 +647,11 @@ fn run_assemble(
 ) -> Result<crate::app::AssembleResult, CliError> {
     let app = App::open(repo)?;
     Ok(app.assemble(inline_evidence)?)
+}
+
+fn run_check(repo: &Path, options: &VimanamOptions) -> Result<CheckResult, CliError> {
+    let app = App::open(repo)?;
+    Ok(app.check(options)?)
 }
 
 fn run_register_route(
@@ -765,6 +803,36 @@ fn print_assemble_human(result: &crate::app::AssembleResult) -> Result<(), CliEr
         result.counts.schemas,
         result.counts.evidence_elements,
     ))
+}
+
+fn print_check_human(result: &CheckResult) -> Result<(), CliError> {
+    let mut out = String::new();
+    if let Some(version) = &result.version {
+        out.push_str(&format!("vimanam: {version}\n"));
+    }
+    match &result.status {
+        CheckStatus::Ready => out.push_str("status: ready\n"),
+        CheckStatus::Degraded { reason } => {
+            out.push_str(&format!("status: degraded\nwarning: {reason}\n"));
+        }
+    }
+    out.push_str(&format!("spec: {}\n", result.spec_path.display()));
+    if let Some(file_sha256) = &result.file_sha256 {
+        out.push_str(&format!("file sha256: {file_sha256}\n"));
+    }
+    out.push_str(&format!("findings: {}\n", result.findings.len()));
+    let mut by_kind: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for finding in &result.findings {
+        *by_kind.entry(finding.kind.as_str()).or_default() += 1;
+    }
+    for (kind, count) in &by_kind {
+        out.push_str(&format!("  {kind}: {count}\n"));
+    }
+    out.push_str(&format!(
+        "requeues enqueued: {}\n",
+        result.requeues_enqueued
+    ));
+    write_stdout(&out)
 }
 
 fn print_register_route_human(result: &RegisterRouteResult) -> Result<(), CliError> {

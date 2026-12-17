@@ -1409,3 +1409,296 @@ fn probe_json_success_mismatch_exit_zero_human_output_and_remote_refusal() {
     assert_eq!(report_json["probes"]["finished"], 3);
     assert_eq!(report_json["hygiene"]["requeue_tasks"], 1);
 }
+
+#[test]
+fn parser_check_flags() {
+    let cli = Cli::try_parse_from([
+        "nasca",
+        "check",
+        "--spec",
+        "custom.yaml",
+        "--vimanam",
+        "/opt/vimanam",
+        "--json",
+    ])
+    .expect("parse check");
+    assert!(cli.json);
+    match cli.command {
+        CliCommand::Check(args) => {
+            assert_eq!(args.spec, Some(PathBuf::from("custom.yaml")));
+            assert_eq!(args.vimanam, Some(PathBuf::from("/opt/vimanam")));
+        }
+        other => panic!("expected check, got {other:?}"),
+    }
+    let defaults = Cli::try_parse_from(["nasca", "check"]).expect("check defaults");
+    match defaults.command {
+        CliCommand::Check(args) => {
+            assert!(args.spec.is_none());
+            assert!(args.vimanam.is_none());
+        }
+        other => panic!("expected check, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+fn write_vimanam_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+    let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&path, permissions).expect("chmod stub");
+    path
+}
+
+#[cfg(unix)]
+const CHECK_STUB_SURFACE: &str = r##"{
+  "schema_version": 2,
+  "generator": { "name": "vimanam", "version": "2.7.0" },
+  "file_sha256": "cli-stub-sha",
+  "contract": {
+    "format": "openapi",
+    "title": "Stub",
+    "version": "1.0.0",
+    "entities": [
+      {
+        "id": "op",
+        "kind": "operation",
+        "name": "/api/runs",
+        "parent": null,
+        "services": [],
+        "native": { "format": "openapi", "method": "GET", "path": "/api/runs" },
+        "attributes": { "summary": null, "description": null },
+        "references": []
+      },
+      {
+        "id": "type_unused",
+        "kind": "type",
+        "name": "Unused",
+        "parent": null,
+        "services": [],
+        "native": { "format": "openapi", "pointer": "/types/Unused" },
+        "attributes": { "type": "object" },
+        "references": []
+      }
+    ]
+  }
+}"##;
+
+#[cfg(unix)]
+#[test]
+fn check_cli_json_and_human_with_stub() {
+    let dir = tempdir().expect("tempdir");
+    let repo = dir.path();
+    let stub = write_vimanam_stub(
+        repo,
+        "vimanam-ok",
+        &format!(
+            r#"if [ "$1" = "--version" ]; then
+  echo "vimanam 2.7.0"
+  exit 0
+fi
+if [ "$1" = "surface" ] && [ "$2" = "--help" ]; then
+  exit 0
+fi
+if [ "$1" = "surface" ]; then
+  cat <<'JSON'
+{CHECK_STUB_SURFACE}
+JSON
+  exit 0
+fi
+exit 2"#
+        ),
+    );
+    let stub_arg = stub.to_str().expect("stub path UTF-8");
+    let json_output = run_args([
+        "check",
+        "--repo",
+        repo_str(repo),
+        "--vimanam",
+        stub_arg,
+        "--json",
+    ]);
+    let payload = parse_stdout_json(&json_output);
+    assert_eq!(payload["status"]["state"], "ready");
+    assert_eq!(payload["version"], "2.7.0");
+    assert_eq!(payload["file_sha256"], "cli-stub-sha");
+    assert_eq!(payload["requeues_enqueued"], 2);
+    assert_eq!(payload["findings"].as_array().expect("findings").len(), 2);
+    assert_eq!(
+        payload["findings"][0]["kind"],
+        "missing-operation-description"
+    );
+    assert_eq!(payload["findings"][1]["kind"], "unused-component-schema");
+    assert!(repo.join("openapi.yaml").is_file());
+
+    let human = run_args(["check", "--repo", repo_str(repo), "--vimanam", stub_arg]);
+    assert_exit_code(&human, 0);
+    assert!(
+        human.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("vimanam: 2.7.0"), "{stdout}");
+    assert!(stdout.contains("status: ready"), "{stdout}");
+    assert!(stdout.contains("findings: 2"), "{stdout}");
+    assert!(
+        stdout.contains("missing-operation-description: 1"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("unused-component-schema: 1"), "{stdout}");
+    assert!(stdout.contains("requeues enqueued: 2"), "{stdout}");
+
+    let report = run_args(["report", "--repo", repo_str(repo), "--json"]);
+    let report_json = parse_stdout_json(&report);
+    assert_eq!(report_json["hygiene"]["requeue_tasks"], 2);
+    assert_eq!(report_json["hygiene"]["pending"], 2);
+    assert_eq!(report_json["hygiene"]["hygiene_findings"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn check_cli_resolves_binary_from_env_with_explicit_flag_precedence() {
+    let dir = tempdir().expect("tempdir");
+    let repo = dir.path();
+    let env_stub = write_vimanam_stub(
+        repo,
+        "vimanam-env",
+        &format!(
+            r#"if [ "$1" = "--version" ]; then
+  echo "vimanam 9.9.9"
+  exit 0
+fi
+if [ "$1" = "surface" ] && [ "$2" = "--help" ]; then
+  echo "Usage: vimanam surface <FILE>"
+  exit 0
+fi
+if [ "$1" = "surface" ]; then
+  cat <<'JSON'
+{CHECK_STUB_SURFACE}
+JSON
+  exit 0
+fi
+exit 2"#
+        ),
+    );
+    let output = Command::new(BIN)
+        .env("NASCA_VIMANAM_BIN", &env_stub)
+        .args(["check", "--repo", repo_str(repo), "--json"])
+        .output()
+        .expect("spawn nasca");
+    let payload = parse_stdout_json(&output);
+    assert_eq!(payload["status"]["state"], "ready");
+    assert_eq!(payload["version"], "9.9.9");
+
+    let explicit_stub = write_vimanam_stub(
+        repo,
+        "vimanam-explicit",
+        &format!(
+            r#"if [ "$1" = "--version" ]; then
+  echo "vimanam 3.2.1"
+  exit 0
+fi
+if [ "$1" = "surface" ] && [ "$2" = "--help" ]; then
+  echo "Usage: vimanam surface <FILE>"
+  exit 0
+fi
+if [ "$1" = "surface" ]; then
+  cat <<'JSON'
+{CHECK_STUB_SURFACE}
+JSON
+  exit 0
+fi
+exit 2"#
+        ),
+    );
+    let explicit_arg = explicit_stub.to_str().expect("explicit stub UTF-8");
+    let override_output = Command::new(BIN)
+        .env("NASCA_VIMANAM_BIN", repo.join("missing-env-vimanam"))
+        .args([
+            "check",
+            "--repo",
+            repo_str(repo),
+            "--vimanam",
+            explicit_arg,
+            "--json",
+        ])
+        .output()
+        .expect("spawn nasca");
+    let override_payload = parse_stdout_json(&override_output);
+    assert_eq!(override_payload["status"]["state"], "ready");
+    assert_eq!(override_payload["version"], "3.2.1");
+}
+
+#[cfg(unix)]
+#[test]
+fn check_cli_degraded_warning_exits_zero_and_surface_failure_exits_one() {
+    let dir = tempdir().expect("tempdir");
+    let repo = dir.path();
+    let missing = repo.join("no-such-vimanam");
+    let missing_arg = missing.to_str().expect("missing path UTF-8");
+
+    let degraded = run_args(["check", "--repo", repo_str(repo), "--vimanam", missing_arg]);
+    assert_exit_code(&degraded, 0);
+    let stdout = String::from_utf8_lossy(&degraded.stdout);
+    assert!(stdout.contains("status: degraded"), "{stdout}");
+    assert!(stdout.contains("warning:"), "{stdout}");
+    assert!(stdout.contains("not found"), "{stdout}");
+    assert!(stdout.contains("requeues enqueued: 0"), "{stdout}");
+
+    let degraded_json = run_args([
+        "check",
+        "--repo",
+        repo_str(repo),
+        "--vimanam",
+        missing_arg,
+        "--json",
+    ]);
+    let payload = parse_stdout_json(&degraded_json);
+    assert_eq!(payload["status"]["state"], "degraded");
+    assert!(payload["version"].is_null());
+    assert!(payload["findings"].as_array().expect("findings").is_empty());
+    assert_eq!(payload["requeues_enqueued"], 0);
+    assert!(payload["file_sha256"].is_null());
+
+    let failing_stub = write_vimanam_stub(
+        repo,
+        "vimanam-fail",
+        r#"if [ "$1" = "--version" ]; then
+  echo "vimanam 2.7.0"
+  exit 0
+fi
+if [ "$1" = "surface" ] && [ "$2" = "--help" ]; then
+  exit 0
+fi
+if [ "$1" = "surface" ]; then
+  echo "surface exploded" >&2
+  exit 3
+fi
+exit 2"#,
+    );
+    let failing_arg = failing_stub.to_str().expect("failing stub UTF-8");
+    let failure = run_args([
+        "check",
+        "--repo",
+        repo_str(repo),
+        "--vimanam",
+        failing_arg,
+        "--json",
+    ]);
+    assert_exit_code(&failure, 1);
+    assert!(failure.stdout.is_empty());
+    let error = parse_stderr_json(&failure);
+    assert_eq!(error["error"]["code"], "check_error");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("surface exploded")),
+        "{error}"
+    );
+    let human_failure = run_args(["check", "--repo", repo_str(repo), "--vimanam", failing_arg]);
+    assert_exit_code(&human_failure, 1);
+    let stderr = String::from_utf8_lossy(&human_failure.stderr);
+    assert!(stderr.contains("nasca: check error:"), "{stderr}");
+}

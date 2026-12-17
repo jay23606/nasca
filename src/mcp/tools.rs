@@ -38,14 +38,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::app::{
-    App, AppError, AssembleResult, DiscoverSummary, NextBatch, ProbeAppResult, ProbeOptions,
-    RegisterRouteInput, RegisterRouteResult, Report, SubmitResult,
+    App, AppError, AssembleResult, CheckResult, DiscoverSummary, NextBatch, ProbeAppResult,
+    ProbeOptions, RegisterRouteInput, RegisterRouteResult, Report, SubmitResult,
 };
 use crate::cli::commands::InitResult;
 use crate::core::discovery::Transport;
 use crate::core::fragment::Citation;
 use crate::io::probe_runner::{BaseUrlPolicy, RunOptions};
 use crate::io::store::TaskKind;
+use crate::io::vimanam::VimanamOptions;
 
 /// Stable MCP tool names exposed by the Nasca server.
 pub const TOOL_INIT: &str = "nasca_init";
@@ -83,8 +84,8 @@ pub const TOOL_NAMES: [&str; 9] = [
 /// Structured tool error returned as an MCP tool result with `isError: true`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolError {
-    /// Stable snake_case error kind (`invalid_arguments`, `workspace_not_initialized`,
-    /// `not_implemented`, or an [`AppError`] kind).
+    /// Stable snake_case error kind (`invalid_arguments`,
+    /// `workspace_not_initialized`, or an [`AppError`] kind).
     pub code: String,
     /// Human-readable message (never includes submitted fragment payloads or
     /// environment secrets).
@@ -147,6 +148,7 @@ pub fn app_error_code(err: &AppError) -> &'static str {
         AppError::RegisterRoute(_) => "register_route_error",
         AppError::Probe(_) => "probe_error",
         AppError::ProbeRun(_) => "probe_run_error",
+        AppError::Check(_) => "check_error",
     }
 }
 
@@ -337,9 +339,23 @@ pub struct AssembleArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ReportArgs {}
 
-/// Arguments for the reserved `nasca_check` placeholder.
+/// Arguments for `nasca_check`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
-pub struct CheckArgs {}
+pub struct CheckArgs {
+    /// Optional spec file relative to the configured repository root (default:
+    /// assembled `openapi.yaml`, assembled on demand when missing). Absolute
+    /// paths are also accepted.
+    #[serde(default)]
+    pub spec: Option<String>,
+    /// Optional `vimanam` binary path or name (default: `NASCA_VIMANAM_BIN`,
+    /// then `vimanam` on `PATH`).
+    #[serde(default)]
+    pub vimanam: Option<String>,
+    /// Optional per-invocation timeout in seconds (must be >= 1).
+    #[serde(default)]
+    #[schemars(range(min = 1))]
+    pub timeout_secs: Option<u64>,
+}
 
 fn default_probe_config() -> Option<String> {
     Some(crate::cli::commands::DEFAULT_PROBE_CONFIG.to_owned())
@@ -568,12 +584,38 @@ pub fn run_assemble(
     app.assemble(args.inline_evidence).map_err(ToolError::from)
 }
 
-/// Reserved `nasca_check` tool (vimanam hygiene integration lands in T5.6).
-pub fn run_check() -> Result<Value, ToolError> {
-    Err(ToolError::new(
-        "not_implemented",
-        "nasca_check is not implemented yet (vimanam 2.7.0 hygiene integration, T5.6)",
-    ))
+/// `nasca_check`: run `vimanam surface` hygiene checks and enqueue requeues.
+pub fn run_check(configured_root: &Path, args: &CheckArgs) -> Result<CheckResult, ToolError> {
+    if args.timeout_secs == Some(0) {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "timeout_secs must be at least 1",
+        ));
+    }
+    let mut options = VimanamOptions::default();
+    if let Some(spec) = args.spec.as_deref() {
+        if spec.trim().is_empty() {
+            return Err(ToolError::new(
+                "invalid_arguments",
+                "spec must not be empty",
+            ));
+        }
+        options = options.with_spec(PathBuf::from(spec));
+    }
+    if let Some(vimanam) = args.vimanam.as_deref() {
+        if vimanam.trim().is_empty() {
+            return Err(ToolError::new(
+                "invalid_arguments",
+                "vimanam must not be empty",
+            ));
+        }
+        options = options.with_binary(PathBuf::from(vimanam));
+    }
+    if let Some(timeout_secs) = args.timeout_secs {
+        options = options.with_timeout(std::time::Duration::from_secs(timeout_secs));
+    }
+    let app = open_existing_workspace(configured_root)?;
+    app.check(&options).map_err(ToolError::from)
 }
 
 /// `nasca_probe`: execute a probe plan, reconcile verdicts, and persist the run.
@@ -991,13 +1033,35 @@ pub fn register() {
     }
 
     #[test]
-    fn tools_check_is_not_implemented_and_probe_requires_plan() {
-        let err = run_check().expect_err("check placeholder");
-        assert_eq!(err.code, "not_implemented");
-        assert!(err.message.contains("T5.6"), "{}", err.message);
-
+    fn tools_check_degrades_cleanly_and_probe_requires_plan() {
         let (_dir, repo) = axum_repo();
         run_init(&repo, &InitArgs::default()).expect("init");
+        let missing_binary = repo.join("missing-vimanam");
+        let check = run_check(
+            &repo,
+            &CheckArgs {
+                vimanam: Some(missing_binary.to_string_lossy().into_owned()),
+                ..CheckArgs::default()
+            },
+        )
+        .expect("missing vimanam degrades cleanly");
+        assert!(matches!(
+            check.status,
+            crate::app::CheckStatus::Degraded { .. }
+        ));
+        assert_eq!(check.requeues_enqueued, 0);
+        assert!(check.findings.is_empty());
+
+        let zero_timeout = run_check(
+            &repo,
+            &CheckArgs {
+                timeout_secs: Some(0),
+                ..CheckArgs::default()
+            },
+        )
+        .expect_err("zero timeout");
+        assert_eq!(zero_timeout.code, "invalid_arguments");
+
         assert_eq!(
             ProbeArgs::default().config.as_deref(),
             Some("nasca.probe.toml")

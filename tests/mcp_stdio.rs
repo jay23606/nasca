@@ -506,10 +506,24 @@ fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
     let wrong_type = server.call_tool(9, "nasca_next", json!({ "batch": "many" }));
     assert_error_tool_result(&wrong_type, "invalid_arguments");
 
-    // nacsa_check stays a structured not_implemented placeholder; nasca_probe
-    // is wired and reports a structured probe_error when its plan is missing.
-    let check = server.call_tool(10, "nasca_check", json!({}));
-    assert_error_tool_result(&check, "not_implemented");
+    // nasca_check degrades cleanly for a missing vimanam binary and still
+    // returns a successful structured result; nasca_probe is wired and reports
+    // a structured probe_error when its plan is missing.
+    let missing_vimanam = repo.join("missing-vimanam");
+    let check = server.call_tool(
+        10,
+        "nasca_check",
+        json!({ "vimanam": missing_vimanam.to_string_lossy() }),
+    );
+    let check_payload = assert_success_tool_result(&check);
+    assert_eq!(check_payload["status"]["state"], "degraded");
+    assert_eq!(check_payload["requeues_enqueued"], 0);
+    assert!(
+        check_payload["findings"]
+            .as_array()
+            .expect("findings")
+            .is_empty()
+    );
     let probe = server.call_tool(11, "nasca_probe", json!({}));
     let missing_plan = assert_error_tool_result(&probe, "probe_error");
     assert!(
@@ -950,6 +964,119 @@ fn stdio_server_registers_fallback_route_and_serves_tool_schemas() {
     // Escaping the configured root through nasca_init is rejected.
     let escape = server.call_tool(5, "nasca_init", json!({ "repo": "../escape" }));
     assert_error_tool_result(&escape, "invalid_arguments");
+
+    server.finish();
+}
+
+#[cfg(unix)]
+fn write_check_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+    let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&path, permissions).expect("chmod stub");
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_server_check_success_and_degraded_over_ndjson() {
+    const SURFACE: &str = r##"{
+      "schema_version": 2,
+      "generator": { "name": "vimanam", "version": "2.7.0" },
+      "file_sha256": "mcp-stub-sha",
+      "contract": {
+        "format": "openapi",
+        "title": "Stub",
+        "version": "1.0.0",
+        "entities": [
+          {
+            "id": "op",
+            "kind": "operation",
+            "name": "/api/runs",
+            "parent": null,
+            "services": [],
+            "native": { "format": "openapi", "method": "GET", "path": "/api/runs" },
+            "attributes": { "summary": null, "description": null },
+            "references": []
+          },
+          {
+            "id": "type_unused",
+            "kind": "type",
+            "name": "Unused",
+            "parent": null,
+            "services": [],
+            "native": { "format": "openapi", "pointer": "/types/Unused" },
+            "attributes": { "type": "object" },
+            "references": []
+          }
+        ]
+      }
+    }"##;
+    let (_dir, repo) = write_repo(&[]);
+    let stub = write_check_stub(
+        &repo,
+        "vimanam-ok",
+        &format!(
+            r#"if [ "$1" = "--version" ]; then
+  echo "vimanam 2.7.0"
+  exit 0
+fi
+if [ "$1" = "surface" ] && [ "$2" = "--help" ]; then
+  exit 0
+fi
+if [ "$1" = "surface" ]; then
+  cat <<'JSON'
+{SURFACE}
+JSON
+  exit 0
+fi
+exit 2"#
+        ),
+    );
+    let mut server = McpChild::spawn(&repo);
+    let init = server.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "nasca-stdio-check-test", "version": "0.1.0" },
+        }),
+    );
+    assert!(init.get("error").is_none(), "initialize failed: {init}");
+    server.notify("notifications/initialized", json!({}));
+
+    let workspace = server.call_tool(2, "nasca_init", json!({}));
+    assert_success_tool_result(&workspace);
+
+    let check = server.call_tool(
+        3,
+        "nasca_check",
+        json!({ "vimanam": stub.to_string_lossy() }),
+    );
+    let payload = assert_success_tool_result(&check);
+    assert_eq!(payload["status"]["state"], "ready");
+    assert_eq!(payload["version"], "2.7.0");
+    assert_eq!(payload["file_sha256"], "mcp-stub-sha");
+    assert_eq!(payload["requeues_enqueued"], 2);
+    assert_eq!(payload["findings"].as_array().expect("findings").len(), 2);
+    assert!(repo.join("openapi.yaml").is_file());
+
+    let report = server.call_tool(4, "nasca_report", json!({}));
+    let report_payload = assert_success_tool_result(&report);
+    assert_eq!(report_payload["hygiene"]["requeue_tasks"], 2);
+    assert_eq!(report_payload["hygiene"]["pending"], 2);
+
+    let missing = server.call_tool(
+        5,
+        "nasca_check",
+        json!({ "vimanam": repo.join("missing-vimanam").to_string_lossy() }),
+    );
+    let degraded = assert_success_tool_result(&missing);
+    assert_eq!(degraded["status"]["state"], "degraded");
+    assert_eq!(degraded["requeues_enqueued"], 0);
 
     server.finish();
 }

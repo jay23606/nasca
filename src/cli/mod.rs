@@ -5,9 +5,9 @@
 //! # Surface (T4.4)
 //!
 //! `clap` parses the subcommands implemented on the shared service layer:
-//! `init`, `discover`, `next`, `submit`, `assemble`, `register-route`,
-//! `report`, `probe`, and `mcp`. `--json` and `--repo PATH` are global flags.
-//! `check` (T5.6) is not registered here as a placeholder.
+//! `init`, `discover`, `next`, `submit`, `assemble`, `check`,
+//! `register-route`, `report`, `probe`, and `mcp`. `--json` and `--repo PATH`
+//! are global flags.
 //!
 //! # Workspace creation vs MCP
 //!

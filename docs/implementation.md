@@ -13,7 +13,7 @@ Build-ready specification for **`github.com/noemaforge/nasca`** (crates.io crate
 - **Build method:** 100% authored through Fireworks Nexus Auto (all open models).
 - **Zero LLM calls in the binary:** `nasca` contains no model client and requires no API key. Reading handlers and drafting descriptions runs in the user's coding agent (`nexus claude`, `nexus codex`, `nexus opencode`) over **MCP** or **CLI**.
 - **Output format:** Clean **OpenAPI 3.1.0** (`openapi.yaml`) + JSON Pointer–indexed **`evidence.json`** sidecar by default (`--inline-evidence` adds `x-evidence` extensions on request).
-- **Vimanam integration:** External CLI dependency on **`vimanam 2.7.0`** on `PATH` (not bundled as a Rust crate dependency). Nasca remains useful standalone if `vimanam` is absent, and uses `vimanam 2.7.0` for structural hygiene (`#167`, `#238`, `#241`), skill trees (`#239`), and multi-commit breaking-change diffs (`#246`, `#209`).
+- **Vimanam integration:** External CLI dependency on a **configurable `vimanam` binary** (explicit `--vimanam` / MCP `vimanam` argument, else `NASCA_VIMANAM_BIN`, else `vimanam` on `PATH`; not bundled as a Rust crate dependency and no version is hardcoded — readiness is capability-probed via `vimanam surface`; current release line is 2.7.1 from `main`). Nasca remains useful standalone if `vimanam` is absent, and uses `vimanam surface` for structural hygiene (`#167`, `#238`, `#241`), skill trees (`#239`), and multi-commit breaking-change diffs (`#246`, `#209`).
 
 ---
 
@@ -31,7 +31,7 @@ Build-ready specification for **`github.com/noemaforge/nasca`** (crates.io crate
 │     src/core/     — 100% pure, rule-for-rule mirror of Lean models    │
 │     src/adapters/ — FrameworkAdapter trait (rust-axum, python-ha)     │
 │     src/io/       — citation reader, SQLite WAL, YAML/JSON, probe,    │
-│                     vimanam 2.7.0 CLI runner                          │
+│                     vimanam CLI runner                          │
 │     src/app.rs    — shared service layer over .nasca/state.db         │
 │       ├── src/cli/ — human + --json CLI (`clap`)                      │
 │       └── src/mcp/ — stdio MCP server (`rmcp`, co-equal from day 1)   │
@@ -113,7 +113,7 @@ nasca/
 │   │   ├── citation_reader.rs       # repo-confined snippet & anchor checks
 │   │   ├── pointer.rs               # canonical RFC 6901 pointer identity seam
 │   │   ├── openapi_emit.rs          # sole OpenAPI 3.1.0 YAML + evidence.json writer
-│   │   ├── vimanam.rs               # shells out to `vimanam` 2.7.0 CLI
+│   │   ├── vimanam.rs               # shells out to the configurable `vimanam` CLI
 │   │   └── probe_runner.rs          # ordered HTTP runner + variable capture + verdict reconciliation
 │   ├── cli/
 │   │   ├── mod.rs
@@ -405,7 +405,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, return counts + `task_status` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
 | Assemble spec | `nasca assemble [--inline-evidence]` | `nasca_assemble` | Emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` sidecar |
-| Hygiene check | `nasca check` | `nasca_check` | Run `vimanam 2.7.0`, ingest Contract v2 JSON, enqueue `requeue` tasks |
+| Hygiene check | `nasca check [--spec PATH] [--vimanam PATH]` | `nasca_check` | Run `vimanam surface`, ingest Contract v2 JSON, enqueue `requeue` tasks |
 | Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]` | `nasca_probe` | Execute probe plan, persist `probe_runs`, upgrade kept `cited`/`static` → `observed(n)`, enqueue mismatches |
 | Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene & probe stats |
 | MCP server | `nasca mcp [--repo PATH]` | *(server entrypoint)* | Serve tools and the `nasca_spec_repo` MCP prompt over `rmcp` stdio |
@@ -444,15 +444,23 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   `{"error":{"code":"<kind>","message":"<message>"}}` JSON envelope; they never
   crash or tear down the server. Unknown tool names return a protocol
   `invalidParams` error.
-- **Reserved tools:** All nine tools from issue #58 are advertised.
+- **Wired tools:** All nine tools from issue #58 are advertised.
   `nasca_probe` is wired to `App::probe` and returns the same structured
   `ProbeAppResult` as `nasca probe --json` (default config
-  `nasca.probe.toml` resolved against the configured repository root);
-  `nasca_check` (T5.6) remains a registered placeholder returning a structured
-  `not_implemented` tool error. Both CLI and MCP return `probe_error` for plan
-  load/validation failures (including a remote host refused without both
-  `--allow-remote` and `--confirm-remote`) and `probe_run_error` for preflight
-  failures such as a missing `[auth]` environment variable.
+  `nasca.probe.toml` resolved against the configured repository root).
+  `nasca_check` is wired to `App::check` and returns the same `CheckResult` as
+  `nasca check --json`; its optional arguments are `spec` (relative to the
+  configured root unless absolute; defaults to `openapi.yaml` assembled on
+  demand), `vimanam` (binary path/name; defaults to `NASCA_VIMANAM_BIN` and
+  then `vimanam` on `PATH`), and
+  `timeout_secs` (must be >= 1). A missing or incompatible `vimanam` returns a
+  successful structured result with `status.state = "degraded"` and no
+  requeues; a missing explicit spec returns `io_error`, and surface/parse
+  failures return `check_error`. Both CLI and MCP
+  return `probe_error` for plan load/validation failures (including a remote
+  host refused without both `--allow-remote` and `--confirm-remote`) and
+  `probe_run_error` for preflight failures such as a missing `[auth]`
+  environment variable.
 
 ### MCP prompt `nasca_spec_repo` (T4.7)
 
@@ -534,15 +542,24 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 
 ---
 
-## 8. Vimanam `2.7.0` Integration (`nasca check` + Downstream)
+## 8. Vimanam Integration (`nasca check` + Downstream)
 
-Nasca targets **Vimanam `2.7.0`** directly:
+Nasca integrates with the external **Vimanam** CLI through runtime capability probing; it does not hardcode a binary path or expected version:
 
 1. **OpenAPI 3.1.0 native support (`#167`):** `nasca assemble` emits `openapi: "3.1.0"` with JSON Schema 2020-12 (`type: ["string", "null"]` rather than `nullable: true`).
 2. **Hygiene loop (`nasca check` via `#238` + `#241`):**
-   - Invokes `vimanam openapi.yaml` requesting Contract v2 JSON for a single spec (`#238`) with de-duplicated counts (`#241`).
-   - Maps actionable hygiene findings (missing response schema, unresolved `$ref`, unused component schema, missing operation description) into `requeue` tasks in `.nasca/state.db`.
-   - If `vimanam` is not on `PATH` or `< 2.7.0`, `nasca check` reports a clear warning and exits cleanly without blocking standalone `assemble`/`probe`/`report`.
+   - **CLI/MCP:** `nasca check [--spec PATH] [--vimanam PATH]` (with global `--json`/`--repo`) and MCP `nasca_check` (`spec`, `vimanam`, `timeout_secs` optional) both delegate to `App::check(&VimanamOptions)`. Exit `0` on success or clean degradation, `1` on runtime/IO failures, `2` on usage errors. Under `--json`, a missing explicit spec is `io_error` (`AppError::Io`), whereas `vimanam` invocation, Contract v2 JSON, or surface/parse failures are `check_error` (`AppError::Check`).
+   - **Binary selection:** Precedence is explicit option (`--vimanam PATH`, MCP `vimanam`, `VimanamOptions.binary`) > `NASCA_VIMANAM_BIN` environment variable > `vimanam` resolved through `PATH`. `VimanamOptions::default()` (used by CLI and MCP when no explicit binary is given and by `App::check_default`) applies the env/`PATH` fallback.
+   - **Contract v2 invocation (`#238`):** Runs `<binary> --version`, probes `<binary> surface --help`, then invokes `<binary> surface <spec>` (the verified upstream CLI shape) for single-spec Contract v2 JSON (`schema_version == 2`, `contract.format == "openapi"`). No user-controlled extra arguments are passed. Every invocation has a 30 second default timeout; on Unix each child runs in its own process group, a timeout kills the entire group (SIGKILL), and reader-thread joins are bounded by the same overall deadline (detached rather than hanging if descendants keep pipes open). `surface` stdout is capped at 16 MiB and stderr excerpts are bounded/sanitized.
+   - **Version/capability policy:** The version is parsed dynamically from the configured binary's `--version` output and only reported; it never gates readiness. Capability gating is behavioral: `surface --help` must exit 0 and its combined output must be empty or mention `surface` (functional help), so stale legacy top-level help without a `surface` subcommand is rejected. Outcomes are `Ready { version }`, `Missing`, `TooOld { version }`, or `SurfaceUnavailable { version, reason }`. `Missing`/`TooOld`/`SurfaceUnavailable` degrade cleanly: `CheckResult.status` is `Degraded { reason }`, findings/requeues are empty/zero, the CLI/MCP reports a clear warning and exits successfully, and standalone `assemble`/`probe`/`report` remain unblocked. Only a failed `surface` execution or invalid/unsupported JSON is an error.
+   - **Spec assembly on demand:** With no explicit spec, the target is `<repo>/openapi.yaml`; if missing, `App::check` runs `App::assemble(false)` first (emitting `openapi.yaml` + `evidence.json`). An explicit `--spec` resolves relative to the repository root and must already exist (missing spec is an `io_error`, not a `check_error`).
+   - **Findings (`#241` dedup):** Pure `derive_hygiene_findings(ContractSurface)` produces `HygieneFinding { kind, task_id, target_key, pointer, element_kind, detail, dedup_key, expected, observed }` for:
+     - `missing-operation-description`: operation with neither non-blank `summary` nor non-blank `description` (summary-only or description-only counts as described); `task_id = route:<METHOD> <path>`, pointer = canonical route pointer, `element_kind = operation`.
+     - `unresolved-ref`: result/argument with `attributes.$ref` or `attributes.schema.$ref` naming `#/components/schemas/<X>` that has no `type` entity named `<X>`, or `references[]` containing an id absent from the surface entity ids; owning route task, pointer `/paths/<METHOD path>/responses/<status>` (result, `element_kind = statusCode`) or `/requestBody` (argument, `element_kind = requestField`).
+     - `missing-response-schema`: result with 2xx status other than `204` whose attributes are null/empty or lack all of `$ref`, `type`, `schema`, `properties`; pointer `/responses/<status>`, `element_kind = statusCode`.
+     - `unused-component-schema`: `type` entity whose id never appears in another entity's `references[]` (self-references do not count); `task_id = schema:<name>`, pointer `/components/schemas/<name>`, `element_kind = requestField` (matching the app's schema-declaration kept-element convention).
+     Findings are sorted deterministically by `(kind, task_id, pointer, element_kind, detail)` and deduplicated by `(kind, task_id, pointer)` (`dedup_key = "<kind>|<task_id>|<pointer>"`).
+   - **Requeue mapping:** One `requeue:<target_key>` task per distinct affected canonical `route:...`/`schema:...` task. Findings for a task are sorted by `(kind, pointer, element_kind, detail)`; the first is representative and its `kind` becomes both `RequeuePayload.reason` and `hygiene_finding`. `canonical_task_id`, `canonical_kind` (`route`/`schema`), `pointer`, `element_kind`, `expected`, and `observed` come from that finding; `http_status`/`response_json` are `None`; canonical task source spans/schema index (and schema `source_kind`) are copied when the task row exists. Existing terminal (`done`/`excluded`) requeue rows reopen to `pending` with lease cleared; pending/claimed rows keep status and lease. `CheckResult` is serialized identically by CLI `--json` and MCP.
 3. **Downstream deliverables:**
    - **Agent skill tree (`#239`):** `vimanam openapi.yaml --output-mode skill -o ./ha-skill` generates a redistributable Home Assistant skill tree from Nasca's verified spec.
    - **Breaking-change drift (`#246` + `#209`):** Run Nasca on two historical commits of Kindread (e.g. via `git worktree`), then run `vimanam diff` to demonstrate catching real breaking changes across commits with a dated timeline and accept file.
@@ -637,7 +654,7 @@ expect_status = [200, 204]
 - **Surface:** Rust `axum` + SQLite in `sim/src/server.rs` (20 route registrations / 21 HTTP operations across `/api/runs/*`, `/api/operator/*`, `/healthz`, `/api/health`, plus SSE `/api/runs/{id}/replay/stream` and WebSocket `/ws/runs/{id}`).
 - **Evidence mix:** Typed `serde` structs (`domain.rs`, `protocol.rs`, `operator.rs`) give `static` schemas alongside inline `serde_json::json!{}` payloads (`cited`).
 - **Live probing:** Boots in <1s against a throwaway SQLite DB using `MockBrain` and `allow_ungated_writes` (plus a gated run to probe `401` auth rejection on `/api/operator/*`).
-- **Drift demo:** Run Nasca against an earlier commit and `HEAD` (160 commits total) and diff with `vimanam 2.7.0`.
+- **Drift demo:** Run Nasca against an earlier commit and `HEAD` (160 commits total) and diff with a current `vimanam`.
 
 ### Target B: Home Assistant (`home-assistant/core`)
 
@@ -673,7 +690,7 @@ Documentation lives inside `noemaforge/nasca` and is written alongside each buil
 2. **Rust Core, State, Adapters, CLI, MCP & Core Docs:**
    Implement `src/core/` passing `cargo test --lib formal_oracle`, `.nasca/state.db` (SQLite WAL), `rust-axum` and `python-ha` adapters, citation gate, OpenAPI 3.1 + `evidence.json` emitter, `src/app.rs`, `clap` CLI, `rmcp` stdio MCP server (`nasca mcp`), and initial `README.md` + `docs/*.mdx`.
 3. **End-to-End Kindread (`ai-ville`) Verification:**
-   Connect `nexus claude` to `nasca mcp`, spec all Kindread routes, run `nasca probe` with `MockBrain`, run `nasca check` against `vimanam 2.7.0`, and produce a 2-commit `vimanam diff` drift report.
+   Connect `nexus claude` to `nasca mcp`, spec all Kindread routes, run `nasca probe` with `MockBrain`, run `nasca check` against a current `vimanam`, and produce a 2-commit `vimanam diff` drift report.
 4. **End-to-End Home Assistant Verification:**
    Run `nasca` on scoped Home Assistant core REST views, probe locally against `demo:` integration, spot-check against official REST docs, and generate the Vimanam agent skill tree.
 5. **Benchmarks, Site & Submission:**

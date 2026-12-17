@@ -681,6 +681,7 @@ name = "nasca"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "rmcp",
  "rusqlite",
  "schemars",

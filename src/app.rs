@@ -56,6 +56,8 @@ use crate::io::store::{
     DEFAULT_LEASE_TTL_SECS, DropRecord, Meta, ProbeRun, Store, StoreError, StoreTx, Task, TaskKind,
     TaskStatus, VerifiedFragment, format_timestamp, unix_now,
 };
+pub use crate::io::vimanam::{HygieneFinding, VimanamOptions};
+use crate::io::vimanam::{VimanamError, VimanamRunner, VimanamStatus, derive_hygiene_findings};
 
 impl Serialize for TaskStatus {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -1229,6 +1231,10 @@ pub enum AppError {
     /// Probe execution failed before any HTTP request (for example a missing
     /// `[auth]` environment variable).
     ProbeRun(ProbeRunError),
+    /// The external `vimanam surface` hygiene check failed to run or returned
+    /// invalid Contract v2 JSON. Missing/old `vimanam` binaries degrade
+    /// cleanly instead of returning this error.
+    Check(VimanamError),
 }
 
 impl fmt::Display for AppError {
@@ -1279,6 +1285,7 @@ impl fmt::Display for AppError {
             Self::RegisterRoute(err) => write!(f, "register route error: {err}"),
             Self::Probe(err) => write!(f, "probe error: {err}"),
             Self::ProbeRun(err) => write!(f, "probe run error: {err}"),
+            Self::Check(err) => write!(f, "check error: {err}"),
         }
     }
 }
@@ -1302,6 +1309,7 @@ impl std::error::Error for AppError {
             Self::RegisterRoute(err) => Some(err),
             Self::Probe(err) => Some(err),
             Self::ProbeRun(err) => Some(err),
+            Self::Check(err) => Some(err),
         }
     }
 }
@@ -1357,6 +1365,12 @@ impl From<CitationError> for AppError {
 impl From<RegisterRouteError> for AppError {
     fn from(err: RegisterRouteError) -> Self {
         Self::RegisterRoute(err)
+    }
+}
+
+impl From<VimanamError> for AppError {
+    fn from(err: VimanamError) -> Self {
+        Self::Check(err)
     }
 }
 
@@ -1825,6 +1839,43 @@ pub struct ProbeAppResult {
     pub requeues_enqueued: usize,
     /// Validated probe plan `base_url`.
     pub base_url: String,
+}
+
+/// Result status of [`App::check`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CheckStatus {
+    /// `vimanam surface` ran and its Contract v2 surface was ingested.
+    Ready,
+    /// `vimanam` is missing, too old, or lacks the `surface` subcommand; the
+    /// check degraded cleanly with no requeues.
+    Degraded {
+        /// Clear warning explaining why the hygiene check was skipped.
+        reason: String,
+    },
+}
+
+/// Structured result of [`App::check`] / `nasca check` / `nasca_check`.
+///
+/// `findings` are sorted and deduplicated by `(kind, task_id, pointer)`;
+/// `requeues_enqueued` counts one `requeue:<target_key>` row per distinct
+/// canonical route/schema task affected (including reopened terminal rows).
+/// On a degraded status, `findings` is empty, `requeues_enqueued` is zero,
+/// and `version` is `Some(..)` only when a version string was obtained.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckResult {
+    /// Readiness or clean-degradation status.
+    pub status: CheckStatus,
+    /// Parsed `vimanam` version, when known.
+    pub version: Option<String>,
+    /// Sorted, deduplicated hygiene findings.
+    pub findings: Vec<HygieneFinding>,
+    /// Requeue task rows written or reopened (one per affected canonical task).
+    pub requeues_enqueued: usize,
+    /// Resolved path of the assembled OpenAPI spec that was checked.
+    pub spec_path: PathBuf,
+    /// SHA-256 of the spec reported by `vimanam surface` (`None` when degraded).
+    pub file_sha256: Option<String>,
 }
 
 /// Shared application service over `.nasca/state.db`.
@@ -2421,6 +2472,123 @@ impl App {
             kept_elements,
             drops,
         })
+    }
+
+    /// Run the `vimanam surface` hygiene check using default options.
+    pub fn check_default(&self) -> Result<CheckResult, AppError> {
+        self.check(&VimanamOptions::default())
+    }
+
+    /// Run the `vimanam surface` hygiene check with an explicit spec path.
+    ///
+    /// Relative `spec` paths resolve against the repository root; the default
+    /// `<repo>/openapi.yaml` assembly-on-demand behavior is only used when the
+    /// options carry no explicit spec.
+    pub fn check_spec(
+        &self,
+        spec: &Path,
+        options: &VimanamOptions,
+    ) -> Result<CheckResult, AppError> {
+        let mut options = options.clone();
+        options.spec = Some(spec.to_path_buf());
+        self.check(&options)
+    }
+
+    /// Run the `vimanam surface` hygiene check and enqueue requeue tasks.
+    ///
+    /// # Spec assembly on demand
+    ///
+    /// When no explicit `spec` is supplied, the target is
+    /// `<repo>/openapi.yaml`; if that file is missing, [`App::assemble`] runs
+    /// first to produce `openapi.yaml` and `evidence.json`. An explicit
+    /// relative spec path resolves against the repository root and must
+    /// already exist.
+    ///
+    /// # Capability degradation
+    ///
+    /// [`VimanamRunner::detect`] probes `--version` and `surface --help` on
+    /// the configured binary (explicit option > `NASCA_VIMANAM_BIN` >
+    /// `vimanam` on `PATH`). Capability gating is behavioral: any binary whose
+    /// `surface --help` exits 0 with functional output is accepted regardless
+    /// of its reported version. A missing binary, a binary without a
+    /// functional `surface` subcommand, or a failed surface probe returns
+    /// `Ok(CheckResult)` with [`CheckStatus::Degraded`], zero findings, and
+    /// zero requeues (the CLI/MCP surfaces exit successfully and report the
+    /// warning).
+    ///
+    /// # Errors
+    ///
+    /// Surface execution failures (non-zero exit, timeout, spawn error,
+    /// invalid or unsupported Contract v2 JSON) return [`AppError::Check`].
+    /// Spec assembly/resolution failures propagate as their usual
+    /// [`AppError`] variants.
+    ///
+    /// # Requeue grouping
+    ///
+    /// One `requeue:<target_key>` task is written per distinct canonical
+    /// `route:...` or `schema:...` task affected by findings. The
+    /// representative finding is the first in deterministic `(kind, pointer,
+    /// detail)` order; its `kind` becomes both `reason` and `hygiene_finding`,
+    /// and its pointer/element-kind/expected/observed populate the payload
+    /// alongside `canonical_task_id`, `canonical_kind`, and copied canonical
+    /// task source spans/schema index (plus schema `source_kind`). Terminal
+    /// `done`/`excluded` requeue rows are reopened to `pending` with the lease
+    /// cleared; pending and claimed rows preserve status and lease.
+    pub fn check(&self, options: &VimanamOptions) -> Result<CheckResult, AppError> {
+        let repo_root = self
+            .repo_root
+            .clone()
+            .ok_or(AppError::WorkspaceNotOpen { repo_root: None })?;
+        self.require_store()?;
+        let spec_path = match &options.spec {
+            Some(spec) if spec.is_absolute() => spec.clone(),
+            Some(spec) => repo_root.join(spec),
+            None => repo_root.join(OPENAPI_FILENAME),
+        };
+        if options.spec.is_none() && !spec_path.exists() {
+            self.assemble(false)?;
+        }
+        if !spec_path.is_file() {
+            return Err(AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "spec file {} does not exist or is not a regular file",
+                    spec_path.display()
+                ),
+            )));
+        }
+        let runner = VimanamRunner::new(options.clone());
+        let status = runner.detect();
+        match status {
+            VimanamStatus::Ready { version } => {
+                let surface = runner.surface(&spec_path).map_err(AppError::Check)?;
+                let findings = derive_hygiene_findings(&surface);
+                let store_path = self.require_store()?.path().to_path_buf();
+                let requeues_enqueued = enqueue_hygiene_requeues(&store_path, &findings)?;
+                Ok(CheckResult {
+                    status: CheckStatus::Ready,
+                    version: Some(version),
+                    findings,
+                    requeues_enqueued,
+                    spec_path,
+                    file_sha256: Some(surface.file_sha256),
+                })
+            }
+            degraded => {
+                let version = degraded.version().map(str::to_owned);
+                let reason = degraded
+                    .degradation_reason()
+                    .unwrap_or_else(|| "vimanam unavailable".to_owned());
+                Ok(CheckResult {
+                    status: CheckStatus::Degraded { reason },
+                    version,
+                    findings: Vec::new(),
+                    requeues_enqueued: 0,
+                    spec_path,
+                    file_sha256: None,
+                })
+            }
+        }
     }
 
     /// Assemble the verified fragments into `openapi.yaml` and
@@ -3913,6 +4081,101 @@ fn enqueue_probe_requeues_tx(
             .to_json()
             .map_err(|err| StoreError::InvalidValue(err.to_string()))?;
         let mut task = Task::pending(task_id, TaskKind::Requeue, payload.target_key.clone());
+        task.transport = transport;
+        task.discovery_source = discovery_source;
+        task.payload_json = Some(payload_json);
+        tx.enqueue_requeue_task(&task)?;
+        enqueued += 1;
+    }
+    Ok(enqueued)
+}
+
+/// Open a short-lived writable connection to the same workspace database and
+/// enqueue hygiene requeue tasks inside one transaction.
+fn enqueue_hygiene_requeues(
+    store_path: &Path,
+    findings: &[HygieneFinding],
+) -> Result<usize, StoreError> {
+    if findings.is_empty() {
+        return Ok(0);
+    }
+    let mut store = Store::open(store_path)?;
+    store.with_transaction(|tx| enqueue_hygiene_requeues_tx(tx, findings))
+}
+
+/// Enqueue one `requeue:<target_key>` task per distinct canonical task
+/// affected by `findings` inside a transaction.
+///
+/// Findings for a task are sorted deterministically by `(kind, pointer,
+/// element_kind, detail)`; the first is the representative. Its `kind` is
+/// used as both `reason` and `hygiene_finding`. Existing terminal
+/// (`done`/`excluded`) rows are reopened to `pending` with their lease
+/// cleared, while pending/claimed rows preserve status and lease through
+/// [`StoreTx::enqueue_requeue_task`].
+fn enqueue_hygiene_requeues_tx(
+    tx: &mut StoreTx<'_>,
+    findings: &[HygieneFinding],
+) -> Result<usize, StoreError> {
+    let mut grouped: BTreeMap<&str, Vec<&HygieneFinding>> = BTreeMap::new();
+    for finding in findings {
+        grouped
+            .entry(finding.task_id.as_str())
+            .or_default()
+            .push(finding);
+    }
+    let mut enqueued = 0usize;
+    for (task_id, mut group) in grouped {
+        group.sort_by(|left, right| {
+            left.kind
+                .cmp(&right.kind)
+                .then_with(|| left.pointer.cmp(&right.pointer))
+                .then_with(|| left.element_kind.cmp(&right.element_kind))
+                .then_with(|| left.detail.cmp(&right.detail))
+        });
+        let representative = group[0];
+        let target_key = representative.target_key.clone();
+        let requeue_task_id = format!("requeue:{target_key}");
+        let canonical_kind = task_id
+            .split_once(':')
+            .and_then(|(prefix, _)| match prefix {
+                "route" => Some(TaskKind::Route.as_str()),
+                "schema" => Some(TaskKind::Schema.as_str()),
+                _ => None,
+            })
+            .map(str::to_owned);
+        let mut payload = RequeuePayload::new(
+            requeue_task_id.clone(),
+            target_key.clone(),
+            representative.kind.clone(),
+        );
+        payload.http_status = None;
+        payload.response_json = None;
+        payload.pointer = Some(representative.pointer.clone());
+        payload.element_kind = Some(representative.element_kind.clone());
+        payload.expected = representative.expected.clone();
+        payload.observed = representative.observed.clone();
+        payload.canonical_task_id = Some(task_id.to_owned());
+        payload.canonical_kind = canonical_kind;
+        payload.hygiene_finding = Some(representative.kind.clone());
+        let mut discovery_source = None;
+        let mut transport = None;
+        if let Some(canonical) = tx.get_task(task_id)? {
+            discovery_source = canonical.discovery_source.clone();
+            transport = canonical.transport.clone();
+            if let Some(raw) = canonical.payload_json.as_deref()
+                && let Ok(parsed) = TaskPayload::from_json(raw)
+            {
+                if let TaskPayload::Schema(schema) = &parsed {
+                    payload = payload.with_source_kind(schema.source_kind);
+                }
+                payload.source_spans = parsed.source_spans().clone();
+                payload.schema_index = parsed.schema_index().to_vec();
+            }
+        }
+        let payload_json = TaskPayload::Requeue(payload)
+            .to_json()
+            .map_err(|err| StoreError::InvalidValue(err.to_string()))?;
+        let mut task = Task::pending(requeue_task_id, TaskKind::Requeue, target_key);
         task.transport = transport;
         task.discovery_source = discovery_source;
         task.payload_json = Some(payload_json);
@@ -10728,5 +10991,469 @@ mod probe_tests {
             evidence.kept.iter().all(|record| record.pointer != new_p0),
             "compacted pointer must be unmapped back to the stored index"
         );
+    }
+}
+
+#[cfg(test)]
+mod vimanam_check_tests {
+    use super::*;
+
+    use crate::io::vimanam::{
+        FINDING_MISSING_OPERATION_DESCRIPTION, FINDING_MISSING_RESPONSE_SCHEMA,
+        FINDING_UNRESOLVED_REF, FINDING_UNUSED_COMPONENT_SCHEMA, VimanamError, VimanamOptions,
+    };
+    #[cfg(unix)]
+    use std::fs;
+    use tempfile::tempdir;
+
+    const STUB_SURFACE: &str = r##"{
+      "schema_version": 2,
+      "generator": { "name": "vimanam", "version": "2.7.0" },
+      "file_sha256": "stub-sha-256",
+      "contract": {
+        "format": "openapi",
+        "title": "Stub",
+        "version": "1.0.0",
+        "entities": [
+          {
+            "id": "op",
+            "kind": "operation",
+            "name": "/api/runs",
+            "parent": null,
+            "services": [],
+            "native": { "format": "openapi", "method": "GET", "path": "/api/runs" },
+            "attributes": { "summary": null, "description": "  " },
+            "references": []
+          },
+          {
+            "id": "r201",
+            "kind": "result",
+            "name": "201",
+            "parent": "op",
+            "services": [],
+            "native": { "format": "openapi", "method": "GET", "path": "/api/runs", "status": "201" },
+            "attributes": null,
+            "references": []
+          },
+          {
+            "id": "r404",
+            "kind": "result",
+            "name": "404",
+            "parent": "op",
+            "services": [],
+            "native": { "format": "openapi", "method": "GET", "path": "/api/runs", "status": "404" },
+            "attributes": { "$ref": "#/components/schemas/Missing" },
+            "references": ["missing_entity_id"]
+          },
+          {
+            "id": "type_unused",
+            "kind": "type",
+            "name": "Unused",
+            "parent": null,
+            "services": [],
+            "native": { "format": "openapi", "pointer": "/types/Unused" },
+            "attributes": { "type": "object" },
+            "references": []
+          },
+          {
+            "id": "type_other",
+            "kind": "type",
+            "name": "UnusedOther",
+            "parent": null,
+            "services": [],
+            "native": { "format": "openapi", "pointer": "/types/UnusedOther" },
+            "attributes": { "type": "object" },
+            "references": []
+          }
+        ]
+      }
+    }"##;
+
+    #[cfg(unix)]
+    fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+        let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).expect("chmod stub");
+        path
+    }
+
+    #[cfg(unix)]
+    fn success_stub(dir: &Path) -> PathBuf {
+        let body = format!(
+            r#"if [ "$1" = "--version" ]; then
+  echo "vimanam 2.7.0"
+  exit 0
+fi
+if [ "$1" = "surface" ] && [ "$2" = "--help" ]; then
+  echo "Usage: vimanam surface <FILE>"
+  exit 0
+fi
+if [ "$1" = "surface" ]; then
+  cat <<'JSON'
+{STUB_SURFACE}
+JSON
+  exit 0
+fi
+exit 2"#
+        );
+        write_stub(dir, "vimanam-success", &body)
+    }
+
+    #[cfg(unix)]
+    fn seed_canonical_schema(app: &mut App, name: &str) {
+        let citation = Citation {
+            file: "src/domain.rs".to_owned(),
+            start_line: 1,
+            end_line: 1,
+            snippet: "pub struct Unused {}".to_owned(),
+        };
+        let payload = SchemaTaskPayload {
+            task_id: format!("schema:{name}"),
+            schema_name: name.to_owned(),
+            source_kind: SourceKind::DeterministicStatic,
+            discovery_source: DiscoverySource::AdapterStatic,
+            source_spans: TaskSourceSpans::for_schema(citation, BTreeMap::new()),
+            schema_index: Vec::new(),
+        };
+        let mut task = Task::pending(format!("schema:{name}"), TaskKind::Schema, name);
+        task.discovery_source = Some("adapter_static".to_owned());
+        task.payload_json = Some(TaskPayload::Schema(payload).to_json().expect("payload"));
+        app.store_mut()
+            .expect("store")
+            .enqueue_task(&task)
+            .expect("enqueue canonical schema task");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_success_assembles_on_demand_derives_findings_and_enqueues_grouped_requeues() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path();
+        let stub = success_stub(repo);
+        let mut app = App::init(repo).expect("init");
+        seed_canonical_schema(&mut app, "Unused");
+        assert!(!repo.join(OPENAPI_FILENAME).exists());
+
+        let options = VimanamOptions::default().with_binary(&stub);
+        let result = app.check(&options).expect("check succeeds");
+
+        assert!(repo.join(OPENAPI_FILENAME).is_file());
+        assert!(repo.join(EVIDENCE_FILENAME).is_file());
+        assert_eq!(result.status, CheckStatus::Ready);
+        assert_eq!(result.version.as_deref(), Some("2.7.0"));
+        assert_eq!(
+            result.spec_path,
+            fs::canonicalize(repo).unwrap().join(OPENAPI_FILENAME)
+        );
+        assert_eq!(result.file_sha256.as_deref(), Some("stub-sha-256"));
+        assert_eq!(result.requeues_enqueued, 3);
+
+        let route_base = route_pointer("GET", "/api/runs");
+        let kinds: Vec<&str> = result.findings.iter().map(|f| f.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                FINDING_MISSING_OPERATION_DESCRIPTION,
+                FINDING_MISSING_RESPONSE_SCHEMA,
+                FINDING_UNRESOLVED_REF,
+                FINDING_UNUSED_COMPONENT_SCHEMA,
+                FINDING_UNUSED_COMPONENT_SCHEMA,
+            ]
+        );
+        assert_eq!(result.findings[0].task_id, "route:GET /api/runs");
+        assert_eq!(result.findings[0].pointer, route_base);
+        assert_eq!(
+            result.findings[1].pointer,
+            append_token(&append_token(&route_base, "responses"), "201")
+        );
+        assert_eq!(
+            result.findings[2].pointer,
+            append_token(&append_token(&route_base, "responses"), "404")
+        );
+        assert_eq!(result.findings[3].task_id, "schema:Unused");
+        assert_eq!(result.findings[4].task_id, "schema:UnusedOther");
+
+        let store = app.store().expect("store");
+        let tasks = store
+            .list_tasks(Some(TaskKind::Requeue), None)
+            .expect("requeues");
+        assert_eq!(tasks.len(), 3);
+        let route_task = store
+            .get_task("requeue:GET /api/runs")
+            .expect("get")
+            .expect("route requeue");
+        assert_eq!(route_task.kind, TaskKind::Requeue);
+        assert_eq!(route_task.target_key, "GET /api/runs");
+        assert_eq!(route_task.status, TaskStatus::Pending);
+        let route_payload =
+            match TaskPayload::from_json(route_task.payload_json.as_deref().unwrap())
+                .expect("parse payload")
+            {
+                TaskPayload::Requeue(payload) => payload,
+                other => panic!("expected requeue payload, got {other:?}"),
+            };
+        assert_eq!(route_payload.task_id, "requeue:GET /api/runs");
+        assert_eq!(route_payload.target_key, "GET /api/runs");
+        assert_eq!(route_payload.reason, FINDING_MISSING_OPERATION_DESCRIPTION);
+        assert_eq!(
+            route_payload.hygiene_finding.as_deref(),
+            Some(FINDING_MISSING_OPERATION_DESCRIPTION)
+        );
+        assert_eq!(
+            route_payload.canonical_task_id.as_deref(),
+            Some("route:GET /api/runs")
+        );
+        assert_eq!(route_payload.canonical_kind.as_deref(), Some("route"));
+        assert_eq!(route_payload.pointer.as_deref(), Some(route_base.as_str()));
+        assert_eq!(route_payload.element_kind.as_deref(), Some("operation"));
+        assert!(route_payload.expected.is_some());
+        assert!(route_payload.observed.is_some());
+        assert_eq!(route_payload.http_status, None);
+        assert_eq!(route_payload.response_json, None);
+        assert!(route_payload.source_kind.is_none());
+
+        let schema_task = store
+            .get_task("requeue:Unused")
+            .expect("get")
+            .expect("schema requeue");
+        assert_eq!(schema_task.target_key, "Unused");
+        assert_eq!(
+            schema_task.discovery_source.as_deref(),
+            Some("adapter_static")
+        );
+        let schema_payload =
+            match TaskPayload::from_json(schema_task.payload_json.as_deref().unwrap())
+                .expect("parse payload")
+            {
+                TaskPayload::Requeue(payload) => payload,
+                other => panic!("expected requeue payload, got {other:?}"),
+            };
+        assert_eq!(schema_payload.reason, FINDING_UNUSED_COMPONENT_SCHEMA);
+        assert_eq!(
+            schema_payload.hygiene_finding.as_deref(),
+            Some(FINDING_UNUSED_COMPONENT_SCHEMA)
+        );
+        assert_eq!(
+            schema_payload.canonical_task_id.as_deref(),
+            Some("schema:Unused")
+        );
+        assert_eq!(schema_payload.canonical_kind.as_deref(), Some("schema"));
+        assert_eq!(
+            schema_payload.source_kind,
+            Some(SourceKind::DeterministicStatic)
+        );
+        assert_eq!(
+            schema_payload.pointer.as_deref(),
+            Some(schema_pointer("Unused").as_str())
+        );
+        assert_eq!(schema_payload.element_kind.as_deref(), Some("requestField"));
+        assert!(schema_payload.source_spans.declaration_span.is_some());
+        assert!(schema_task.payload_json.is_some());
+
+        // Report counts reflect the enqueued hygiene requeues.
+        let report = app.report().expect("report");
+        assert_eq!(report.hygiene.requeue_tasks, 3);
+        assert_eq!(report.hygiene.pending, 3);
+        assert_eq!(report.hygiene.hygiene_findings, 3);
+        assert_eq!(
+            report
+                .hygiene
+                .by_hygiene_finding
+                .get(FINDING_MISSING_OPERATION_DESCRIPTION),
+            Some(&1)
+        );
+        assert_eq!(
+            report
+                .hygiene
+                .by_hygiene_finding
+                .get(FINDING_UNUSED_COMPONENT_SCHEMA),
+            Some(&2)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_rerun_reopens_terminal_requeues_and_preserves_claimed_leases() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path();
+        let stub = success_stub(repo);
+        let mut app = App::init(repo).expect("init");
+        let options = VimanamOptions::default().with_binary(&stub);
+        let first = app.check(&options).expect("first check");
+        assert_eq!(first.requeues_enqueued, 3);
+
+        let batch = app
+            .store_mut()
+            .expect("store")
+            .claim_batch_at(Some(TaskKind::Requeue), 3, 300, 1_000)
+            .expect("claim all requeues");
+        assert_eq!(batch.tasks.len(), 3);
+        let claim_id = batch.claim_id.clone();
+        let store = app.store_mut().expect("store");
+        assert!(
+            store
+                .mark_done_for_claim("requeue:GET /api/runs", &claim_id)
+                .expect("mark route done")
+        );
+        assert!(
+            store
+                .mark_excluded_for_claim("requeue:Unused", &claim_id)
+                .expect("mark Unused excluded")
+        );
+        // `requeue:UnusedOther` remains claimed under `claim_id`.
+
+        let second = app.check(&options).expect("second check");
+        assert_eq!(second.requeues_enqueued, 3);
+        let store = app.store().expect("store");
+        let reopened_done = store
+            .get_task("requeue:GET /api/runs")
+            .expect("get")
+            .expect("exists");
+        assert_eq!(reopened_done.status, TaskStatus::Pending);
+        assert_eq!(reopened_done.claim_id, None);
+        assert_eq!(reopened_done.claimed_at, None);
+        let reopened_excluded = store
+            .get_task("requeue:Unused")
+            .expect("get")
+            .expect("exists");
+        assert_eq!(reopened_excluded.status, TaskStatus::Pending);
+        assert_eq!(reopened_excluded.claim_id, None);
+        let claimed = store
+            .get_task("requeue:UnusedOther")
+            .expect("get")
+            .expect("exists");
+        assert_eq!(claimed.status, TaskStatus::Claimed);
+        assert_eq!(claimed.claim_id.as_deref(), Some(claim_id.as_str()));
+        assert!(claimed.claimed_at.is_some());
+    }
+
+    #[test]
+    fn check_degrades_cleanly_when_vimanam_is_missing_or_too_old() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path();
+        let app = App::init(repo).expect("init");
+        let missing = VimanamOptions::default().with_binary(repo.join("no-such-vimanam"));
+        let degraded = app.check(&missing).expect("missing binary is not an error");
+        assert!(matches!(degraded.status, CheckStatus::Degraded { .. }));
+        if let CheckStatus::Degraded { reason } = &degraded.status {
+            assert!(reason.contains("not found"), "{reason}");
+        }
+        assert_eq!(degraded.version, None);
+        assert!(degraded.findings.is_empty());
+        assert_eq!(degraded.requeues_enqueued, 0);
+        assert_eq!(degraded.file_sha256, None);
+        assert_eq!(
+            app.store()
+                .expect("store")
+                .list_tasks(Some(TaskKind::Requeue), None)
+                .expect("requeues")
+                .len(),
+            0
+        );
+
+        #[cfg(unix)]
+        {
+            let old_stub = write_stub(
+                repo,
+                "vimanam-old",
+                r#"if [ "$1" = "--version" ]; then
+  echo "vimanam 1.7.0"
+  exit 0
+fi
+if [ "$1" = "surface" ]; then
+  echo "usage: vimanam [OPTIONS] <FILE>"
+  echo "commands: diff help"
+  exit 0
+fi
+exit 2"#,
+            );
+            let old = app
+                .check(&VimanamOptions::default().with_binary(old_stub))
+                .expect("old vimanam degrades");
+            // 1.7.0 has no working surface subcommand: detect returns TooOld and
+            // the app degrades cleanly with the version recorded.
+            match old.status {
+                CheckStatus::Degraded { reason } => {
+                    assert!(reason.contains("surface"), "{reason}");
+                    assert!(reason.contains("1.7.0"), "{reason}");
+                }
+                other => panic!("expected degraded, got {other:?}"),
+            }
+            assert_eq!(old.version.as_deref(), Some("1.7.0"));
+            assert!(old.findings.is_empty());
+            assert_eq!(old.requeues_enqueued, 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_surface_failure_returns_structured_check_error() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path();
+        let stub = write_stub(
+            repo,
+            "vimanam-failing",
+            r#"if [ "$1" = "--version" ]; then
+  echo "vimanam 2.7.0"
+  exit 0
+fi
+if [ "$1" = "surface" ] && [ "$2" = "--help" ]; then
+  exit 0
+fi
+if [ "$1" = "surface" ]; then
+  echo "surface exploded" >&2
+  exit 3
+fi
+exit 2"#,
+        );
+        let app = App::init(repo).expect("init");
+        let err = app
+            .check(&VimanamOptions::default().with_binary(stub))
+            .expect_err("nonzero surface exit is an error");
+        match err {
+            AppError::Check(VimanamError::ExitStatus {
+                operation,
+                code,
+                stderr_excerpt,
+            }) => {
+                assert_eq!(operation, "surface");
+                assert_eq!(code, Some(3));
+                assert!(
+                    stderr_excerpt.contains("surface exploded"),
+                    "{stderr_excerpt}"
+                );
+            }
+            other => panic!("expected VimanamError::ExitStatus, got {other:?}"),
+        }
+        assert!(
+            app.store()
+                .expect("store")
+                .list_tasks(Some(TaskKind::Requeue), None)
+                .expect("requeues")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn check_explicit_missing_spec_is_an_error() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path();
+        let app = App::init(repo).expect("init");
+        let options = VimanamOptions::default()
+            .with_binary(repo.join("missing-vimanam"))
+            .with_spec("missing-spec.yaml");
+        let err = app.check(&options).expect_err("missing explicit spec");
+        assert!(matches!(err, AppError::Io(_)), "{err:?}");
+        assert!(!repo.join("missing-spec.yaml").exists());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn check_stub_tests_skip_on_non_unix() {
+        // Shell-script stubs require Unix; the pure derivation tests in
+        // io::vimanam and the missing-binary degradation test above still run.
     }
 }

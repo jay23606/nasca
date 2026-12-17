@@ -77,8 +77,11 @@ order:
    and enqueues requeue tasks for mismatches. Remote hosts require both
    `allow_remote` and `confirm_remote`.
 
-`nasca_check` may still return a structured `not_implemented` tool error until
-T5.6 lands; report that rather than inventing results.
+`nasca_check` runs `vimanam surface` on `openapi.yaml` (assembled on demand)
+and enqueues requeue tasks for hygiene findings. When vimanam is missing or
+does not provide a working `surface` subcommand, it returns a
+successful degraded status with a warning and zero requeues; report that
+rather than inventing findings.
 
 ## Citation rules
 
