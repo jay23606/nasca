@@ -47,9 +47,14 @@ use crate::io::openapi_emit::{EmitError, EmitInput, PointerEvidence, SecuritySch
 use crate::io::pointer::{
     FragmentElement, append_token, flatten_fragment, route_pointer, schema_pointer, unescape_token,
 };
+use crate::io::probe_runner::{
+    BaseUrlPolicy, EvidenceUpdate, ExistingEvidence, ProbeError, ProbePlan, ProbeRequeue,
+    ProbeRunError, ProbeRunner, ProbeTarget, RunOptions, StepSummary, reconcile_run,
+    validate_base_url,
+};
 use crate::io::store::{
-    DEFAULT_LEASE_TTL_SECS, DropRecord, Meta, Store, StoreError, Task, TaskKind, TaskStatus,
-    VerifiedFragment, format_timestamp, unix_now,
+    DEFAULT_LEASE_TTL_SECS, DropRecord, Meta, ProbeRun, Store, StoreError, StoreTx, Task, TaskKind,
+    TaskStatus, VerifiedFragment, format_timestamp, unix_now,
 };
 
 impl Serialize for TaskStatus {
@@ -1218,6 +1223,12 @@ pub enum AppError {
     /// deterministic-route override, duplicate agent route, or failed
     /// citation gate).
     RegisterRoute(RegisterRouteError),
+    /// A probe plan could not be loaded or validated (missing file, bad TOML,
+    /// invalid steps, or a remote host refused by the safety policy).
+    Probe(ProbeError),
+    /// Probe execution failed before any HTTP request (for example a missing
+    /// `[auth]` environment variable).
+    ProbeRun(ProbeRunError),
 }
 
 impl fmt::Display for AppError {
@@ -1266,6 +1277,8 @@ impl fmt::Display for AppError {
                 write!(f, "invalid stored fragment for task {task_id:?}: {reason}")
             }
             Self::RegisterRoute(err) => write!(f, "register route error: {err}"),
+            Self::Probe(err) => write!(f, "probe error: {err}"),
+            Self::ProbeRun(err) => write!(f, "probe run error: {err}"),
         }
     }
 }
@@ -1287,6 +1300,8 @@ impl std::error::Error for AppError {
             | Self::SourceKindMismatch { .. }
             | Self::InvalidStoredFragment { .. } => None,
             Self::RegisterRoute(err) => Some(err),
+            Self::Probe(err) => Some(err),
+            Self::ProbeRun(err) => Some(err),
         }
     }
 }
@@ -1638,6 +1653,178 @@ pub struct Report {
     pub hygiene: HygieneStats,
     /// Probe-run statistics and summaries.
     pub probes: ProbeStats,
+}
+
+/// Options controlling an [`App::probe`] run.
+///
+/// `run` carries the runner bounds (`timeout`, `max_response_size`, and the
+/// opt-in `check_unauthenticated` flag); `policy` carries the remote-host
+/// safety lock (`allow_remote` + `confirm_remote`). Loading a plan under this
+/// policy refuses a non-localhost `base_url` unless both remote flags are set.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProbeOptions {
+    /// HTTP runner bounds and optional unauthenticated check.
+    pub run: RunOptions,
+    /// Remote-host safety policy (localhost-only by default).
+    pub policy: BaseUrlPolicy,
+}
+
+impl ProbeOptions {
+    /// Options with default runner bounds and the given remote policy.
+    #[must_use]
+    pub fn new(policy: BaseUrlPolicy) -> Self {
+        Self {
+            run: RunOptions::default(),
+            policy,
+        }
+    }
+
+    /// Override the per-exchange timeout.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.run.timeout = timeout;
+        self
+    }
+
+    /// Override the response-body byte cap.
+    #[must_use]
+    pub fn with_max_response_size(mut self, max_response_size: usize) -> Self {
+        self.run.max_response_size = max_response_size;
+        self
+    }
+
+    /// Enable or disable the optional unauthenticated pre-step check.
+    #[must_use]
+    pub fn with_check_unauthenticated(mut self, check_unauthenticated: bool) -> Self {
+        self.run.check_unauthenticated = check_unauthenticated;
+        self
+    }
+}
+
+/// A source accepted by [`App::probe`]: a plan file path (absolute, or
+/// relative to the repository root) or an already-loaded [`ProbePlan`].
+pub trait ProbePlanSource {
+    /// Load or clone the plan, enforcing `policy` on its `base_url`.
+    fn load_probe_plan(
+        self,
+        repo_root: &Path,
+        policy: BaseUrlPolicy,
+    ) -> Result<ProbePlan, ProbeError>;
+}
+
+impl ProbePlanSource for &Path {
+    fn load_probe_plan(
+        self,
+        repo_root: &Path,
+        policy: BaseUrlPolicy,
+    ) -> Result<ProbePlan, ProbeError> {
+        let path = if self.is_absolute() {
+            self.to_path_buf()
+        } else {
+            repo_root.join(self)
+        };
+        ProbePlan::from_path_with_policy(path, policy)
+    }
+}
+
+impl ProbePlanSource for PathBuf {
+    fn load_probe_plan(
+        self,
+        repo_root: &Path,
+        policy: BaseUrlPolicy,
+    ) -> Result<ProbePlan, ProbeError> {
+        self.as_path().load_probe_plan(repo_root, policy)
+    }
+}
+
+impl ProbePlanSource for &PathBuf {
+    fn load_probe_plan(
+        self,
+        repo_root: &Path,
+        policy: BaseUrlPolicy,
+    ) -> Result<ProbePlan, ProbeError> {
+        self.as_path().load_probe_plan(repo_root, policy)
+    }
+}
+
+impl ProbePlanSource for &str {
+    fn load_probe_plan(
+        self,
+        repo_root: &Path,
+        policy: BaseUrlPolicy,
+    ) -> Result<ProbePlan, ProbeError> {
+        Path::new(self).load_probe_plan(repo_root, policy)
+    }
+}
+
+impl ProbePlanSource for String {
+    fn load_probe_plan(
+        self,
+        repo_root: &Path,
+        policy: BaseUrlPolicy,
+    ) -> Result<ProbePlan, ProbeError> {
+        Path::new(&self).load_probe_plan(repo_root, policy)
+    }
+}
+
+impl ProbePlanSource for &String {
+    fn load_probe_plan(
+        self,
+        repo_root: &Path,
+        policy: BaseUrlPolicy,
+    ) -> Result<ProbePlan, ProbeError> {
+        Path::new(self).load_probe_plan(repo_root, policy)
+    }
+}
+
+impl ProbePlanSource for &ProbePlan {
+    fn load_probe_plan(
+        self,
+        _repo_root: &Path,
+        policy: BaseUrlPolicy,
+    ) -> Result<ProbePlan, ProbeError> {
+        validate_base_url(self.base_url(), policy)?;
+        Ok(self.clone())
+    }
+}
+
+impl ProbePlanSource for ProbePlan {
+    fn load_probe_plan(
+        self,
+        _repo_root: &Path,
+        policy: BaseUrlPolicy,
+    ) -> Result<ProbePlan, ProbeError> {
+        validate_base_url(self.base_url(), policy)?;
+        Ok(self)
+    }
+}
+
+/// Structured result of [`App::probe`] / `nasca probe` / `nasca_probe`.
+///
+/// Contains only sanitized step summaries (never auth values, response
+/// bodies, saved values, or resolved paths) plus persistence counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeAppResult {
+    /// Row id of the persisted `probe_runs` entry.
+    pub probe_run_id: i64,
+    /// Sanitized per-step summaries in execution order.
+    pub steps: Vec<StepSummary>,
+    /// Confirmed observations reported by reconciliation.
+    pub confirmed: usize,
+    /// Mismatch observations reported by reconciliation.
+    pub mismatched: usize,
+    /// Steps that produced no reconciliation (errors, no target, no response).
+    pub skipped: usize,
+    /// Kept evidence records upgraded in `verified_fragments.evidence_json`.
+    pub updates_applied: usize,
+    /// Evidence updates skipped because the fragment row or kept pointer was
+    /// absent (new pointers are never appended).
+    pub updates_skipped: usize,
+    /// Requeue task rows written (one per unique `requeue:<target_key>`,
+    /// including terminal rows reopened to `pending`).
+    pub requeues_enqueued: usize,
+    /// Validated probe plan `base_url`.
+    pub base_url: String,
 }
 
 /// Shared application service over `.nasca/state.db`.
@@ -2504,6 +2691,247 @@ impl App {
         })
     }
 
+    /// Execute a probe plan, reconcile verdicts against stored fragments,
+    /// persist the run, and apply evidence updates and requeues atomically.
+    ///
+    /// `plan` may be a path to a `nasca.probe.toml` (absolute or relative to
+    /// the repository root) or an already-loaded [`ProbePlan`]. The plan is
+    /// validated under `options.policy`: a non-localhost `base_url` is refused
+    /// unless both `allow_remote` and `confirm_remote` are set. Plan load or
+    /// validation failures (including remote refusal) return
+    /// [`AppError::Probe`] and persist **no** `probe_runs` row because no
+    /// validated plan/base URL exists yet.
+    ///
+    /// Stored verified fragments are validated and pruned before the HTTP
+    /// runner starts, so a malformed stored row fails fast with
+    /// [`AppError::InvalidStoredFragment`], sends no requests, and persists no
+    /// probe run.
+    ///
+    /// On success the following commit in one SQLite transaction, with the
+    /// fixture rebuilt and reconciliation run inside that `IMMEDIATE`
+    /// transaction (after HTTP execution) so evidence derives from the latest
+    /// committed rows even under concurrent probe runs:
+    ///
+    /// 1. a `probe_runs` row (inserted, then finished with the sanitized
+    ///    [`ProbeRunResult::summary_json`] and timestamps from
+    ///    [`format_timestamp`]/[`unix_now`]);
+    /// 2. evidence upgrades applied to existing kept records only: each
+    ///    update finds its `(task_id, pointer)` record in that fragment's
+    ///    `evidence_json` and rewrites only the evidence grade, preserving
+    ///    citation, element kind, and ordering. Targets are pruned to kept
+    ///    evidence before reconciliation, so dropped elements never receive
+    ///    updates; route parameters use the same compaction remap for the
+    ///    fixture and its inverse when writing back. Updates whose fragment
+    ///    row or pointer is absent are skipped and counted in
+    ///    [`ProbeAppResult::updates_skipped`]; no new pointer is ever
+    ///    appended;
+    /// 3. requeue tasks, one row per unique `requeue:<target_key>`. When two
+    ///    mismatches share a target, the first witness's payload is kept
+    ///    deterministically (reconciliation order) and later ones are folded
+    ///    into that single task. Terminal (`done`/`excluded`) rows are
+    ///    reopened to `pending` with their lease cleared; existing pending or
+    ///    claimed rows preserve their status and lease.
+    ///
+    /// A runtime preflight failure after the plan is accepted (for example a
+    /// missing `[auth]` environment variable) also persists a finished
+    /// `probe_runs` row whose sanitized summary carries the structured error,
+    /// then returns [`AppError::ProbeRun`].
+    ///
+    /// Uses `std::env::var` for `[auth]` expansion; use
+    /// [`App::probe_with_env`] or [`App::probe_plan_with_env`] to inject a
+    /// deterministic environment lookup.
+    pub fn probe<P: ProbePlanSource>(
+        &mut self,
+        plan: P,
+        options: &ProbeOptions,
+    ) -> Result<ProbeAppResult, AppError> {
+        self.probe_with_env(plan, options, &|name| std::env::var(name).ok())
+    }
+
+    /// Like [`App::probe`] but with an injected environment lookup for
+    /// `[auth]` `${ENV_VAR}` expansion.
+    pub fn probe_with_env<P: ProbePlanSource>(
+        &mut self,
+        plan: P,
+        options: &ProbeOptions,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<ProbeAppResult, AppError> {
+        let repo_root = self
+            .repo_root
+            .clone()
+            .ok_or(AppError::WorkspaceNotOpen { repo_root: None })?;
+        self.require_store_mut()?;
+        let plan = plan
+            .load_probe_plan(&repo_root, options.policy)
+            .map_err(AppError::Probe)?;
+        self.probe_plan_with_env(&plan, options, env)
+    }
+
+    /// Execute an already-loaded [`ProbePlan`] using `std::env::var` for
+    /// `[auth]` expansion.
+    pub fn probe_plan(
+        &mut self,
+        plan: &ProbePlan,
+        options: &ProbeOptions,
+    ) -> Result<ProbeAppResult, AppError> {
+        self.probe_with_env(plan, options, &|name| std::env::var(name).ok())
+    }
+
+    /// Execute an already-loaded [`ProbePlan`] with an injected environment
+    /// lookup for `[auth]` expansion.
+    pub fn probe_plan_with_env(
+        &mut self,
+        plan: &ProbePlan,
+        options: &ProbeOptions,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<ProbeAppResult, AppError> {
+        self.require_store()?;
+        validate_base_url(plan.base_url(), options.policy).map_err(AppError::Probe)?;
+
+        // Validate and prune stored fragments before any HTTP request so a
+        // malformed stored row fails fast with InvalidStoredFragment and
+        // sends no live traffic (and persists no probe_runs row).
+        {
+            let fragments = self.require_store()?.list_verified_fragments()?;
+            let _ = build_probe_fixture(&fragments)?;
+        }
+
+        let started_at = format_timestamp(unix_now());
+        let runner = ProbeRunner::new(options.run.clone());
+        let run = match runner.run(plan, env) {
+            Ok(run) => run,
+            Err(err) => {
+                let summary_json = probe_failure_summary_json(plan, &err)?;
+                let finished_at = format_timestamp(unix_now());
+                let base_url = plan.base_url().to_owned();
+                let store = self.require_store_mut()?;
+                store.with_transaction(|tx| {
+                    let probe_run = ProbeRun {
+                        id: None,
+                        base_url: base_url.clone(),
+                        started_at: started_at.clone(),
+                        finished_at: None,
+                        summary_json: None,
+                    };
+                    let id = tx.insert_probe_run(&probe_run)?;
+                    if !tx.finish_probe_run(id, &finished_at, Some(&summary_json))? {
+                        return Err(StoreError::InvalidValue(format!(
+                            "probe run {id} disappeared during finish"
+                        )));
+                    }
+                    Ok(())
+                })?;
+                return Err(AppError::ProbeRun(err));
+            }
+        };
+
+        let summary = run.summary();
+        let summary_json = run.summary_json()?;
+        let finished_at = format_timestamp(unix_now());
+        let base_url = run.base_url.clone();
+        let mut fixture_error: Option<AppError> = None;
+        let store = self.require_store_mut()?;
+        let outcome = store.with_transaction(|tx| {
+            // Rebuild the fixture and reconcile inside the IMMEDIATE
+            // transaction so evidence updates derive from the latest committed
+            // evidence rather than a pre-HTTP snapshot that a concurrent probe
+            // run may have advanced.
+            let fragments = tx.list_verified_fragments()?;
+            let fixture = match build_probe_fixture(&fragments) {
+                Ok(fixture) => fixture,
+                Err(err) => {
+                    fixture_error = Some(err);
+                    return Ok(None);
+                }
+            };
+            let ProbeFixture {
+                routes,
+                schemas,
+                existing,
+            } = fixture;
+            let schema_map: BTreeMap<String, &SchemaFragment> = schemas
+                .iter()
+                .map(|(name, schema)| (name.clone(), schema))
+                .collect();
+            let mut targets: Vec<ProbeTarget<'_>> = Vec::new();
+            for step in plan.steps() {
+                if let Some((task_id, route)) = routes.iter().find(|(task_id, route)| {
+                    // Route-only match: never use the step-name shortcut when
+                    // selecting a stored route, or the first route would match
+                    // every step with the same name.
+                    ProbeTarget {
+                        step_name: &step.name,
+                        route_task_id: task_id.as_str(),
+                        route,
+                        schemas: BTreeMap::new(),
+                    }
+                    .matches_route(step.method.as_str(), &step.path)
+                }) {
+                    targets.push(ProbeTarget {
+                        step_name: &step.name,
+                        route_task_id: task_id.as_str(),
+                        route,
+                        schemas: schema_map.clone(),
+                    });
+                }
+            }
+            let reconciliation = reconcile_run(&run, &targets, &existing);
+            let probe_run = ProbeRun {
+                id: None,
+                base_url: base_url.clone(),
+                started_at: started_at.clone(),
+                finished_at: None,
+                summary_json: None,
+            };
+            let probe_run_id = tx.insert_probe_run(&probe_run)?;
+            let (updates_applied, updates_skipped) =
+                apply_probe_updates_tx(tx, &reconciliation.updates, &finished_at)?;
+            let requeues_enqueued = enqueue_probe_requeues_tx(tx, &reconciliation.requeues)?;
+            if !tx.finish_probe_run(probe_run_id, &finished_at, Some(&summary_json))? {
+                return Err(StoreError::InvalidValue(format!(
+                    "probe run {probe_run_id} disappeared during finish"
+                )));
+            }
+            Ok(Some((
+                probe_run_id,
+                updates_applied,
+                updates_skipped,
+                requeues_enqueued,
+                reconciliation.confirmed,
+                reconciliation.mismatched,
+                reconciliation.skipped,
+            )))
+        })?;
+        let Some((
+            probe_run_id,
+            updates_applied,
+            updates_skipped,
+            requeues_enqueued,
+            confirmed,
+            mismatched,
+            skipped,
+        )) = outcome
+        else {
+            return Err(fixture_error.unwrap_or_else(|| {
+                AppError::Store(StoreError::InvalidValue(
+                    "probe fixture reconciliation aborted without an error".to_owned(),
+                ))
+            }));
+        };
+
+        Ok(ProbeAppResult {
+            probe_run_id,
+            steps: summary.steps,
+            confirmed,
+            mismatched,
+            skipped,
+            updates_applied,
+            updates_skipped,
+            requeues_enqueued,
+            base_url,
+        })
+    }
+
     /// Compute the workspace scorecard from `state.db`.
     ///
     /// Works on an empty workspace (all counts zero). Breakdowns use
@@ -3243,6 +3671,257 @@ fn parse_evidence(value: &str) -> Option<Evidence> {
     }
 }
 
+/// Build a sanitized summary for a probe run that failed before any HTTP
+/// request (for example a missing `[auth]` environment variable). Never
+/// includes expanded auth values or response data.
+fn probe_failure_summary_json(plan: &ProbePlan, error: &ProbeRunError) -> Result<String, AppError> {
+    let value = serde_json::json!({
+        "base_url": plan.base_url(),
+        "auth_configured": plan.auth().is_some(),
+        "steps": [],
+        "all_statuses_matched": false,
+        "has_errors": true,
+        "error": error,
+    });
+    Ok(serde_json::to_string(&value)?)
+}
+
+/// Pruned, parseable fragment state used by a probe run.
+struct ProbeFixture {
+    routes: Vec<(String, RouteFragment)>,
+    schemas: BTreeMap<String, SchemaFragment>,
+    existing: ExistingEvidence,
+}
+
+/// Load, validate, and prune stored verified fragments for probing.
+///
+/// Every stored row is parsed and validated exactly like assembly does,
+/// pruned to its kept pointer set (compacting route parameters with the same
+/// remap), and its kept evidence grades populate [`ExistingEvidence`].
+/// Dropped elements are excluded from the pruned drafts so reconciliation
+/// cannot upgrade them.
+fn build_probe_fixture(fragments: &[VerifiedFragment]) -> Result<ProbeFixture, AppError> {
+    let mut routes = Vec::new();
+    let mut schemas = BTreeMap::new();
+    let mut existing = ExistingEvidence::new();
+    for row in fragments {
+        let fragment: DraftFragment = serde_json::from_str(&row.fragment_json).map_err(|err| {
+            AppError::InvalidStoredFragment {
+                task_id: row.task_id.clone(),
+                reason: format!("fragment_json: {err}"),
+            }
+        })?;
+        let stored: FragmentEvidence = serde_json::from_str(&row.evidence_json).map_err(|err| {
+            AppError::InvalidStoredFragment {
+                task_id: row.task_id.clone(),
+                reason: format!("evidence_json: {err}"),
+            }
+        })?;
+        validate_stored_fragment_identity(row, &fragment, &stored)?;
+        let original_kept: BTreeSet<String> = stored
+            .kept
+            .iter()
+            .map(|kept| kept.pointer.clone())
+            .collect();
+        let (route_base, parameter_remap) = match &fragment {
+            DraftFragment::Route(route) => (
+                Some(route_pointer(route.method.as_str(), &route.path)),
+                RouteParameterRemap::from_kept(route, &original_kept),
+            ),
+            DraftFragment::Schema(_) => (None, RouteParameterRemap::default()),
+        };
+        for kept in &stored.kept {
+            let grade =
+                parse_evidence(&kept.evidence).ok_or_else(|| AppError::InvalidStoredFragment {
+                    task_id: row.task_id.clone(),
+                    reason: format!("unknown evidence spelling {:?}", kept.evidence),
+                })?;
+            // Key existing evidence in the pruned/compacted pointer space used
+            // by the fixture, matching the same route-parameter remap as the
+            // pruned draft and kept-pointer set.
+            let pointer = match &route_base {
+                Some(base) => parameter_remap.remap_pointer(base, &kept.pointer),
+                None => kept.pointer.clone(),
+            };
+            existing.insert(pointer, grade);
+        }
+        let kept_for_prune: BTreeSet<String> = match &route_base {
+            Some(base) => original_kept
+                .iter()
+                .map(|pointer| parameter_remap.remap_pointer(base, pointer))
+                .collect(),
+            None => original_kept,
+        };
+        if let Some(pruned) = prune_fragment_to_kept(&fragment, &kept_for_prune, &parameter_remap) {
+            match pruned {
+                DraftFragment::Schema(schema) => {
+                    schemas.insert(schema.name.clone(), schema);
+                }
+                DraftFragment::Route(route) => {
+                    routes.push((row.task_id.clone(), *route));
+                }
+            }
+        }
+    }
+    Ok(ProbeFixture {
+        routes,
+        schemas,
+        existing,
+    })
+}
+
+/// Apply one evidence update to a stored kept-record list.
+///
+/// Updates only the matching pointer's evidence grade; citation, element
+/// kind, and record ordering are preserved. Returns `false` when the pointer
+/// is absent (never appends a new pointer).
+#[cfg(test)]
+fn apply_evidence_update(evidence: &mut FragmentEvidence, update: &EvidenceUpdate) -> bool {
+    apply_evidence_update_at(evidence, &update.pointer, update)
+}
+
+fn apply_evidence_update_at(
+    evidence: &mut FragmentEvidence,
+    pointer: &str,
+    update: &EvidenceUpdate,
+) -> bool {
+    let Some(record) = evidence
+        .kept
+        .iter_mut()
+        .find(|record| record.pointer == pointer)
+    else {
+        return false;
+    };
+    record.evidence = update.evidence.clone();
+    true
+}
+
+/// Apply reconciliation evidence updates inside a transaction.
+///
+/// Groups updates by owning task id so each touched fragment row is read,
+/// updated once, and written back with the transaction. Missing fragment rows
+/// and pointers absent from that row's kept records are skipped and counted.
+fn apply_probe_updates_tx(
+    tx: &mut StoreTx<'_>,
+    updates: &[EvidenceUpdate],
+    timestamp: &str,
+) -> Result<(usize, usize), StoreError> {
+    let mut grouped: BTreeMap<&str, Vec<&EvidenceUpdate>> = BTreeMap::new();
+    for update in updates {
+        grouped
+            .entry(update.task_id.as_str())
+            .or_default()
+            .push(update);
+    }
+    let mut applied = 0usize;
+    let mut skipped = 0usize;
+    for (task_id, group) in grouped {
+        let Some(mut row) = tx.get_verified_fragment(task_id)? else {
+            skipped += group.len();
+            continue;
+        };
+        let mut evidence: FragmentEvidence =
+            serde_json::from_str(&row.evidence_json).map_err(|err| {
+                StoreError::InvalidValue(format!(
+                    "invalid stored fragment evidence_json for task {task_id:?}: {err}"
+                ))
+            })?;
+        let fragment: DraftFragment = serde_json::from_str(&row.fragment_json).map_err(|err| {
+            StoreError::InvalidValue(format!(
+                "invalid stored fragment_json for task {task_id:?}: {err}"
+            ))
+        })?;
+        let original_kept: BTreeSet<String> = evidence
+            .kept
+            .iter()
+            .map(|record| record.pointer.clone())
+            .collect();
+        let inverse_remap = match &fragment {
+            DraftFragment::Route(route) => Some((
+                route_pointer(route.method.as_str(), &route.path),
+                RouteParameterRemap::from_kept(route, &original_kept),
+            )),
+            DraftFragment::Schema(_) => None,
+        };
+        let mut changed = false;
+        for update in group {
+            // Probe updates are addressed in the pruned/compacted fixture
+            // pointer space; map route-parameter pointers back to the stored
+            // draft's original parameter index before matching the kept row.
+            let pointer = match &inverse_remap {
+                Some((base, remap)) => remap.unmap_pointer(base, &update.pointer),
+                None => update.pointer.clone(),
+            };
+            if apply_evidence_update_at(&mut evidence, &pointer, update) {
+                applied += 1;
+                changed = true;
+            } else {
+                skipped += 1;
+            }
+        }
+        if changed {
+            row.evidence_json = serde_json::to_string(&evidence).map_err(|err| {
+                StoreError::InvalidValue(format!(
+                    "failed to serialize evidence_json for task {task_id:?}: {err}"
+                ))
+            })?;
+            row.updated_at = timestamp.to_owned();
+            tx.upsert_verified_fragment(&row)?;
+        }
+    }
+    Ok((applied, skipped))
+}
+
+/// Enqueue one pending requeue task per unique `requeue:<target_key>` inside
+/// a transaction.
+///
+/// Later mismatches for the same target are folded into the first witness's
+/// payload (deterministic first-wins merge). Terminal (`done`/`excluded`)
+/// requeue rows are reopened to `pending` with their lease cleared, while an
+/// existing pending or claimed row keeps its status and lease. When the owning
+/// canonical task row is resolvable its discovery source, transport, source
+/// spans, schema index, and (for schema tasks) `source_kind` are copied into
+/// the requeue payload/row.
+fn enqueue_probe_requeues_tx(
+    tx: &mut StoreTx<'_>,
+    requeues: &[ProbeRequeue],
+) -> Result<usize, StoreError> {
+    let mut seen = BTreeSet::new();
+    let mut enqueued = 0usize;
+    for requeue in requeues {
+        let task_id = requeue.requeue_task_id();
+        if !seen.insert(task_id.clone()) {
+            continue;
+        }
+        let mut payload = RequeuePayload::from_probe_requeue(requeue);
+        let mut discovery_source = None;
+        let mut transport = None;
+        if let Some(canonical) = tx.get_task(&requeue.task_id)? {
+            discovery_source = canonical.discovery_source.clone();
+            transport = canonical.transport.clone();
+            if let Some(raw) = canonical.payload_json.as_deref()
+                && let Ok(parsed) = TaskPayload::from_json(raw)
+            {
+                if let TaskPayload::Schema(schema) = &parsed {
+                    payload = payload.with_source_kind(schema.source_kind);
+                }
+                payload.source_spans = parsed.source_spans().clone();
+                payload.schema_index = parsed.schema_index().to_vec();
+            }
+        }
+        let payload_json = TaskPayload::Requeue(payload.clone())
+            .to_json()
+            .map_err(|err| StoreError::InvalidValue(err.to_string()))?;
+        let mut task = Task::pending(task_id, TaskKind::Requeue, payload.target_key.clone());
+        task.transport = transport;
+        task.discovery_source = discovery_source;
+        task.payload_json = Some(payload_json);
+        tx.enqueue_requeue_task(&task)?;
+        enqueued += 1;
+    }
+    Ok(enqueued)
+}
+
 /// Validate that a stored `verified_fragments` row's metadata agrees with
 /// its parsed draft fragment and evidence document before assembly uses it.
 fn validate_stored_fragment_identity(
@@ -3322,6 +4001,12 @@ impl RouteParameterRemap {
         self.old_to_new.get(&old_index).copied()
     }
 
+    fn old_index(&self, new_index: usize) -> Option<usize> {
+        self.old_to_new
+            .iter()
+            .find_map(|(old_index, candidate)| (*candidate == new_index).then_some(*old_index))
+    }
+
     fn remap_pointer(&self, base: &str, pointer: &str) -> String {
         let prefix = format!("{}/", append_token(base, "parameters"));
         let Some(rest) = pointer.strip_prefix(&prefix) else {
@@ -3343,6 +4028,31 @@ impl RouteParameterRemap {
             remapped.push_str(suffix);
         }
         remapped
+    }
+
+    /// Map a compacted parameter pointer back to the stored draft's original
+    /// parameter index before writing evidence updates back to the row.
+    fn unmap_pointer(&self, base: &str, pointer: &str) -> String {
+        let prefix = format!("{}/", append_token(base, "parameters"));
+        let Some(rest) = pointer.strip_prefix(&prefix) else {
+            return pointer.to_owned();
+        };
+        let (new_token, suffix) = match rest.split_once('/') {
+            Some((new, suffix)) => (new, Some(suffix)),
+            None => (rest, None),
+        };
+        let Ok(new_index) = new_token.parse::<usize>() else {
+            return pointer.to_owned();
+        };
+        let Some(old_index) = self.old_index(new_index) else {
+            return pointer.to_owned();
+        };
+        let mut unmapped = append_token(&append_token(base, "parameters"), &old_index.to_string());
+        if let Some(suffix) = suffix {
+            unmapped.push('/');
+            unmapped.push_str(suffix);
+        }
+        unmapped
     }
 
     fn remap_kept_records(&self, base: &str, kept: &mut [KeptElementRecord]) {
@@ -8707,6 +9417,1316 @@ async fn get_runs() -> Json<RunSummary> {
                 < split
                     .find("\"snippetMismatch\"")
                     .expect("snippetMismatch key")
+        );
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use crate::core::fragment::{
+        ParameterDraft, ParameterLocation, PropertyDraft, ResponseDraft, SchemaType,
+    };
+    use crate::io::probe_runner::{ProbeError, ProbePlan, ProbeRunError, RunOptions};
+    use tempfile::tempdir;
+
+    struct TestServer {
+        base_url: String,
+        recorded: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl TestServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(usize) -> (u16, String) + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test server");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let port = listener.local_addr().expect("addr").port();
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let recorded_thread = Arc::clone(&recorded);
+            let stop_thread = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let mut count = 0usize;
+                while !stop_thread.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            let request = read_request_line(&mut stream).unwrap_or_default();
+                            recorded_thread.lock().unwrap().push(request);
+                            let (status, body) = handler(count);
+                            count += 1;
+                            write_json_response(&mut stream, status, &body);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base_url: format!("http://127.0.0.1:{port}"),
+                recorded,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn finish(mut self) -> Vec<String> {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("join server");
+            }
+            self.recorded.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn read_request_line(stream: &mut TcpStream) -> std::io::Result<String> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if buffer.windows(4).any(|window| window == b"\r\n\r\n") || buffer.len() > 16 * 1024 {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&buffer);
+        Ok(text.lines().next().unwrap_or_default().to_owned())
+    }
+
+    fn write_json_response(stream: &mut TcpStream, status: u16, body: &str) {
+        let reason = match status {
+            200 => "OK",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            _ => "Status",
+        };
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn citation() -> Citation {
+        Citation {
+            file: "src/server.rs".to_owned(),
+            start_line: 1,
+            end_line: 1,
+            snippet: "pub struct RunSummary {".to_owned(),
+        }
+    }
+
+    fn schema_fragment(properties: &[(&str, SchemaType, bool)]) -> SchemaFragment {
+        let mut map = BTreeMap::new();
+        for (name, schema_type, required) in properties {
+            map.insert(
+                (*name).to_owned(),
+                PropertyDraft {
+                    schema_type: *schema_type,
+                    required: *required,
+                    citation: citation(),
+                    description: None,
+                    properties: BTreeMap::new(),
+                    items: None,
+                },
+            );
+        }
+        SchemaFragment {
+            task_id: "schema:RunSummary".to_owned(),
+            name: "RunSummary".to_owned(),
+            source_kind: SourceKind::LlmDraft,
+            citation: citation(),
+            description: None,
+            properties: map,
+        }
+    }
+
+    fn route_fragment(
+        schema_ref: Option<&str>,
+        properties: &[(&str, SchemaType, bool)],
+    ) -> RouteFragment {
+        route_fragment_at(Method::Get, "/api/runs", schema_ref, properties)
+    }
+
+    fn route_fragment_at(
+        method: Method,
+        path: &str,
+        schema_ref: Option<&str>,
+        properties: &[(&str, SchemaType, bool)],
+    ) -> RouteFragment {
+        let mut map = BTreeMap::new();
+        for (name, schema_type, required) in properties {
+            map.insert(
+                (*name).to_owned(),
+                PropertyDraft {
+                    schema_type: *schema_type,
+                    required: *required,
+                    citation: citation(),
+                    description: None,
+                    properties: BTreeMap::new(),
+                    items: None,
+                },
+            );
+        }
+        RouteFragment {
+            task_id: format!("route:{} {path}", method.as_str()),
+            method,
+            path: path.to_owned(),
+            transport: Transport::Http,
+            operation_citation: citation(),
+            handler_citation: citation(),
+            summary: None,
+            description: None,
+            security: None,
+            parameters: Vec::new(),
+            request_body: None,
+            responses: BTreeMap::from([(
+                "200".to_owned(),
+                ResponseDraft {
+                    content_type: Some("application/json".to_owned()),
+                    schema_ref: schema_ref.map(str::to_owned),
+                    properties: map,
+                    headers: BTreeMap::new(),
+                    citation: citation(),
+                    description: None,
+                },
+            )]),
+        }
+    }
+
+    fn kept(pointer: String, kind: ElementKind, evidence: Evidence) -> KeptElementRecord {
+        KeptElementRecord {
+            pointer,
+            element_kind: kind.as_str().to_owned(),
+            evidence: evidence.as_str(),
+            citation: Some(citation()),
+        }
+    }
+
+    fn verified_row(
+        task_id: &str,
+        fragment: &DraftFragment,
+        kept_records: Vec<KeptElementRecord>,
+    ) -> VerifiedFragment {
+        let evidence = FragmentEvidence {
+            task_id: task_id.to_owned(),
+            kind: fragment.kind().as_str().to_owned(),
+            target_key: fragment.target_key(),
+            kept: kept_records,
+        };
+        let count = evidence.kept.len();
+        verified_fragment_from_draft(
+            fragment,
+            serde_json::to_string(&evidence).expect("evidence json"),
+            count,
+            format_timestamp(1_000),
+        )
+        .expect("verified fragment")
+    }
+
+    fn route_kept_records(route: &RouteFragment, inline_fields: &[&str]) -> Vec<KeptElementRecord> {
+        let base = route_pointer(route.method.as_str(), &route.path);
+        let mut records = vec![
+            kept(base.clone(), ElementKind::Operation, Evidence::Cited),
+            kept(
+                append_token(&append_token(&base, "responses"), "200"),
+                ElementKind::StatusCode,
+                Evidence::Cited,
+            ),
+        ];
+        for field in inline_fields {
+            records.push(kept(
+                append_token(
+                    &append_token(
+                        &append_token(&append_token(&base, "responses"), "200"),
+                        "properties",
+                    ),
+                    field,
+                ),
+                ElementKind::ResponseField,
+                Evidence::Cited,
+            ));
+        }
+        records
+    }
+
+    fn schema_kept_records(schema: &SchemaFragment, fields: &[&str]) -> Vec<KeptElementRecord> {
+        let base = schema_pointer(&schema.name);
+        let mut records = vec![kept(
+            base.clone(),
+            ElementKind::RequestField,
+            Evidence::Static,
+        )];
+        for field in fields {
+            records.push(kept(
+                append_token(&append_token(&base, "properties"), field),
+                ElementKind::RequestField,
+                Evidence::Static,
+            ));
+        }
+        records
+    }
+
+    fn schema_index_entry() -> Vec<SchemaIndexEntry> {
+        vec![
+            SchemaIndexEntry::new("RunSummary")
+                .with_task_id("schema:RunSummary")
+                .with_citation(citation())
+                .with_source_kind(SourceKind::DeterministicStatic),
+        ]
+    }
+
+    fn seed_canonical_route(app: &mut App) {
+        let input = RouteTaskInput::new(
+            Method::Get,
+            "/api/runs",
+            Transport::Http,
+            DiscoverySource::AdapterStatic,
+            citation(),
+            Some(citation()),
+        )
+        .with_nearby_schema_span("RunSummary", citation());
+        let task = build_route_task(&input, &schema_index_entry()).expect("route task");
+        app.store_mut()
+            .expect("store")
+            .enqueue_task(&task)
+            .expect("enqueue route task");
+    }
+
+    fn seed_canonical_schema(app: &mut App) {
+        let input = SchemaTaskInput::new("RunSummary", SourceKind::LlmDraft, citation())
+            .with_property_span("id", citation());
+        let task = build_schema_task(&input, &schema_index_entry()).expect("schema task");
+        app.store_mut()
+            .expect("store")
+            .enqueue_task(&task)
+            .expect("enqueue schema task");
+    }
+
+    fn seed_row(app: &mut App, row: VerifiedFragment) {
+        app.store_mut()
+            .expect("store")
+            .upsert_verified_fragment(&row)
+            .expect("upsert fragment");
+    }
+
+    fn write_plan(repo: &Path, name: &str, toml: &str) {
+        fs::write(repo.join(name), toml).expect("write plan");
+    }
+
+    fn single_step_plan(base_url: &str) -> String {
+        format!(
+            "base_url = \"{base_url}\"\n[[steps]]\nname = \"get-run\"\nmethod = \"GET\"\npath = \"/api/runs\"\n"
+        )
+    }
+
+    #[test]
+    fn probe_upgrades_route_and_shared_schema_evidence_across_runs() {
+        let dir = tempdir().expect("tempdir");
+        let server = TestServer::start(|_| (200, r#"{"id":"run-1"}"#.to_owned()));
+        write_plan(
+            dir.path(),
+            "nasca.probe.toml",
+            &single_step_plan(&server.base_url),
+        );
+        let mut app = App::init(dir.path()).expect("init");
+        seed_canonical_route(&mut app);
+        seed_canonical_schema(&mut app);
+
+        let schema = schema_fragment(&[("id", SchemaType::String, true)]);
+        let route = route_fragment(Some("RunSummary"), &[]);
+        let schema_draft = DraftFragment::Schema(schema.clone());
+        let route_draft = DraftFragment::Route(Box::new(route.clone()));
+        seed_row(
+            &mut app,
+            verified_row(
+                "schema:RunSummary",
+                &schema_draft,
+                schema_kept_records(&schema, &["id"]),
+            ),
+        );
+        seed_row(
+            &mut app,
+            verified_row(
+                "route:GET /api/runs",
+                &route_draft,
+                route_kept_records(&route, &[]),
+            ),
+        );
+
+        let first = app
+            .probe(Path::new("nasca.probe.toml"), &ProbeOptions::default())
+            .expect("first probe");
+        assert_eq!(first.probe_run_id, 1);
+        assert_eq!(first.base_url, server.base_url);
+        assert_eq!(first.steps.len(), 1);
+        assert_eq!(first.steps[0].status, Some(200));
+        assert!(first.steps[0].status_matched);
+        assert_eq!(first.confirmed, 2);
+        assert_eq!(first.mismatched, 0);
+        assert_eq!(first.skipped, 0);
+        assert_eq!(first.updates_applied, 2);
+        assert_eq!(first.updates_skipped, 0);
+        assert_eq!(first.requeues_enqueued, 0);
+
+        let runs = app.store().expect("store").list_probe_runs().expect("runs");
+        assert_eq!(runs.len(), 1);
+        let summary_json = runs[0].summary_json.as_deref().expect("summary");
+        assert!(runs[0].started_at.ends_with('Z'));
+        assert!(runs[0].finished_at.is_some());
+        assert!(!summary_json.contains("run-1"), "{summary_json}");
+        assert!(summary_json.contains("get-run"), "{summary_json}");
+        assert!(
+            summary_json.contains("\"auth_configured\":false"),
+            "{summary_json}"
+        );
+
+        let route_row = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("route:GET /api/runs")
+            .expect("row")
+            .expect("exists");
+        let route_evidence: FragmentEvidence =
+            serde_json::from_str(&route_row.evidence_json).expect("evidence");
+        let status_pointer = append_token(
+            &append_token(&route_pointer("GET", "/api/runs"), "responses"),
+            "200",
+        );
+        let status_record = route_evidence
+            .kept
+            .iter()
+            .find(|record| record.pointer == status_pointer)
+            .expect("status record");
+        assert_eq!(status_record.evidence, "observed:1");
+        assert_eq!(status_record.element_kind, "statusCode");
+        assert_eq!(status_record.citation, Some(citation()));
+        assert_eq!(
+            route_evidence
+                .kept
+                .iter()
+                .map(|r| r.pointer.clone())
+                .collect::<Vec<_>>(),
+            vec![route_pointer("GET", "/api/runs"), status_pointer.clone()]
+        );
+
+        let schema_row = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("schema:RunSummary")
+            .expect("row")
+            .expect("exists");
+        let schema_evidence: FragmentEvidence =
+            serde_json::from_str(&schema_row.evidence_json).expect("evidence");
+        let id_pointer = append_token(
+            &append_token(&schema_pointer("RunSummary"), "properties"),
+            "id",
+        );
+        let id_record = schema_evidence
+            .kept
+            .iter()
+            .find(|record| record.pointer == id_pointer)
+            .expect("id record");
+        assert_eq!(id_record.evidence, "observed:1");
+        assert_eq!(id_record.element_kind, "requestField");
+        assert_eq!(id_record.citation, Some(citation()));
+
+        let second = app
+            .probe(Path::new("nasca.probe.toml"), &ProbeOptions::default())
+            .expect("second probe");
+        assert_eq!(second.probe_run_id, 2);
+        assert_eq!(second.confirmed, 2);
+        assert_eq!(second.updates_applied, 2);
+        assert_eq!(
+            app.store()
+                .expect("store")
+                .list_probe_runs()
+                .expect("runs")
+                .len(),
+            2
+        );
+
+        let route_row = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("route:GET /api/runs")
+            .expect("row")
+            .expect("exists");
+        let route_evidence: FragmentEvidence =
+            serde_json::from_str(&route_row.evidence_json).expect("evidence");
+        assert_eq!(
+            route_evidence
+                .kept
+                .iter()
+                .find(|record| record.pointer == status_pointer)
+                .expect("status")
+                .evidence,
+            "observed:2"
+        );
+        let schema_row = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("schema:RunSummary")
+            .expect("row")
+            .expect("exists");
+        let schema_evidence: FragmentEvidence =
+            serde_json::from_str(&schema_row.evidence_json).expect("evidence");
+        assert_eq!(
+            schema_evidence
+                .kept
+                .iter()
+                .find(|record| record.pointer == id_pointer)
+                .expect("id")
+                .evidence,
+            "observed:2"
+        );
+
+        let requests = server.finish();
+        assert_eq!(
+            requests,
+            vec!["GET /api/runs HTTP/1.1", "GET /api/runs HTTP/1.1"]
+        );
+    }
+
+    #[test]
+    fn probe_refuses_remote_without_both_flags_and_records_preflight_failure() {
+        let dir = tempdir().expect("tempdir");
+        let mut app = App::init(dir.path()).expect("init");
+        write_plan(
+            dir.path(),
+            "nasca.probe.toml",
+            "base_url = \"http://example.com:8080\"\n[[steps]]\nname = \"get\"\nmethod = \"GET\"\npath = \"/\"\n",
+        );
+
+        let err = app
+            .probe(Path::new("nasca.probe.toml"), &ProbeOptions::default())
+            .expect_err("remote must be refused");
+        match err {
+            AppError::Probe(ProbeError::RemoteNotAllowed { host }) => {
+                assert_eq!(host, "example.com");
+            }
+            other => panic!("expected RemoteNotAllowed, got {other:?}"),
+        }
+        assert!(
+            app.store()
+                .expect("store")
+                .list_probe_runs()
+                .expect("runs")
+                .is_empty(),
+            "refused remote plan must not persist a probe run"
+        );
+
+        let allow_only = ProbeOptions {
+            run: RunOptions::default(),
+            policy: BaseUrlPolicy::new(true, false),
+        };
+        let err = app
+            .probe(Path::new("nasca.probe.toml"), &allow_only)
+            .expect_err("remote without confirmation");
+        assert!(matches!(
+            err,
+            AppError::Probe(ProbeError::RemoteConfirmationRequired { .. })
+        ));
+        assert!(
+            app.store()
+                .expect("store")
+                .list_probe_runs()
+                .expect("runs")
+                .is_empty()
+        );
+
+        // A loaded plan is rechecked against the caller's policy too.
+        let loaded = ProbePlan::from_toml_str_with_policy(
+            "base_url = \"http://example.com:8080\"\n[[steps]]\nname = \"get\"\nmethod = \"GET\"\npath = \"/\"\n",
+            BaseUrlPolicy::new(true, true),
+        )
+        .expect("remote plan under permissive policy");
+        let err = app
+            .probe(&loaded, &ProbeOptions::default())
+            .expect_err("options policy still refuses remote");
+        assert!(matches!(
+            err,
+            AppError::Probe(ProbeError::RemoteNotAllowed { .. })
+        ));
+        assert!(
+            app.store()
+                .expect("store")
+                .list_probe_runs()
+                .expect("runs")
+                .is_empty()
+        );
+
+        // Preflight failure after plan acceptance still persists a run row.
+        let auth_plan = ProbePlan::from_toml_str_with_policy(
+            "base_url = \"http://127.0.0.1:9\"\n[auth]\nheader = \"Authorization\"\nvalue = \"Bearer ${NASCA_TEST_MISSING_TOKEN}\"\n[[steps]]\nname = \"get\"\nmethod = \"GET\"\npath = \"/\"\n",
+            BaseUrlPolicy::LOCAL_ONLY,
+        )
+        .expect("local auth plan");
+        let err = app
+            .probe_plan_with_env(&auth_plan, &ProbeOptions::default(), &|_| None)
+            .expect_err("missing env");
+        match err {
+            AppError::ProbeRun(ProbeRunError::MissingEnvVar { var }) => {
+                assert_eq!(var, "NASCA_TEST_MISSING_TOKEN");
+            }
+            other => panic!("expected MissingEnvVar, got {other:?}"),
+        }
+        let runs = app.store().expect("store").list_probe_runs().expect("runs");
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].finished_at.is_some());
+        let summary = runs[0].summary_json.as_deref().expect("failure summary");
+        assert!(summary.contains("missing_env_var"), "{summary}");
+        assert!(summary.contains("NASCA_TEST_MISSING_TOKEN"), "{summary}");
+        assert!(!summary.contains("Bearer "), "{summary}");
+    }
+
+    #[test]
+    fn probe_mismatch_collisions_enqueue_one_requeue_with_first_payload_and_sanitized_body() {
+        let dir = tempdir().expect("tempdir");
+        let server = TestServer::start(|_| {
+            (
+                200,
+                r#"{"alpha":"wrong","beta":42,"token":"supersecret-value"}"#.to_owned(),
+            )
+        });
+        write_plan(
+            dir.path(),
+            "nasca.probe.toml",
+            &single_step_plan(&server.base_url),
+        );
+        let mut app = App::init(dir.path()).expect("init");
+        seed_canonical_route(&mut app);
+
+        let route = route_fragment(
+            None,
+            &[
+                ("alpha", SchemaType::Integer, true),
+                ("beta", SchemaType::String, true),
+            ],
+        );
+        let route_draft = DraftFragment::Route(Box::new(route.clone()));
+        seed_row(
+            &mut app,
+            verified_row(
+                "route:GET /api/runs",
+                &route_draft,
+                route_kept_records(&route, &["alpha", "beta"]),
+            ),
+        );
+
+        let result = app
+            .probe(Path::new("nasca.probe.toml"), &ProbeOptions::default())
+            .expect("probe completes despite mismatches");
+        assert_eq!(result.mismatched, 3);
+        assert_eq!(result.confirmed, 1);
+        assert_eq!(result.updates_applied, 1);
+        assert_eq!(result.requeues_enqueued, 1);
+
+        let tasks = app
+            .store()
+            .expect("store")
+            .list_tasks(Some(TaskKind::Requeue), None)
+            .expect("requeues");
+        assert_eq!(tasks.len(), 1);
+        let task = &tasks[0];
+        assert_eq!(task.id, "requeue:GET /api/runs");
+        assert_eq!(task.kind, TaskKind::Requeue);
+        assert_eq!(task.target_key, "GET /api/runs");
+        assert_eq!(task.status, TaskStatus::Pending);
+        assert_eq!(task.discovery_source.as_deref(), Some("adapter_static"));
+        assert_eq!(task.transport.as_deref(), Some("http"));
+
+        let payload = match TaskPayload::from_json(task.payload_json.as_deref().expect("payload"))
+            .expect("parse payload")
+        {
+            TaskPayload::Requeue(payload) => payload,
+            other => panic!("expected requeue payload, got {other:?}"),
+        };
+        let base = route_pointer("GET", "/api/runs");
+        let alpha_pointer = append_token(
+            &append_token(
+                &append_token(&append_token(&base, "responses"), "200"),
+                "properties",
+            ),
+            "alpha",
+        );
+        assert_eq!(payload.task_id, "requeue:GET /api/runs");
+        assert_eq!(payload.target_key, "GET /api/runs");
+        assert_eq!(payload.reason, "typeMismatch");
+        assert_eq!(payload.pointer.as_deref(), Some(alpha_pointer.as_str()));
+        assert_eq!(payload.element_kind.as_deref(), Some("responseField"));
+        assert_eq!(payload.expected.as_deref(), Some("int"));
+        assert_eq!(payload.observed.as_deref(), Some("string"));
+        assert_eq!(payload.http_status, Some(200));
+        let response_json = payload.response_json.as_deref().expect("response json");
+        assert!(response_json.contains("[redacted]"), "{response_json}");
+        assert!(
+            !response_json.contains("supersecret-value"),
+            "{response_json}"
+        );
+        assert_eq!(
+            payload.canonical_task_id.as_deref(),
+            Some("route:GET /api/runs")
+        );
+        assert_eq!(payload.canonical_kind.as_deref(), Some("route"));
+        assert!(payload.source_kind.is_none());
+        assert!(payload.source_spans.route_span.is_some());
+        assert!(payload.source_spans.handler_span.is_some());
+        assert_eq!(payload.schema_index.len(), 1);
+        assert_eq!(payload.schema_index[0].name, "RunSummary");
+
+        let route_row = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("route:GET /api/runs")
+            .expect("row")
+            .expect("exists");
+        let route_evidence: FragmentEvidence =
+            serde_json::from_str(&route_row.evidence_json).expect("evidence");
+        let status_pointer = append_token(&append_token(&base, "responses"), "200");
+        assert_eq!(
+            route_evidence
+                .kept
+                .iter()
+                .find(|record| record.pointer == status_pointer)
+                .expect("status")
+                .evidence,
+            "observed:1"
+        );
+        for record in &route_evidence.kept {
+            if record.pointer.contains("/properties/") {
+                assert_eq!(record.evidence, "cited");
+            }
+        }
+        let run_summary = app.store().expect("store").list_probe_runs().expect("runs")[0]
+            .summary_json
+            .clone()
+            .expect("summary");
+        assert!(!run_summary.contains("supersecret-value"), "{run_summary}");
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn probe_dropped_schema_property_is_pruned_and_requeue_carries_schema_source_kind() {
+        let dir = tempdir().expect("tempdir");
+        let server = TestServer::start(|_| (200, r#"{"id":"ok","ghost":5}"#.to_owned()));
+        write_plan(
+            dir.path(),
+            "nasca.probe.toml",
+            &single_step_plan(&server.base_url),
+        );
+        let mut app = App::init(dir.path()).expect("init");
+        seed_canonical_schema(&mut app);
+
+        let schema = schema_fragment(&[
+            ("id", SchemaType::String, true),
+            ("ghost", SchemaType::Integer, true),
+        ]);
+        // `ghost` is present in the stored draft but NOT in kept evidence:
+        // assembly/probing must prune it, never upgrade it.
+        let schema_draft = DraftFragment::Schema(schema.clone());
+        seed_row(
+            &mut app,
+            verified_row(
+                "schema:RunSummary",
+                &schema_draft,
+                schema_kept_records(&schema, &["id"]),
+            ),
+        );
+        let route = route_fragment(Some("RunSummary"), &[]);
+        let route_draft = DraftFragment::Route(Box::new(route.clone()));
+        seed_row(
+            &mut app,
+            verified_row(
+                "route:GET /api/runs",
+                &route_draft,
+                route_kept_records(&route, &[]),
+            ),
+        );
+
+        let result = app
+            .probe(Path::new("nasca.probe.toml"), &ProbeOptions::default())
+            .expect("probe");
+        assert_eq!(result.confirmed, 2);
+        assert_eq!(result.mismatched, 1);
+        assert_eq!(result.updates_applied, 2);
+        assert_eq!(result.updates_skipped, 0);
+        assert_eq!(result.requeues_enqueued, 1);
+
+        let schema_row = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("schema:RunSummary")
+            .expect("row")
+            .expect("exists");
+        let schema_evidence: FragmentEvidence =
+            serde_json::from_str(&schema_row.evidence_json).expect("evidence");
+        let base = schema_pointer("RunSummary");
+        let ghost_pointer = append_token(&append_token(&base, "properties"), "ghost");
+        assert!(
+            schema_evidence
+                .kept
+                .iter()
+                .all(|record| record.pointer != ghost_pointer),
+            "dropped pointer must never be appended"
+        );
+        assert_eq!(schema_evidence.kept.len(), 2);
+        let id_pointer = append_token(&append_token(&base, "properties"), "id");
+        assert_eq!(
+            schema_evidence
+                .kept
+                .iter()
+                .find(|record| record.pointer == id_pointer)
+                .expect("id")
+                .evidence,
+            "observed:1"
+        );
+
+        let task = app
+            .store()
+            .expect("store")
+            .get_task("requeue:RunSummary")
+            .expect("get task")
+            .expect("requeue exists");
+        assert_eq!(task.status, TaskStatus::Pending);
+        let payload = match TaskPayload::from_json(task.payload_json.as_deref().expect("payload"))
+            .expect("parse payload")
+        {
+            TaskPayload::Requeue(payload) => payload,
+            other => panic!("expected requeue payload, got {other:?}"),
+        };
+        assert_eq!(payload.reason, "undocumentedField");
+        assert_eq!(payload.pointer.as_deref(), Some(ghost_pointer.as_str()));
+        assert_eq!(
+            payload.canonical_task_id.as_deref(),
+            Some("schema:RunSummary")
+        );
+        assert_eq!(payload.canonical_kind.as_deref(), Some("schema"));
+        assert_eq!(payload.source_kind, Some(SourceKind::LlmDraft));
+        assert!(payload.source_spans.declaration_span.is_some());
+        assert_eq!(payload.schema_index.len(), 1);
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn probe_update_skips_missing_row_and_pointer_without_appending() {
+        let dir = tempdir().expect("tempdir");
+        let mut app = App::init(dir.path()).expect("init");
+        let route = route_fragment(None, &[]);
+        let route_draft = DraftFragment::Route(Box::new(route.clone()));
+        let row = verified_row(
+            "route:GET /api/runs",
+            &route_draft,
+            route_kept_records(&route, &[]),
+        );
+        let original_evidence = row.evidence_json.clone();
+        seed_row(&mut app, row);
+
+        let updates = vec![
+            EvidenceUpdate {
+                task_id: "route:GET /api/runs".to_owned(),
+                pointer: "/paths/GET ~1api~1runs/responses/200/properties/missing".to_owned(),
+                element_kind: "responseField".to_owned(),
+                evidence: "observed:1".to_owned(),
+                citation: Some(citation()),
+            },
+            EvidenceUpdate {
+                task_id: "route:missing".to_owned(),
+                pointer: "/paths/GET ~1missing".to_owned(),
+                element_kind: "operation".to_owned(),
+                evidence: "observed:1".to_owned(),
+                citation: None,
+            },
+        ];
+
+        let mut evidence = FragmentEvidence {
+            task_id: "route:GET /api/runs".to_owned(),
+            kind: "route".to_owned(),
+            target_key: "GET /api/runs".to_owned(),
+            kept: route_kept_records(&route, &[]),
+        };
+        let before = evidence.clone();
+        assert!(!apply_evidence_update(&mut evidence, &updates[0]));
+        assert_eq!(evidence, before);
+
+        let (applied, skipped) = app
+            .store_mut()
+            .expect("store")
+            .with_transaction(|tx| apply_probe_updates_tx(tx, &updates, "2026-01-01T00:00:00Z"))
+            .expect("apply updates");
+        assert_eq!((applied, skipped), (0, 2));
+        let stored = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("route:GET /api/runs")
+            .expect("row")
+            .expect("exists");
+        assert_eq!(stored.evidence_json, original_evidence);
+    }
+
+    #[test]
+    fn probe_matches_each_step_to_its_own_route_and_skips_unmatched() {
+        let dir = tempdir().expect("tempdir");
+        let server = TestServer::start(|index| match index {
+            0 => (200, r#"{"id":"run-ok"}"#.to_owned()),
+            1 => (500, r#"{"error":"boom"}"#.to_owned()),
+            _ => (200, r#"{"id":"ignored"}"#.to_owned()),
+        });
+        write_plan(
+            dir.path(),
+            "nasca.probe.toml",
+            &format!(
+                "base_url = \"{}\"\n\
+                 [[steps]]\nname = \"get-run\"\nmethod = \"GET\"\npath = \"/api/runs\"\n\
+                 [[steps]]\nname = \"get-thing\"\nmethod = \"GET\"\npath = \"/api/things\"\n\
+                 [[steps]]\nname = \"get-missing\"\nmethod = \"GET\"\npath = \"/api/missing\"\n",
+                server.base_url
+            ),
+        );
+        let mut app = App::init(dir.path()).expect("init");
+
+        let route_a = route_fragment(None, &[("id", SchemaType::String, true)]);
+        let route_a_draft = DraftFragment::Route(Box::new(route_a.clone()));
+        seed_row(
+            &mut app,
+            verified_row(
+                "route:GET /api/runs",
+                &route_a_draft,
+                route_kept_records(&route_a, &["id"]),
+            ),
+        );
+        let route_b = route_fragment_at(Method::Get, "/api/things", None, &[]);
+        let route_b_draft = DraftFragment::Route(Box::new(route_b.clone()));
+        seed_row(
+            &mut app,
+            verified_row(
+                "route:GET /api/things",
+                &route_b_draft,
+                route_kept_records(&route_b, &[]),
+            ),
+        );
+
+        let result = app
+            .probe(Path::new("nasca.probe.toml"), &ProbeOptions::default())
+            .expect("probe");
+        assert_eq!(result.steps.len(), 3);
+        assert_eq!(result.confirmed, 2);
+        assert_eq!(result.mismatched, 1);
+        assert_eq!(result.skipped, 1);
+        assert_eq!(result.updates_applied, 2);
+        assert_eq!(result.updates_skipped, 0);
+        assert_eq!(result.requeues_enqueued, 1);
+
+        let base_a = route_pointer("GET", "/api/runs");
+        let status_a = append_token(&append_token(&base_a, "responses"), "200");
+        let id_a = append_token(&append_token(&status_a, "properties"), "id");
+        let row_a = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("route:GET /api/runs")
+            .expect("row")
+            .expect("exists");
+        let evidence_a: FragmentEvidence =
+            serde_json::from_str(&row_a.evidence_json).expect("evidence a");
+        assert_eq!(
+            evidence_a
+                .kept
+                .iter()
+                .find(|record| record.pointer == status_a)
+                .expect("status a")
+                .evidence,
+            "observed:1"
+        );
+        assert_eq!(
+            evidence_a
+                .kept
+                .iter()
+                .find(|record| record.pointer == id_a)
+                .expect("id a")
+                .evidence,
+            "observed:1"
+        );
+
+        let row_b = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("route:GET /api/things")
+            .expect("row")
+            .expect("exists");
+        let evidence_b: FragmentEvidence =
+            serde_json::from_str(&row_b.evidence_json).expect("evidence b");
+        assert!(
+            evidence_b
+                .kept
+                .iter()
+                .all(|record| record.evidence == "cited"),
+            "route B must not be upgraded by route A's matching step"
+        );
+
+        let task = app
+            .store()
+            .expect("store")
+            .get_task("requeue:GET /api/things")
+            .expect("get task")
+            .expect("route B requeue exists");
+        assert_eq!(task.status, TaskStatus::Pending);
+        let payload = match TaskPayload::from_json(task.payload_json.as_deref().expect("payload"))
+            .expect("parse payload")
+        {
+            TaskPayload::Requeue(payload) => payload,
+            other => panic!("expected requeue payload, got {other:?}"),
+        };
+        assert_eq!(
+            payload.canonical_task_id.as_deref(),
+            Some("route:GET /api/things")
+        );
+
+        let requests = server.finish();
+        assert_eq!(
+            requests,
+            vec![
+                "GET /api/runs HTTP/1.1",
+                "GET /api/things HTTP/1.1",
+                "GET /api/missing HTTP/1.1",
+            ]
+        );
+    }
+
+    #[test]
+    fn probe_reconciles_against_evidence_committed_during_http_run() {
+        let dir = tempdir().expect("tempdir");
+        let repo_path = dir.path().to_path_buf();
+        let server = TestServer::start(move |_| {
+            let mut store =
+                Store::open_workspace(&repo_path).expect("open second store connection");
+            let mut row = store
+                .get_verified_fragment("route:GET /api/runs")
+                .expect("get fragment")
+                .expect("fragment exists");
+            let mut evidence: FragmentEvidence =
+                serde_json::from_str(&row.evidence_json).expect("evidence");
+            let status = append_token(
+                &append_token(&route_pointer("GET", "/api/runs"), "responses"),
+                "200",
+            );
+            for record in &mut evidence.kept {
+                if record.pointer == status {
+                    record.evidence = "observed:1".to_owned();
+                }
+            }
+            row.evidence_json = serde_json::to_string(&evidence).expect("serialize evidence");
+            store
+                .upsert_verified_fragment(&row)
+                .expect("commit concurrent evidence bump");
+            (200, r#"{"id":"run-ok"}"#.to_owned())
+        });
+        write_plan(
+            dir.path(),
+            "nasca.probe.toml",
+            &single_step_plan(&server.base_url),
+        );
+        let mut app = App::init(dir.path()).expect("init");
+        let route = route_fragment(None, &[("id", SchemaType::String, true)]);
+        let route_draft = DraftFragment::Route(Box::new(route.clone()));
+        seed_row(
+            &mut app,
+            verified_row(
+                "route:GET /api/runs",
+                &route_draft,
+                route_kept_records(&route, &["id"]),
+            ),
+        );
+
+        let result = app
+            .probe(Path::new("nasca.probe.toml"), &ProbeOptions::default())
+            .expect("probe");
+        assert_eq!(result.confirmed, 2);
+        assert_eq!(result.mismatched, 0);
+        assert_eq!(result.updates_applied, 2);
+
+        let base = route_pointer("GET", "/api/runs");
+        let status_pointer = append_token(&append_token(&base, "responses"), "200");
+        let id_pointer = append_token(&append_token(&status_pointer, "properties"), "id");
+        let row = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("route:GET /api/runs")
+            .expect("row")
+            .expect("exists");
+        let evidence: FragmentEvidence =
+            serde_json::from_str(&row.evidence_json).expect("evidence");
+        assert_eq!(
+            evidence
+                .kept
+                .iter()
+                .find(|record| record.pointer == status_pointer)
+                .expect("status")
+                .evidence,
+            "observed:2",
+            "stale pre-HTTP snapshot must not overwrite the concurrent observed:1 bump"
+        );
+        assert_eq!(
+            evidence
+                .kept
+                .iter()
+                .find(|record| record.pointer == id_pointer)
+                .expect("id")
+                .evidence,
+            "observed:1"
+        );
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn probe_rerun_reopens_done_requeue_task_with_new_payload() {
+        let dir = tempdir().expect("tempdir");
+        let server = TestServer::start(|index| match index {
+            0 => (200, r#"{"alpha":"wrong"}"#.to_owned()),
+            _ => (200, r#"{"alpha":true}"#.to_owned()),
+        });
+        write_plan(
+            dir.path(),
+            "nasca.probe.toml",
+            &single_step_plan(&server.base_url),
+        );
+        let mut app = App::init(dir.path()).expect("init");
+        let route = route_fragment(None, &[("alpha", SchemaType::Integer, true)]);
+        let route_draft = DraftFragment::Route(Box::new(route.clone()));
+        seed_row(
+            &mut app,
+            verified_row(
+                "route:GET /api/runs",
+                &route_draft,
+                route_kept_records(&route, &["alpha"]),
+            ),
+        );
+
+        let first = app
+            .probe(Path::new("nasca.probe.toml"), &ProbeOptions::default())
+            .expect("first probe");
+        assert_eq!(first.requeues_enqueued, 1);
+        let task = app
+            .store()
+            .expect("store")
+            .get_task("requeue:GET /api/runs")
+            .expect("get task")
+            .expect("requeue exists");
+        assert_eq!(task.status, TaskStatus::Pending);
+        let first_payload =
+            match TaskPayload::from_json(task.payload_json.as_deref().expect("payload"))
+                .expect("parse payload")
+            {
+                TaskPayload::Requeue(payload) => payload,
+                other => panic!("expected requeue payload, got {other:?}"),
+            };
+        assert_eq!(first_payload.observed.as_deref(), Some("string"));
+
+        let batch = app
+            .store_mut()
+            .expect("store")
+            .claim_batch_at(Some(TaskKind::Requeue), 1, 300, 1_000)
+            .expect("claim requeue");
+        assert_eq!(batch.tasks.len(), 1);
+        assert_eq!(batch.tasks[0].id, "requeue:GET /api/runs");
+        assert!(
+            app.store_mut()
+                .expect("store")
+                .mark_done_for_claim("requeue:GET /api/runs", &batch.claim_id)
+                .expect("mark done")
+        );
+        let done = app
+            .store()
+            .expect("store")
+            .get_task("requeue:GET /api/runs")
+            .expect("get task")
+            .expect("requeue exists");
+        assert_eq!(done.status, TaskStatus::Done);
+
+        let second = app
+            .probe(Path::new("nasca.probe.toml"), &ProbeOptions::default())
+            .expect("second probe");
+        assert_eq!(second.requeues_enqueued, 1);
+        let reopened = app
+            .store()
+            .expect("store")
+            .get_task("requeue:GET /api/runs")
+            .expect("get task")
+            .expect("requeue exists");
+        assert_eq!(reopened.status, TaskStatus::Pending);
+        assert_eq!(reopened.claim_id, None);
+        assert_eq!(reopened.claimed_at, None);
+        let second_payload =
+            match TaskPayload::from_json(reopened.payload_json.as_deref().expect("payload"))
+                .expect("parse payload")
+            {
+                TaskPayload::Requeue(payload) => payload,
+                other => panic!("expected requeue payload, got {other:?}"),
+            };
+        assert_eq!(second_payload.reason, "typeMismatch");
+        assert_eq!(second_payload.observed.as_deref(), Some("bool"));
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn probe_rejects_malformed_stored_fragment_before_http() {
+        let dir = tempdir().expect("tempdir");
+        let server = TestServer::start(|_| (200, r#"{"id":"run-ok"}"#.to_owned()));
+        write_plan(
+            dir.path(),
+            "nasca.probe.toml",
+            &single_step_plan(&server.base_url),
+        );
+        let mut app = App::init(dir.path()).expect("init");
+        let route = route_fragment(None, &[]);
+        let route_draft = DraftFragment::Route(Box::new(route.clone()));
+        let mut row = verified_row(
+            "route:GET /api/runs",
+            &route_draft,
+            route_kept_records(&route, &[]),
+        );
+        row.fragment_json = "{not valid json".to_owned();
+        seed_row(&mut app, row);
+
+        let err = app
+            .probe(Path::new("nasca.probe.toml"), &ProbeOptions::default())
+            .expect_err("malformed stored fragment must fail");
+        match err {
+            AppError::InvalidStoredFragment { task_id, .. } => {
+                assert_eq!(task_id, "route:GET /api/runs");
+            }
+            other => panic!("expected InvalidStoredFragment, got {other:?}"),
+        }
+        assert!(
+            server.finish().is_empty(),
+            "malformed stored fragment must fail before any HTTP request"
+        );
+        assert!(
+            app.store()
+                .expect("store")
+                .list_probe_runs()
+                .expect("runs")
+                .is_empty(),
+            "malformed stored fragment must not persist a probe run"
+        );
+    }
+
+    #[test]
+    fn probe_fixture_remaps_parameter_evidence_and_unmaps_writes() {
+        let dir = tempdir().expect("tempdir");
+        let mut app = App::init(dir.path()).expect("init");
+        let mut route = route_fragment(None, &[]);
+        route.parameters = vec![
+            ParameterDraft {
+                name: "dropped".to_owned(),
+                location: ParameterLocation::Query,
+                required: false,
+                schema_type: SchemaType::Integer,
+                citation: citation(),
+                description: None,
+            },
+            ParameterDraft {
+                name: "kept".to_owned(),
+                location: ParameterLocation::Query,
+                required: false,
+                schema_type: SchemaType::Integer,
+                citation: citation(),
+                description: Some("Kept parameter.".to_owned()),
+            },
+        ];
+        let base = route_pointer("GET", "/api/runs");
+        let old_p1 = append_token(&append_token(&base, "parameters"), "1");
+        let old_p1_desc = append_token(&old_p1, "description");
+        let mut records = route_kept_records(&route, &[]);
+        records.push(kept(
+            old_p1.clone(),
+            ElementKind::Param,
+            Evidence::Observed(1),
+        ));
+        records.push(kept(
+            old_p1_desc.clone(),
+            ElementKind::Description,
+            Evidence::Inferred,
+        ));
+        let route_draft = DraftFragment::Route(Box::new(route.clone()));
+        let row = verified_row("route:GET /api/runs", &route_draft, records);
+
+        let fixture = build_probe_fixture(std::slice::from_ref(&row)).expect("fixture");
+        assert_eq!(fixture.routes.len(), 1);
+        assert_eq!(fixture.routes[0].1.parameters.len(), 1);
+        assert_eq!(fixture.routes[0].1.parameters[0].name, "kept");
+        let new_p0 = append_token(&append_token(&base, "parameters"), "0");
+        let new_p0_desc = append_token(&new_p0, "description");
+        assert_eq!(fixture.existing.get(&new_p0), Some(&Evidence::Observed(1)));
+        assert_eq!(
+            fixture.existing.get(&new_p0_desc),
+            Some(&Evidence::Inferred)
+        );
+        assert!(!fixture.existing.contains_key(&old_p1));
+        assert!(!fixture.existing.contains_key(&old_p1_desc));
+
+        seed_row(&mut app, row);
+        let updates = vec![EvidenceUpdate {
+            task_id: "route:GET /api/runs".to_owned(),
+            pointer: new_p0.clone(),
+            element_kind: "param".to_owned(),
+            evidence: "observed:2".to_owned(),
+            citation: Some(citation()),
+        }];
+        let (applied, skipped) = app
+            .store_mut()
+            .expect("store")
+            .with_transaction(|tx| apply_probe_updates_tx(tx, &updates, "2026-01-01T00:00:00Z"))
+            .expect("apply updates");
+        assert_eq!((applied, skipped), (1, 0));
+        let stored = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("route:GET /api/runs")
+            .expect("row")
+            .expect("exists");
+        let evidence: FragmentEvidence =
+            serde_json::from_str(&stored.evidence_json).expect("evidence");
+        assert_eq!(
+            evidence
+                .kept
+                .iter()
+                .find(|record| record.pointer == old_p1)
+                .expect("original parameter 1 record")
+                .evidence,
+            "observed:2"
+        );
+        assert!(
+            evidence.kept.iter().all(|record| record.pointer != new_p0),
+            "compacted pointer must be unmapped back to the stored index"
         );
     }
 }

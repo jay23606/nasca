@@ -311,6 +311,94 @@ fn assert_error_tool_result(result: &Value, expected_code: &str) -> Value {
     structured
 }
 
+struct LocalMcpProbeServer {
+    base_url: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl LocalMcpProbeServer {
+    fn start(body: &str) -> Self {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind local server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop_thread = Arc::clone(&stop);
+        let hits_thread = Arc::clone(&hits);
+        let body = body.to_owned();
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut buffer = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(read) => {
+                                    buffer.extend_from_slice(&chunk[..read]);
+                                    if buffer.windows(4).any(|w| w == b"\r\n\r\n")
+                                        || buffer.len() > 16 * 1024
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        hits_thread.fetch_add(1, Ordering::SeqCst);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            stop,
+            handle: Some(handle),
+            hits,
+        }
+    }
+
+    fn finish(mut self) -> usize {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for LocalMcpProbeServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[test]
 fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
     let (_dir, repo) = axum_repo();
@@ -418,11 +506,18 @@ fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
     let wrong_type = server.call_tool(9, "nasca_next", json!({ "batch": "many" }));
     assert_error_tool_result(&wrong_type, "invalid_arguments");
 
-    // Reserved tools return explicit not_implemented errors rather than crashing.
+    // nacsa_check stays a structured not_implemented placeholder; nasca_probe
+    // is wired and reports a structured probe_error when its plan is missing.
     let check = server.call_tool(10, "nasca_check", json!({}));
     assert_error_tool_result(&check, "not_implemented");
     let probe = server.call_tool(11, "nasca_probe", json!({}));
-    assert_error_tool_result(&probe, "not_implemented");
+    let missing_plan = assert_error_tool_result(&probe, "probe_error");
+    assert!(
+        missing_plan["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("nasca.probe.toml")),
+        "{missing_plan}"
+    );
 
     // The server is still healthy after error calls.
     let report_again = server.call_tool(12, "nasca_report", json!({}));
@@ -531,6 +626,51 @@ fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
         json!({ "name": "nasca_unknown", "arguments": {} }),
     );
     assert_eq!(unknown["error"]["code"], json!(-32602), "{unknown}");
+
+    // Live probe success path over NDJSON using a plan file in the repo and a
+    // deterministic local HTTP server.
+    let probe_server = LocalMcpProbeServer::start("{}");
+    std::fs::write(
+        repo.join("nasca.probe.toml"),
+        format!(
+            "base_url = \"{}\"\n[[steps]]\nname = \"get-runs\"\nmethod = \"GET\"\npath = \"/api/runs\"\n",
+            probe_server.base_url
+        ),
+    )
+    .expect("write probe plan");
+    let probe_success = server.call_tool(19, "nasca_probe", json!({}));
+    let probe_payload = assert_success_tool_result(&probe_success);
+    assert_eq!(probe_payload["probe_run_id"], 1);
+    assert_eq!(probe_payload["base_url"], probe_server.base_url.as_str());
+    assert_eq!(probe_payload["steps"].as_array().expect("steps").len(), 1);
+    assert_eq!(probe_payload["steps"][0]["name"], "get-runs");
+    assert_eq!(probe_payload["steps"][0]["status"], 200);
+    assert_eq!(probe_payload["confirmed"], 1);
+    assert_eq!(probe_payload["mismatched"], 0);
+    assert_eq!(probe_payload["updates_applied"], 1);
+    assert_eq!(probe_payload["updates_skipped"], 0);
+    assert_eq!(probe_payload["requeues_enqueued"], 0);
+    assert_eq!(probe_server.finish(), 1);
+
+    // Remote refusal is a structured tool error and the server survives.
+    std::fs::write(
+        repo.join("remote.probe.toml"),
+        "base_url = \"http://example.com:8080\"\n[[steps]]\nname = \"get\"\nmethod = \"GET\"\npath = \"/\"\n",
+    )
+    .expect("write remote plan");
+    let refused = server.call_tool(20, "nasca_probe", json!({ "config": "remote.probe.toml" }));
+    let refusal = assert_error_tool_result(&refused, "probe_error");
+    assert!(
+        refusal["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("--allow-remote")),
+        "{refusal}"
+    );
+
+    let report_after_probe = server.call_tool(21, "nasca_report", json!({}));
+    let report_after_probe_payload = assert_success_tool_result(&report_after_probe);
+    assert_eq!(report_after_probe_payload["probes"]["runs"], 1);
+    assert_eq!(report_after_probe_payload["probes"]["finished"], 1);
 
     server.finish();
 }
@@ -767,6 +907,15 @@ fn stdio_server_registers_fallback_route_and_serves_tool_schemas() {
         next_schema["properties"]["batch"]["minimum"],
         json!(1),
         "{next_schema}"
+    );
+    let probe_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "nasca_probe")
+        .expect("nasca_probe")["inputSchema"];
+    assert_eq!(
+        probe_schema["properties"]["config"]["default"],
+        json!("nasca.probe.toml"),
+        "{probe_schema}"
     );
     let submit_schema = &tools
         .iter()

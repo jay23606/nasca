@@ -406,7 +406,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, return counts + `task_status` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
 | Assemble spec | `nasca assemble [--inline-evidence]` | `nasca_assemble` | Emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` sidecar |
 | Hygiene check | `nasca check` | `nasca_check` | Run `vimanam 2.7.0`, ingest Contract v2 JSON, enqueue `requeue` tasks |
-| Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated]` | `nasca_probe` | Execute probe plan, upgrade `cited` → `observed`, enqueue mismatches |
+| Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]` | `nasca_probe` | Execute probe plan, persist `probe_runs`, upgrade kept `cited`/`static` → `observed(n)`, enqueue mismatches |
 | Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene & probe stats |
 | MCP server | `nasca mcp [--repo PATH]` | *(server entrypoint)* | Serve tools and the `nasca_spec_repo` MCP prompt over `rmcp` stdio |
 
@@ -445,9 +445,14 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   crash or tear down the server. Unknown tool names return a protocol
   `invalidParams` error.
 - **Reserved tools:** All nine tools from issue #58 are advertised.
-  `nasca_check` (T5.6) and `nasca_probe` (T5.4) are registered placeholders
-  that return a structured `not_implemented` tool error until their tasks wire
-  the underlying `App` methods.
+  `nasca_probe` is wired to `App::probe` and returns the same structured
+  `ProbeAppResult` as `nasca probe --json` (default config
+  `nasca.probe.toml` resolved against the configured repository root);
+  `nasca_check` (T5.6) remains a registered placeholder returning a structured
+  `not_implemented` tool error. Both CLI and MCP return `probe_error` for plan
+  load/validation failures (including a remote host refused without both
+  `--allow-remote` and `--confirm-remote`) and `probe_run_error` for preflight
+  failures such as a missing `[auth]` environment variable.
 
 ### MCP prompt `nasca_spec_repo` (T4.7)
 
@@ -583,6 +588,40 @@ expect_status = [200, 204]
 - **Sanitized output:** Run and step summaries, `Serialize` output, and `Debug` formatting never include expanded `[auth]` values, response bodies, or saved variable values.
 - **Unauthenticated auth check:** For routes citing `security` (e.g. `bearer`), optionally run an unauthenticated probe first to confirm `401`/`403` and upgrade the security element to `observed`.
 - **`$ref` traversal:** When a response references `#/components/schemas/RunSummary`, field confirmations upgrade `observed(n)` on the shared schema itself while preserving its original `file:line` citation.
+- **App/CLI/MCP persistence semantics (`App::probe`):**
+  - A validated plan runs through `ProbeRunner` against kept, pruned verified
+    fragments only; dropped elements are never reconciled or upgraded. Stored
+    fragments are validated and pruned **before** any HTTP request, so a
+    malformed stored row fails fast with `invalid_stored_fragment`, sends no
+    live traffic, and writes no `probe_runs` row.
+  - Steps are matched to stored routes by method + canonicalized path
+    template only (`ProbeTarget::matches_route`) when selecting a route; the
+    step-name shortcut is never used for route selection.
+  - Plan load/validation failure (including remote refusal) returns a
+    structured `probe_error` and writes **no** `probe_runs` row. A preflight
+    failure after plan acceptance (missing auth env var, invalid expanded
+    header) writes a finished `probe_runs` row whose sanitized `summary_json`
+    carries the structured error, then returns `probe_run_error`.
+  - Every successful run persists one `probe_runs` row with sanitized step
+    summaries, upgrades existing kept evidence records in place (grade only;
+    citation, element kind, and ordering preserved; missing fragment rows or
+    pointers are skipped and counted, never appended), and enqueues one
+    requeue task per unique `requeue:<target_key>`. The fixture is rebuilt and
+    reconciliation runs inside the `IMMEDIATE` persistence transaction (after
+    HTTP execution), so concurrent probe runs accumulate observed counts from
+    the latest committed evidence instead of overwriting them. Existing
+    evidence and updates use the same route-parameter compaction remap as the
+    pruned draft, with the inverse remap applied to stored rows on write-back.
+    When multiple mismatches share a target, the first witness's payload is
+    kept and later mismatches fold into that single task. Terminal
+    (`done`/`excluded`) requeue rows are reopened to `pending` with
+    `claim_id`/`claimed_at` cleared; existing pending or claimed rows preserve
+    their status and lease. Requeue payloads copy canonical task source
+    spans/schema index and (for schema tasks) `source_kind`.
+  - `nasca probe` exits `0` even when steps mismatch or requeues are enqueued;
+    mismatches are structured result data, not runtime failures. Runtime and
+    preflight errors exit `1` (with the shared JSON error envelope under
+    `--json`).
 - **Verdicts (`src/core/probe.rs`):**
   - `confirmed` → increments `observed` count; never requeues.
   - `typeMismatch` / `missingRequired` / `undocumentedField` / `unexpectedStatus` → never sets `observed`; creates a `requeue` task containing the real HTTP status and sanitized response JSON so the Nexus agent can fix the draft with real code + live evidence.

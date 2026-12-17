@@ -14,11 +14,11 @@
 //! - `nasca assemble [--inline-evidence]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
 //! - `nasca report`
+//! - `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`
 //! - `nasca mcp [--repo PATH]` (serves the stdio MCP tools + `nasca_spec_repo` prompt)
 //!
-//! Later tasks add `check` and `probe`. They are intentionally not registered
-//! here as placeholders so `nasca --help` never advertises an unimplemented
-//! command.
+//! `check` (T5.6) is intentionally not registered here as a placeholder so
+//! `nasca --help` never advertises an unimplemented command.
 //!
 //! # Repository selection
 //!
@@ -47,13 +47,17 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
-use crate::app::{App, AppError, RegisterRouteInput, RegisterRouteResult, Report};
+use crate::app::{
+    App, AppError, ProbeAppResult, ProbeOptions, RegisterRouteInput, RegisterRouteResult, Report,
+};
 use crate::core::discovery::Transport;
 use crate::core::fragment::Citation;
+use crate::io::probe_runner::{BaseUrlPolicy, RunOptions};
 use crate::io::store::{StoreError, TaskKind};
 
 /// Top-level `nasca` command line.
@@ -95,6 +99,8 @@ pub enum Command {
     RegisterRoute(RegisterRouteArgs),
     /// Print route coverage, drop rate, evidence mix, hygiene, and probe stats.
     Report(ReportArgs),
+    /// Execute a live probe plan, upgrade cited→observed, and enqueue mismatches.
+    Probe(ProbeArgs),
     /// Serve the Nasca MCP tools and nasca_spec_repo prompt over stdio (newline-delimited JSON-RPC 2.0).
     Mcp(McpArgs),
 }
@@ -270,6 +276,33 @@ pub struct RegisterRouteArgs {
 #[derive(Debug, Args)]
 pub struct ReportArgs {}
 
+/// Default repo-relative probe plan filename.
+pub const DEFAULT_PROBE_CONFIG: &str = "nasca.probe.toml";
+
+/// Arguments for `nasca probe`.
+#[derive(Debug, Args)]
+pub struct ProbeArgs {
+    /// Probe plan TOML path, relative to the repository root unless absolute.
+    #[arg(long = "config", value_name = "PATH", default_value = DEFAULT_PROBE_CONFIG)]
+    pub config: PathBuf,
+
+    /// Permit a remote base_url host (must be paired with --confirm-remote).
+    #[arg(long = "allow-remote")]
+    pub allow_remote: bool,
+
+    /// Explicitly confirm remote probing (paired with --allow-remote).
+    #[arg(long = "confirm-remote")]
+    pub confirm_remote: bool,
+
+    /// Also send an unauthenticated copy of each step to verify security guards.
+    #[arg(long = "check-unauthenticated")]
+    pub check_unauthenticated: bool,
+
+    /// Per-exchange timeout in seconds (default: 10).
+    #[arg(long = "timeout-secs", value_name = "N", value_parser = parse_timeout_secs)]
+    pub timeout_secs: Option<u64>,
+}
+
 /// Arguments for `nasca mcp [--repo PATH]`.
 ///
 /// The repository root comes from the global `--repo PATH` flag (default `.`).
@@ -340,6 +373,8 @@ impl From<AppError> for CliError {
             AppError::SourceKindMismatch { .. } => "source_kind_mismatch",
             AppError::InvalidStoredFragment { .. } => "invalid_stored_fragment",
             AppError::RegisterRoute(_) => "register_route_error",
+            AppError::Probe(_) => "probe_error",
+            AppError::ProbeRun(_) => "probe_run_error",
         };
         Self::new(code, err.to_string())
     }
@@ -373,6 +408,18 @@ fn parse_batch(value: &str) -> Result<usize, String> {
         return Err("batch size must be at least 1".to_owned());
     }
     Ok(batch)
+}
+
+/// Parse a `--timeout-secs` value, rejecting zero and non-integers as clap
+/// usage errors (exit code 2).
+fn parse_timeout_secs(value: &str) -> Result<u64, String> {
+    let secs: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid timeout {value:?}: expected an integer >= 1"))?;
+    if secs == 0 {
+        return Err("timeout must be at least 1 second".to_owned());
+    }
+    Ok(secs)
 }
 
 /// Resolve the repository root: positional first, then `--repo`, then `.`.
@@ -449,6 +496,24 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
                 print_json(&report)?;
             } else {
                 print_report_human(&report)?;
+            }
+        }
+        Command::Probe(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let mut run = RunOptions::default();
+            if let Some(secs) = args.timeout_secs {
+                run.timeout = Duration::from_secs(secs);
+            }
+            run.check_unauthenticated = args.check_unauthenticated;
+            let options = ProbeOptions {
+                run,
+                policy: BaseUrlPolicy::new(args.allow_remote, args.confirm_remote),
+            };
+            let result = run_probe(&repo, &args.config, &options)?;
+            if json {
+                print_json(&result)?;
+            } else {
+                print_probe_human(&result)?;
             }
         }
         Command::Mcp(_args) => {
@@ -562,6 +627,15 @@ fn run_register_route(
 fn run_report(repo: &Path) -> Result<Report, CliError> {
     let app = App::open(repo)?;
     Ok(app.report()?)
+}
+
+fn run_probe(
+    repo: &Path,
+    config: &Path,
+    options: &ProbeOptions,
+) -> Result<ProbeAppResult, CliError> {
+    let mut app = App::open(repo)?;
+    Ok(app.probe(config, options)?)
 }
 
 fn run_mcp(repo: &Path) -> Result<(), CliError> {
@@ -708,6 +782,41 @@ fn print_register_route_human(result: &RegisterRouteResult) -> Result<(), CliErr
     ))
 }
 
+fn print_probe_human(result: &ProbeAppResult) -> Result<(), CliError> {
+    let mut out = format!(
+        "probe run: {}\nbase url: {}\nsteps: {}\n",
+        result.probe_run_id,
+        result.base_url,
+        result.steps.len(),
+    );
+    for step in &result.steps {
+        let status = match (step.status, &step.error) {
+            (_, Some(error)) => format!("error: {error}"),
+            (Some(status), None) => format!("status {status}"),
+            (None, None) => "no response".to_owned(),
+        };
+        let matched = if step.status_matched {
+            "matched"
+        } else {
+            "unmatched"
+        };
+        out.push_str(&format!(
+            "  - {}: {} {} -> {} ({matched})\n",
+            step.name, step.method, step.path_template, status,
+        ));
+    }
+    out.push_str(&format!(
+        "confirmed: {}\nmismatched: {}\nskipped: {}\nupdates: applied={} skipped={}\nrequeues enqueued: {}\n",
+        result.confirmed,
+        result.mismatched,
+        result.skipped,
+        result.updates_applied,
+        result.updates_skipped,
+        result.requeues_enqueued,
+    ));
+    write_stdout(&out)
+}
+
 fn format_breakdown(breakdown: &std::collections::BTreeMap<String, usize>) -> String {
     if breakdown.is_empty() {
         return "(none)".to_owned();
@@ -790,6 +899,15 @@ mod tests {
         assert!(parse_batch("0").is_err());
         assert!(parse_batch("-1").is_err());
         assert!(parse_batch("many").is_err());
+    }
+
+    #[test]
+    fn parse_timeout_accepts_positive_integers_only() {
+        assert_eq!(parse_timeout_secs("1"), Ok(1));
+        assert_eq!(parse_timeout_secs("30"), Ok(30));
+        assert!(parse_timeout_secs("0").is_err());
+        assert!(parse_timeout_secs("-1").is_err());
+        assert!(parse_timeout_secs("many").is_err());
     }
 
     #[test]

@@ -545,6 +545,15 @@ impl Store {
         enqueue_task_on(&self.conn, task)
     }
 
+    /// Insert or update a requeue task, reopening terminal rows.
+    ///
+    /// See [`StoreTx::enqueue_requeue_task`]: `done`/`excluded` rows become
+    /// `pending` with their lease cleared; pending/claimed rows keep status
+    /// and lease while their payload/discovery fields are updated.
+    pub fn enqueue_requeue_task(&mut self, task: &Task) -> StoreResult<()> {
+        enqueue_requeue_task_on(&self.conn, task)
+    }
+
     /// Fetch a task by id.
     pub fn get_task(&self, task_id: &str) -> StoreResult<Option<Task>> {
         let task = self
@@ -1017,6 +1026,30 @@ impl StoreTx<'_> {
         enqueue_task_on(&self.tx, task)
     }
 
+    /// Upsert a requeue task inside the transaction, reopening terminal rows.
+    ///
+    /// New rows are inserted with the provided status and lease fields. On
+    /// conflict the discovery/payload fields are updated as with
+    /// [`Self::enqueue_task`], but a terminal `done` or `excluded` row is
+    /// reopened to `pending` with `claim_id`/`claimed_at` cleared so a rerun
+    /// mismatch is claimable again. Pending and claimed rows keep their
+    /// existing status and lease.
+    pub fn enqueue_requeue_task(&mut self, task: &Task) -> StoreResult<()> {
+        enqueue_requeue_task_on(&self.tx, task)
+    }
+
+    /// List all verified fragments ordered by task id inside the transaction.
+    pub fn list_verified_fragments(&self) -> StoreResult<Vec<VerifiedFragment>> {
+        let mut stmt = self.tx.prepare(
+            "SELECT task_id, kind, target_key, fragment_json, evidence_json,
+                    kept_element_count, updated_at
+             FROM verified_fragments ORDER BY task_id",
+        )?;
+        let rows = stmt.query_map([], fragment_from_row)?;
+        let fragments = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(fragments)
+    }
+
     /// Mark a claimed task `done` inside the transaction.
     pub fn mark_done_for_claim(&mut self, task_id: &str, claim_id: &str) -> StoreResult<bool> {
         finish_task_on(&self.tx, task_id, TaskStatus::Done, claim_id)
@@ -1041,6 +1074,36 @@ impl StoreTx<'_> {
             |row| row.get(0),
         )?;
         Ok(held != 0)
+    }
+
+    /// Fetch a task by id inside the transaction.
+    pub fn get_task(&self, task_id: &str) -> StoreResult<Option<Task>> {
+        let task = self
+            .tx
+            .query_row(
+                "SELECT id, kind, target_key, transport, discovery_source, status,
+                        claim_id, claimed_at, payload_json
+                 FROM tasks WHERE id = ?1",
+                params![task_id],
+                task_from_row,
+            )
+            .optional()?;
+        Ok(task)
+    }
+
+    /// Fetch the verified fragment stored for a task inside the transaction.
+    pub fn get_verified_fragment(&self, task_id: &str) -> StoreResult<Option<VerifiedFragment>> {
+        let fragment = self
+            .tx
+            .query_row(
+                "SELECT task_id, kind, target_key, fragment_json, evidence_json,
+                        kept_element_count, updated_at
+                 FROM verified_fragments WHERE task_id = ?1",
+                params![task_id],
+                fragment_from_row,
+            )
+            .optional()?;
+        Ok(fragment)
     }
 
     /// Upsert a verified fragment inside the transaction.
@@ -1108,6 +1171,45 @@ fn enqueue_task_on(conn: &Connection, task: &Task) -> StoreResult<()> {
              transport = excluded.transport,
              discovery_source = excluded.discovery_source,
              payload_json = excluded.payload_json",
+        params![
+            task.id,
+            task.kind.as_str(),
+            task.target_key,
+            task.transport,
+            task.discovery_source,
+            task.status.as_str(),
+            task.claim_id,
+            task.claimed_at,
+            task.payload_json
+        ],
+    )?;
+    Ok(())
+}
+
+fn enqueue_requeue_task_on(conn: &Connection, task: &Task) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO tasks (
+             id, kind, target_key, transport, discovery_source, status,
+             claim_id, claimed_at, payload_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+             kind = excluded.kind,
+             target_key = excluded.target_key,
+             transport = excluded.transport,
+             discovery_source = excluded.discovery_source,
+             payload_json = excluded.payload_json,
+             status = CASE
+                 WHEN tasks.status IN ('done', 'excluded') THEN 'pending'
+                 ELSE tasks.status
+             END,
+             claim_id = CASE
+                 WHEN tasks.status IN ('done', 'excluded') THEN NULL
+                 ELSE tasks.claim_id
+             END,
+             claimed_at = CASE
+                 WHEN tasks.status IN ('done', 'excluded') THEN NULL
+                 ELSE tasks.claimed_at
+             END",
         params![
             task.id,
             task.kind.as_str(),
@@ -1511,6 +1613,84 @@ mod tests {
         assert_eq!(fetched.payload_json.as_deref(), Some(r#"{"v":3}"#));
         assert_eq!(fetched.claim_id, None);
         assert_eq!(fetched.claimed_at, None);
+    }
+
+    #[test]
+    fn enqueue_requeue_task_reopens_done_and_excluded_but_preserves_active_leases() {
+        let (_dir, mut store) = open_temp_store();
+        let mut task = Task::pending("requeue:GET /x", TaskKind::Requeue, "GET /x");
+        task.payload_json = Some(r#"{"v":1}"#.to_owned());
+        store.enqueue_requeue_task(&task).expect("insert requeue");
+        let fetched = store
+            .get_task("requeue:GET /x")
+            .expect("get task")
+            .expect("exists");
+        assert_eq!(fetched.status, TaskStatus::Pending);
+
+        // Pending rows stay pending, with the payload refreshed.
+        task.payload_json = Some(r#"{"v":2}"#.to_owned());
+        store.enqueue_requeue_task(&task).expect("update pending");
+        let fetched = store
+            .get_task("requeue:GET /x")
+            .expect("get task")
+            .expect("exists");
+        assert_eq!(fetched.status, TaskStatus::Pending);
+        assert_eq!(fetched.payload_json.as_deref(), Some(r#"{"v":2}"#));
+
+        // Claimed rows preserve their status and lease.
+        let batch = store
+            .claim_batch_at(Some(TaskKind::Requeue), 1, 300, 1_000)
+            .expect("claim requeue");
+        assert_eq!(batch.tasks.len(), 1);
+        let claim_id = batch.claim_id.clone();
+        task.payload_json = Some(r#"{"v":3}"#.to_owned());
+        store.enqueue_requeue_task(&task).expect("update claimed");
+        let fetched = store
+            .get_task("requeue:GET /x")
+            .expect("get task")
+            .expect("exists");
+        assert_eq!(fetched.status, TaskStatus::Claimed);
+        assert_eq!(fetched.claim_id.as_deref(), Some(claim_id.as_str()));
+        assert!(fetched.claimed_at.is_some());
+        assert_eq!(fetched.payload_json.as_deref(), Some(r#"{"v":3}"#));
+
+        // Done rows reopen to pending with the lease cleared.
+        assert!(
+            store
+                .mark_done_for_claim("requeue:GET /x", &claim_id)
+                .expect("mark done")
+        );
+        task.payload_json = Some(r#"{"v":4}"#.to_owned());
+        store.enqueue_requeue_task(&task).expect("reopen done");
+        let fetched = store
+            .get_task("requeue:GET /x")
+            .expect("get task")
+            .expect("exists");
+        assert_eq!(fetched.status, TaskStatus::Pending);
+        assert_eq!(fetched.claim_id, None);
+        assert_eq!(fetched.claimed_at, None);
+        assert_eq!(fetched.payload_json.as_deref(), Some(r#"{"v":4}"#));
+
+        // Excluded rows also reopen to pending with the lease cleared.
+        let batch = store
+            .claim_batch_at(Some(TaskKind::Requeue), 1, 300, 2_000)
+            .expect("claim reopened");
+        assert_eq!(batch.tasks.len(), 1);
+        assert!(
+            store
+                .mark_excluded_for_claim("requeue:GET /x", &batch.claim_id)
+                .expect("mark excluded")
+        );
+        task.payload_json = Some(r#"{"v":5}"#.to_owned());
+        store.enqueue_requeue_task(&task).expect("reopen excluded");
+        let fetched = store
+            .get_task("requeue:GET /x")
+            .expect("get task")
+            .expect("exists");
+        assert_eq!(fetched.status, TaskStatus::Pending);
+        assert_eq!(fetched.claim_id, None);
+        assert_eq!(fetched.claimed_at, None);
+        assert_eq!(fetched.payload_json.as_deref(), Some(r#"{"v":5}"#));
     }
 
     #[test]

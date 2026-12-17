@@ -38,12 +38,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::app::{
-    App, AppError, AssembleResult, DiscoverSummary, NextBatch, RegisterRouteInput,
-    RegisterRouteResult, Report, SubmitResult,
+    App, AppError, AssembleResult, DiscoverSummary, NextBatch, ProbeAppResult, ProbeOptions,
+    RegisterRouteInput, RegisterRouteResult, Report, SubmitResult,
 };
 use crate::cli::commands::InitResult;
 use crate::core::discovery::Transport;
 use crate::core::fragment::Citation;
+use crate::io::probe_runner::{BaseUrlPolicy, RunOptions};
 use crate::io::store::TaskKind;
 
 /// Stable MCP tool names exposed by the Nasca server.
@@ -144,6 +145,8 @@ pub fn app_error_code(err: &AppError) -> &'static str {
         AppError::SourceKindMismatch { .. } => "source_kind_mismatch",
         AppError::InvalidStoredFragment { .. } => "invalid_stored_fragment",
         AppError::RegisterRoute(_) => "register_route_error",
+        AppError::Probe(_) => "probe_error",
+        AppError::ProbeRun(_) => "probe_run_error",
     }
 }
 
@@ -338,9 +341,43 @@ pub struct ReportArgs {}
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct CheckArgs {}
 
-/// Arguments for the reserved `nasca_probe` placeholder.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-pub struct ProbeArgs {}
+fn default_probe_config() -> Option<String> {
+    Some(crate::cli::commands::DEFAULT_PROBE_CONFIG.to_owned())
+}
+
+/// Arguments for `nasca_probe`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProbeArgs {
+    /// Probe plan TOML path relative to the configured repository root
+    /// (default: `nasca.probe.toml`; absolute paths are also accepted).
+    #[serde(default = "default_probe_config")]
+    pub config: Option<String>,
+    /// Permit a remote base_url host (must be paired with `confirm_remote`).
+    #[serde(default)]
+    pub allow_remote: bool,
+    /// Explicitly confirm remote probing (paired with `allow_remote`).
+    #[serde(default)]
+    pub confirm_remote: bool,
+    /// Also send an unauthenticated copy of each step to verify security guards.
+    #[serde(default)]
+    pub check_unauthenticated: bool,
+    /// Optional per-exchange timeout override in seconds (must be >= 1).
+    #[serde(default)]
+    #[schemars(range(min = 1))]
+    pub timeout_secs: Option<u64>,
+}
+
+impl Default for ProbeArgs {
+    fn default() -> Self {
+        Self {
+            config: default_probe_config(),
+            allow_remote: false,
+            confirm_remote: false,
+            check_unauthenticated: false,
+            timeout_secs: None,
+        }
+    }
+}
 
 fn resolve_init_root(configured: &Path, repo: Option<&str>) -> Result<PathBuf, ToolError> {
     let Some(repo) = repo else {
@@ -539,12 +576,37 @@ pub fn run_check() -> Result<Value, ToolError> {
     ))
 }
 
-/// Reserved `nasca_probe` tool (live probing lands in T5.4).
-pub fn run_probe() -> Result<Value, ToolError> {
-    Err(ToolError::new(
-        "not_implemented",
-        "nasca_probe is not implemented yet (live probing, T5.4)",
-    ))
+/// `nasca_probe`: execute a probe plan, reconcile verdicts, and persist the run.
+pub fn run_probe(configured_root: &Path, args: &ProbeArgs) -> Result<ProbeAppResult, ToolError> {
+    if args.timeout_secs == Some(0) {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "timeout_secs must be at least 1",
+        ));
+    }
+    // Accept both advertised default (`Some("nasca.probe.toml")`) and an
+    // explicit null/None for compatibility with callers that omit the field.
+    let config = match args.config.as_deref().map(str::trim) {
+        Some("") => {
+            return Err(ToolError::new(
+                "invalid_arguments",
+                "config must not be empty",
+            ));
+        }
+        Some(config) => config,
+        None => crate::cli::commands::DEFAULT_PROBE_CONFIG,
+    };
+    let mut run = RunOptions::default();
+    if let Some(secs) = args.timeout_secs {
+        run.timeout = std::time::Duration::from_secs(secs);
+    }
+    run.check_unauthenticated = args.check_unauthenticated;
+    let options = ProbeOptions {
+        run,
+        policy: BaseUrlPolicy::new(args.allow_remote, args.confirm_remote),
+    };
+    let mut app = open_existing_workspace(configured_root)?;
+    app.probe(config, &options).map_err(ToolError::from)
 }
 
 /// `nasca_report`: read the workspace scorecard.
@@ -929,14 +991,40 @@ pub fn register() {
     }
 
     #[test]
-    fn tools_check_and_probe_are_structured_not_implemented_errors() {
+    fn tools_check_is_not_implemented_and_probe_requires_plan() {
         let err = run_check().expect_err("check placeholder");
         assert_eq!(err.code, "not_implemented");
         assert!(err.message.contains("T5.6"), "{}", err.message);
 
-        let err = run_probe().expect_err("probe placeholder");
-        assert_eq!(err.code, "not_implemented");
-        assert!(err.message.contains("T5.4"), "{}", err.message);
+        let (_dir, repo) = axum_repo();
+        run_init(&repo, &InitArgs::default()).expect("init");
+        assert_eq!(
+            ProbeArgs::default().config.as_deref(),
+            Some("nasca.probe.toml")
+        );
+        let err = run_probe(&repo, &ProbeArgs::default()).expect_err("missing plan");
+        assert_eq!(err.code, "probe_error");
+        assert!(err.message.contains("nasca.probe.toml"), "{}", err.message);
+        let err = run_probe(
+            &repo,
+            &ProbeArgs {
+                config: None,
+                ..ProbeArgs::default()
+            },
+        )
+        .expect_err("missing plan with explicit None config");
+        assert_eq!(err.code, "probe_error");
+        assert!(err.message.contains("nasca.probe.toml"), "{}", err.message);
+
+        let zero = run_probe(
+            &repo,
+            &ProbeArgs {
+                timeout_secs: Some(0),
+                ..ProbeArgs::default()
+            },
+        )
+        .expect_err("zero timeout");
+        assert_eq!(zero.code, "invalid_arguments");
     }
     #[test]
     fn tools_init_rejects_repo_escaping_configured_root() {

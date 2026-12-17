@@ -71,9 +71,14 @@ order:
 7. `nasca_assemble` (optionally `{"inline_evidence": true}`) emits
    `openapi.yaml` + `evidence.json`; `nasca_report` prints coverage, drop
    rate, evidence mix, hygiene, and probe stats.
+8. Optional: `nasca_probe` (default plan `nasca.probe.toml` under the repo
+   root) runs a local probe, returns the same summary as
+   `nasca probe --json`, upgrades confirmed kept elements to `observed(n)`,
+   and enqueues requeue tasks for mismatches. Remote hosts require both
+   `allow_remote` and `confirm_remote`.
 
-`nasca_check` and `nasca_probe` may return a structured `not_implemented` tool
-error until their tasks land; report that rather than inventing results.
+`nasca_check` may still return a structured `not_implemented` tool error until
+T5.6 lands; report that rather than inventing results.
 
 ## Citation rules
 

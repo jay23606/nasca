@@ -15,9 +15,10 @@
 //! All nine tools listed in blueprint §7 / issue #58 are advertised:
 //! `nasca_init`, `nasca_discover`, `nasca_next`, `nasca_register_route`,
 //! `nasca_submit`, `nasca_assemble`, `nasca_check`, `nasca_probe`, and
-//! `nasca_report`. `nasca_check` and `nasca_probe` are explicit placeholders
-//! until T5.6/T5.4; they return a structured `not_implemented` tool error
-//! rather than crashing or claiming success.
+//! `nasca_report`. `nasca_probe` executes a probe plan through `App::probe`;
+//! `nasca_check` remains an explicit placeholder until T5.6 and returns a
+//! structured `not_implemented` tool error rather than crashing or claiming
+//! success.
 //!
 //! Tool calls parse their JSON arguments into typed schemars-derived parameter
 //! structs. Malformed arguments become structured `invalid_arguments` tool
@@ -232,17 +233,17 @@ impl NascaServer {
         success_result(&value)
     }
 
-    /// Reserved live probe tool (probing lands in T5.4).
+    /// Execute a live probe plan, upgrade cited→observed, and enqueue mismatches.
     #[tool(
         name = "nasca_probe",
-        description = "Reserved: execute a live probe plan, upgrade cited→observed, and enqueue mismatches (wired in T5.4; currently returns a structured not_implemented tool error)."
+        description = "Execute a local probe plan (default nasca.probe.toml under the configured repository root), upgrade kept evidence grades to observed(n), persist the probe_runs row, and enqueue requeue tasks for mismatches. Remote hosts require both allow_remote and confirm_remote; optional check_unauthenticated and timeout_secs (>= 1)."
     )]
     async fn nasca_probe(
         &self,
-        _params: Parameters<ProbeArgs>,
+        params: Parameters<ProbeArgs>,
     ) -> Result<CallToolResult, ToolError> {
-        let value = run_probe()?;
-        success_result(&value)
+        let result = run_probe(&self.repo_root, &params.0)?;
+        success_result(&result)
     }
 
     /// Read the deterministic workspace scorecard from state.db.
@@ -498,7 +499,7 @@ Workflow:
 5. Submit and handle drops. Call nasca_submit with {"claim_id":"<claim_id from nasca_next>","fragment":<DraftFragment object>}. The result reports proposed/kept/dropped counts, task_status ("done" or "claimed"), kept_elements, and drops[] with pointer, element_kind, drop_reason (fileMissing, rangeInvalid, spanTooWide, snippetMismatch, anchorMismatch), and citation. If dropped > 0, task_status is "claimed": the task stays claimed under the same claim_id, the partial verified fragment and drops are stored, and you must inspect every drop reason, fix the citation against the real source, and resubmit the corrected fragment with the SAME claim_id (no nasca_next re-claim; only if the lease expired and a resubmit fails with task_not_claimed, claim the task again with nasca_next). Never fabricate citations or smuggle symbols to make a drop pass; omit an element only when the code truly does not support it. When dropped == 0, task_status is "done" and the task is complete.
 6. Missing or dynamic routes. If adapters missed a route or the framework is unsupported, call nasca_register_route with {"method":"...","path":"/...","file":"...","start_line":N,"end_line":N,"snippet":"..."} plus optional handler_file/handler_start_line/handler_end_line/handler_snippet and transport (http, sse, websocket, static_fallback). Its operation citation goes through the same citation gate, and it refuses duplicates or routes already found deterministically. Then claim the new route task with nasca_next and draft it normally.
 7. Repeat the claim -> read spans -> draft -> submit cycle until no pending schema, route, or requeue tasks remain (respecting max_tasks if supplied).
-8. Assemble and report. Call nasca_assemble with {} to write openapi.yaml plus the evidence.json sidecar, or with {"inline_evidence":true} to attach x-evidence extensions inside openapi.yaml. Then call nasca_report for route coverage, drop rate, evidence mix, hygiene, and probe stats. nasca_check and nasca_probe may return a structured not_implemented tool error; report that and do not invent their results.
+8. Assemble and report. Call nasca_assemble with {} to write openapi.yaml plus the evidence.json sidecar, or with {"inline_evidence":true} to attach x-evidence extensions inside openapi.yaml. Then call nasca_report for route coverage, drop rate, evidence mix, hygiene, and probe stats. Optionally call nasca_probe with {"config":"nasca.probe.toml"} (or your plan path) to run a live probe plan; it returns the same structured summary as `nasca probe --json`, upgrades confirmed elements to observed(n), and enqueues requeue tasks for mismatches (remote hosts require both allow_remote and confirm_remote). nasca_check still returns a structured not_implemented tool error; report that and do not invent its results.
 
 Evidence grades: static (adapter-derived schema verified with source_kind deterministic_static), cited (verified citation-bearing element), inferred (summary/description kept only under a verified parent), observed(N) (upgraded only by a live probe)."#;
 

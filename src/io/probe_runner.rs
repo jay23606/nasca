@@ -2141,27 +2141,37 @@ pub struct ProbeTarget<'a> {
 impl ProbeTarget<'_> {
     /// Whether this target's route matches a probe step.
     ///
-    /// A step-name match takes precedence over method/path matching; callers
-    /// should construct one target per step so the name uniquely identifies
-    /// the intended target. Otherwise the method compares case-insensitively
-    /// by canonical spelling and paths compare after canonicalization:
-    /// `{{var}}` placeholders in the step template and
-    /// `{name}`/`:name`/`<name>` placeholders in the route path both collapse
-    /// to `{}` (per `crate::adapters::canonical_route_path`), so
+    /// Whether this target's route matches a method/path-template pair.
+    ///
+    /// The method compares case-insensitively by canonical spelling and paths
+    /// compare after canonicalization: `{{var}}` placeholders in the step
+    /// template and `{name}`/`:name`/`<name>` placeholders in the route path
+    /// both collapse to `{}` (per `crate::adapters::canonical_route_path`), so
     /// `/api/runs/{{run_id}}/config` matches `/api/runs/{id}/config`. A
     /// trailing `?query` on the step path template is stripped before
     /// canonicalization so plan paths carrying a query still match a route.
+    /// Callers selecting a route for a step (such as `App::probe`) must use
+    /// this matcher rather than [`Self::matches_step`] so the step-name
+    /// shortcut cannot select the wrong route.
+    #[must_use]
+    pub fn matches_route(&self, method: &str, path_template: &str) -> bool {
+        self.route.method.as_str().eq_ignore_ascii_case(method)
+            && canonical_step_path(path_template)
+                == crate::adapters::canonical_route_path(&self.route.path)
+    }
+
+    /// Whether this target's route matches a probe step.
+    ///
+    /// A step-name match takes precedence over method/path matching; callers
+    /// should construct one target per step so the name uniquely identifies
+    /// the intended target. Otherwise this delegates to
+    /// [`Self::matches_route`].
     #[must_use]
     pub fn matches_step(&self, step: &StepOutcome) -> bool {
         if self.step_name == step.name.as_str() {
             return true;
         }
-        self.route
-            .method
-            .as_str()
-            .eq_ignore_ascii_case(step.method.as_str())
-            && canonical_step_path(&step.path_template)
-                == crate::adapters::canonical_route_path(&self.route.path)
+        self.matches_route(step.method.as_str(), &step.path_template)
     }
 }
 

@@ -6,8 +6,8 @@
 //!
 //! `clap` parses the subcommands implemented on the shared service layer:
 //! `init`, `discover`, `next`, `submit`, `assemble`, `register-route`,
-//! `report`, and `mcp`. `--json` and `--repo PATH` are global flags. Later
-//! tasks add `check` and `probe`; no placeholders are registered here.
+//! `report`, `probe`, and `mcp`. `--json` and `--repo PATH` are global flags.
+//! `check` (T5.6) is not registered here as a placeholder.
 //!
 //! # Workspace creation vs MCP
 //!
