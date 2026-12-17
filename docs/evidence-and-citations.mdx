@@ -649,14 +649,34 @@ fragment stays stored, and `task_status` stays `"claimed"` under the same
 (for example a `nickname` field or a `"nickname":` dict key) and resubmit
 under that same `claim_id`.
 
-### `rename_all` wire-name caveat
+### `rename_all` wire-name anchoring (resolved in T3.10)
 
 The `rust-axum` schema scanner honors `#[serde(rename_all = "...")]` and keys
-discovered `property_spans` by the effective wire name. The citation gate,
-however, anchors identifiers on code tokens, explicit
+discovered `property_spans` and `property_metadata` by the effective wire
+name. Each property metadata entry (`AdapterProperty`) records both the Rust
+declaration identifier (`rust_name`) and the effective wire/OpenAPI name
+(`wire_name`), together with `schema_type`, `required`, and optional
+`item_type`/`type_name`. The metadata is mirrored in
+`SchemaTaskInput.property_metadata` and in the task/claim payload's
+`source_spans.property_metadata` map (keyed by wire name), so agents receive
+it with the claimed schema task without re-parsing source snippets. Python
+schemas populate the same metadata with `rust_name == wire_name`.
+
+The citation gate still anchors identifiers on code tokens, explicit
 `#[serde(rename = "<name>")]` attributes, and quoted dict keys; it does not
 derive camelCase or other `rename_all` wire names from a container attribute.
-For example, with:
+For schema-level properties carrying metadata whose `rust_name` differs from
+the wire name, App deliberately anchors on the Rust field identifier instead:
+an attribute-only span citing just `#[serde(rename = "explicitName")]` (with
+no Rust field identifier in the span) will therefore drop for such properties —
+cite the field declaration line, which normally includes the attribute directly
+above it within the span cap when applicable.
+For `rust-axum`, App resolves the anchor at submission time from the claimed
+schema task payload: for a direct schema property pointer
+`/components/schemas/{name}/properties/{wire}` (and its `/items` chain), when
+the metadata says `rust_name != wire_name`, the element is verified with
+`AnchorTarget::Identifier(rust_name)` while the emitted OpenAPI property keeps
+the wire name. For example, with:
 
 ```rust
 #[serde(rename_all = "camelCase")]
@@ -665,15 +685,15 @@ pub struct RunSummary {
 }
 ```
 
-the wire property is `runId`. A draft property named `runId` citing the struct
-or `run_id` field fails with `anchorMismatch` because the source contains
-`run_id` and the container attribute `rename_all`, not an explicit
-`rename = "runId"` attribute or quoted key. A property named `run_id` anchors
-on the field but describes the wrong wire name, while an explicit
-`#[serde(rename = "runId")]` line anchors `runId` correctly. Surfacing typed
-serde property metadata and anchoring `rename_all` wire names remain tracked
-as the open T3.10 gap in [the task index](./tasks.md); the adapter discovery
-and internal metadata portions already exist.
+the wire property is `runId`, its metadata says `rust_name: "run_id"` and
+`wire_name: "runId"`, and a draft property named `runId` citing
+`pub run_id: String,` is kept (the declaration and property both carry
+`cited` evidence) and assembles as the OpenAPI property `runId`. A citation
+whose span does not contain the identifier — for example citing the `seed`
+field line for `runId` — still drops with `anchorMismatch`. Nested inline
+fields and inline route properties have no flat top-level schema metadata and
+continue to anchor on the property name itself, and older payloads without
+`property_metadata` fall back to the pointer-derived wire identifier.
 
 ## Related pages
 

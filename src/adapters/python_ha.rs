@@ -23,9 +23,8 @@
 //! - `requires_auth = False/True` (default `True` when absent) and the
 //!   optional `name = "..."` attribute. Both are surfaced on the discovered
 //!   [`AdapterRoute`] metadata: `requires_auth` as a
-//!   [`SecurityHint`] and `name` as the view name (T3.10 note: the verified
-//!   `SecurityDraft` citation and serde wire-name anchoring remain later
-//!   work).
+//!   [`SecurityHint`] and `name` as the view name (the verified
+//!   `SecurityDraft` citation is drafted and gated later).
 //! - HTTP handlers `def get|post|put|patch|delete|head|options(...)` and
 //!   `async def ...`, including multiline signatures. A `websocket` handler
 //!   maps to the `GET` upgrade handler; because the Python operation anchor
@@ -91,13 +90,12 @@
 //!   voluptuous validator type mapping.
 //!
 //! Schemas are deduplicated by name (first in deterministic file/line order
-//! wins) and sorted by name. Each schema carries an exact declaration citation
-//! and one exact property citation per field/key (clamped to the 16-line
-//! citation cap while keeping the field name/key inside the span). The current
-//! `AdapterSchema` contract carries only spans, so the parsed Python type
-//! metadata ([`PyTypeInfo`] / [`PyPropertyInfo`]) is internal and unit-tested;
-//! property spans cover the annotation/key line so an agent can read the type
-//! from the cited source.
+//! wins) and sorted by name. Each schema carries an exact declaration citation,
+//! one exact property citation per field/key (clamped to the 16-line citation
+//! cap while keeping the field name/key inside the span), and typed
+//! [`AdapterProperty`] metadata per property (with `rust_name == wire_name` for
+//! Python fields/keys). Property spans cover the annotation/key line so an
+//! agent can read the type from the cited source.
 //!
 //! # Status & OK markers
 //!
@@ -118,7 +116,7 @@ use crate::io::citation_reader::{
 };
 
 use super::{
-    AdapterDiscovery, AdapterError, AdapterExclusion, AdapterRoute, AdapterSchema,
+    AdapterDiscovery, AdapterError, AdapterExclusion, AdapterProperty, AdapterRoute, AdapterSchema,
     FrameworkAdapter, GlobPattern, SecurityHint, route_key,
 };
 
@@ -1962,11 +1960,6 @@ struct RawSchemaField {
 }
 
 /// Which Python construct produced a schema draft.
-///
-/// Used by adapter tests and retained for the T3.10 typed-schema contract
-/// extension; remove the `allow(dead_code)` once production mapping surfaces
-/// the origin.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaOrigin {
     TypedDict,
@@ -1974,18 +1967,15 @@ enum SchemaOrigin {
     Voluptuous,
 }
 
-/// One discovered schema property with internal typed metadata.
-///
-/// The Phase 1.5 `AdapterSchema` contract carries only spans, so the typed
-/// metadata is used by the adapter's own mapping logic and tests until a later
-/// contract extension can surface it. Kept (with `allow(dead_code)`) through
-/// T3.10; remove the attribute once that surfaces these fields in production.
-#[allow(dead_code)]
+/// One discovered schema property with typed metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PyPropertyInfo {
     name: String,
     schema_type: SchemaType,
     required: bool,
+    /// Whether the annotation itself was `Optional`/`T | None` (read by tests;
+    /// surfaced requiredness already accounts for the containing declaration).
+    #[allow(dead_code)]
     optional: bool,
     citation: Citation,
     item_type: Option<SchemaType>,
@@ -2008,9 +1998,8 @@ impl PyPropertyInfo {
 
 /// One discovered Phase 1.5 schema before conversion to [`AdapterSchema`].
 ///
-/// `origin` and `source_line` are read by adapter tests and kept for the T3.10
-/// typed-schema contract extension; remove the `allow(dead_code)` once that
-/// surfaces them in production.
+/// `origin` and `source_line` are ordering/test diagnostics; production
+/// conversion surfaces `name`, `citation`, property spans, and metadata.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PySchemaDraft {
@@ -2026,6 +2015,18 @@ impl PySchemaDraft {
         let mut schema =
             AdapterSchema::new(self.name, SourceKind::DeterministicStatic, self.citation);
         for property in self.properties {
+            let metadata = AdapterProperty {
+                rust_name: property.name.clone(),
+                wire_name: property.name.clone(),
+                schema_type: property.schema_type,
+                required: property.required,
+                item_type: property.item_type,
+                type_name: property.type_name,
+            };
+            schema
+                .property_metadata
+                .entry(property.name.clone())
+                .or_insert(metadata);
             schema
                 .property_spans
                 .entry(property.name)
@@ -4859,6 +4860,99 @@ class PatchDict(TypedDict, total=False):
                 .contains("List[str]")
         );
         assert_schema_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn schema_property_metadata_is_populated_for_typed_dict_dataclass_and_vol_schema() {
+        let source = r#"from dataclasses import dataclass
+from typing import NotRequired, Optional, TypedDict
+import voluptuous as vol
+
+
+class Thing(TypedDict):
+    id: str
+    tags: list[str]
+    note: NotRequired[str]
+
+
+class Patch(TypedDict, total=False):
+    nickname: Optional[str]
+
+
+@dataclass
+class Config:
+    host: str
+    port: int = 8123
+    timeout: Optional[float] = None
+
+
+ENTITY_SCHEMA = vol.Schema({
+    vol.Required("entity_id"): str,
+    vol.Optional("count"): int,
+    vol.Optional("items"): [str],
+})
+"#;
+        let (_dir, repo) = write_repo(&[("components/schemas.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(
+            schema_names(&discovery),
+            ["Config", "ENTITY_SCHEMA", "Patch", "Thing"]
+        );
+
+        let thing = find_schema(&discovery, "Thing");
+        let id = &thing.property_metadata["id"];
+        assert_eq!(
+            id,
+            &AdapterProperty::new("id", "id", SchemaType::String, true)
+        );
+        assert_eq!(id.rust_name, "id");
+        assert_eq!(id.wire_name, "id");
+        let tags = &thing.property_metadata["tags"];
+        assert_eq!(tags.rust_name, "tags");
+        assert_eq!(tags.wire_name, "tags");
+        assert_eq!(tags.schema_type, SchemaType::Array);
+        assert_eq!(tags.item_type, Some(SchemaType::String));
+        assert!(tags.required);
+        let note = &thing.property_metadata["note"];
+        assert_eq!(note.rust_name, "note");
+        assert_eq!(note.schema_type, SchemaType::String);
+        assert!(!note.required);
+
+        let patch = find_schema(&discovery, "Patch");
+        let nickname = &patch.property_metadata["nickname"];
+        assert_eq!(nickname.rust_name, "nickname");
+        assert_eq!(nickname.wire_name, "nickname");
+        assert_eq!(nickname.schema_type, SchemaType::String);
+        assert!(!nickname.required);
+
+        let config = find_schema(&discovery, "Config");
+        let host = &config.property_metadata["host"];
+        assert_eq!(host.rust_name, "host");
+        assert_eq!(host.schema_type, SchemaType::String);
+        assert!(host.required);
+        let port = &config.property_metadata["port"];
+        assert_eq!(port.rust_name, "port");
+        assert_eq!(port.schema_type, SchemaType::Integer);
+        assert!(!port.required);
+        let timeout = &config.property_metadata["timeout"];
+        assert_eq!(timeout.rust_name, "timeout");
+        assert_eq!(timeout.schema_type, SchemaType::Number);
+        assert!(!timeout.required);
+
+        let vol_schema = find_schema(&discovery, "ENTITY_SCHEMA");
+        let entity_id = &vol_schema.property_metadata["entity_id"];
+        assert_eq!(entity_id.rust_name, "entity_id");
+        assert_eq!(entity_id.schema_type, SchemaType::String);
+        assert!(entity_id.required);
+        let count = &vol_schema.property_metadata["count"];
+        assert_eq!(count.rust_name, "count");
+        assert_eq!(count.schema_type, SchemaType::Integer);
+        assert!(!count.required);
+        let items = &vol_schema.property_metadata["items"];
+        assert_eq!(items.rust_name, "items");
+        assert_eq!(items.schema_type, SchemaType::Array);
+        assert_eq!(items.item_type, Some(SchemaType::String));
+        assert!(!items.required);
     }
 
     #[test]

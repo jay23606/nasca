@@ -13,10 +13,12 @@
 //! that include `Serialize` or `Deserialize`; `#[serde(...)]` container and
 //! field attributes (`rename`, `rename_all`, `rename_all_fields`, `default`,
 //! `skip`, `skip_serializing_if`, `flatten`, `tag`, `content`, `untagged`) are
-//! honored. The current `AdapterSchema` contract carries a schema name and
-//! citations only (declaration plus one span per property), so the field type
-//! mapping decided here is internal: `property_spans` is keyed by the
-//! effective wire name and each span is the exact field declaration window.
+//! honored. `AdapterSchema` carries declaration plus per-property spans and
+//! typed [`AdapterProperty`] metadata, both keyed by the effective wire name.
+//! Each property metadata entry keeps the Rust declaration identifier
+//! (`rust_name`), effective wire/OpenAPI name (`wire_name`), mapped
+//! `schema_type`, `required`, optional array `item_type`, and optional
+//! referenced `type_name`; each span is the exact field declaration window.
 //!
 //! # Serde to `SchemaType` mapping
 //!
@@ -91,7 +93,7 @@ use crate::core::fragment::{Citation, SchemaType, SourceKind, is_valid_route_pat
 use crate::io::citation_reader::{MAX_SPAN_LINE_DIFF, operation_anchor_matches, strip_comments};
 
 use super::{
-    AdapterDiscovery, AdapterError, AdapterExclusion, AdapterRoute, AdapterSchema,
+    AdapterDiscovery, AdapterError, AdapterExclusion, AdapterProperty, AdapterRoute, AdapterSchema,
     FrameworkAdapter, GlobPattern, route_key,
 };
 
@@ -1861,16 +1863,11 @@ impl TypeInfo {
     }
 }
 
-/// One discovered property: effective wire name, mapped type, and citation.
-///
-/// The Phase 1.5 `AdapterSchema` contract carries only the name and citation,
-/// so the typed metadata is used by the adapter's own mapping decisions and
-/// tests until a later contract extension can surface it. Kept (with
-/// `allow(dead_code)`) for the T3.10 typed-schema contract extension; remove
-/// the attribute once that surfaces these fields in production.
-#[allow(dead_code)]
+/// One discovered property: Rust declaration name, effective wire name,
+/// mapped type, and citation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PropertyInfo {
+    rust_name: String,
     name: String,
     schema_type: SchemaType,
     required: bool,
@@ -1885,8 +1882,15 @@ struct PropertyInfo {
 }
 
 impl PropertyInfo {
-    fn direct(name: String, ty: &TypeInfo, required: bool, citation: Citation) -> Self {
+    fn direct(
+        rust_name: String,
+        name: String,
+        ty: &TypeInfo,
+        required: bool,
+        citation: Citation,
+    ) -> Self {
         Self {
+            rust_name,
             name,
             schema_type: ty.schema_type,
             required,
@@ -1900,6 +1904,7 @@ impl PropertyInfo {
 
     fn flatten(name: String, ty: &TypeInfo, citation: Citation) -> Self {
         Self {
+            rust_name: name.clone(),
             name,
             schema_type: ty.schema_type,
             required: false,
@@ -1913,9 +1918,7 @@ impl PropertyInfo {
 }
 
 /// Wire shape of a discovered schema, used by the adapter's mapping logic and
-/// tests. `AdapterSchema` itself only carries the name and property citations.
-/// Kept for the T3.10 typed-schema contract extension; remove the
-/// `allow(dead_code)` once that surfaces shape metadata in production.
+/// tests; property spans and metadata are surfaced through `AdapterSchema`.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SchemaShape {
@@ -1931,8 +1934,7 @@ struct SchemaDraft {
     name: String,
     citation: Citation,
     properties: Vec<PropertyInfo>,
-    /// Retained for tests and the T3.10 typed-schema contract extension;
-    /// remove the attribute when production code reads the shape.
+    /// Retained for tests and future shape diagnostics.
     #[allow(dead_code)]
     shape: SchemaShape,
 }
@@ -1945,6 +1947,18 @@ impl SchemaDraft {
             if property.flattened {
                 continue;
             }
+            let metadata = AdapterProperty {
+                rust_name: property.rust_name,
+                wire_name: property.name.clone(),
+                schema_type: property.schema_type,
+                required: property.required,
+                item_type: property.item_type,
+                type_name: property.type_name,
+            };
+            schema
+                .property_metadata
+                .entry(property.name.clone())
+                .or_insert(metadata);
             schema
                 .property_spans
                 .entry(property.name)
@@ -2284,7 +2298,7 @@ fn build_property(
         && serde.skip_serializing_if.is_none()
         && !serde.skip_serializing
         && !serde.skip_deserializing;
-    PropertyInfo::direct(name, &ty, required, citation)
+    PropertyInfo::direct(rust_name.to_owned(), name, &ty, required, citation)
 }
 
 /// Parse named fields inside `open..close` (`{ ... }`).
@@ -2866,6 +2880,7 @@ fn payload_type(payload: &VariantPayload) -> TypeInfo {
 fn variant_property(variant: &VariantInfo, all_unit: bool) -> PropertyInfo {
     let ty = payload_type(&variant.payload);
     PropertyInfo {
+        rust_name: variant.rust_name.clone(),
         name: variant.wire_name.clone(),
         schema_type: if all_unit {
             SchemaType::String
@@ -2891,6 +2906,7 @@ fn enum_properties(
     let mut properties = Vec::new();
     if let Some(tag) = &container.tag {
         properties.push(PropertyInfo {
+            rust_name: tag.clone(),
             name: tag.clone(),
             schema_type: SchemaType::String,
             required: true,
@@ -2902,6 +2918,7 @@ fn enum_properties(
         });
         if let Some(content) = &container.content {
             properties.push(PropertyInfo {
+                rust_name: content.clone(),
                 name: content.clone(),
                 schema_type: SchemaType::Object,
                 required: false,
@@ -4639,6 +4656,100 @@ pub struct ExplicitWins {
         assert_eq!(names("HttpCamel"), ["hTTPStatus"]);
         assert_eq!(names("HttpLower"), ["httpstatus"]);
         assert_eq!(names("ExplicitWins"), ["explicit_name"]);
+    }
+
+    #[test]
+    fn adapter_schema_surfaces_property_metadata_for_rename_all_flatten_and_enums() {
+        let source = r#"use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSummary {
+    pub run_id: String,
+    #[serde(rename = "explicitName")]
+    pub display_name: String,
+    pub tags: Vec<String>,
+    #[serde(flatten)]
+    pub base: BaseInfo,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaseInfo {
+    pub base_id: u64,
+    pub optional_note: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    InProgress,
+    #[serde(rename = "done")]
+    Finished,
+}
+"#;
+        let (_dir, repo) = write_repo(&[("src/domain.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        let summary = find_schema(&discovery, "RunSummary");
+
+        // Spans and metadata are keyed by the effective wire name.
+        assert!(summary.property_spans.contains_key("runId"));
+        assert!(!summary.property_spans.contains_key("run_id"));
+        let run_id = &summary.property_metadata["runId"];
+        assert_eq!(
+            run_id,
+            &AdapterProperty::new("run_id", "runId", SchemaType::String, true)
+        );
+        assert_eq!(run_id.rust_name, "run_id");
+        assert_eq!(run_id.wire_name, "runId");
+        assert_eq!(run_id.schema_type, SchemaType::String);
+        assert!(run_id.required);
+        assert_eq!(run_id.item_type, None);
+        assert_eq!(run_id.type_name, None);
+
+        // An explicit field rename wins over rename_all but still remembers
+        // the Rust declaration identifier.
+        assert!(!summary.property_metadata.contains_key("displayName"));
+        let explicit = &summary.property_metadata["explicitName"];
+        assert_eq!(explicit.rust_name, "display_name");
+        assert_eq!(explicit.wire_name, "explicitName");
+        assert_eq!(explicit.schema_type, SchemaType::String);
+        assert!(explicit.required);
+
+        let tags = &summary.property_metadata["tags"];
+        assert_eq!(tags.rust_name, "tags");
+        assert_eq!(tags.schema_type, SchemaType::Array);
+        assert_eq!(tags.item_type, Some(SchemaType::String));
+        assert!(tags.required);
+
+        // Same-file `#[serde(flatten)]` properties are inlined with their own
+        // metadata and citations, including the target's rename_all rule.
+        assert!(!summary.property_metadata.contains_key("base"));
+        let base_id = &summary.property_metadata["baseId"];
+        assert_eq!(base_id.rust_name, "base_id");
+        assert_eq!(base_id.wire_name, "baseId");
+        assert_eq!(base_id.schema_type, SchemaType::Integer);
+        assert!(base_id.required);
+        assert!(
+            summary.property_spans["baseId"]
+                .snippet
+                .contains("pub base_id: u64")
+        );
+        let optional_note = &summary.property_metadata["optionalNote"];
+        assert_eq!(optional_note.rust_name, "optional_note");
+        assert_eq!(optional_note.schema_type, SchemaType::String);
+        assert!(!optional_note.required);
+
+        // Enum discriminator inventory mirrors variant wire/rust names.
+        let state = find_schema(&discovery, "RunState");
+        let in_progress = &state.property_metadata["in_progress"];
+        assert_eq!(in_progress.rust_name, "InProgress");
+        assert_eq!(in_progress.wire_name, "in_progress");
+        assert_eq!(in_progress.schema_type, SchemaType::String);
+        assert!(!in_progress.required);
+        let done = &state.property_metadata["done"];
+        assert_eq!(done.rust_name, "Finished");
+        assert_eq!(done.wire_name, "done");
     }
 
     #[test]

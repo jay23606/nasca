@@ -212,9 +212,12 @@ remaining: schema=0 route=1 requeue=0 total=1
   for requeue tasks), `canonical_task_id`, `canonical_kind`, `source_spans`,
   and `schema_index`.
 - `source_spans`: `route_span`, `handler_span`, `declaration_span`,
-  `property_spans` (map keyed by property name), and `nearby_schema_spans`
-  (map keyed by schema name); absent span groups are omitted. Every span is a
-  citation object with `file`, `start_line`, `end_line`, and `snippet`.
+  `property_spans` (map keyed by property name), optional `property_metadata`
+  (map keyed by effective wire name carrying `rust_name`, `wire_name`,
+  `schema_type`, `required`, and optional `item_type`/`type_name`), and
+  `nearby_schema_spans` (map keyed by schema name); absent span groups are
+  omitted. Every span is a citation object with `file`, `start_line`,
+  `end_line`, and `snippet`.
 - `schema_index`: entries with `name`, optional `task_id`, optional
   `citation`, and optional `source_kind`. It lists verified component schemas
   available for `$ref` resolution.

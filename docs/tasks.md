@@ -56,8 +56,9 @@ Persist tasks in SQLite WAL, verify citations deterministically and discover rou
 > **T3.10 status note:** discovery-level route metadata is already surfaced —
 > python-ha's `requires_auth` is carried as a `SecurityHint` and its `name = "..."`
 > as `view_name` on `AdapterRoute`, `RouteTaskInput`, and `RouteTaskPayload`.
-> The open T3.10 gap remains serde property metadata and anchoring `rename_all`
-> wire names (plus the citation-backed `SecurityDraft`).
+> Serde property metadata and anchoring `rename_all` wire names are resolved
+> (see `docs/evidence-and-citations.mdx`); the citation-backed `SecurityDraft`
+> remains a follow-up possibility.
 
 ## P4 Assembly, service layer, CLI and MCP
 

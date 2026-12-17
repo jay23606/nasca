@@ -33,7 +33,7 @@ use crate::core::citation::SourceKind;
 use crate::core::discovery::{
     Candidate, DiscoveredRoute, DiscoverySource, Method, RouteKey, Transport, merge_discovered,
 };
-use crate::core::fragment::{Citation, is_valid_route_path};
+use crate::core::fragment::{Citation, SchemaType, is_valid_route_path};
 use crate::io::citation_reader::AnchorRules;
 
 pub mod fallback;
@@ -218,6 +218,68 @@ impl AdapterRoute {
     }
 }
 
+/// Typed per-property schema metadata surfaced by framework adapters.
+///
+/// Keys in [`AdapterSchema::property_metadata`] are effective wire/OpenAPI
+/// property names; `rust_name` is the declaration identifier (for Python
+/// schemas `rust_name == wire_name`). `item_type` records the element schema
+/// type of array properties, and `type_name` records a referenced named type
+/// (a `$ref`-like custom struct/class) when the adapter mapped an object to
+/// one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterProperty {
+    /// Declaration-side identifier (Rust field/variant name; Python field/key
+    /// name).
+    pub rust_name: String,
+    /// Effective wire/OpenAPI property name (after `serde` renames, including
+    /// `rename_all`).
+    pub wire_name: String,
+    /// Mapped JSON Schema type.
+    pub schema_type: SchemaType,
+    /// Whether the parent schema requires this property.
+    pub required: bool,
+    /// Element schema type for array properties, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_type: Option<SchemaType>,
+    /// Referenced named type (custom struct/class), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<String>,
+}
+
+impl AdapterProperty {
+    /// Construct property metadata with no array item type or named type.
+    #[must_use]
+    pub fn new(
+        rust_name: impl Into<String>,
+        wire_name: impl Into<String>,
+        schema_type: SchemaType,
+        required: bool,
+    ) -> Self {
+        Self {
+            rust_name: rust_name.into(),
+            wire_name: wire_name.into(),
+            schema_type,
+            required,
+            item_type: None,
+            type_name: None,
+        }
+    }
+
+    /// Attach the array element schema type.
+    #[must_use]
+    pub fn with_item_type(mut self, item_type: Option<SchemaType>) -> Self {
+        self.item_type = item_type;
+        self
+    }
+
+    /// Attach the referenced named type.
+    #[must_use]
+    pub fn with_type_name(mut self, type_name: Option<String>) -> Self {
+        self.type_name = type_name;
+        self
+    }
+}
+
 /// One Phase 1.5 shared schema claim from an adapter, aligned field-for-field
 /// with `app::SchemaTaskInput`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,13 +292,15 @@ pub struct AdapterSchema {
     pub discovery_source: DiscoverySource,
     /// Declaration source span.
     pub declaration_span: Citation,
-    /// Property source spans keyed by property name.
+    /// Property source spans keyed by property name (the effective wire name).
     pub property_spans: BTreeMap<String, Citation>,
+    /// Typed property metadata keyed by effective wire/OpenAPI property name.
+    pub property_metadata: BTreeMap<String, AdapterProperty>,
 }
 
 impl AdapterSchema {
     /// Construct a schema claim with an `AdapterStatic` discovery source and
-    /// no property spans.
+    /// no property spans or metadata.
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -249,6 +313,7 @@ impl AdapterSchema {
             discovery_source: DiscoverySource::AdapterStatic,
             declaration_span,
             property_spans: BTreeMap::new(),
+            property_metadata: BTreeMap::new(),
         }
     }
 
@@ -263,6 +328,17 @@ impl AdapterSchema {
     #[must_use]
     pub fn with_property_span(mut self, name: impl Into<String>, span: Citation) -> Self {
         self.property_spans.insert(name.into(), span);
+        self
+    }
+
+    /// Attach one property's typed metadata, keyed by its effective wire name.
+    #[must_use]
+    pub fn with_property_metadata(
+        mut self,
+        wire_name: impl Into<String>,
+        metadata: AdapterProperty,
+    ) -> Self {
+        self.property_metadata.insert(wire_name.into(), metadata);
         self
     }
 

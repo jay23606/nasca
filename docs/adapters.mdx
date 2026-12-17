@@ -63,8 +63,11 @@ pub struct AdapterDiscovery {
   optional `security` (`SecurityHint` with `requires_auth`), and optional
   `view_name`. Its canonical `task_id` is `route:<METHOD> <path>`.
 - `AdapterSchema` carries `name`, `source_kind` (`deterministic_static` for
-  adapter-derived schemas), `discovery_source`, `declaration_span`, and
-  `property_spans` keyed by property name. Its `task_id` is `schema:<name>`.
+  adapter-derived schemas), `discovery_source`, `declaration_span`,
+  `property_spans` keyed by property name, and `property_metadata`
+  (`AdapterProperty` entries keyed by effective wire/OpenAPI property name,
+  each with `rust_name`, `wire_name`, `schema_type`, `required`, optional
+  `item_type`, and optional `type_name`). Its `task_id` is `schema:<name>`.
 - `AdapterExclusion` carries `method`, raw `path`, and a stable
   machine-readable `reason`. Exclusions become stored task rows with id
   `exclude:<METHOD> <path>`, `kind = requeue`, and `status = excluded`; they
@@ -319,15 +322,18 @@ Additional rules:
   macros (`cfg_if`, `pin_project`, `pin_project_lite`, `paste`, `bitflags`)
   is transparent: their brace bodies are scanned for real items.
 - Schemas are deduplicated by name in sorted file order (first wins) and
-  sorted by name. `property_spans` is keyed by the effective wire name and
-  each span is the exact field declaration window (within the citation cap).
-
-**Tracked T3.10 gap:** typed serde property metadata (for example the
-internal `SchemaType` mapping) is not yet surfaced on `AdapterSchema`, and
-the citation gate does not anchor wire names derived only from container
-`rename_all`; explicit `#[serde(rename = "...")]` attributes do anchor. See
-[Evidence and Citations](./evidence-and-citations.mdx) and the status note
-in [the task index](./tasks.md).
+  sorted by name. `property_spans` and `property_metadata` are keyed by the
+  effective wire name; each span is the exact field declaration window (within
+  the citation cap) and each metadata entry records `rust_name`, `wire_name`,
+  `schema_type`, `required`, and optional `item_type`/`type_name`. Flattened
+  same-file schemas inline their target's properties with their own spans and
+  metadata.
+- A schema property whose wire name comes from `#[serde(rename_all = "...")]`
+  can be cited on its Rust field declaration: schema task/claim payloads carry
+  `source_spans.property_metadata`, and on schema submission App anchors a
+  direct top-level property pointer on `rust_name` when it differs from the
+  wire name while the emitted OpenAPI property keeps the wire name. See
+  [Evidence and Citations](./evidence-and-citations.mdx).
 
 ### Status symbols and implicit-OK markers
 
@@ -458,11 +464,11 @@ Included `.py` files are scanned deterministically for:
   `vol.Optional` keys and voluptuous validator type mapping.
 
 Schemas are deduplicated by name (first in deterministic file/line order
-wins) and sorted by name. Each schema carries an exact declaration citation
-and one property citation per field/key, clamped to the 16-line citation cap
-while keeping the field name/key inside the span. The current `AdapterSchema`
-contract carries only spans; parsed Python type metadata is internal and not
-yet surfaced.
+wins) and sorted by name. Each schema carries an exact declaration citation,
+one property citation per field/key (clamped to the 16-line citation cap while
+keeping the field name/key inside the span), and per-property
+`AdapterProperty` metadata keyed by the same name with `rust_name == wire_name`
+for Python fields/keys.
 
 ### Status symbols and implicit-OK markers
 

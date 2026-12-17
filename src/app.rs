@@ -29,8 +29,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::adapters::fallback::{self, RegisterRouteError, RegisterRouteRequest};
 use crate::adapters::glob::MAX_BRACE_EXPANSIONS;
 use crate::adapters::{
-    AdapterError, AdapterRegistry, AdapterSchema, CombinedAnchorRules, GlobPattern,
-    RegistryDiscovery, SecurityHint, route_key,
+    AdapterError, AdapterProperty, AdapterRegistry, AdapterSchema, CombinedAnchorRules,
+    GlobPattern, RegistryDiscovery, SecurityHint, route_key,
 };
 use crate::core::citation::DropReason;
 use crate::core::discovery::{Candidate, DiscoverySource, Method, Transport, merge_discovered};
@@ -276,10 +276,13 @@ pub struct SchemaTaskInput {
     pub declaration_span: SourceSpan,
     /// Property source spans keyed by property name.
     pub property_spans: BTreeMap<String, SourceSpan>,
+    /// Typed property metadata keyed by effective wire/OpenAPI property name.
+    /// Defaults to an empty map; older payloads without it still parse.
+    pub property_metadata: BTreeMap<String, AdapterProperty>,
 }
 
 impl SchemaTaskInput {
-    /// Construct a schema task input with no property spans yet.
+    /// Construct a schema task input with no property spans or metadata yet.
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -292,6 +295,7 @@ impl SchemaTaskInput {
             discovery_source: DiscoverySource::AdapterStatic,
             declaration_span,
             property_spans: BTreeMap::new(),
+            property_metadata: BTreeMap::new(),
         }
     }
 
@@ -306,6 +310,17 @@ impl SchemaTaskInput {
     #[must_use]
     pub fn with_property_span(mut self, name: impl Into<String>, span: SourceSpan) -> Self {
         self.property_spans.insert(name.into(), span);
+        self
+    }
+
+    /// Attach one property's typed metadata, keyed by effective wire name.
+    #[must_use]
+    pub fn with_property_metadata(
+        mut self,
+        wire_name: impl Into<String>,
+        metadata: AdapterProperty,
+    ) -> Self {
+        self.property_metadata.insert(wire_name.into(), metadata);
         self
     }
 }
@@ -396,6 +411,10 @@ pub struct TaskSourceSpans {
     /// Property/field source spans keyed by field name (schema tasks).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub property_spans: BTreeMap<String, SourceSpan>,
+    /// Typed property metadata keyed by effective wire/OpenAPI property name
+    /// (schema tasks). Optional for backward compatibility with older rows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub property_metadata: BTreeMap<String, AdapterProperty>,
     /// Nearby struct/schema declaration spans keyed by schema name (route
     /// tasks).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -414,8 +433,16 @@ impl TaskSourceSpans {
             handler_span: None,
             declaration_span: Some(declaration_span),
             property_spans,
+            property_metadata: BTreeMap::new(),
             nearby_schema_spans: BTreeMap::new(),
         }
+    }
+
+    /// Attach typed schema property metadata keyed by wire name.
+    #[must_use]
+    pub fn with_property_metadata(mut self, metadata: BTreeMap<String, AdapterProperty>) -> Self {
+        self.property_metadata = metadata;
+        self
     }
 
     /// Source spans for a route task; `handler_span` is optional because some
@@ -431,6 +458,7 @@ impl TaskSourceSpans {
             handler_span,
             declaration_span: None,
             property_spans: BTreeMap::new(),
+            property_metadata: BTreeMap::new(),
             nearby_schema_spans,
         }
     }
@@ -442,6 +470,7 @@ impl TaskSourceSpans {
             && self.handler_span.is_none()
             && self.declaration_span.is_none()
             && self.property_spans.is_empty()
+            && self.property_metadata.is_empty()
             && self.nearby_schema_spans.is_empty()
     }
 }
@@ -788,6 +817,46 @@ fn validate_schema_index(schema_index: &[SchemaIndexEntry]) -> Result<(), Fragme
     Ok(())
 }
 
+fn validate_property_metadata(
+    property_metadata: &BTreeMap<String, AdapterProperty>,
+) -> Result<(), FragmentError> {
+    for (wire_name, property) in property_metadata {
+        if wire_name.trim().is_empty() {
+            return Err(FragmentError::MissingField {
+                field: "property_metadata key".to_owned(),
+            });
+        }
+        if property.wire_name.trim().is_empty() {
+            return Err(FragmentError::MissingField {
+                field: format!("property_metadata.{wire_name}.wire_name"),
+            });
+        }
+        if property.wire_name != *wire_name {
+            return Err(FragmentError::MissingField {
+                field: format!(
+                    "property_metadata key {wire_name:?} must equal wire_name {:?}",
+                    property.wire_name
+                ),
+            });
+        }
+        if property.rust_name.trim().is_empty() {
+            return Err(FragmentError::MissingField {
+                field: format!("property_metadata.{wire_name}.rust_name"),
+            });
+        }
+        if property
+            .type_name
+            .as_deref()
+            .is_some_and(|type_name| type_name.trim().is_empty())
+        {
+            return Err(FragmentError::MissingField {
+                field: format!("property_metadata.{wire_name}.type_name"),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Build a Phase 1.5 schema task with a self-contained payload.
 pub fn build_schema_task(
     input: &SchemaTaskInput,
@@ -803,6 +872,7 @@ pub fn build_schema_task(
     for (name, span) in &input.property_spans {
         span.validate_at(&format!("property_spans.{name}"))?;
     }
+    validate_property_metadata(&input.property_metadata)?;
     validate_schema_index(schema_index)?;
     let task_id = format!("schema:{}", input.name);
     let payload = TaskPayload::Schema(SchemaTaskPayload {
@@ -813,7 +883,8 @@ pub fn build_schema_task(
         source_spans: TaskSourceSpans::for_schema(
             input.declaration_span.clone(),
             input.property_spans.clone(),
-        ),
+        )
+        .with_property_metadata(input.property_metadata.clone()),
         schema_index: schema_index.to_vec(),
     });
     let payload_json = payload.to_json()?;
@@ -2361,9 +2432,9 @@ impl App {
         // payload, never from the submitted fragment: an LLM-drafted schema
         // must not be able to self-declare `deterministic_static` and bypass
         // the citation gate.
-        let schema_source_kind = match fragment {
+        let (schema_source_kind, schema_property_metadata) = match fragment {
             DraftFragment::Schema(schema) => {
-                let claimed = stored_schema_source_kind(&canonical_task)?;
+                let (claimed, metadata) = stored_schema_source_kind_and_metadata(&canonical_task)?;
                 if schema.source_kind != claimed {
                     return Err(AppError::SourceKindMismatch {
                         task_id,
@@ -2371,9 +2442,9 @@ impl App {
                         submitted: schema.source_kind,
                     });
                 }
-                Some(claimed)
+                (Some(claimed), metadata)
             }
-            DraftFragment::Route(_) => None,
+            DraftFragment::Route(_) => (None, BTreeMap::new()),
         };
 
         // Citation gate: combined anchor rules over the built-in adapters
@@ -2384,7 +2455,8 @@ impl App {
         let reader = CitationReader::new(&repo_root)?;
         let combined_rules = detected_anchor_rules(&repo_root);
         let rules = combined_rules.rules();
-        let proposed = build_proposed_elements(fragment, schema_source_kind);
+        let proposed =
+            build_proposed_elements(fragment, schema_source_kind, &schema_property_metadata);
         let proposed_count = proposed.len();
         let (kept, dropped) = verify_proposed_elements(&reader, &rules, &task_id, &proposed);
         let kept_count = kept.len();
@@ -3492,7 +3564,9 @@ enum ProposedElement {
     Description { pointer: String, parent: String },
 }
 
-fn stored_schema_source_kind(task: &Task) -> Result<SourceKind, AppError> {
+fn stored_schema_source_kind_and_metadata(
+    task: &Task,
+) -> Result<(SourceKind, BTreeMap<String, AdapterProperty>), AppError> {
     let raw = task.payload_json.as_deref().ok_or_else(|| {
         AppError::Payload(PayloadError::MissingPayload {
             task_id: task.id.clone(),
@@ -3511,7 +3585,7 @@ fn stored_schema_source_kind(task: &Task) -> Result<SourceKind, AppError> {
                     ),
                 }));
             }
-            Ok(schema.source_kind)
+            Ok((schema.source_kind, schema.source_spans.property_metadata))
         }
         other => Err(AppError::Payload(PayloadError::InvalidPayload {
             task_id: task.id.clone(),
@@ -3526,12 +3600,13 @@ fn stored_schema_source_kind(task: &Task) -> Result<SourceKind, AppError> {
 fn build_proposed_elements(
     fragment: &DraftFragment,
     schema_source_kind: Option<SourceKind>,
+    schema_property_metadata: &BTreeMap<String, AdapterProperty>,
 ) -> Vec<ProposedElement> {
     let task_id = fragment.task_id().to_owned();
     let elements = flatten_fragment(fragment);
     let mut proposed = Vec::with_capacity(elements.len());
     match fragment {
-        DraftFragment::Schema(_) => {
+        DraftFragment::Schema(schema) => {
             let source_kind = schema_source_kind
                 .expect("schema source kind is resolved from the claimed task before verification");
             for element in elements {
@@ -3540,8 +3615,18 @@ fn build_proposed_elements(
                         // Schema structural elements are gated through the
                         // identifier-anchor family; the canonical pointer
                         // identifies the schema location (drop rows record
-                        // them as `requestField`).
-                        let identifier = anchor_identifier_from_pointer(&element.pointer);
+                        // them as `requestField`). A property wire name
+                        // derived from a container `rename_all` rule has no
+                        // literal code token; when the claimed schema task
+                        // payload carries typed property metadata, anchor on
+                        // the Rust declaration identifier instead while the
+                        // emitted property keeps its wire name.
+                        let identifier = schema_property_anchor_identifier(
+                            &element.pointer,
+                            &schema.name,
+                            schema_property_metadata,
+                        )
+                        .unwrap_or_else(|| anchor_identifier_from_pointer(&element.pointer));
                         let citation = element
                             .citation
                             .expect("flattened schema structural element is cited");
@@ -3789,6 +3874,36 @@ fn parent_pointer(pointer: &str) -> Option<&str> {
         .rsplit_once('/')
         .map(|(parent, _)| parent)
         .filter(|parent| !parent.is_empty())
+}
+
+/// Identifier anchor for a schema-level property pointer when the claimed
+/// schema task payload carries typed property metadata.
+///
+/// Looks up only direct top-level properties (or their array `/items` chain):
+/// the pointer must be `/components/schemas/{escaped_name}/properties/{wire}`
+/// optionally followed by one or more `/items` tokens. Nested inline fields
+/// keep their own wire/name token anchoring because property metadata is
+/// flat per top-level property. Returns `Some(rust_name)` only when the
+/// metadata exists and `rust_name != wire_name`; equal names fall through to
+/// the pointer-derived identifier identically.
+fn schema_property_anchor_identifier(
+    pointer: &str,
+    schema_name: &str,
+    property_metadata: &BTreeMap<String, AdapterProperty>,
+) -> Option<String> {
+    let prefix = append_token(&schema_pointer(schema_name), "properties");
+    let rest = pointer.strip_prefix(&prefix)?.strip_prefix('/')?;
+    let mut tokens = rest.split('/');
+    let wire_token = tokens.next()?;
+    if wire_token.is_empty() || !tokens.all(|token| token == "items") {
+        return None;
+    }
+    let wire_name = unescape_token(wire_token).ok()?;
+    let property = property_metadata.get(&wire_name)?;
+    if property.rust_name.is_empty() || property.rust_name == wire_name {
+        return None;
+    }
+    Some(property.rust_name.clone())
 }
 
 /// Identifier anchor for a pointer-derived element: the last reference token,
@@ -4793,6 +4908,7 @@ fn schema_input_from_adapter(schema: &AdapterSchema) -> SchemaTaskInput {
         discovery_source: schema.discovery_source,
         declaration_span: schema.declaration_span.clone(),
         property_spans: schema.property_spans.clone(),
+        property_metadata: schema.property_metadata.clone(),
     }
 }
 
@@ -5044,6 +5160,66 @@ class ApiStatusView(HomeAssistantView):
     }
 
     #[test]
+    fn build_schema_task_and_claim_payload_carry_property_metadata() {
+        let input = schema_input("RunSummary", 120).with_property_metadata(
+            "runId",
+            AdapterProperty::new("run_id", "runId", SchemaType::String, true),
+        );
+        let task = build_schema_task(&input, &[]).expect("build schema task");
+        let payload = TaskPayload::from_json(task.payload_json.as_deref().expect("payload_json"))
+            .expect("parse payload");
+        let TaskPayload::Schema(schema) = payload else {
+            panic!("expected schema payload");
+        };
+        let metadata = &schema.source_spans.property_metadata["runId"];
+        assert_eq!(metadata.rust_name, "run_id");
+        assert_eq!(metadata.wire_name, "runId");
+        assert_eq!(metadata.schema_type, SchemaType::String);
+        assert!(metadata.required);
+
+        let claim = ClaimPayload::from_task(&task, "claim-meta").expect("schema claim payload");
+        assert_eq!(
+            claim.source_spans.property_metadata["runId"],
+            AdapterProperty::new("run_id", "runId", SchemaType::String, true)
+        );
+        let json = claim.to_json().expect("claim json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("claim json value");
+        assert_eq!(
+            value["source_spans"]["property_metadata"]["runId"]["rust_name"],
+            "run_id"
+        );
+        assert_eq!(
+            value["source_spans"]["property_metadata"]["runId"]["wire_name"],
+            "runId"
+        );
+    }
+
+    #[test]
+    fn build_schema_task_rejects_empty_property_metadata_names() {
+        let missing_rust = schema_input("RunSummary", 120).with_property_metadata(
+            "runId",
+            AdapterProperty::new(" ", "runId", SchemaType::String, true),
+        );
+        let err = build_schema_task(&missing_rust, &[]).expect_err("empty rust_name rejected");
+        assert!(matches!(
+            err,
+            PayloadError::Fragment(FragmentError::MissingField { ref field })
+                if field.contains("property_metadata.runId.rust_name")
+        ));
+
+        let missing_wire = schema_input("RunSummary", 120).with_property_metadata(
+            "runId",
+            AdapterProperty::new("run_id", "", SchemaType::String, true),
+        );
+        let err = build_schema_task(&missing_wire, &[]).expect_err("empty wire_name rejected");
+        assert!(matches!(
+            err,
+            PayloadError::Fragment(FragmentError::MissingField { ref field })
+                if field.contains("property_metadata.runId.wire_name")
+        ));
+    }
+
+    #[test]
     fn build_route_task_embeds_route_handler_and_nearby_spans() {
         let input = route_input(Method::Post, "/api/runs");
         let index = schema_index();
@@ -5135,6 +5311,44 @@ class ApiStatusView(HomeAssistantView):
             let parsed = TaskPayload::from_json(&json).expect("deserialize");
             assert_eq!(parsed, payload);
         }
+    }
+
+    #[test]
+    fn legacy_schema_payload_without_property_metadata_still_parses() {
+        let legacy = serde_json::json!({
+            "kind": "schema",
+            "task_id": "schema:RunSummary",
+            "schema_name": "RunSummary",
+            "source_kind": "llm_draft",
+            "discovery_source": "adapter_static",
+            "source_spans": {
+                "declaration_span": {
+                    "file": "sim/src/domain.rs",
+                    "start_line": 120,
+                    "end_line": 120,
+                    "snippet": "pub struct RunSummary {"
+                },
+                "property_spans": {
+                    "id": {
+                        "file": "sim/src/domain.rs",
+                        "start_line": 121,
+                        "end_line": 121,
+                        "snippet": "    pub id: String,"
+                    }
+                }
+            },
+            "schema_index": []
+        });
+        let payload = TaskPayload::from_json(&legacy.to_string())
+            .expect("legacy schema payload without property_metadata parses");
+        let TaskPayload::Schema(schema) = payload else {
+            panic!("expected schema payload");
+        };
+        assert!(schema.source_spans.property_metadata.is_empty());
+        assert_eq!(
+            schema.source_spans.property_spans["id"],
+            span("sim/src/domain.rs", 121, "    pub id: String,")
+        );
     }
 
     #[test]
@@ -5735,6 +5949,22 @@ class ApiStatusView(HomeAssistantView):
             build_route_task(&bad_nearby, &[]),
             Err(PayloadError::Fragment(FragmentError::InvalidCitation { ref pointer, .. }))
                 if pointer == "nearby_schema_spans.CreateRunRequest"
+        ));
+    }
+
+    #[test]
+    fn builders_reject_property_metadata_key_mismatch() {
+        let mut input = schema_input("RunSummary", 120);
+        let mut metadata = BTreeMap::new();
+        metadata.insert(
+            "runId".to_owned(),
+            AdapterProperty::new("run_id", "differentWire", SchemaType::String, true),
+        );
+        input.property_metadata = metadata;
+        assert!(matches!(
+            build_schema_task(&input, &[]),
+            Err(PayloadError::Fragment(FragmentError::MissingField { ref field }))
+                if field.contains("must equal wire_name")
         ));
     }
 
@@ -7224,6 +7454,182 @@ class ApiStatusView(HomeAssistantView):
             elements["/paths/GET ~1api~1runs"]["citation"]["file"],
             "src/server.rs"
         );
+    }
+
+    const RENAME_ALL_AXUM_SOURCE: &str = r#"use axum::{Router, routing::get, Json};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSummary {
+    pub run_id: String,
+    pub seed: u64,
+}
+
+pub fn build() -> Router {
+    Router::new().route("/api/runs", get(get_runs))
+}
+
+async fn get_runs() -> Json<RunSummary> {
+    Json(RunSummary { run_id: "run".to_owned(), seed: 7 })
+}
+"#;
+
+    fn rename_all_axum_repo() -> (tempfile::TempDir, PathBuf) {
+        write_repo(&[
+            ("Cargo.toml", AXUM_CARGO),
+            ("src/server.rs", RENAME_ALL_AXUM_SOURCE),
+        ])
+    }
+
+    fn force_llm_draft_and_claim_schema(app: &mut App, task_id: &str) -> ClaimPayload {
+        let task = app
+            .store()
+            .expect("store")
+            .get_task(task_id)
+            .expect("get task")
+            .expect("task row");
+        let mut payload =
+            TaskPayload::from_json(task.payload_json.as_deref().expect("payload_json"))
+                .expect("parse task payload");
+        let TaskPayload::Schema(schema_payload) = &mut payload else {
+            panic!("expected schema task payload");
+        };
+        schema_payload.source_kind = SourceKind::LlmDraft;
+        let mut updated = task;
+        updated.payload_json = Some(payload.to_json().expect("serialize payload"));
+        app.store_mut()
+            .expect("store")
+            .enqueue_task(&updated)
+            .expect("update task payload");
+        let batch = app.next(Some(TaskKind::Schema), 10).expect("claim schema");
+        batch
+            .tasks
+            .into_iter()
+            .find(|claim| claim.task_id == task_id)
+            .expect("claimed schema task")
+    }
+
+    #[test]
+    fn rename_all_schema_property_is_anchored_on_rust_field_and_kept_end_to_end() {
+        let (_dir, repo) = rename_all_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        let summary = app.discover(&[]).expect("discover");
+        assert_eq!(summary.adapters_used, vec!["rust-axum".to_owned()]);
+
+        // Force the claimed schema task to `llm_draft` so the citation gate
+        // runs rule 5 instead of the deterministic-static exemption.
+        let claim = force_llm_draft_and_claim_schema(&mut app, "schema:RunSummary");
+        assert_eq!(claim.source_kind, Some(SourceKind::LlmDraft));
+        let metadata = &claim.source_spans.property_metadata["runId"];
+        assert_eq!(metadata.rust_name, "run_id");
+        assert_eq!(metadata.wire_name, "runId");
+        assert_eq!(metadata.schema_type, SchemaType::String);
+        assert!(metadata.required);
+
+        let declaration = cite_in_source(
+            RENAME_ALL_AXUM_SOURCE,
+            "src/server.rs",
+            "pub struct RunSummary {",
+        );
+        // The property key is the WIRE name (`runId`), but its citation is
+        // the Rust field declaration line (`pub run_id: String,`).
+        let run_id = cite_in_source(
+            RENAME_ALL_AXUM_SOURCE,
+            "src/server.rs",
+            "    pub run_id: String,",
+        );
+        let fragment = DraftFragment::Schema(SchemaFragment {
+            task_id: "schema:RunSummary".to_owned(),
+            name: "RunSummary".to_owned(),
+            source_kind: SourceKind::LlmDraft,
+            citation: declaration,
+            description: None,
+            properties: BTreeMap::from([(
+                "runId".to_owned(),
+                PropertyDraft {
+                    schema_type: SchemaType::String,
+                    required: true,
+                    citation: run_id,
+                    description: None,
+                    properties: BTreeMap::new(),
+                    items: None,
+                },
+            )]),
+        });
+        let result = app
+            .submit_fragment(&claim.claim_id, &fragment)
+            .expect("submit rename_all schema");
+        assert_eq!(result.proposed, 2);
+        assert_eq!(result.kept, 2);
+        assert_eq!(result.dropped, 0);
+        assert!(result.drops.is_empty());
+        assert_conservation(&result);
+        let kept_property = result
+            .kept_elements
+            .iter()
+            .find(|element| element.pointer == "/components/schemas/RunSummary/properties/runId")
+            .expect("wire-named property kept");
+        assert_eq!(kept_property.evidence, "cited");
+
+        let assembled = app.assemble(false).expect("assemble rename_all schema");
+        assert!(assembled.yaml.contains("runId:"), "{}", assembled.yaml);
+        assert!(
+            !assembled.yaml.contains("run_id:"),
+            "emitted OpenAPI property must keep the wire name: {}",
+            assembled.yaml
+        );
+    }
+
+    #[test]
+    fn rename_all_schema_property_still_drops_when_cited_identifier_is_wrong() {
+        let (_dir, repo) = rename_all_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let claim = force_llm_draft_and_claim_schema(&mut app, "schema:RunSummary");
+
+        let declaration = cite_in_source(
+            RENAME_ALL_AXUM_SOURCE,
+            "src/server.rs",
+            "pub struct RunSummary {",
+        );
+        // Citing the `seed` field line does not contain the Rust field
+        // identifier `run_id` the wire name `runId` anchors on.
+        let wrong = cite_in_source(
+            RENAME_ALL_AXUM_SOURCE,
+            "src/server.rs",
+            "    pub seed: u64,",
+        );
+        let fragment = DraftFragment::Schema(SchemaFragment {
+            task_id: "schema:RunSummary".to_owned(),
+            name: "RunSummary".to_owned(),
+            source_kind: SourceKind::LlmDraft,
+            citation: declaration,
+            description: None,
+            properties: BTreeMap::from([(
+                "runId".to_owned(),
+                PropertyDraft {
+                    schema_type: SchemaType::String,
+                    required: true,
+                    citation: wrong,
+                    description: None,
+                    properties: BTreeMap::new(),
+                    items: None,
+                },
+            )]),
+        });
+        let result = app
+            .submit_fragment(&claim.claim_id, &fragment)
+            .expect("submit with wrong identifier");
+        assert_eq!(result.kept, 1, "declaration stays kept");
+        assert_eq!(result.dropped, 1);
+        let drop_row = result
+            .drops
+            .iter()
+            .find(|drop| drop.pointer == "/components/schemas/RunSummary/properties/runId")
+            .expect("property drop record");
+        assert_eq!(drop_row.drop_reason, "anchorMismatch");
+        assert_eq!(result.task_status, "claimed");
     }
 
     #[test]
