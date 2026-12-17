@@ -500,6 +500,7 @@ Workflow:
 6. Missing or dynamic routes. If adapters missed a route or the framework is unsupported, call nasca_register_route with {"method":"...","path":"/...","file":"...","start_line":N,"end_line":N,"snippet":"..."} plus optional handler_file/handler_start_line/handler_end_line/handler_snippet and transport (http, sse, websocket, static_fallback). Its operation citation goes through the same citation gate, and it refuses duplicates or routes already found deterministically. Then claim the new route task with nasca_next and draft it normally.
 7. Repeat the claim -> read spans -> draft -> submit cycle until no pending schema, route, or requeue tasks remain (respecting max_tasks if supplied).
 8. Assemble and report. Call nasca_assemble with {} to write openapi.yaml plus the evidence.json sidecar, or with {"inline_evidence":true} to attach x-evidence extensions inside openapi.yaml. Then call nasca_report for route coverage, drop rate, evidence mix, hygiene, and probe stats. Optionally call nasca_check with {} to run vimanam surface on openapi.yaml (assembled on demand if missing) and enqueue requeue tasks for hygiene findings; the binary is resolved from explicit vimanam, NASCA_VIMANAM_BIN, or PATH and capability is probed at runtime, so when vimanam is missing, lacks a functional surface subcommand, or surface is unavailable it returns a successful degraded status with a warning and zero requeues. Optionally call nasca_probe with {"config":"nasca.probe.toml"} (or your plan path) to run a live probe plan; it returns the same structured summary as `nasca probe --json`, upgrades confirmed elements to observed(n), and enqueues requeue tasks for mismatches (remote hosts require both allow_remote and confirm_remote).
+9. Downstream deliverables (optional). These are external vimanam CLI commands, not nasca MCP tools, run directly with the same configured vimanam binary (explicit vimanam, NASCA_VIMANAM_BIN, or PATH). From the repository root: `vimanam openapi.yaml --output-mode skill -o ./<skill-out>` generates an agent-navigable SKILL.md tree in that output directory from the verified spec; `vimanam diff <old> <new>` compares two spec revisions and reports breaking, non-breaking, and needing-review changes (in vimanam 2.7.x, `vimanam diff --from-ref <old-ref> --to-ref <new-ref> --spec <path>` compares Git refs, and `--fail-on-breaking` exits 3 on breaking changes; `vimanam history --from-ref <old-ref> --to-ref <new-ref> --spec <path>` emits a dated JSON timeline of contract changes across refs, with `--refs commits` to walk commits touching the spec instead of the default `--refs tags`).
 
 Evidence grades: static (adapter-derived schema verified with source_kind deterministic_static), cited (verified citation-bearing element), inferred (summary/description kept only under a verified parent), observed(N) (upgraded only by a live probe)."#;
 
@@ -605,6 +606,11 @@ mod tests {
             // Drop-retry semantics: a drop-heavy submission stays claimed.
             "task_status",
             "SAME claim_id",
+            // Downstream vimanam CLI guidance (external, not nasca tools).
+            "output-mode skill",
+            "vimanam diff",
+            "vimanam history",
+            "not nasca MCP tools",
         ] {
             assert!(
                 default_text.contains(token),
@@ -696,6 +702,9 @@ mod tests {
             "nasca_report",
             "nasca mcp --repo",
             "docs/implementation.md",
+            "output-mode skill",
+            "vimanam diff",
+            "vimanam history",
         ] {
             assert!(skill.contains(token), "SKILL.md missing {token:?}");
         }

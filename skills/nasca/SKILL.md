@@ -83,6 +83,24 @@ does not provide a working `surface` subcommand, it returns a
 successful degraded status with a warning and zero requeues; report that
 rather than inventing findings.
 
+## Downstream vimanam commands
+
+The only vimanam integration exposed as a Nasca tool is `nasca_check`. Two
+follow-on deliverables are external `vimanam` CLI commands (not Nasca tools),
+run with the same configured binary (explicit `--vimanam`, `NASCA_VIMANAM_BIN`,
+or `vimanam` on `PATH`):
+
+- **Skill tree:** `vimanam openapi.yaml --output-mode skill -o ./<skill-out>`
+  writes an agent-navigable `SKILL.md` tree into that output directory from
+  the verified spec.
+- **Breaking-change diff and timeline:** `vimanam diff <old> <new>` compares
+  two spec revisions and classifies breaking, non-breaking, and review
+  changes (`--from-ref`/`--to-ref`/`--spec` compare Git refs;
+  `--fail-on-breaking` exits 3 on breaking changes). In vimanam 2.7.x,
+  `vimanam history --from-ref <ref> --to-ref <ref> --spec <path>` emits a
+  dated JSON timeline (`--refs tags` by default; use `--refs commits` to walk
+  commits touching the spec).
+
 ## Citation rules
 
 Every cited element carries

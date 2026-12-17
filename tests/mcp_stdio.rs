@@ -777,6 +777,10 @@ fn stdio_server_advertises_and_serves_spec_repo_prompt() {
         "parent element",
         "source_kind",
         "OpenAPI YAML",
+        "output-mode skill",
+        "vimanam diff",
+        "vimanam history",
+        "not nasca MCP tools",
     ] {
         assert!(
             text.contains(token),

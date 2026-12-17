@@ -18,9 +18,12 @@ upgrades fields from `cited` to `observed`.
   `observed(N)`, or `inferred` (descriptions only).
 - **Formal trust boundary.** Pure Lean 4 proofs in `formal/` mirror the pure
   Rust core rule-for-rule, checked by a differential oracle under `cargo test`.
-- **Vimanam integration.** Shells out to `vimanam 2.7.0` on `PATH` for
-  structural hygiene, skill trees, and multi-commit breaking-change diffs.
-  Nasca remains useful standalone when `vimanam` is absent.
+- **Vimanam integration.** Shells out to a configurable `vimanam` binary
+  (explicit `--vimanam` / MCP argument, `NASCA_VIMANAM_BIN`, or `PATH`) for
+  structural hygiene via `vimanam surface`, with the version read dynamically;
+  downstream `vimanam --output-mode skill` and `vimanam diff` / `history`
+  commands are documented for skill trees and multi-commit breaking-change
+  diffs. Nasca remains useful standalone when `vimanam` is absent.
 
 ## Status
 

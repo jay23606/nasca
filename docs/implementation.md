@@ -483,7 +483,12 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   the same `claim_id`; the corrected fragment is resubmitted with that claim,
   without a new `nasca_next`), with `nasca_register_route` for missed or
   dynamic routes, `nasca_assemble` (optionally `inline_evidence: true`), and
-  `nasca_report`. It restates the §5 citation rules (repo-relative `file:line`,
+  `nasca_report`, plus optional `nasca_check` (hygiene loop) and
+  `nasca_probe` (live probing). It also documents the downstream external
+  `vimanam` CLI commands (not Nasca MCP tools): `vimanam openapi.yaml
+  --output-mode skill -o ./<skill-out>` for a redistributable skill tree, and
+  `vimanam diff` / `vimanam history` for breaking-change drift and dated
+  timelines. It restates the §5 citation rules (repo-relative `file:line`,
   15-line span cap, verbatim snippet, comment stripping, identifier anchors,
   implicit-OK markers only for 200 vs explicit symbols for non-200, inferred
   description parent rule, schema `source_kind` matching the task payload) and
@@ -492,7 +497,9 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 - **Thin skill wrapper:** `skills/nasca/SKILL.md` carries YAML frontmatter
   (`name: nasca`, trigger description), a generic `nasca mcp --repo .` stdio
   MCP config snippet, the same workflow outline, citation rules, evidence
-  grades (`static` / `cited` / `observed` / `inferred`), and pointers to
+  grades (`static` / `cited` / `observed` / `inferred`), a short downstream
+  `vimanam --output-mode skill` / `vimanam diff` / `vimanam history` section
+  (external CLI commands, not Nasca tools), and pointers to
   `docs/implementation.md` and `docs/*.mdx`.
 
 ### `register-route` and `report` semantics
@@ -560,9 +567,10 @@ Nasca integrates with the external **Vimanam** CLI through runtime capability pr
      - `unused-component-schema`: `type` entity whose id never appears in another entity's `references[]` (self-references do not count); `task_id = schema:<name>`, pointer `/components/schemas/<name>`, `element_kind = requestField` (matching the app's schema-declaration kept-element convention).
      Findings are sorted deterministically by `(kind, task_id, pointer, element_kind, detail)` and deduplicated by `(kind, task_id, pointer)` (`dedup_key = "<kind>|<task_id>|<pointer>"`).
    - **Requeue mapping:** One `requeue:<target_key>` task per distinct affected canonical `route:...`/`schema:...` task. Findings for a task are sorted by `(kind, pointer, element_kind, detail)`; the first is representative and its `kind` becomes both `RequeuePayload.reason` and `hygiene_finding`. `canonical_task_id`, `canonical_kind` (`route`/`schema`), `pointer`, `element_kind`, `expected`, and `observed` come from that finding; `http_status`/`response_json` are `None`; canonical task source spans/schema index (and schema `source_kind`) are copied when the task row exists. Existing terminal (`done`/`excluded`) requeue rows reopen to `pending` with lease cleared; pending/claimed rows keep status and lease. `CheckResult` is serialized identically by CLI `--json` and MCP.
-3. **Downstream deliverables:**
-   - **Agent skill tree (`#239`):** `vimanam openapi.yaml --output-mode skill -o ./ha-skill` generates a redistributable Home Assistant skill tree from Nasca's verified spec.
-   - **Breaking-change drift (`#246` + `#209`):** Run Nasca on two historical commits of Kindread (e.g. via `git worktree`), then run `vimanam diff` to demonstrate catching real breaking changes across commits with a dated timeline and accept file.
+   - **Real-binary integration test:** `tests/vimanam_real_binary.rs` runs `App::check` against a real `vimanam` binary selected by the `NASCA_TEST_VIMANAM_BIN` environment variable (never a hardcoded path or expected version). When the variable is unset or blank the test returns early as a skipped pass; when set it asserts ready status, a non-empty dynamically parsed version, a `missing-operation-description` finding for a bare operation, and at least one hygiene requeue. CI runs it with `NASCA_TEST_VIMANAM_BIN=<path-to-vimanam> cargo test --locked`.
+3. **Downstream deliverables (external `vimanam` CLI commands, not Nasca tools):**
+   - **Agent skill tree (`#239`):** `vimanam openapi.yaml --output-mode skill -o ./<skill-out>` writes an agent-navigable `SKILL.md` tree into that output directory from Nasca's verified spec (for example `-o ./ha-skill` for the Home Assistant skill). It uses the same configured `vimanam` binary as `nasca check` (explicit `--vimanam` / MCP `vimanam` argument > `NASCA_VIMANAM_BIN` > `PATH`); Nasca does not hardcode its path or version.
+   - **Breaking-change diff (`#246` + `#209`):** `vimanam diff <old> <new>` compares two spec files and classifies changes as breaking, non-breaking, or needing review; `--fail-on-breaking` exits 3 when non-accepted breaking changes exist, and `--accept <FILE>` (or `.vimanam/accept.toml`) accepts known changes. In vimanam 2.7.x the Git-ref form is `vimanam diff --from-ref <old-ref> --to-ref <new-ref> --spec <path>`. For a dated timeline across refs with per-step changes and first-seen refs, use `vimanam history --from-ref <ref> --to-ref <ref> --spec <path>` (JSON contract 2 in 2.7.x; `--refs commits` walks commits touching the spec, `--refs tags` is the default), not `vimanam diff`. Run Nasca on two historical commits (for example via `git worktree`) and feed the two `openapi.yaml` files or refs to these commands.
 
 ---
 
