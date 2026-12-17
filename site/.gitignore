@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.astro/
+# Synced from repo-root docs/ by `npm run sync-docs` (run automatically by dev/build).
+src/content/docs/*.mdx
+!src/content/docs/index.mdx
+src/content/docs/benchmarks/

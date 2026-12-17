@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Nasca">
+  <rect x="0.75" y="0.75" width="30.5" height="30.5" rx="7.25" fill="#063b2f" stroke="#34d399" stroke-opacity="0.35" stroke-width="1.5"/>
+  <path d="M6 22.5C10.5 19.5 14.5 19.5 19 21.5C22 22.8 24.5 22.6 27 20.5" fill="none" stroke="#6ee7b7" stroke-width="1.7" stroke-linecap="round"/>
+  <path d="M6 26C10.5 23 14.5 23 19 25C22 26.3 24.5 26.1 27 24" fill="none" stroke="#6ee7b7" stroke-opacity="0.55" stroke-width="1.45" stroke-linecap="round"/>
+  <path d="M16 6.5L16 17.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>
+  <path d="M11.5 11.5L16 6.5L20.5 11.5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="16" cy="18.5" r="2.1" fill="#a7f3d0" stroke="#063b2f" stroke-width="1"/>
+</svg>

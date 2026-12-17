@@ -1,0 +1,130 @@
+import { defineConfig } from 'astro/config';
+import starlight from '@astrojs/starlight';
+import { unified } from '@astrojs/markdown-remark';
+import { dirname, posix, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const siteRoot = dirname(fileURLToPath(import.meta.url));
+const docsRoot = resolve(siteRoot, 'src/content/docs');
+
+/**
+ * Rewrite repo-relative `.mdx` / `.md` links in the synced docs copies:
+ * pages that exist under docs/ map to Starlight routes (with the /nasca base);
+ * repository files outside docs/ map to their GitHub source page.
+ *
+ * The copied MDX files themselves stay byte-identical to repo-root docs/.
+ */
+function rewriteRepoLinks() {
+  return (tree, file) => {
+    const absFile = file.path ?? file.history?.[0];
+    if (!absFile) return;
+    const relDocs = relative(docsRoot, resolve(absFile)).split(sep).join('/');
+    if (relDocs.startsWith('..')) return;
+    const sourceRepoPath = posix.join('docs', relDocs);
+
+    const visit = (node) => {
+      if (node.type === 'link' && typeof node.url === 'string') {
+        const match = /^([^#?]+?\.mdx?)(?:[?#].*)?$/.exec(node.url);
+        if (match && !/^[a-z][a-z0-9+.-]*:/i.test(node.url) && !node.url.startsWith('/')) {
+          const hashIndex = node.url.indexOf('#');
+          const hash = hashIndex >= 0 ? node.url.slice(hashIndex) : '';
+          const target = posix.normalize(posix.join(posix.dirname(sourceRepoPath), match[1]));
+          if (target.startsWith('docs/') && target.endsWith('.mdx')) {
+            const slug = target.slice('docs/'.length).replace(/\.mdx$/, '');
+            node.url = (slug === 'index' ? '/nasca/' : `/nasca/${slug}/`) + hash;
+          } else {
+            node.url = `https://github.com/noemaforge/nasca/blob/main/${target}${hash}`;
+          }
+        }
+      }
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) visit(child);
+      }
+    };
+    visit(tree);
+  };
+}
+
+export default defineConfig({
+  site: 'https://vimanam.dev',
+  base: '/nasca',
+  outDir: './dist/nasca',
+  markdown: {
+    processor: unified({ remarkPlugins: [rewriteRepoLinks] }),
+  },
+  integrations: [
+    starlight({
+      title: 'Nasca',
+      description:
+        'Generate a citation-backed OpenAPI 3.1.0 spec and evidence.json sidecar from source code with a deterministic Rust core and a zero-LLM CLI and MCP server.',
+      favicon: '/favicon.svg',
+      logo: {
+        src: './src/assets/nasca-mark.svg',
+        alt: 'Nasca',
+      },
+      head: [
+        {
+          tag: 'link',
+          attrs: { rel: 'preconnect', href: 'https://fonts.googleapis.com' },
+        },
+        {
+          tag: 'link',
+          attrs: { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' },
+        },
+        {
+          tag: 'link',
+          attrs: {
+            rel: 'stylesheet',
+            href: 'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Schibsted+Grotesk:ital,wght@0,400..800;1,400..700&display=swap',
+          },
+        },
+        {
+          tag: 'meta',
+          attrs: { property: 'og:type', content: 'website' },
+        },
+      ],
+      customCss: ['./src/styles/custom.css'],
+      social: [
+        {
+          icon: 'github',
+          label: 'GitHub',
+          href: 'https://github.com/noemaforge/nasca',
+        },
+      ],
+      expressiveCode: {
+        themes: ['github-dark-default', 'github-light-default'],
+        styleOverrides: {
+          borderRadius: '0.5rem',
+          codeFontFamily:
+            "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+        },
+      },
+      sidebar: [
+        {
+          label: 'Getting started',
+          items: [{ label: 'Quickstart', slug: 'quickstart' }],
+        },
+        {
+          label: 'Reference',
+          items: [
+            { label: 'CLI and MCP reference', slug: 'cli-and-mcp' },
+            { label: 'Evidence and citations', slug: 'evidence-and-citations' },
+            { label: 'Framework adapters', slug: 'adapters' },
+            { label: 'Live probing', slug: 'probing' },
+          ],
+        },
+        {
+          label: 'Benchmarks',
+          items: [
+            { label: 'Kindread benchmark', slug: 'benchmarks/kindread' },
+            { label: 'Home Assistant benchmark', slug: 'benchmarks/home-assistant' },
+          ],
+        },
+        {
+          label: 'Formal',
+          items: [{ label: 'Nasca Hearts Lean', slug: 'nasca-hearts-lean' }],
+        },
+      ],
+    }),
+  ],
+});
