@@ -1,16 +1,17 @@
 ---
-title: "Kindread Benchmark (T6.1–T6.3)"
-description: "Measured Nasca discovery, MCP drafting, citation-gate, assembly, live probing, and structural-hygiene results against Kindread (ai-ville) at commit b2895739."
+title: "Kindread Benchmark (T6.1–T6.4)"
+description: "Measured Nasca discovery, MCP drafting, citation-gate, assembly, live probing, structural-hygiene, and two-commit breaking-change drift results against Kindread (ai-ville)."
 ---
 
-# Kindread Benchmark (T6.1–T6.3)
+# Kindread Benchmark (T6.1–T6.4)
 
 Measured end-to-end run of Nasca against Kindread (`ai-ville`):
-`discover -> next -> draft/submit schema and route fragments -> assemble -> probe -> report -> check`.
+`discover -> next -> draft/submit schema and route fragments -> assemble -> probe -> report -> check`,
+plus a two-commit spec drift comparison at an earlier commit and `HEAD`.
 Every number on this page comes from the run described below; nothing is estimated.
 The T6.1 discovery/drafting scorecard is preserved first, followed by the T6.2
-live-probing measurements and the T6.3 structural-hygiene check against the same
-workspace copy.
+live-probing measurements, the T6.3 structural-hygiene check, and the T6.4
+breaking-change drift demo.
 
 ## Method
 
@@ -686,6 +687,232 @@ no duplicate requeue rows), and `openapi.yaml` was unchanged.
 - **Configurability confirmed.** The version was read dynamically from the
   selected binary (`2.7.1` ready vs `1.7.0` degraded) and selected via
   `--vimanam`; no binary path or expected version is hardcoded in Nasca.
+
+## Breaking-change drift (T6.4)
+
+Two Nasca-generated specs were compared across Kindread history with the same
+configured Vimanam binary used in T6.3:
+`/home/nryn/work/vimanam/target/debug/vimanam` (`vimanam --version` ->
+`vimanam 2.7.1`, built from `noemaforge/vimanam` `main` at `b0cab19`). The
+binary path was passed explicitly on every command; Nasca code does not embed
+it or pin the reported version.
+
+### Commits compared and the targeted real change
+
+| Side | ai-ville commit | Date | Subject |
+|---|---|---|---|
+| Old | `7f58f54f895370d2d65ae31125263a8a943bb515` | 2026-12-02 01:22:56 +0530 (committed 01:40:50 +0530) | `Fix two mislabelled metrics: pair stored food with lifespan, count only non-owner permitted takes (#16, #18)` |
+| New | `b2895739f575935fedf0779d819f536673036874` | 2026-12-11 08:36:46 +0530 | `Add a Meta Model API endpoint for Muse Ember 1.1 (#60)` |
+
+The real breaking change targeted by the demo landed immediately after the old
+commit in `f9672310d8c94897b5c9b7ccd0fd1d7e3561b8ca` (`Make reputation local,
+trace rumors to their origin, and share one gate and one conception path for
+force_mate (#14)`). In `sim/src/protocol.rs`, `RunMetrics` dropped two response
+fields and replaced them with differently named fields (plus new rumor metrics):
+
+```rust
+-    pub rumors_true_by_model: BTreeMap<String, u32>,
++    pub rumors_invented_by_model: BTreeMap<String, u32>,
+-    pub rumors_false_by_model: BTreeMap<String, u32>,
++    pub rumors_unsupported_by_model: BTreeMap<String, u32>,
+```
+
+Other `OLD -> HEAD` API differences in the same span are additive: three new
+operations (`GET /api/runs/{id}/lives`, `GET /api/runs/{id}/replay/stream`,
+`GET /api/runs/{id}/roster`), an optional `CreateRunRequest.max_agents_per_hex`
+request property, a `ReplayBundle.lives` response property, and new
+`RunMetrics`/protocol fields.
+
+### Spec generation at both commits
+
+**Old spec (`7f58f54`).** Created an isolated `git worktree` at
+`/tmp/opencode/kindread-old`, then ran:
+
+```bash
+/home/nryn/work/nasca/target/debug/nasca --repo /tmp/opencode/kindread-old --json init
+/home/nryn/work/nasca/target/debug/nasca --repo /tmp/opencode/kindread-old --json discover
+# Draft schema + route tasks over `nasca mcp` from the old worktree's source spans.
+/home/nryn/work/nasca/target/debug/nasca --repo /tmp/opencode/kindread-old --json assemble
+```
+
+Discover output: `adapters: ["rust-axum"]`, `routes_enqueued: 22`,
+`schemas_enqueued: 119`, `exclusions: 3`, `tasks_total: 144`. All 119 schema
+tasks and all 22 route tasks were drafted from the old source and marked done
+(119/119 schema tasks: 1,323 elements kept, 0 drops; 22/22 route tasks). Two
+initial route submissions dropped one `statusCode` citation each (`500` on
+`GET /api/runs/{id}/replay` and `GET /api/runs/{id}/metrics`); both were fixed
+by citing the old `sim/src/server.rs:1161` `map_err(... INTERNAL_SERVER_ERROR
+...)` line and resubmitting with the same claim, after which both succeeded.
+The append-only report therefore records `proposed: 1578`, `kept: 1576`,
+`dropped: 2` (2 `statusCode`/`anchorMismatch`), with 0 pending or claimed tasks.
+Old route fragment content was generated from the old source; handlers that
+changed after `7f58f54` (`get_replay`, `get_metrics`, and the old absence of
+the three new routes and the `max_agents_per_hex` field) were authored against
+the old worktree, not copied from `HEAD`.
+
+**New spec (`b2895739`).** Reused
+`/tmp/opencode/kindread-bench/openapi.yaml` from the T6.1 workspace (generated
+at `HEAD b2895739` with 25/25 route tasks and 156/156 schema tasks drafted;
+unchanged since T6.1, SHA-256 `d4842d8e97f0f84adc01ea10bc9c8f0178bd01ed354e6eaf9a44d46a99cc807a`).
+
+| Metric | Old spec (`7f58f54`) | New spec (`b2895739`) |
+|---|---:|---:|
+| Discovery route tasks / schema tasks / exclusions | 22 / 119 / 3 | 25 / 156 / 3 |
+| Drafted route tasks (done) | 22 / 22 | 25 / 25 |
+| Drafted schema tasks (done) | 119 / 119 | 156 / 156 |
+| Assembled paths / operations / schemas | 21 / 22 / 119 | 24 / 25 / 156 |
+| `openapi.yaml` bytes | 103,648 | 127,475 |
+| `openapi.yaml` SHA-256 | `97e5f489b00b805cb3f3a4b06d53ba9d3a391dd11cb00dd2568d1da2eed8cc6c` | `d4842d8e97f0f84adc01ea10bc9c8f0178bd01ed354e6eaf9a44d46a99cc807a` |
+
+Routes that could not be drafted at the old commit: **none** of the old
+commit's 22 discovered routes; the same 3 exclusions exist on both sides
+(`GET /operator` and `GET /operator.html` as `route_service`, and the
+test-fixture `POST /chat/completions` occurrence with
+`operation_citation_exceeds_span_cap`). The test-fixture route
+`POST /chat/completions` itself is present as an operation in both specs. The
+specs are stored under `/tmp/opencode/kindread-drift-specs/{old,new}.yaml`;
+the old worktree registration was removed afterwards and ai-ville stayed
+clean.
+
+### Diff summary
+
+Vimanam 2.7.1 commands run:
+
+```bash
+VIM=/home/nryn/work/vimanam/target/debug/vimanam
+$VIM diff /tmp/opencode/kindread-drift-specs/old.yaml \
+           /tmp/opencode/kindread-drift-specs/new.yaml --format json \
+  > /tmp/opencode/kindread-drift-specs/diff.json        # exit 0
+$VIM diff /tmp/opencode/kindread-drift-specs/old.yaml \
+           /tmp/opencode/kindread-drift-specs/new.yaml --fail-on-breaking \
+  > /tmp/opencode/kindread-drift-specs/diff-markdown.md # exit 3
+```
+
+Contract v2 JSON `summary`:
+
+| Metric | Count |
+|---|---:|
+| `operations_added` | 3 |
+| `operations_removed` | 0 |
+| `operations_changed` | 3 |
+| `breaking` | 4 |
+| `non_breaking` | 98 |
+| `review` | 109 |
+| Total change records | 211 |
+
+The Markdown `--fail-on-breaking` run exited **`3`** and its legacy summary
+read `3 endpoints added, 0 removed, 3 changed; 2 breaking, 32 non-breaking, 0
+to review`. Contract v2 counts the four breaking records because each removed
+response property is emitted twice: once as a `component_schema_changed` fact
+and once as a `surface_changed` alias carrying `same_edit_as` (see below).
+
+### Breaking facts
+
+| Change ID | Kind / native kind | Pointer | Direction | Affected operation |
+|---|---|---|---|---|
+| `vc2_3641947159402318137270a2a6dd1692d470863f6442b26f695cfb9e013aad0f` | `field_removed` / `component_schema_changed` | `/types/RunMetrics/properties/rumors_true_by_model` | response (`RunMetrics`) | `GET /api/runs/{id}/metrics` 200 (1 operation) |
+| `vc2_1172802f9c08a4c33a2625f48690177fdb53408c54acc2cc5d8f9dcb7a81531d` | `field_removed` / `surface_changed` | `/types/RunMetrics/properties/rumors_true_by_model` | response (alias of previous, `same_edit_as`) | `GET /api/runs/{id}/metrics` |
+| `vc2_2012a71b65f424460ca1da477a98abbe7d6ddd5e5b112c334860bbde759b4fb8` | `field_removed` / `component_schema_changed` | `/types/RunMetrics/properties/rumors_false_by_model` | response (`RunMetrics`) | `GET /api/runs/{id}/metrics` 200 (1 operation) |
+| `vc2_287240b1e11e7f5f16a0647592cac2087f94775c0db9dbc8178ac42221bb41b0` | `field_removed` / `surface_changed` | `/types/RunMetrics/properties/rumors_false_by_model` | response (alias of previous, `same_edit_as`) | `GET /api/runs/{id}/metrics` |
+
+All four records have `impacts: ["source"]`; the two canonical
+`component_schema_changed` facts both point at subject
+`ve2_e7846212b7edc98745d236827c09fb03f2fdc5e211141387bf64bedec762465d`
+(`RunMetrics`) and use entity `ve2_1b1a3fe5951858dab85accf5ebf7013726f67c2b18213e9b7011956d044e1950`.
+The highest-signal non-breaking additions reported alongside them are the 3
+new operations, `CreateRunRequest.max_agents_per_hex` in the request direction,
+`ReplayBundle.lives` in the response direction, and new `RunMetrics` response
+properties including `rumors_invented_by_model` and
+`rumors_unsupported_by_model`.
+
+### Dated history timeline
+
+A scratch git repository `/tmp/opencode/kindread-drift-repo` was created with
+`api/openapi.yaml` committed at the old and new points, using the ai-ville
+commit dates as the scratch commit dates:
+
+- `fbb55c56f898987ef4681a724026299031edec98` (`old api`, 2026-12-02
+  01:22:56 +0530 / `2026-12-01T19:52:56Z`)
+- `cde1aa3da8ea7af3f989c7e0185165ffc56ab162` (`new api`, 2026-12-11
+  08:36:46 +0530 / `2026-12-11T03:06:46Z`)
+
+```bash
+cd /tmp/opencode/kindread-drift-repo
+/home/nryn/work/vimanam/target/debug/vimanam history \
+  --spec api/openapi.yaml \
+  --from-ref fbb55c56f898987ef4681a724026299031edec98 \
+  --to-ref cde1aa3da8ea7af3f989c7e0185165ffc56ab162 \
+  --refs commits > history.json                        # exit 0
+```
+
+Timeline summary: **2 steps**, **180 changes**, **2 breaking** (de-duplicated
+from the 4 alias-bearing v2 breaking records), **69 non-breaking**, **109
+review**. Steps:
+
+| Step | Ref | Commit date (UTC) | Endpoints | Estimated tokens | Changes |
+|---|---|---|---:|---:|---:|
+| 0 | `fbb55c56f898...` (old) | 2026-12-01T19:52:56Z | 22 | 157 | 0 (`breaking: 0`) |
+| 1 | `cde1aa3da8ea...` (new) | 2026-12-11T03:06:46Z | 25 | 181 | 211 records; summary `breaking: 2`, `non_breaking: 69`, `review: 109`, `operations_added: 3`, `operations_changed: 3` |
+
+`first_seen` contains 211 entries, all first seen at the new scratch ref
+`cde1aa3da8ea7af3f989c7e0185165ffc56ab162` with `commit_date:
+2026-12-11T03:06:46Z`; the two canonical breaking IDs
+(`vc2_2012a71b...` and `vc2_36419471...`) both first appear there. Running the
+same command with `--breaking-only` exited 0 and reported summary `steps: 2,
+changes: 2, breaking: 2, non_breaking: 0, review: 0` (step 1 still lists all 4
+alias-bearing breaking records in its `changes` array).
+
+### Accept-file result (#209)
+
+Vimanam 2.7.1 supports `--accept <FILE>` with TOML `[[accept]]` entries
+(`id`, `reason`, optional `expires`, `path`, `coordinate`). A minimal accept
+file for one intentional finding:
+
+```toml
+[[accept]]
+id = "vc2_3641947159402318137270a2a6dd1692d470863f6442b26f695cfb9e013aad0f"
+reason = "RunMetrics.rumors_true_by_model was renamed to rumors_invented_by_model in Kindread commit f967231; the old field is intentionally gone."
+expires = "2027-06-30"
+```
+
+Re-running:
+
+```bash
+$VIM diff old.yaml new.yaml --format json --accept accept-one.toml --fail-on-breaking
+# exit 3; summary.accepted = {"breaking": 1, "non_breaking": 0, "review": 0};
+# that change has accepted: true and accept_reason, but 3 non-accepted breaking
+# facts remain, so --fail-on-breaking still exits 3.
+```
+
+With a second accept file containing all four breaking IDs (the two removed
+fields and their surface aliases), `--fail-on-breaking` exited **`0`** and
+`summary.accepted.breaking` was `4` (`accepted: true` on all 4 records); the
+`breaking: 4` summary total itself is not decremented, and `--strict-accept`
+on the one-entry file exited 0 with no warnings. Accept files were passed
+explicitly; no `.vimanam/accept.toml` was needed.
+
+### T6.4 caveats
+
+- **Specs are generated, not committed upstream.** Neither `openapi.yaml` was
+  committed to ai-ville; `/tmp/opencode/kindread-drift-specs/` and the scratch
+  history repo hold the artifacts. ai-ville and vimanam `git status` were
+  verified clean after the old worktree was removed.
+- **Both specs carry the same Nasca whole-repo artifacts.** Both include the
+  test-fixture `POST /chat/completions` operation and both exclude
+  `GET /operator` / `GET /operator.html` (`route_service`) plus one duplicate
+  test-fixture occurrence (`operation_citation_exceeds_span_cap`).
+- **Old spec has fewer schemas.** 119 old vs 156 new reflects real schema
+  additions after `7f58f54` (the `lives`/`LifeRecord` subsystem, `ReplayRoster`,
+  `ReplayStreamFrame`, `CorpseMeatLot`, `RumorClaim`, `RumorOrigin`,
+  `DreadPoint`, and other new types), not missing drafts at the old commit.
+- **Flat schema depth.** Nasca's schema fragments remain flat object/type
+  fragments (no nested `$ref` depth), so the diff sees the removed `RunMetrics`
+  properties at the component/property level; it does not compare deeper Rust
+  field semantics or behavior. Also, legacy Markdown counts 2 breaking edits
+  where contract v2 counts 4 facts because of the component/surface alias pairs.
+- **History dates come from scratch commits.** The dated timeline uses scratch
+  commits dated to the ai-ville old/new commit dates (2026-12-02 and
+  2026-12-11); the work itself was measured on 2026-12-17.
 
 ## Citation-gate drops
 
