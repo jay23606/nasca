@@ -1,0 +1,303 @@
+---
+title: "Kindread Benchmark (T6.1)"
+description: "Measured Nasca discovery, MCP drafting, citation-gate, and assembly results against Kindread (ai-ville) at commit b2895739."
+---
+
+# Kindread Benchmark (T6.1)
+
+Measured end-to-end run of Nasca against Kindread (`ai-ville`):
+`discover -> next -> draft/submit schema and route fragments -> assemble -> report`.
+Every number on this page comes from the run described below; nothing is estimated.
+
+## Method
+
+- **Date:** 2026-12-17
+- **Nasca binary:** `nasca 0.1.0` (`./target/debug/nasca --version`), built from
+  `noemaforge/nasca` commit `ae98d2c` with `cargo build --locked`.
+- **Source under test:** `/home/nryn/work/ai-ville` at commit
+  `b2895739f575935fedf0779d819f536673036874`.
+- **Isolated copy:** `/tmp/opencode/kindread-bench` (source copied without
+  `.git`, `target/`, or `node_modules/`). Nasca's `.nasca/state.db`,
+  `openapi.yaml`, and `evidence.json` were written only inside this copy. The
+  real `/home/nryn/work/ai-ville` tree stayed clean. Because the copy has no
+  `.git`, `nasca_init` recorded `git_commit: ""`.
+- **Surface used:** the stdio MCP server (`nasca mcp --repo
+  /tmp/opencode/kindread-bench`) driven over newline-delimited JSON-RPC 2.0
+  (`initialize`, then `tools/call` / `prompts/get`). All state-changing steps
+  used MCP tools: `nasca_spec_repo` prompt, `nasca_init`, `nasca_discover`,
+  `nasca_next`, `nasca_submit`, `nasca_assemble`, and `nasca_report`. The final
+  scorecard was also re-read with the co-equal CLI `nasca report --json`; its
+  JSON is identical to the MCP `nasca_report` structured content and is quoted
+  verbatim below.
+- **Discovery output:** adapters `["rust-axum"]`; `routes_enqueued: 25`,
+  `schemas_enqueued: 156`, `exclusions: 3`, `tasks_total: 184`.
+- **Drafting approach:** schema tasks were drafted from each task's
+  `source_spans` (`declaration_span` and `property_spans`); route tasks were
+  drafted from the router `route_span`, handler `handler_span`, and the real
+  handler/guard/status lines in the copy. Every dropped element was re-read
+  against source and resubmitted under the same `claim_id` (T5.4 drop-retry
+  semantics).
+
+## Route coverage
+
+Discovery produced 25 route tasks plus 3 exclusions. The 25 route tasks break
+down as:
+
+- `sim/src/server.rs`: 20 `.route(` registrations yielding 21 operations
+  (`GET` + `POST /api/runs` share one registration), plus 1
+  `.fallback(static_fallback)` = **22 operations**.
+- `sim/src/mcp/mod.rs`: 2 `.route(` registrations = **2 operations**.
+- Whole-repo scan also discovered 1 test fixture route in
+  `sim/tests/agent_loop_tests.rs` = **1 operation**.
+
+Total in `sim/src`: **24 operations**. Total discovered over the scanned repo:
+**25 route tasks**. All 25 were drafted, accepted with zero remaining drops, and
+marked `done`; **0 missed / 0 pending / 0 claimed**.
+
+| Method + path | Source route registration | Transport | Status | `$ref` schemas |
+|---|---|---|---|---|
+| `DELETE /api/operator/presets/{name}` | `sim/src/server.rs:350-353` | `http` | covered | — (inline `json!`) |
+| `DELETE /api/runs/{id}` | `sim/src/server.rs:335` | `http` | covered | — (inline `json!`) |
+| `GET /*` | `sim/src/server.rs:355` | `static_fallback` | covered | — (static files; `default`/404/405) |
+| `GET /api/health` | `sim/src/server.rs:333` | `http` | covered | — (inline `json!`) |
+| `GET /api/operator/state` | `sim/src/server.rs:346` | `http` | covered | — (inline `json!`) |
+| `GET /api/runs` | `sim/src/server.rs:334` | `http` | covered | `RunSummary` |
+| `GET /api/runs/{id}/config` | `sim/src/server.rs:336` | `http` | covered | `RunConfig` |
+| `GET /api/runs/{id}/lives` | `sim/src/server.rs:344` | `http` | covered | `LifeRecord` |
+| `GET /api/runs/{id}/metrics` | `sim/src/server.rs:343` | `http` | covered | `RunMetrics` |
+| `GET /api/runs/{id}/replay` | `sim/src/server.rs:340` | `http` | covered | `ReplayBundle` |
+| `GET /api/runs/{id}/replay/stream` | `sim/src/server.rs:341` | `http` | covered | `ReplayStreamFrame` |
+| `GET /api/runs/{id}/roster` | `sim/src/server.rs:342` | `http` | covered | `ReplayRoster` |
+| `GET /healthz` | `sim/src/server.rs:332` | `http` | covered | — (inline `json!`) |
+| `GET /ws/runs/{id}` | `sim/src/server.rs:354` | `websocket` | covered | — (`default` response) |
+| `POST /api/operator/auth` | `sim/src/server.rs:345` | `http` | covered | — (inline `json!`) |
+| `POST /api/operator/presets` | `sim/src/server.rs:349` | `http` | covered | `UpsertPresetRequest` (req), `OperatorPreset` (resp) |
+| `POST /api/operator/probe-model` | `sim/src/server.rs:348` | `http` | covered | `ProbeModelRequest` (req) |
+| `POST /api/runs` | `sim/src/server.rs:334` | `http` | covered | `CreateRunRequest` (req), `RunSummary` (resp) |
+| `POST /api/runs/{id}/pause` | `sim/src/server.rs:338` | `http` | covered | `PauseResponse` |
+| `POST /api/runs/{id}/start` | `sim/src/server.rs:337` | `http` | covered | `RunSummary` |
+| `POST /api/runs/{id}/stop` | `sim/src/server.rs:339` | `http` | covered | `PauseResponse` |
+| `POST /chat/completions` | `sim/tests/agent_loop_tests.rs:163` | `http` | covered | — (inline request object) |
+| `POST /mcp` | `sim/src/mcp/mod.rs:193` | `http` | covered | `JsonRpcRequest` (req) |
+| `POST /mcp/{turn_token}` | `sim/src/mcp/mod.rs:194` | `http` | covered | `JsonRpcRequest` (req) |
+| `PUT /api/operator/model-pool` | `sim/src/server.rs:347` | `http` | covered | `SetModelPoolRequest` (req) |
+
+### Exclusions and missed routes
+
+| Method + path | Registration / reason | Status | Reason |
+|---|---|---|---|
+| `GET /operator` | `.route_service("/operator", ...)` (`sim/src/server.rs:365`) | excluded | `route_service` |
+| `GET /operator.html` | `.route_service("/operator.html", ...)` (`sim/src/server.rs:367`) | excluded | `route_service` |
+| `POST /chat/completions` | test-fixture registration occurrence | excluded | `operation_citation_exceeds_span_cap` |
+
+Missed routes: **0**. Note that `.route_service("/operator/", ...)` at
+`sim/src/server.rs:366` canonicalizes to `/operator` and deduplicates with the
+first `route_service` exclusion, so three `route_service` calls produce two
+exclusion tasks. `POST /chat/completions` appears as both an exclusion (one test
+occurrence whose operation citation exceeds the 15-line cap) and a covered route
+task (the compact registration in `agent_loop_tests.rs:163`).
+
+## Schema coverage
+
+| Metric | Count |
+|---|---|
+| Schema tasks discovered (`source_kind: deterministic_static`) | 156 |
+| Schema tasks submitted and `done` | 156 |
+| Schema tasks left pending / claimed | 0 / 0 |
+| Schema fragments dropped elements | 0 |
+| Static evidence elements kept from schemas | 1693 |
+| Distinct component schemas referenced by route `$ref`s | 14 |
+| Route operations referencing those schemas | 16 |
+
+All 156 discovered schema tasks were drafted and completed (including 38
+enums). The 14 component schemas referenced by route fragments — and therefore
+needed for `$ref` closure at assembly — are:
+
+`CreateRunRequest`, `JsonRpcRequest`, `LifeRecord`, `OperatorPreset`,
+`PauseResponse`, `ProbeModelRequest`, `ReplayBundle`, `ReplayRoster`,
+`ReplayStreamFrame`, `RunConfig`, `RunMetrics`, `RunSummary`,
+`SetModelPoolRequest`, `UpsertPresetRequest`.
+
+## Measured scorecard
+
+Verbatim `nasca report --json` output for the copy:
+
+```json
+{
+  "route_coverage": {
+    "total": 28,
+    "done": 25,
+    "pending": 0,
+    "claimed": 0,
+    "excluded": 3,
+    "excluded_reasons": {
+      "operation_citation_exceeds_span_cap": 1,
+      "route_service": 2
+    }
+  },
+  "drop_rate": {
+    "dropped": 6,
+    "kept": 1970,
+    "proposed": 1976,
+    "rate": {
+      "numerator": 6,
+      "denominator": 1976,
+      "basis_points": 30
+    },
+    "by_element_kind": {
+      "requestField": 1,
+      "responseField": 4,
+      "statusCode": 1
+    },
+    "by_drop_reason": {
+      "anchorMismatch": 6
+    }
+  },
+  "evidence_mix": {
+    "total": 1970,
+    "static": 1693,
+    "cited": 251,
+    "inferred": 26,
+    "observed": 0
+  },
+  "hygiene": {
+    "requeue_tasks": 0,
+    "pending": 0,
+    "claimed": 0,
+    "done": 0,
+    "excluded": 0,
+    "by_reason": {},
+    "hygiene_findings": 0,
+    "by_hygiene_finding": {}
+  },
+  "probes": {
+    "runs": 0,
+    "finished": 0,
+    "unfinished": 0,
+    "entries": []
+  }
+}
+```
+
+### Assembly
+
+`nasca_assemble` with default sidecar mode succeeded:
+
+- `paths: 24`, `operations: 25`, `schemas: 156`,
+  `evidence_elements: 1971`.
+- `openapi.yaml`: **127,475 bytes** (5,323 lines); OpenAPI `"3.1.0"`.
+- `evidence.json`: **425,127 bytes**.
+- `evidence.json` contains 1,971 elements: 1,693 `static`, 252 `cited`, 26
+  `inferred`. The report's `evidence_mix.total` is 1,970 because it counts the
+  251 cited path elements and excludes the one additional cited
+  `/components/securitySchemes/gatePasscode` element that is present in
+  `evidence.json`.
+- No hygiene requeue tasks were created (`hygiene` is all zero; `nasca_check`
+  was not part of this T6.1 run).
+
+### Evidence mix
+
+| Grade | Elements | Share of report total (1,970) |
+|---|---:|---:|
+| `static` | 1693 | 85.94% |
+| `cited` | 251 | 12.74% |
+| `inferred` | 26 | 1.32% |
+| `observed` | 0 | 0.00% |
+
+```text
+static    1693 ██████████████████████████████████████████████ 85.94%
+cited      251 ███████                                             12.74%
+inferred    26 █                                                  1.32%
+observed     0                                                    0.00%
+```
+
+## Citation-gate drops
+
+Across all submission attempts (including retries), the gate proposed **1,976**
+elements, kept **1,970**, and dropped **6** — a drop rate of **6 / 1,976 = 0.30%
+(30 basis points)**. All six drops were `anchorMismatch`; there were no
+`fileMissing`, `rangeInvalid`, `spanTooWide`, or `snippetMismatch` drops.
+Every dropped element was fixed by re-reading the real source and resubmitting
+the corrected fragment with the same `claim_id`; the resubmissions were
+accepted with zero drops.
+
+| Task | Pointer | Kind | Reason | What happened |
+|---|---|---|---|---|
+| `route:GET /api/runs/{id}/lives` | `.../responses/200` | `statusCode` | `anchorMismatch` | Cited the handler signature (`Json<Vec<...>>`) which has no implicit-OK `Json(` marker; fixed citation to `sim/src/server.rs:1313` (`Ok(Json(lives))`). |
+| `route:POST /chat/completions` | `.../requestBody/properties/body` | `requestField` | `anchorMismatch` | Cited `sim/tests/agent_loop_tests.rs:140` (`) -> (StatusCode, Json<Value>) {`), which lacks the `body` identifier; fixed to line 139 (`Json(body): Json<Value>,`). |
+| `route:POST /mcp` | `.../responses/200/properties/error`, `.../responses/400/properties/error` | `responseField` | `anchorMismatch` | Cited `sim/src/mcp/mod.rs:508` (`"id": ...`) instead of the error key; fixed to line 509 (`"error": {`). 2 drops. |
+| `route:POST /mcp/{turn_token}` | `.../responses/200/properties/error`, `.../responses/400/properties/error` | `responseField` | `anchorMismatch` | Same off-by-one error-key citation; fixed to line 509. 2 drops. |
+
+## Honest limits and caveats
+
+- **Whole-repo scan added a test route.** Discovery scanned the whole copy, so
+  the 24 operations in `sim/src` were accompanied by one test-fixture
+  `POST /chat/completions` in `sim/tests/agent_loop_tests.rs`. Both the 24
+  production operations and the test route are covered.
+- **Exclusion accounting.** `.route_service("/operator*")` yields exclusions
+  for `GET /operator` and `GET /operator.html` (the `/operator/` call
+  canonicalizes to `/operator` and deduplicates). The third exclusion is a
+  test-fixture `POST /chat/completions` whose operation citation exceeds the
+  adapter's 15-line span cap.
+- **Streaming transports.** `GET /api/runs/{id}/replay/stream` is discovered
+  and drafted with transport `http` (not `sse`): the handler returns an NDJSON
+  streaming HTTP body (`application/x-ndjson`), not an SSE response. Its
+  response status is modelled as `default` with a `ReplayStreamFrame` `$ref`
+  because the handler contains no anchorable `200` literal or implicit-OK
+  marker (`into_response()` does not match the `IntoResponse` anchor token).
+  `GET /ws/runs/{id}` similarly uses a `default` response (status `101` has no
+  adapter status-symbol spelling in the handler and no numeric literal). The
+  static fallback `GET /*` uses `default` for the served asset plus explicit
+  `404` and `405`.
+- **MCP endpoint auth.** `POST /mcp` and `POST /mcp/{turn_token}` model the
+  `turn_token` path/query parameter and `JsonRpcRequest` body, but they do not
+  declare an OpenAPI security scheme: `extract_token` is a token extractor and
+  does not match the citation gate's security anchor vocabulary
+  (`require_*`, `authenticate`, `middleware`, etc.). Operator write routes do
+  declare `gatePasscode` (`api_key`, header `x-gate-passcode`) citing
+  `require_gate`; the actual guard also accepts `Authorization: Bearer`.
+- **Schema depth.** All 156 schema tasks were drafted as flat object/component
+  fragments from the deterministic-static payloads. Nested struct/enum fields
+  are represented by their type tag rather than nested `$ref`s (the
+  `DraftFragment` property contract has no nested `$ref`). Arrays returned by
+  `GET /api/runs` and `GET /api/runs/{id}/lives` reference the item component
+  schema directly (`RunSummary`, `LifeRecord`) because the route response body
+  contract has no array wrapper.
+- **No probing.** This is the discovery + MCP drafting benchmark; `observed` is
+  0 because no live probe plan was run. Hygiene was not run either (all
+  `hygiene` counters are 0).
+
+## Reproduction
+
+```bash
+# 1. Build Nasca and record its version
+cd /home/nryn/work/nasca
+cargo build --locked
+./target/debug/nasca --version    # nasca 0.1.0
+
+# 2. Copy Kindread without build artifacts or git metadata
+mkdir -p /tmp/opencode/kindread-bench
+(cd /home/nryn/work/ai-ville && \
+  tar --exclude=target --exclude=.git --exclude=node_modules -cf - .) \
+  | tar -xf - -C /tmp/opencode/kindread-bench
+
+# 3. Inspect/init/discover, then drive drafting over MCP stdio
+./target/debug/nasca --repo /tmp/opencode/kindread-bench --json init
+./target/debug/nasca --repo /tmp/opencode/kindread-bench --json discover
+./target/debug/nasca mcp --repo /tmp/opencode/kindread-bench
+#   NDJSON JSON-RPC 2.0: initialize, then tools/call for
+#   nasca_next / nasca_submit (schema tasks first, then route tasks),
+#   nasca_assemble, and nasca_report.
+
+# 4. Assemble and print the measured scorecard
+./target/debug/nasca --repo /tmp/opencode/kindread-bench --json assemble
+./target/debug/nasca --repo /tmp/opencode/kindread-bench report --json
+
+# 5. Confirm the measured artifacts
+ls -l /tmp/opencode/kindread-bench/openapi.yaml \
+      /tmp/opencode/kindread-bench/evidence.json
+```
+
+The isolated copy `/tmp/opencode/kindread-bench` (including `.nasca/state.db`,
+`openapi.yaml`, and `evidence.json`) was intentionally left in place for
+inspection.
