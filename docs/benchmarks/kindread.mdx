@@ -1,15 +1,16 @@
 ---
-title: "Kindread Benchmark (T6.1–T6.2)"
-description: "Measured Nasca discovery, MCP drafting, citation-gate, assembly, and live probing results against Kindread (ai-ville) at commit b2895739."
+title: "Kindread Benchmark (T6.1–T6.3)"
+description: "Measured Nasca discovery, MCP drafting, citation-gate, assembly, live probing, and structural-hygiene results against Kindread (ai-ville) at commit b2895739."
 ---
 
-# Kindread Benchmark (T6.1–T6.2)
+# Kindread Benchmark (T6.1–T6.3)
 
 Measured end-to-end run of Nasca against Kindread (`ai-ville`):
-`discover -> next -> draft/submit schema and route fragments -> assemble -> probe -> report`.
+`discover -> next -> draft/submit schema and route fragments -> assemble -> probe -> report -> check`.
 Every number on this page comes from the run described below; nothing is estimated.
 The T6.1 discovery/drafting scorecard is preserved first, followed by the T6.2
-live-probing measurements against the same workspace copy.
+live-probing measurements and the T6.3 structural-hygiene check against the same
+workspace copy.
 
 ## Method
 
@@ -489,6 +490,203 @@ requeues; step errors and skipped steps were **0** in both runs.
   expanded auth header. The requeue payload carries a sanitized response
   excerpt (no secrets).
 
+## Structural hygiene (T6.3)
+
+Measured `nasca check` against the same assembled Kindread spec, reusing
+`/tmp/opencode/kindread-bench` as-is: its `.nasca/state.db` still held the 156
+schema and 25 route verified fragments from T6.1, the two probe runs from T6.2,
+and the pending `requeue:RunMetrics` requeue. No Kindread source was edited and
+the spec was not reassembled; `openapi.yaml` stayed at SHA-256
+`d4842d8e97f0f84adc01ea10bc9c8f0178bd01ed354e6eaf9a44d46a99cc807a`.
+
+- **Date:** 2026-12-17
+- **Nasca binary:** `nasca 0.1.0` (`/home/nryn/work/nasca/target/debug/nasca`),
+  built with `cargo build --locked`.
+- **Vimanam binary:** `/home/nryn/work/vimanam/target/debug/vimanam`, built from
+  `noemaforge/vimanam` `main` at commit **`b0cab19`** (`vimanam --version` ->
+  `vimanam 2.7.1`). The version reported by `nasca check` is read dynamically
+  from the configured binary's `--version` output; it is never hardcoded.
+  Binary selection used the explicit `--vimanam` flag (precedence: explicit
+  `--vimanam`/MCP `vimanam` > `NASCA_VIMANAM_BIN` > `vimanam` on `PATH`).
+- **Command run:**
+
+```bash
+/home/nryn/work/nasca/target/debug/nasca \
+  --repo /tmp/opencode/kindread-bench --json check \
+  --vimanam /home/nryn/work/vimanam/target/debug/vimanam
+```
+
+The command exited **`0`** with `status.state: "ready"`, `version: "2.7.1"`,
+`spec_path: "/tmp/opencode/kindread-bench/openapi.yaml"`,
+`file_sha256: "d4842d8e97f0f84adc01ea10bc9c8f0178bd01ed354e6eaf9a44d46a99cc807a"`,
+`findings: 145`, and `requeues_enqueued: 145`.
+
+### Findings by kind (exact counts)
+
+| Finding kind | Count | Affected canonical tasks | Example |
+|---|---:|---:|---|
+| `missing-operation-description` | 0 | 0 | none (all 25 operations already have a non-blank summary/description) |
+| `unresolved-ref` | 0 | 0 | none |
+| `missing-response-schema` | 3 | 3 | `route:POST /mcp` -> `/paths/POST ~1mcp/responses/202` |
+| `unused-component-schema` | 142 | 142 | `schema:AccessPolicy` -> `/components/schemas/AccessPolicy` |
+| **Total** | **145** | **145** | one finding per distinct canonical task |
+
+No task had more than one finding, so grouping produced exactly **145**
+`requeue:<target_key>` rows (one per affected route/schema task):
+
+- **3 route requeues** for `missing-response-schema`:
+  `requeue:POST /chat/completions`, `requeue:POST /mcp`, and
+  `requeue:POST /mcp/{turn_token}` (reason and hygiene finding both
+  `missing-response-schema`).
+- **142 schema requeues** for `unused-component-schema`, one per unreferenced
+  component schema (`requeue:AccessPolicy`, `requeue:ActTurnExtras`, ...,
+  `requeue:WsServerEvent`), each with reason and hygiene finding
+  `unused-component-schema`.
+
+All three `missing-response-schema` findings, verbatim from the check output:
+
+| Task | Pointer | Element kind | Detail |
+|---|---|---|---|
+| `route:POST /chat/completions` | `/paths/POST ~1chat~1completions/responses/200` | `statusCode` | `result POST /chat/completions 200 response has no schema attributes` |
+| `route:POST /mcp` | `/paths/POST ~1mcp/responses/202` | `statusCode` | `result POST /mcp 202 response has no schema attributes` |
+| `route:POST /mcp/{turn_token}` | `/paths/POST ~1mcp~1{turn_token}/responses/202` | `statusCode` | `result POST /mcp/{turn_token} 202 response has no schema attributes` |
+
+First and last `unused-component-schema` rows for shape
+(all 142 use `element_kind: "requestField"` and pointer
+`/components/schemas/<Name>`):
+
+| Task | Pointer | Element kind | Detail |
+|---|---|---|---|
+| `schema:AccessPolicy` | `/components/schemas/AccessPolicy` | `requestField` | `component schema AccessPolicy is never referenced` |
+| `schema:ActTurnExtras` | `/components/schemas/ActTurnExtras` | `requestField` | `component schema ActTurnExtras is never referenced` |
+| `schema:ActionKind` | `/components/schemas/ActionKind` | `requestField` | `component schema ActionKind is never referenced` |
+| ... | ... | ... | ... |
+| `schema:WsServerEvent` | `/components/schemas/WsServerEvent` | `requestField` | `component schema WsServerEvent is never referenced` |
+
+### Report before/after hygiene
+
+`nasca report --json` hygiene section before the check (end of T6.2) and
+immediately after the check (before the retry-loop demonstration claimed any
+task):
+
+| `hygiene` field | Before check | After check |
+|---|---:|---:|
+| `requeue_tasks` | 1 | 146 |
+| `pending` | 1 | 146 |
+| `claimed` | 0 | 0 |
+| `done` | 0 | 0 |
+| `excluded` | 0 | 0 |
+| `hygiene_findings` | 0 | 145 |
+| `by_reason.typeMismatch` | 1 | 1 |
+| `by_reason.missing-response-schema` | — | 3 |
+| `by_reason.unused-component-schema` | — | 142 |
+| `by_hygiene_finding.missing-response-schema` | — | 3 |
+| `by_hygiene_finding.unused-component-schema` | — | 142 |
+
+The difference between `requeue_tasks: 146` and `requeues_enqueued: 145` is
+the pre-existing T6.2 probe requeue `requeue:RunMetrics` (`typeMismatch`),
+which was preserved; the check added its 145 hygiene requeues. The after-check
+hygiene block verbatim:
+
+```json
+{
+  "requeue_tasks": 146,
+  "pending": 146,
+  "claimed": 0,
+  "done": 0,
+  "excluded": 0,
+  "by_reason": {
+    "missing-response-schema": 3,
+    "typeMismatch": 1,
+    "unused-component-schema": 142
+  },
+  "hygiene_findings": 145,
+  "by_hygiene_finding": {
+    "missing-response-schema": 3,
+    "unused-component-schema": 142
+  }
+}
+```
+
+### Retry-loop demonstration
+
+The requeue payloads were read through the normal claim path. Two single-task
+`nasca next --kind requeue --batch 1 --json` calls were made against the bench
+copy:
+
+1. The first claimed `requeue:RunMetrics` (the older T6.2 probe requeue).
+2. The second claimed `requeue:POST /chat/completions`, a hygiene requeue with
+   `reason: "missing-response-schema"`, `hygiene_finding:
+   "missing-response-schema"`, `canonical_task_id: "route:POST /chat/completions"`,
+   `canonical_kind: "route"`,
+   `pointer: "/paths/POST ~1chat~1completions/responses/200"`,
+   `element_kind: "statusCode"`, `expected: "response schema attributes ($ref,
+   type, schema, or properties)"`, `observed: "200 response has no schema
+   attributes"`, and copied source spans
+   (`route_span` at `sim/tests/agent_loop_tests.rs:163`, `handler_span` at
+   `sim/tests/agent_loop_tests.rs:137-140`) plus the 156-schema index.
+
+No Kindread edits were made (Kindread source changes are out of scope for
+T6.3); the demonstration confirms the findings are actionable through the
+requeue loop. Those two claims left the bench copy's hygiene report at
+`pending: 144`, `claimed: 2` (`requeue_tasks: 146`); leases expire after 300
+seconds and stale claims return to `pending`.
+
+### Degraded path (stale `vimanam 1.7.0` on `PATH`)
+
+Running the same check against the stale PATH install
+`/home/nryn/.local/bin/vimanam` (`vimanam --version` -> `vimanam 1.7.0`):
+
+```bash
+/home/nryn/work/nasca/target/debug/nasca \
+  --repo /tmp/opencode/kindread-bench --json check \
+  --vimanam /home/nryn/.local/bin/vimanam
+```
+
+exited **`0`** with a clean degradation:
+
+```json
+{
+  "status": {
+    "state": "degraded",
+    "reason": "vimanam 1.7.0 does not provide a functional `vimanam surface` subcommand (hygiene check skipped)"
+  },
+  "version": "1.7.0",
+  "findings": [],
+  "requeues_enqueued": 0,
+  "spec_path": "/tmp/opencode/kindread-bench/openapi.yaml",
+  "file_sha256": null
+}
+```
+
+The human CLI surfaced the same condition as `status: degraded` plus a
+`warning:` line. Re-running `nasca report --json` afterwards produced output
+identical to the post-check report (146 requeue tasks, 145 hygiene findings,
+no duplicate requeue rows), and `openapi.yaml` was unchanged.
+
+### T6.3 caveats
+
+- **No missing operation descriptions in this run.** Contrary to the pre-run
+  expectation, every one of the 25 drafted operations carries a non-blank
+  `summary` or `description`, so `missing-operation-description` was **0**
+  (and `unresolved-ref` was **0**). The drafted T6.1 fragments already covered
+  those two checks.
+- **`unused-component-schema` is mostly expected noise.** 142 is exactly the
+  156 discovered schemas minus the 14 component schemas referenced by route
+  `$ref`s. These are largely internal domain/protocol/operator types discovered
+  by the whole-repo scan (for example `AccessPolicy`, `AgentProfile`,
+  `BodyMesh`, `WsServerEvent`) that no discovered route references; this
+  reflects whole-repo static schema discovery, not malformed schemas. The
+  findings are honestly recorded as requeues rather than suppressed.
+- **`missing-response-schema` captures real gaps in the drafted spec.** The
+  two MCP routes' `202` responses and the test-fixture
+  `POST /chat/completions` `200` response carry no schema attributes
+  (`$ref`, `type`, `schema`, or `properties`), so those three are genuine
+  follow-up work for the route fragments.
+- **Configurability confirmed.** The version was read dynamically from the
+  selected binary (`2.7.1` ready vs `1.7.0` degraded) and selected via
+  `--vimanam`; no binary path or expected version is hardcoded in Nasca.
+
 ## Citation-gate drops
 
 Across all submission attempts (including retries), the gate proposed **1,976**
@@ -576,6 +774,10 @@ mkdir -p /tmp/opencode/kindread-bench
 # 5. Confirm the measured artifacts
 ls -l /tmp/opencode/kindread-bench/openapi.yaml \
       /tmp/opencode/kindread-bench/evidence.json
+
+# 6. Structural hygiene with a configurable vimanam (2.7.x; version read dynamically)
+./target/debug/nasca --repo /tmp/opencode/kindread-bench --json check \
+  --vimanam /home/nryn/work/vimanam/target/debug/vimanam
 ```
 
 The isolated copy `/tmp/opencode/kindread-bench` (including `.nasca/state.db`,
