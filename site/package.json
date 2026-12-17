@@ -8,7 +8,9 @@
     "sync-docs": "node scripts/sync-docs.mjs",
     "dev": "npm run sync-docs && astro dev",
     "start": "astro dev",
-    "build": "npm run sync-docs && astro build",
+    "build": "npm run sync-docs && astro build && node cloudflare/package.mjs",
+    "package": "node cloudflare/package.mjs",
+    "deploy": "npm run build && wrangler deploy",
     "preview": "astro preview",
     "check": "astro check",
     "astro": "astro"

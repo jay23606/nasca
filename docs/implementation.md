@@ -687,7 +687,7 @@ Documentation lives inside `noemaforge/nasca` and is written alongside each buil
   - `cli-and-mcp.mdx`
   - `nasca-hearts-lean.mdx`
   - `benchmarks/kindread.mdx` & `benchmarks/home-assistant.mdx`
-- **Starlight site & `vimanam.dev/nasca`:** `site/` inside `noemaforge/nasca` builds an Astro Starlight site matching Vimanam's doc quality, deployed to Cloudflare and exposed at **`vimanam.dev/nasca`** (via Cloudflare Worker route with `base: '/nasca'`, or `nasca.vimanam.dev` with a `/nasca` redirect and cross-link from `vimanam.dev`).
+- **Starlight site & `vimanam.dev/nasca`:** `site/` inside `noemaforge/nasca` builds an Astro Starlight site matching Vimanam's doc quality, deployed to Cloudflare as Worker `nasca-docs` and exposed at **`vimanam.dev/nasca/`** via Worker routes `vimanam.dev/nasca` and `vimanam.dev/nasca/*` (`site/wrangler.toml`, `base: '/nasca'`, assets from `dist/nasca`, `workers_dev = false`). The rest of `vimanam.dev` keeps being served by the existing `vimanam-docs` Pages project. `npm run build` in `site/` syncs docs, builds `dist/nasca/`, and packages `dist/_worker.js` via `site/cloudflare/package.mjs`; `npm run deploy` (or CI `.github/workflows/docs.yml` with `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN`) publishes it. The cross-link from the Vimanam homepage lives in the separate `vimanam` repo (`site/cloudflare/home/index.html` nav/footer) and is deployed with that repo's Pages docs workflow.
 
 ---
 

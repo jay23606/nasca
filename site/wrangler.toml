@@ -1,0 +1,19 @@
+name = "nasca-docs"
+main = "./dist/_worker.js"
+compatibility_date = "2026-12-17"
+workers_dev = false
+
+# Match only the /nasca subtree so vimanam.dev/ and the rest of the zone keep
+# being served by the existing vimanam-docs Pages project.
+[[routes]]
+pattern = "vimanam.dev/nasca"
+zone_name = "vimanam.dev"
+
+[[routes]]
+pattern = "vimanam.dev/nasca/*"
+zone_name = "vimanam.dev"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+run_worker_first = true

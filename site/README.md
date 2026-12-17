@@ -14,7 +14,9 @@ at `https://vimanam.dev/nasca/`.
 ```bash
 npm ci          # or npm install
 npm run dev     # sync docs, then start the Astro dev server
-npm run build   # sync docs, then build to dist/nasca/
+npm run build   # sync docs, build dist/nasca/, and package the Cloudflare artifact
+npm run package # copy cloudflare/worker.mjs to dist/_worker.js (run after astro build)
+npm run deploy  # npm run build, then wrangler deploy
 npm run preview # preview the production build
 ```
 
@@ -43,3 +45,32 @@ sitemap all use `/nasca/...` URLs that map directly under `dist/nasca/` when the
 
 Search is provided by Starlight's default Pagefind integration and is generated
 during `npm run build` under `dist/nasca/pagefind/`.
+
+## Deployment
+
+The site is live at `https://vimanam.dev/nasca/` as the Cloudflare Worker
+`nasca-docs`.
+
+- `wrangler.toml` configures a Worker with static assets from `dist/`
+  (`dist/nasca/...`) and routes `vimanam.dev/nasca` plus `vimanam.dev/nasca/*`
+  to it. The rest of `vimanam.dev` remains on the existing `vimanam-docs`
+  Cloudflare Pages project, and `workers_dev` is disabled.
+- `cloudflare/package.mjs` validates the expected build output and copies
+  `cloudflare/worker.mjs` to `dist/_worker.js` (with `dist/.assetsignore` so the
+  Worker script is not uploaded as a public asset). `cloudflare/worker.mjs`
+  redirects `/nasca` to `/nasca/`, serves files from the `ASSETS` binding, and
+  returns Starlight's branded 404 for missing paths.
+- `.github/workflows/docs.yml` builds on pushes and pull requests touching
+  `docs/` or `site/`, and deploys from `main` when repository variable
+  `CLOUDFLARE_ACCOUNT_ID` and secret `CLOUDFLARE_API_TOKEN` are configured.
+
+Deploy manually after `npm ci`:
+
+```bash
+export CLOUDFLARE_ACCOUNT_ID=...   # or use `wrangler login`
+export CLOUDFLARE_API_TOKEN=...    # Token needs Workers Scripts + Routes edit
+npm run deploy
+```
+
+`wrangler deploy` can also be run directly from this directory after
+`npm run build`; CI pins `wrangler@4.120.0`.
