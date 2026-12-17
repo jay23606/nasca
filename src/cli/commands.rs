@@ -1087,6 +1087,17 @@ fn print_submit_human(result: &crate::app::SubmitResult) -> Result<(), CliError>
             drop.element_kind, drop.pointer, drop.drop_reason
         ));
     }
+    for mismatch in &result.type_mismatches {
+        out.push_str(&format!(
+            "  type mismatch {} {}: source {} (required: {}) vs drafted {} (required: {})\n",
+            mismatch.schema,
+            mismatch.pointer,
+            mismatch.expected(),
+            mismatch.source_required,
+            mismatch.observed(),
+            mismatch.drafted_required,
+        ));
+    }
     write_stdout(&out)
 }
 
@@ -1336,6 +1347,16 @@ fn print_report_human(report: &Report) -> Result<(), CliError> {
     out.push_str(&format!(
         "  by hygiene finding: {}\n",
         format_breakdown(&hygiene.by_hygiene_finding)
+    ));
+    let mismatches = &report.type_mismatches;
+    out.push_str(&format!("type mismatches: total={}\n", mismatches.total,));
+    out.push_str(&format!(
+        "  by schema: {}\n",
+        format_breakdown(&mismatches.by_schema)
+    ));
+    out.push_str(&format!(
+        "  by kind: {}\n",
+        format_breakdown(&mismatches.by_kind)
     ));
     out.push_str(&format!(
         "probes: runs={} finished={} unfinished={}\n",

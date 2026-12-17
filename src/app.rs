@@ -70,6 +70,9 @@ use crate::io::store::{
 };
 pub use crate::io::vimanam::{HygieneFinding, VimanamOptions};
 use crate::io::vimanam::{VimanamError, VimanamRunner, VimanamStatus, derive_hygiene_findings};
+pub use crate::type_mismatch::{
+    FINDING_TYPE_MISMATCH, TypeMismatch, TypeMismatchReport, derive_type_mismatches,
+};
 
 impl Serialize for TaskStatus {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -1911,6 +1914,9 @@ pub struct Report {
     pub evidence_mix: EvidenceMix,
     /// Hygiene/requeue task statistics.
     pub hygiene: HygieneStats,
+    /// Read-only type-mismatch count derived from stored verified schema
+    /// fragments against their canonical task property metadata.
+    pub type_mismatches: TypeMismatchReport,
     /// Probe-run statistics and summaries.
     pub probes: ProbeStats,
 }
@@ -2753,11 +2759,12 @@ impl App {
     ///
     /// # Atomicity
     ///
-    /// The verified-fragment upsert, drop appends, and the task-status
-    /// change (completion for clean submissions, lease verification for
-    /// drop-heavy ones) commit in one transaction ([`Store::submit_fragment`]
-    /// / [`Store::stage_fragment`]); a wrong or stale claim rolls everything
-    /// back so no fragment row, drop row, or task state changes.
+    /// The verified-fragment upsert, drop appends, the task-status change
+    /// (completion for clean submissions, lease verification for drop-heavy
+    /// ones, and canonical-or-requeue task resolution), and any report-only
+    /// `type-mismatch` requeue enqueue commit in one transaction; a wrong or
+    /// stale claim or a commit failure rolls everything back so no fragment
+    /// row, drop row, task state, or requeue row changes.
     pub fn submit_fragment(
         &mut self,
         claim_id: &str,
@@ -2852,6 +2859,21 @@ impl App {
             DraftFragment::Route(_) => (None, BTreeMap::new()),
         };
 
+        // Phase 1 report-only type comparison (issue #89): compare the
+        // drafted schema properties with the adapter metadata read from the
+        // claimed task payload. Nothing is dropped; mismatches are reported
+        // and requeue the schema task below.
+        let type_mismatches = match fragment {
+            DraftFragment::Schema(schema)
+                if schema_source_kind == Some(SourceKind::DeterministicStatic) =>
+            {
+                derive_type_mismatches(&schema.name, &schema.properties, &schema_property_metadata)
+            }
+            _ => Vec::new(),
+        };
+        let type_mismatch_findings: Vec<HygieneFinding> =
+            type_mismatches.iter().map(type_mismatch_finding).collect();
+
         // Citation gate: combined anchor rules over the built-in adapters
         // that detect this repository, via `AdapterRegistry::anchor_rules`.
         // A repository no built-in adapter detects gets the empty policy,
@@ -2907,58 +2929,49 @@ impl App {
         // (`dropped == 0`) marks the task done.
         let complete = dropped_count == 0;
         let store = self.require_store_mut()?;
-        let lease_expires_at = if submit_task_id == task_id {
-            if complete {
-                store
-                    .submit_fragment_at(&row, &drop_records, &task_id, claim_id, now_secs)?
-                    .lease_expires_at
-            } else {
-                store
-                    .stage_fragment_at(&row, &drop_records, &task_id, claim_id, now_secs)?
-                    .lease_expires_at
+        // Everything commits or rolls back together: the verified-fragment
+        // upsert, drop appends, claim-checked task status/lease update (the
+        // canonical task for a direct submission or the completed requeue task
+        // for a requeued target), and any report-only `type-mismatch` requeue
+        // enqueue.
+        let lease_expires_at = store.with_transaction(|tx| {
+            let task = tx
+                .get_task(&submit_task_id)?
+                .filter(|task| {
+                    task.status == TaskStatus::Claimed && task.claim_id.as_deref() == Some(claim_id)
+                })
+                .ok_or_else(|| {
+                    StoreError::InvalidValue(format!(
+                        "task {submit_task_id:?} is not claimed by {claim_id:?}"
+                    ))
+                })?;
+            let anchor = task
+                .claimed_at
+                .as_deref()
+                .and_then(parse_timestamp)
+                .map_or(now_secs, |claimed| now_secs.max(claimed));
+            let lease_expires_at = format_timestamp(anchor.saturating_add(task.lease_secs));
+            tx.upsert_verified_fragment(&row)?;
+            for drop in &drop_records {
+                tx.append_drop(drop)?;
             }
-        } else {
-            // Requeue completion: the fragment row stays under its canonical
-            // task id (replacing the previous verified draft), while the
-            // requeue task itself completes — or, with drops, stays claimed
-            // for a corrected resubmit — under the same claim checks.
-            store.with_transaction(|tx| {
-                let task = tx
-                    .get_task(&submit_task_id)?
-                    .filter(|task| {
-                        task.status == TaskStatus::Claimed
-                            && task.claim_id.as_deref() == Some(claim_id)
-                    })
-                    .ok_or_else(|| {
-                        StoreError::InvalidValue(format!(
-                            "task {submit_task_id:?} is not claimed by {claim_id:?}"
-                        ))
-                    })?;
-                let anchor = task
-                    .claimed_at
-                    .as_deref()
-                    .and_then(parse_timestamp)
-                    .map_or(now_secs, |claimed| now_secs.max(claimed));
-                let lease_expires_at = format_timestamp(anchor.saturating_add(task.lease_secs));
-                tx.upsert_verified_fragment(&row)?;
-                for drop in &drop_records {
-                    tx.append_drop(drop)?;
-                }
-                if complete {
-                    if !tx.mark_done_for_claim(&submit_task_id, claim_id)? {
-                        return Err(StoreError::InvalidValue(format!(
-                            "task {submit_task_id:?} is not claimed by {claim_id:?}"
-                        )));
-                    }
-                } else if !tx.claim_held(&submit_task_id, claim_id)? {
+            if complete {
+                if !tx.mark_done_for_claim(&submit_task_id, claim_id)? {
                     return Err(StoreError::InvalidValue(format!(
                         "task {submit_task_id:?} is not claimed by {claim_id:?}"
                     )));
                 }
-                tx.refresh_claim_lease(claim_id, now_secs)?;
-                Ok(lease_expires_at)
-            })?
-        };
+            } else if !tx.claim_held(&submit_task_id, claim_id)? {
+                return Err(StoreError::InvalidValue(format!(
+                    "task {submit_task_id:?} is not claimed by {claim_id:?}"
+                )));
+            }
+            tx.refresh_claim_lease(claim_id, now_secs)?;
+            if !type_mismatch_findings.is_empty() {
+                enqueue_hygiene_requeues_tx(tx, &type_mismatch_findings)?;
+            }
+            Ok(lease_expires_at)
+        })?;
 
         Ok(SubmitResult {
             task_id,
@@ -2976,6 +2989,7 @@ impl App {
             lease_expires_at,
             kept_elements,
             drops,
+            type_mismatches,
         })
     }
 
@@ -3067,7 +3081,12 @@ impl App {
         match status {
             VimanamStatus::Ready { version } => {
                 let surface = runner.surface(&spec_path).map_err(AppError::Check)?;
-                let findings = derive_hygiene_findings(&surface);
+                let mut findings = derive_hygiene_findings(&surface);
+                let local_findings = self.type_mismatch_findings()?;
+                if !local_findings.is_empty() {
+                    findings.extend(local_findings);
+                    normalize_hygiene_findings(&mut findings);
+                }
                 let store_path = self.require_store()?.path().to_path_buf();
                 let requeues_enqueued = enqueue_hygiene_requeues(&store_path, &findings)?;
                 Ok(CheckResult {
@@ -3094,6 +3113,22 @@ impl App {
                 })
             }
         }
+    }
+
+    /// Derive sorted `type-mismatch` hygiene findings from stored verified
+    /// schema fragments against their canonical schema task property metadata.
+    ///
+    /// Read-only: nothing is requeued. Both [`App::report`]'s
+    /// `type_mismatches` section and [`App::check`] use this derivation;
+    /// [`App::submit_fragment`] enqueues the same findings at submit time.
+    pub fn type_mismatch_findings(&self) -> Result<Vec<HygieneFinding>, AppError> {
+        let store = self.require_store()?;
+        let mut findings: Vec<HygieneFinding> = stored_type_mismatches(store)?
+            .iter()
+            .map(type_mismatch_finding)
+            .collect();
+        normalize_hygiene_findings(&mut findings);
+        Ok(findings)
     }
 
     /// Re-verify every stored kept element against the working tree without
@@ -4010,11 +4045,14 @@ impl App {
             entries: probe_entries,
         };
 
+        let type_mismatches = TypeMismatchReport::from_mismatches(stored_type_mismatches(store)?);
+
         Ok(Report {
             route_coverage: coverage,
             drop_rate,
             evidence_mix,
             hygiene,
+            type_mismatches,
             probes,
         })
     }
@@ -4215,6 +4253,10 @@ pub struct SubmitResult {
     pub kept_elements: Vec<KeptElementRecord>,
     /// Dropped elements with their pointer, kind, exact reason, and citation.
     pub drops: Vec<DropSummary>,
+    /// Report-only schema property type/requiredness mismatches against the
+    /// canonical task's adapter metadata. Omitted from JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_mismatches: Vec<TypeMismatch>,
 }
 
 /// Counts describing one assembled OpenAPI document.
@@ -5122,6 +5164,93 @@ fn enqueue_hygiene_requeues_tx(
         enqueued += 1;
     }
     Ok(enqueued)
+}
+
+/// Map one derived type mismatch onto a `type-mismatch` hygiene finding.
+fn type_mismatch_finding(mismatch: &TypeMismatch) -> HygieneFinding {
+    let kind = FINDING_TYPE_MISMATCH;
+    let task_id = format!("schema:{}", mismatch.schema);
+    let pointer = mismatch.pointer.clone();
+    let dedup_key = format!("{kind}|{task_id}|{pointer}");
+    HygieneFinding {
+        kind: kind.to_owned(),
+        task_id,
+        target_key: mismatch.schema.clone(),
+        pointer,
+        element_kind: ElementKind::RequestField.as_str().to_owned(),
+        detail: mismatch.detail(),
+        dedup_key,
+        expected: Some(mismatch.expected()),
+        observed: Some(mismatch.observed()),
+    }
+}
+
+/// Sort hygiene findings by the canonical deterministic key and deduplicate
+/// by `dedup_key`, preserving the first witness.
+fn normalize_hygiene_findings(findings: &mut Vec<HygieneFinding>) {
+    findings.sort_by(|left, right| {
+        left.kind
+            .cmp(&right.kind)
+            .then_with(|| left.task_id.cmp(&right.task_id))
+            .then_with(|| left.pointer.cmp(&right.pointer))
+            .then_with(|| left.element_kind.cmp(&right.element_kind))
+            .then_with(|| left.detail.cmp(&right.detail))
+    });
+    let mut seen = BTreeSet::new();
+    findings.retain(|finding| seen.insert(finding.dedup_key.clone()));
+}
+
+/// Read-only derivation of schema type mismatches from stored verified schema
+/// fragments and the canonical schema task payload property metadata.
+fn stored_type_mismatches(store: &Store) -> Result<Vec<TypeMismatch>, AppError> {
+    let tasks = store.list_tasks(Some(TaskKind::Schema), None)?;
+    let mut metadata_by_task: BTreeMap<String, BTreeMap<String, AdapterProperty>> = BTreeMap::new();
+    for task in &tasks {
+        let Some(raw) = task.payload_json.as_deref() else {
+            continue;
+        };
+        let Ok(TaskPayload::Schema(schema)) = TaskPayload::from_json(raw) else {
+            continue;
+        };
+        if schema.source_kind != SourceKind::DeterministicStatic
+            || schema.task_id != task.id
+            || schema.schema_name != task.target_key
+        {
+            continue;
+        }
+        metadata_by_task.insert(task.id.clone(), schema.source_spans.property_metadata);
+    }
+
+    let fragments = store.list_verified_fragments()?;
+    let mut mismatches = Vec::new();
+    for row in &fragments {
+        if row.kind != "schema" {
+            continue;
+        }
+        let Some(metadata) = metadata_by_task.get(&row.task_id) else {
+            continue;
+        };
+        let fragment: DraftFragment = serde_json::from_str(&row.fragment_json).map_err(|err| {
+            AppError::InvalidStoredFragment {
+                task_id: row.task_id.clone(),
+                reason: format!("fragment_json: {err}"),
+            }
+        })?;
+        let DraftFragment::Schema(schema) = fragment else {
+            continue;
+        };
+        mismatches.extend(derive_type_mismatches(
+            &schema.name,
+            &schema.properties,
+            metadata,
+        ));
+    }
+    mismatches.sort_by(|left, right| {
+        left.schema
+            .cmp(&right.schema)
+            .then_with(|| left.property.cmp(&right.property))
+    });
+    Ok(mismatches)
 }
 
 /// Validate that a stored `verified_fragments` row's metadata agrees with
@@ -10324,6 +10453,183 @@ class ApiStatusView(HomeAssistantView):
             .submit_fragment(&route_batch.claim_id, &route_fragment)
             .expect("submit route");
         (schema_result, route_result)
+    }
+
+    fn t43_mismatched_schema_fragment() -> SchemaFragment {
+        let mut schema = t43_schema_fragment();
+        schema
+            .properties
+            .get_mut("seed")
+            .expect("seed property")
+            .schema_type = SchemaType::String;
+        schema
+    }
+
+    #[test]
+    fn submit_type_mismatch_requeue_commit_failure_rolls_back_canonical_submission() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let schema_batch = app
+            .next(Some(TaskKind::Schema), 10)
+            .expect("claim schema task");
+        let claim_id = schema_batch.claim_id.clone();
+        let fragment = DraftFragment::Schema(t43_mismatched_schema_fragment());
+
+        crate::io::store::fail_next_commit();
+        let err = app
+            .submit_fragment(&claim_id, &fragment)
+            .expect_err("injected commit failure must fail submit");
+        assert!(
+            err.to_string().contains("injected commit failure"),
+            "unexpected error: {err}"
+        );
+        {
+            let store = app.store().expect("store");
+            let task = store
+                .get_task("schema:RunSummary")
+                .expect("get task")
+                .expect("schema task");
+            assert_eq!(
+                task.status,
+                TaskStatus::Claimed,
+                "canonical task must stay claimed after rollback"
+            );
+            assert_eq!(task.claim_id.as_deref(), Some(claim_id.as_str()));
+            assert!(
+                store
+                    .get_verified_fragment("schema:RunSummary")
+                    .expect("get fragment")
+                    .is_none(),
+                "fragment row must roll back with the failed commit"
+            );
+            assert!(
+                store
+                    .get_task("requeue:RunSummary")
+                    .expect("get requeue")
+                    .is_none(),
+                "type-mismatch requeue must roll back with the failed commit"
+            );
+            assert!(
+                store.list_drops().expect("list drops").is_empty(),
+                "drops must roll back with the failed commit"
+            );
+        }
+
+        // Retrying under the same claim succeeds and commits both the
+        // fragment/done status and the type-mismatch requeue.
+        let submitted = app
+            .submit_fragment(&claim_id, &fragment)
+            .expect("retry must succeed");
+        assert_eq!(submitted.task_status, "done");
+        assert_eq!(submitted.type_mismatches.len(), 1);
+        let store = app.store().expect("store");
+        assert_eq!(
+            store
+                .get_task("schema:RunSummary")
+                .expect("get")
+                .expect("schema task")
+                .status,
+            TaskStatus::Done
+        );
+        assert!(
+            store
+                .get_verified_fragment("schema:RunSummary")
+                .expect("get")
+                .is_some()
+        );
+        let requeue = store
+            .get_task("requeue:RunSummary")
+            .expect("get")
+            .expect("requeue task");
+        assert_eq!(requeue.status, TaskStatus::Pending);
+    }
+
+    #[test]
+    fn submit_type_mismatch_requeue_commit_failure_rolls_back_requeue_completion() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let schema_batch = app
+            .next(Some(TaskKind::Schema), 10)
+            .expect("claim schema task");
+        let first_fragment = DraftFragment::Schema(t43_mismatched_schema_fragment());
+        let first = app
+            .submit_fragment(&schema_batch.claim_id, &first_fragment)
+            .expect("first submit");
+        assert_eq!(first.type_mismatches.len(), 1);
+        let old_row = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("schema:RunSummary")
+            .expect("get")
+            .expect("row");
+
+        let requeue_batch = app
+            .next(Some(TaskKind::Requeue), 1)
+            .expect("claim requeue task");
+        assert_eq!(requeue_batch.tasks.len(), 1);
+        assert_eq!(requeue_batch.tasks[0].task_id, "requeue:RunSummary");
+        let requeue_claim = requeue_batch.claim_id.clone();
+
+        let mut changed_schema = t43_mismatched_schema_fragment();
+        changed_schema.description = Some("Changed mismatch description.".to_owned());
+        let changed = DraftFragment::Schema(changed_schema);
+        crate::io::store::fail_next_commit();
+        let err = app
+            .submit_fragment(&requeue_claim, &changed)
+            .expect_err("injected commit failure must fail requeue completion");
+        assert!(
+            err.to_string().contains("injected commit failure"),
+            "unexpected error: {err}"
+        );
+        {
+            let store = app.store().expect("store");
+            let requeue = store
+                .get_task("requeue:RunSummary")
+                .expect("get")
+                .expect("requeue task");
+            assert_eq!(
+                requeue.status,
+                TaskStatus::Claimed,
+                "requeue task must stay claimed after rollback"
+            );
+            assert_eq!(requeue.claim_id.as_deref(), Some(requeue_claim.as_str()));
+            let row = store
+                .get_verified_fragment("schema:RunSummary")
+                .expect("get")
+                .expect("row");
+            assert_eq!(
+                row.fragment_json, old_row.fragment_json,
+                "canonical fragment must roll back with the failed commit"
+            );
+            assert_eq!(row.evidence_json, old_row.evidence_json);
+        }
+
+        let submitted = app
+            .submit_fragment(&requeue_claim, &changed)
+            .expect("requeue retry must succeed");
+        assert_eq!(submitted.task_status, "done");
+        assert_eq!(submitted.type_mismatches.len(), 1);
+        let store = app.store().expect("store");
+        let new_row = store
+            .get_verified_fragment("schema:RunSummary")
+            .expect("get")
+            .expect("row");
+        assert_ne!(new_row.fragment_json, old_row.fragment_json);
+        assert!(
+            new_row
+                .fragment_json
+                .contains("Changed mismatch description.")
+        );
+        // The still-mismatched resubmission reopens the requeue task so the
+        // schema can be corrected again.
+        let requeue = store
+            .get_task("requeue:RunSummary")
+            .expect("get")
+            .expect("requeue task");
+        assert_eq!(requeue.status, TaskStatus::Pending);
+        assert_eq!(requeue.claim_id, None);
     }
 
     #[test]

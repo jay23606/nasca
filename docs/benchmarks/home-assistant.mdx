@@ -869,6 +869,24 @@ The isolated copy `/tmp/opencode/home-assistant-core` (including
 inspection; the real `/home/nryn/work/nasca` tree contains only this document
 change.
 
+## Type mismatch (#89)
+
+The issue-#89 schema type-mismatch count for Home Assistant is **unavailable**:
+the scripted HA bench workspace (`/tmp/opencode/home-assistant-core`) was
+removed by `/tmp` cleanup before the #89 measurement, so no stored
+`verified_fragments` / `state.db` remains to derive the count from. It is not
+estimated here. Re-running the scoped subset from the [Reproduction](#reproduction)
+commands and then running:
+
+```bash
+./target/debug/nasca report --repo <workspace> --json | jq .type_mismatches
+```
+
+re-derives the read-only count from the stored verified schema fragments and
+canonical task metadata. Kindread's measured count (0 across 14 verified schema
+fragments) is recorded in
+[benchmarks/kindread.mdx](../kindread/#type-mismatch-89).
+
 ## Honest limits and caveats
 
 - **Constant-URL views are not resolved.** Home Assistant's core API classes

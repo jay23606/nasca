@@ -1278,3 +1278,51 @@ discovered GET route has a step:
   `ReplayStreamFrame.properties.kind` is dropped at assembly re-verification
   because its only source token is inside a `serde` tag string; the
   scripted schema draft did not include a field line for that synthesized key.
+
+## Type mismatch (#89)
+
+Measured on the same scripted Kindread subset workspace
+(`.scratch/kindread-plan-check`, 14 verified schema fragments submitted from
+real Kindread source at `b2895739f575935fedf0779d819f536673036874`) before the
+scratch directory was cleaned:
+
+| Metric | Result |
+|---|---:|
+| Verified schema fragments checked | 14 |
+| `type_mismatches.total` | **0** |
+| `by_schema` / `by_kind` | `{}` / `{}` |
+| `examples` | `[]` |
+
+The count was derived read-only from the workspace's `.nasca/state.db` by
+copying the store to a scratch report directory and running the issue-#89
+`nasca report` implementation, which re-derives `type_mismatches` from stored
+verified schema fragments against the canonical schema task
+`property_metadata` without enqueuing anything. The report JSON section was
+exactly:
+
+```json
+{
+  "total": 0,
+  "by_schema": {},
+  "by_kind": {},
+  "examples": []
+}
+```
+
+Exact command:
+
+```bash
+# Rebuild the scripted subset if the scratch workspace is gone (see #88 Commands)
+./target/debug/nasca report --repo .scratch/kindread-plan-check --json \
+  | jq .type_mismatches
+```
+
+The workspace was measured while it existed (2026-12-18) and was subsequently
+removed by scratch cleanup; the 0 count above is the recorded measurement, not
+a re-run after cleanup.
+
+**Home Assistant (#89):** the scripted HA bench workspace under
+`/tmp/opencode/` was removed by the same cleanup before the #89 measurement,
+so the HA mismatch count is **unavailable** and is not estimated. Re-running
+the HA subset and reading `nasca report --repo <workspace> --json | jq
+.type_mismatches` would reproduce it.
