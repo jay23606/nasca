@@ -14,9 +14,12 @@
 //!   seconds) and `lease_ttl_secs` in their `_at` variants so tests can advance
 //!   time deterministically without sleeping. The non-`_at` variants use the
 //!   system clock and [`DEFAULT_LEASE_TTL_SECS`] (five minutes).
+//! - Every claimed task stores the lease TTL it was claimed with in
+//!   `tasks.lease_secs`; stale checks use that per-row TTL, and submission
+//!   refreshes `claimed_at` using the same lease. Leases are bounded to
+//!   `1..=86400` seconds.
 //! - `drops` is append-only, enforced by SQLite triggers that abort `UPDATE`,
 //!   `DELETE`, and `INSERT OR REPLACE` (via `PRAGMA recursive_triggers = ON`).
-//! - Lease TTLs must be positive (`lease_ttl_secs > 0`).
 
 use std::fmt;
 use std::fs;
@@ -32,11 +35,18 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 /// v3 adds per-row verification provenance (`verified_commit`,
 /// `nasca_version`, `verified_at`) to `verified_fragments`. v4 adds assembly
 /// metadata and emitted-output fingerprints (`spec_title`, `spec_version`,
-/// `servers_json`, `emitted_outputs_json`) to `meta`.
-pub const SCHEMA_VERSION: i32 = 4;
+/// `servers_json`, `emitted_outputs_json`) to `meta`. v5 adds the per-task
+/// lease TTL (`lease_secs`) to `tasks`.
+pub const SCHEMA_VERSION: i32 = 5;
 
 /// Default lease duration for claimed tasks (five minutes).
 pub const DEFAULT_LEASE_TTL_SECS: i64 = 300;
+
+/// Minimum lease duration accepted for claims and renewals (one second).
+pub const MIN_LEASE_TTL_SECS: i64 = 1;
+
+/// Maximum lease duration accepted for claims and renewals (24 hours).
+pub const MAX_LEASE_TTL_SECS: i64 = 86_400;
 
 /// Default busy timeout for concurrent SQLite writers.
 pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,6 +72,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     status TEXT NOT NULL CHECK (status IN ('pending', 'claimed', 'done', 'excluded')),
     claim_id TEXT,
     claimed_at TEXT,
+    lease_secs INTEGER NOT NULL DEFAULT 300,
     payload_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_kind_status ON tasks (kind, status);
@@ -121,6 +132,11 @@ pub enum StoreError {
     Io(std::io::Error),
     /// Invalid or unsupported value encountered in the database or arguments.
     InvalidValue(String),
+    /// Renewal found no tasks currently claimed under the given claim id.
+    ClaimNotActive {
+        /// Claim id that was not active.
+        claim_id: String,
+    },
     /// The database was created by a newer schema version.
     UnsupportedSchemaVersion { found: i32, supported: i32 },
 }
@@ -131,6 +147,10 @@ impl fmt::Display for StoreError {
             Self::Sqlite(err) => write!(f, "sqlite error: {err}"),
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::InvalidValue(message) => write!(f, "invalid store value: {message}"),
+            Self::ClaimNotActive { claim_id } => write!(
+                f,
+                "claim {claim_id:?} has no claimed tasks (invalid or expired)"
+            ),
             Self::UnsupportedSchemaVersion { found, supported } => write!(
                 f,
                 "unsupported state.db schema version {found} (supported: {supported})"
@@ -144,7 +164,9 @@ impl std::error::Error for StoreError {
         match self {
             Self::Sqlite(err) => Some(err),
             Self::Io(err) => Some(err),
-            Self::InvalidValue(_) | Self::UnsupportedSchemaVersion { .. } => None,
+            Self::InvalidValue(_)
+            | Self::ClaimNotActive { .. }
+            | Self::UnsupportedSchemaVersion { .. } => None,
         }
     }
 }
@@ -309,6 +331,9 @@ pub struct Task {
     pub status: TaskStatus,
     pub claim_id: Option<String>,
     pub claimed_at: Option<String>,
+    /// Lease TTL in seconds recorded for the current (or next) claim; written
+    /// when the task is claimed and used for stale checks and submit renewal.
+    pub lease_secs: i64,
     pub payload_json: Option<String>,
 }
 
@@ -324,6 +349,7 @@ impl Task {
             status: TaskStatus::Pending,
             claim_id: None,
             claimed_at: None,
+            lease_secs: DEFAULT_LEASE_TTL_SECS,
             payload_json: None,
         }
     }
@@ -345,6 +371,24 @@ pub struct SubmitOutcome {
     pub task_id: String,
     /// Number of drop records appended in the same transaction.
     pub drops_appended: usize,
+    /// Lease expiry after this submission's `claimed_at` refresh
+    /// (`YYYY-MM-DDTHH:MM:SSZ`), computed with the task's persisted lease.
+    pub lease_expires_at: String,
+}
+
+/// Result of an atomic [`Store::renew_claim_at`] operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimRenewal {
+    /// Renewed claim id.
+    pub claim_id: String,
+    /// Tasks still claimed under the claim id, in insertion order.
+    pub task_ids: Vec<String>,
+    /// Refreshed `claimed_at` timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub claimed_at: String,
+    /// Lease TTL now recorded on the tasks (seconds).
+    pub lease_ttl_secs: i64,
+    /// Updated lease expiry (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub lease_expires_at: String,
 }
 
 /// A citation-gate-verified fragment (`verified_fragments` table).
@@ -421,6 +465,14 @@ pub fn unix_now() -> i64 {
     }
 }
 
+/// Effective anchor for a lease refresh: never earlier than the stored
+/// `claimed_at`, so a backwards clock cannot shorten a lease.
+fn lease_anchor(now_secs: i64, claimed_at: Option<&str>) -> i64 {
+    claimed_at
+        .and_then(parse_timestamp)
+        .map_or(now_secs, |claimed| now_secs.max(claimed))
+}
+
 /// Format Unix epoch seconds as a fixed-width ISO-8601 UTC timestamp
 /// (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn format_timestamp(unix_secs: i64) -> String {
@@ -443,6 +495,61 @@ pub fn format_timestamp(unix_secs: i64) -> String {
     let year = if month <= 2 { year + 1 } else { year };
 
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Parse a fixed-width ISO-8601 UTC timestamp
+/// (`YYYY-MM-DDTHH:MM:SSZ`) into Unix epoch seconds.
+pub fn parse_timestamp(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return None;
+    }
+    let field = |range: std::ops::Range<usize>| value.get(range)?.parse::<i64>().ok();
+    let year = field(0..4)?;
+    let month = field(5..7)?;
+    let day = field(8..10)?;
+    let hour = field(11..13)?;
+    let minute = field(14..16)?;
+    let second = field(17..19)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(
+        days.saturating_mul(86_400)
+            .saturating_add(hour * 3_600)
+            .saturating_add(minute * 60)
+            .saturating_add(second),
+    )
+}
+
+/// Add `delta_secs` to a fixed-width ISO-8601 UTC timestamp, returning a
+/// formatted timestamp (`YYYY-MM-DDTHH:MM:SSZ`) or `None` if unparseable.
+pub fn timestamp_plus_secs(timestamp: &str, delta_secs: i64) -> Option<String> {
+    parse_timestamp(timestamp).map(|secs| format_timestamp(secs.saturating_add(delta_secs)))
+}
+
+/// Days since the Unix epoch for a proleptic Gregorian civil date
+/// (Howard Hinnant's civil-from-days inverse).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - if month <= 2 { 1 } else { 0 };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// SQLite-backed workspace state store.
@@ -571,6 +678,14 @@ impl Store {
                 tx.execute_batch(&format!("ALTER TABLE meta ADD COLUMN {column} TEXT;"))?;
             }
         }
+        // Version 4 -> 5 migration: per-task lease TTL. Existing rows keep
+        // their status/lease fields and default to the five-minute lease.
+        if !column_exists(&tx, "tasks", "lease_secs")? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE tasks
+                 ADD COLUMN lease_secs INTEGER NOT NULL DEFAULT {DEFAULT_LEASE_TTL_SECS};"
+            ))?;
+        }
         if version != SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -617,7 +732,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT id, kind, target_key, transport, discovery_source, status,
-                        claim_id, claimed_at, payload_json
+                        claim_id, claimed_at, lease_secs, payload_json
                  FROM tasks WHERE id = ?1",
                 params![task_id],
                 task_from_row,
@@ -634,7 +749,7 @@ impl Store {
     ) -> StoreResult<Vec<Task>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, kind, target_key, transport, discovery_source, status,
-                    claim_id, claimed_at, payload_json
+                    claim_id, claimed_at, lease_secs, payload_json
              FROM tasks
              WHERE (?1 IS NULL OR kind = ?1)
                AND (?2 IS NULL OR status = ?2)
@@ -665,7 +780,10 @@ impl Store {
 
     /// Atomically claim the next pending or stale-claimed tasks.
     ///
-    /// A claimed task is stale when `claimed_at <= now_secs - lease_ttl_secs`.
+    /// A claimed task is stale when its own persisted lease has elapsed:
+    /// `claimed_at <= now_secs - lease_secs` (rows with no `claimed_at` are
+    /// stale immediately). Newly claimed tasks record `lease_ttl_secs` as
+    /// their lease for later stale checks, submit refreshes, and renewals.
     /// The whole select-and-update runs inside an `IMMEDIATE` transaction so
     /// concurrent claimers cannot receive the same task.
     pub fn claim_batch_at(
@@ -683,7 +801,6 @@ impl Store {
         }
         let claim_id = generate_claim_id(now_secs);
         let claimed_at = format_timestamp(now_secs);
-        let stale_before = format_timestamp(now_secs.saturating_sub(lease_ttl_secs));
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
 
         let tx = self
@@ -692,18 +809,26 @@ impl Store {
         let mut tasks = {
             let mut stmt = tx.prepare(
                 "SELECT id, kind, target_key, transport, discovery_source, status,
-                        claim_id, claimed_at, payload_json
+                        claim_id, claimed_at, lease_secs, payload_json
                  FROM tasks
                  WHERE (
                      status = 'pending'
-                     OR (status = 'claimed' AND (claimed_at IS NULL OR claimed_at <= ?1))
+                     OR (
+                         status = 'claimed'
+                         AND (
+                             claimed_at IS NULL
+                             OR claimed_at <= strftime(
+                                 '%Y-%m-%dT%H:%M:%SZ', ?1 - lease_secs, 'unixepoch'
+                             )
+                         )
+                     )
                  )
                    AND (?2 IS NULL OR kind = ?2)
                  ORDER BY rowid
                  LIMIT ?3",
             )?;
             let rows = stmt.query_map(
-                params![stale_before, kind.map(TaskKind::as_str), limit_i64],
+                params![now_secs, kind.map(TaskKind::as_str), limit_i64],
                 task_from_row,
             )?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -712,39 +837,50 @@ impl Store {
         for task in &mut tasks {
             tx.execute(
                 "UPDATE tasks
-                 SET status = 'claimed', claim_id = ?1, claimed_at = ?2
-                 WHERE id = ?3",
-                params![claim_id, claimed_at, task.id],
+                 SET status = 'claimed', claim_id = ?1, claimed_at = ?2, lease_secs = ?3
+                 WHERE id = ?4",
+                params![claim_id, claimed_at, lease_ttl_secs, task.id],
             )?;
             task.status = TaskStatus::Claimed;
             task.claim_id = Some(claim_id.clone());
             task.claimed_at = Some(claimed_at.clone());
+            task.lease_secs = lease_ttl_secs;
         }
         tx.commit()?;
 
         Ok(ClaimBatch { claim_id, tasks })
     }
 
-    /// Reset stale claims to `pending` using the default lease and system clock.
+    /// Reset stale claims to `pending` using each task's persisted lease and
+    /// the system clock.
     pub fn reclaim_stale_claims(&mut self) -> StoreResult<usize> {
         self.reclaim_stale_claims_at(DEFAULT_LEASE_TTL_SECS, unix_now())
     }
 
     /// Reset stale claims to `pending`, clearing their lease fields.
     ///
-    /// Returns the number of reclaimed tasks.
+    /// Staleness uses each claimed task's persisted `lease_secs` (the TTL it
+    /// was claimed or last renewed with), not the caller's `lease_ttl_secs`,
+    /// which is validated for API compatibility and bounds-checking. Returns
+    /// the number of reclaimed tasks.
     pub fn reclaim_stale_claims_at(
         &mut self,
         lease_ttl_secs: i64,
         now_secs: i64,
     ) -> StoreResult<usize> {
         validate_lease_ttl(lease_ttl_secs)?;
-        let stale_before = format_timestamp(now_secs.saturating_sub(lease_ttl_secs));
         let changed = self.conn.execute(
             "UPDATE tasks
-             SET status = 'pending', claim_id = NULL, claimed_at = NULL
-             WHERE status = 'claimed' AND (claimed_at IS NULL OR claimed_at <= ?1)",
-            params![stale_before],
+             SET status = 'pending', claim_id = NULL, claimed_at = NULL,
+                 lease_secs = ?2
+             WHERE status = 'claimed'
+               AND (
+                   claimed_at IS NULL
+                   OR claimed_at <= strftime(
+                       '%Y-%m-%dT%H:%M:%SZ', ?1 - lease_secs, 'unixepoch'
+                   )
+               )",
+            params![now_secs, DEFAULT_LEASE_TTL_SECS],
         )?;
         Ok(changed)
     }
@@ -772,11 +908,102 @@ impl Store {
     pub fn release_claim(&mut self, claim_id: &str) -> StoreResult<usize> {
         let changed = self.conn.execute(
             "UPDATE tasks
-             SET status = 'pending', claim_id = NULL, claimed_at = NULL
+             SET status = 'pending', claim_id = NULL, claimed_at = NULL,
+                 lease_secs = ?2
              WHERE claim_id = ?1 AND status = 'claimed'",
-            params![claim_id],
+            params![claim_id, DEFAULT_LEASE_TTL_SECS],
         )?;
         Ok(changed)
+    }
+
+    /// Renew every task currently claimed under `claim_id` using the system
+    /// clock, keeping each task's existing lease TTL.
+    pub fn renew_claim(
+        &mut self,
+        claim_id: &str,
+        lease_ttl_secs: Option<i64>,
+    ) -> StoreResult<ClaimRenewal> {
+        self.renew_claim_at(claim_id, lease_ttl_secs, unix_now())
+    }
+
+    /// Refresh `claimed_at` to `now_secs` for every task still `claimed`
+    /// under `claim_id` (optionally replacing their lease TTL with
+    /// `lease_ttl_secs`), returning the refreshed task ids and lease expiry.
+    ///
+    /// Returns [`StoreError::ClaimNotActive`] when no task is still claimed
+    /// under the claim id or the lease has already expired (`claimed_at +
+    /// lease_secs <= now_secs`): unknown, completed, released, expired, or
+    /// already reclaimed claims cannot be renewed.
+    pub fn renew_claim_at(
+        &mut self,
+        claim_id: &str,
+        lease_ttl_secs: Option<i64>,
+        now_secs: i64,
+    ) -> StoreResult<ClaimRenewal> {
+        if let Some(ttl) = lease_ttl_secs {
+            validate_lease_ttl(ttl)?;
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(String, i64, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, lease_secs, claimed_at FROM tasks
+                 WHERE claim_id = ?1 AND status = 'claimed'
+                 ORDER BY rowid",
+            )?;
+            let rows = stmt.query_map(params![claim_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let expired = rows.is_empty()
+            || rows.iter().any(|(_, lease_secs, claimed_at)| {
+                claimed_at
+                    .as_deref()
+                    .and_then(parse_timestamp)
+                    .is_none_or(|claimed| claimed.saturating_add(*lease_secs) <= now_secs)
+            });
+        if expired {
+            return Err(StoreError::ClaimNotActive {
+                claim_id: claim_id.to_owned(),
+            });
+        }
+        let latest_claimed = rows
+            .iter()
+            .filter_map(|(_, _, claimed_at)| claimed_at.as_deref().and_then(parse_timestamp))
+            .max()
+            .unwrap_or(now_secs);
+        let anchor = now_secs.max(latest_claimed);
+        let claimed_at = format_timestamp(anchor);
+        let effective_lease = lease_ttl_secs.unwrap_or(rows[0].1);
+        if let Some(ttl) = lease_ttl_secs {
+            tx.execute(
+                "UPDATE tasks
+                 SET claimed_at = ?1, lease_secs = ?2
+                 WHERE claim_id = ?3 AND status = 'claimed'",
+                params![claimed_at, ttl, claim_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE tasks
+                 SET claimed_at = ?1
+                 WHERE claim_id = ?2 AND status = 'claimed'",
+                params![claimed_at, claim_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ClaimRenewal {
+            claim_id: claim_id.to_owned(),
+            task_ids: rows.into_iter().map(|(id, _, _)| id).collect(),
+            claimed_at,
+            lease_ttl_secs: effective_lease,
+            lease_expires_at: format_timestamp(anchor.saturating_add(effective_lease)),
+        })
     }
 
     /// Insert or replace the verified fragment for a task.
@@ -1005,7 +1232,7 @@ impl Store {
     }
 
     /// Atomically store a verified fragment, append its drops, and mark the
-    /// claimed task `done`.
+    /// claimed task `done` using the system clock.
     ///
     /// All three steps commit together or roll back together. If `task_id` is
     /// not currently claimed under `claim_id`, returns
@@ -1017,6 +1244,24 @@ impl Store {
         task_id: &str,
         claim_id: &str,
     ) -> StoreResult<SubmitOutcome> {
+        self.submit_fragment_at(fragment, drops, task_id, claim_id, unix_now())
+    }
+
+    /// [`Store::submit_fragment`] with an explicit clock (`now_secs`) for
+    /// deterministic lease-refresh tests.
+    ///
+    /// Refreshes `claimed_at` to `now_secs` for rows still claimed under
+    /// `claim_id` (the completed task itself is now `done`, so this refreshes
+    /// any co-claimed batch siblings). The returned `lease_expires_at` is
+    /// computed with the completed task's persisted lease TTL.
+    pub fn submit_fragment_at(
+        &mut self,
+        fragment: &VerifiedFragment,
+        drops: &[DropRecord],
+        task_id: &str,
+        claim_id: &str,
+        now_secs: i64,
+    ) -> StoreResult<SubmitOutcome> {
         if fragment.task_id != task_id {
             return Err(StoreError::InvalidValue(format!(
                 "fragment task_id {:?} does not match task {task_id:?}",
@@ -1024,6 +1269,18 @@ impl Store {
             )));
         }
         self.with_transaction(|tx| {
+            let task = tx
+                .get_task(task_id)?
+                .filter(|task| {
+                    task.status == TaskStatus::Claimed && task.claim_id.as_deref() == Some(claim_id)
+                })
+                .ok_or_else(|| {
+                    StoreError::InvalidValue(format!(
+                        "task {task_id:?} is not claimed by {claim_id:?}"
+                    ))
+                })?;
+            let anchor = lease_anchor(now_secs, task.claimed_at.as_deref());
+            let lease_expires_at = format_timestamp(anchor.saturating_add(task.lease_secs));
             tx.upsert_verified_fragment(fragment)?;
             for drop in drops {
                 tx.append_drop(drop)?;
@@ -1033,26 +1290,30 @@ impl Store {
                     "task {task_id:?} is not claimed by {claim_id:?}"
                 )));
             }
+            tx.refresh_claim_lease(claim_id, anchor)?;
             Ok(SubmitOutcome {
                 task_id: task_id.to_owned(),
                 drops_appended: drops.len(),
+                lease_expires_at,
             })
         })
     }
 
     /// Atomically store a partially verified fragment (a submission with
     /// drops) and append its drops while leaving the task **claimed** under
-    /// `claim_id`.
+    /// `claim_id` using the system clock.
     ///
-    /// The lease is intentionally untouched: a drop-heavy submission stays
-    /// claimed so the agent can resubmit a corrected fragment under the same
-    /// claim, and a stale-lease reclaim ([`Store::reclaim_stale_claims_at`])
-    /// still recovers the task to `pending` if the agent dies. Unlike
-    /// [`Store::submit_fragment`], `task_id` names the task whose claim is
-    /// verified (the completed canonical or requeue task) and may differ from
-    /// `fragment.task_id`, which stays the canonical task the fragment row is
-    /// attributed to. If `task_id` is not currently claimed under `claim_id`,
-    /// returns [`StoreError::InvalidValue`] and persists nothing.
+    /// A drop-heavy submission stays claimed so the agent can resubmit a
+    /// corrected fragment under the same claim; every submission refreshes
+    /// `claimed_at` to the submission time using the task's persisted lease
+    /// TTL, extending the lease. A stale-lease reclaim
+    /// ([`Store::reclaim_stale_claims_at`]) still recovers the task to
+    /// `pending` if the agent dies. Unlike [`Store::submit_fragment`],
+    /// `task_id` names the task whose claim is verified (the completed
+    /// canonical or requeue task) and may differ from `fragment.task_id`,
+    /// which stays the canonical task the fragment row is attributed to. If
+    /// `task_id` is not currently claimed under `claim_id`, returns
+    /// [`StoreError::InvalidValue`] and persists nothing.
     pub fn stage_fragment(
         &mut self,
         fragment: &VerifiedFragment,
@@ -1060,19 +1321,41 @@ impl Store {
         task_id: &str,
         claim_id: &str,
     ) -> StoreResult<SubmitOutcome> {
+        self.stage_fragment_at(fragment, drops, task_id, claim_id, unix_now())
+    }
+
+    /// [`Store::stage_fragment`] with an explicit clock (`now_secs`) for
+    /// deterministic lease-refresh tests.
+    pub fn stage_fragment_at(
+        &mut self,
+        fragment: &VerifiedFragment,
+        drops: &[DropRecord],
+        task_id: &str,
+        claim_id: &str,
+        now_secs: i64,
+    ) -> StoreResult<SubmitOutcome> {
         self.with_transaction(|tx| {
+            let task = tx
+                .get_task(task_id)?
+                .filter(|task| {
+                    task.status == TaskStatus::Claimed && task.claim_id.as_deref() == Some(claim_id)
+                })
+                .ok_or_else(|| {
+                    StoreError::InvalidValue(format!(
+                        "task {task_id:?} is not claimed by {claim_id:?}"
+                    ))
+                })?;
+            let anchor = lease_anchor(now_secs, task.claimed_at.as_deref());
+            let lease_expires_at = format_timestamp(anchor.saturating_add(task.lease_secs));
             tx.upsert_verified_fragment(fragment)?;
             for drop in drops {
                 tx.append_drop(drop)?;
             }
-            if !tx.claim_held(task_id, claim_id)? {
-                return Err(StoreError::InvalidValue(format!(
-                    "task {task_id:?} is not claimed by {claim_id:?}"
-                )));
-            }
+            tx.refresh_claim_lease(claim_id, anchor)?;
             Ok(SubmitOutcome {
                 task_id: task_id.to_owned(),
                 drops_appended: drops.len(),
+                lease_expires_at,
             })
         })
     }
@@ -1130,9 +1413,7 @@ impl StoreTx<'_> {
     /// Whether `task_id` is currently `claimed` under `claim_id`, leaving the
     /// lease untouched.
     ///
-    /// Used by [`Store::stage_fragment`]: a partial (drop-heavy) submission
-    /// stays claimed, so only the lease holder check is performed — no status
-    /// transition.
+    /// Used when only a lease-holder check is needed — no status transition.
     pub fn claim_held(&self, task_id: &str, claim_id: &str) -> StoreResult<bool> {
         let held: i64 = self.tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks
@@ -1141,6 +1422,21 @@ impl StoreTx<'_> {
             |row| row.get(0),
         )?;
         Ok(held != 0)
+    }
+
+    /// Refresh `claimed_at` for rows still `claimed` under `claim_id`, leaving
+    /// their status and lease TTL intact. The stored timestamp never moves
+    /// backwards (it is clamped to `max(now_secs, claimed_at)`), so a clock
+    /// step back cannot shorten a lease. Returns the number of refreshed rows.
+    pub fn refresh_claim_lease(&mut self, claim_id: &str, now_secs: i64) -> StoreResult<usize> {
+        let claimed_at = format_timestamp(now_secs);
+        let changed = self.tx.execute(
+            "UPDATE tasks
+             SET claimed_at = CASE WHEN claimed_at > ?1 THEN claimed_at ELSE ?1 END
+             WHERE claim_id = ?2 AND status = 'claimed'",
+            params![claimed_at, claim_id],
+        )?;
+        Ok(changed)
     }
 
     /// Read the workspace metadata row inside the transaction, if initialized.
@@ -1159,7 +1455,7 @@ impl StoreTx<'_> {
             .tx
             .query_row(
                 "SELECT id, kind, target_key, transport, discovery_source, status,
-                        claim_id, claimed_at, payload_json
+                        claim_id, claimed_at, lease_secs, payload_json
                  FROM tasks WHERE id = ?1",
                 params![task_id],
                 task_from_row,
@@ -1274,9 +1570,10 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> StoreResult<bo
 }
 
 fn validate_lease_ttl(lease_ttl_secs: i64) -> StoreResult<()> {
-    if lease_ttl_secs <= 0 {
+    if !(MIN_LEASE_TTL_SECS..=MAX_LEASE_TTL_SECS).contains(&lease_ttl_secs) {
         return Err(StoreError::InvalidValue(format!(
-            "lease_ttl_secs must be > 0, got {lease_ttl_secs}"
+            "lease_ttl_secs must be between {MIN_LEASE_TTL_SECS} and \
+             {MAX_LEASE_TTL_SECS}, got {lease_ttl_secs}"
         )));
     }
     Ok(())
@@ -1286,8 +1583,8 @@ fn enqueue_task_on(conn: &Connection, task: &Task) -> StoreResult<()> {
     conn.execute(
         "INSERT INTO tasks (
              id, kind, target_key, transport, discovery_source, status,
-             claim_id, claimed_at, payload_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             claim_id, claimed_at, lease_secs, payload_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET
              kind = excluded.kind,
              target_key = excluded.target_key,
@@ -1303,6 +1600,7 @@ fn enqueue_task_on(conn: &Connection, task: &Task) -> StoreResult<()> {
             task.status.as_str(),
             task.claim_id,
             task.claimed_at,
+            task.lease_secs,
             task.payload_json
         ],
     )?;
@@ -1313,8 +1611,8 @@ fn enqueue_requeue_task_on(conn: &Connection, task: &Task) -> StoreResult<()> {
     conn.execute(
         "INSERT INTO tasks (
              id, kind, target_key, transport, discovery_source, status,
-             claim_id, claimed_at, payload_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             claim_id, claimed_at, lease_secs, payload_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET
              kind = excluded.kind,
              target_key = excluded.target_key,
@@ -1332,6 +1630,10 @@ fn enqueue_requeue_task_on(conn: &Connection, task: &Task) -> StoreResult<()> {
              claimed_at = CASE
                  WHEN tasks.status IN ('done', 'excluded') THEN NULL
                  ELSE tasks.claimed_at
+             END,
+             lease_secs = CASE
+                 WHEN tasks.status IN ('done', 'excluded') THEN ?11
+                 ELSE tasks.lease_secs
              END",
         params![
             task.id,
@@ -1342,7 +1644,9 @@ fn enqueue_requeue_task_on(conn: &Connection, task: &Task) -> StoreResult<()> {
             task.status.as_str(),
             task.claim_id,
             task.claimed_at,
-            task.payload_json
+            task.lease_secs,
+            task.payload_json,
+            DEFAULT_LEASE_TTL_SECS
         ],
     )?;
     Ok(())
@@ -1356,9 +1660,9 @@ fn finish_task_on(
 ) -> StoreResult<bool> {
     let changed = conn.execute(
         "UPDATE tasks
-         SET status = ?1, claim_id = NULL, claimed_at = NULL
+         SET status = ?1, claim_id = NULL, claimed_at = NULL, lease_secs = ?4
          WHERE id = ?2 AND claim_id = ?3 AND status = 'claimed'",
-        params![status.as_str(), task_id, claim_id],
+        params![status.as_str(), task_id, claim_id, DEFAULT_LEASE_TTL_SECS],
     )?;
     Ok(changed > 0)
 }
@@ -1513,7 +1817,8 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         status: row.get(5)?,
         claim_id: row.get(6)?,
         claimed_at: row.get(7)?,
-        payload_json: row.get(8)?,
+        lease_secs: row.get(8)?,
+        payload_json: row.get(9)?,
     })
 }
 
@@ -1965,7 +2270,10 @@ mod tests {
         drop(conn);
 
         let mut store = Store::open(&path).expect("migrate v3 store");
-        assert_eq!(store.schema_version().expect("schema version"), 4);
+        assert_eq!(
+            store.schema_version().expect("schema version"),
+            SCHEMA_VERSION
+        );
         for column in [
             "spec_title",
             "spec_version",
@@ -2006,10 +2314,13 @@ mod tests {
         store.set_meta(&updated).expect("set migrated meta");
         assert_eq!(store.get_meta().expect("get meta"), Some(updated));
 
-        // Reopening the already-v4 database is a no-op that keeps the data.
+        // Reopening the already-migrated database is a no-op that keeps the data.
         drop(store);
-        let reopened = Store::open(&path).expect("reopen v4 store");
-        assert_eq!(reopened.schema_version().expect("schema version"), 4);
+        let reopened = Store::open(&path).expect("reopen migrated store");
+        assert_eq!(
+            reopened.schema_version().expect("schema version"),
+            SCHEMA_VERSION
+        );
         assert_eq!(
             reopened
                 .get_meta()
@@ -2017,6 +2328,169 @@ mod tests {
                 .expect("meta row")
                 .spec_title,
             Some("Migrated API".to_owned())
+        );
+    }
+
+    #[test]
+    fn migrates_v4_tasks_lease_secs_preserving_rows_with_default() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("state.db");
+        let conn = Connection::open(&path).expect("open raw db");
+        let claimed_at = format_timestamp(1_000);
+        conn.execute_batch(
+            "CREATE TABLE meta (
+                 repo_path TEXT PRIMARY KEY,
+                 git_commit TEXT NOT NULL,
+                 adapters_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 spec_title TEXT,
+                 spec_version TEXT,
+                 servers_json TEXT,
+                 emitted_outputs_json TEXT
+             );
+             CREATE TABLE tasks (
+                 id TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL CHECK (kind IN ('schema', 'route', 'requeue')),
+                 target_key TEXT NOT NULL,
+                 transport TEXT,
+                 discovery_source TEXT,
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'claimed', 'done', 'excluded')),
+                 claim_id TEXT,
+                 claimed_at TEXT,
+                 payload_json TEXT
+             );
+             CREATE INDEX idx_tasks_kind_status ON tasks (kind, status);
+             CREATE INDEX idx_tasks_status_claimed_at ON tasks (status, claimed_at);
+             CREATE TABLE verified_fragments (
+                 task_id TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL,
+                 target_key TEXT NOT NULL,
+                 fragment_json TEXT NOT NULL,
+                 evidence_json TEXT NOT NULL,
+                 kept_element_count INTEGER NOT NULL DEFAULT 1,
+                 updated_at TEXT NOT NULL,
+                 verified_commit TEXT NOT NULL DEFAULT '',
+                 nasca_version TEXT NOT NULL DEFAULT '',
+                 verified_at TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE drops (
+                 id INTEGER PRIMARY KEY,
+                 task_id TEXT NOT NULL,
+                 element_kind TEXT NOT NULL,
+                 pointer TEXT NOT NULL,
+                 drop_reason TEXT NOT NULL,
+                 citation_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL
+             );
+             CREATE INDEX idx_drops_task_id ON drops (task_id);
+             CREATE TABLE probe_runs (
+                 id INTEGER PRIMARY KEY,
+                 base_url TEXT NOT NULL,
+                 started_at TEXT NOT NULL,
+                 finished_at TEXT,
+                 summary_json TEXT
+             );
+             PRAGMA user_version = 4;",
+        )
+        .expect("create v4 schema");
+        conn.execute(
+            "INSERT INTO tasks (
+                 id, kind, target_key, transport, discovery_source, status,
+                 claim_id, claimed_at, payload_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                "route:GET /v4",
+                "route",
+                "GET /v4",
+                "http",
+                "adapter_static",
+                "claimed",
+                "claim-v4",
+                claimed_at,
+                r#"{"v":4}"#
+            ],
+        )
+        .expect("seed claimed v4 task");
+        conn.execute(
+            "INSERT INTO tasks (
+                 id, kind, target_key, transport, discovery_source, status,
+                 claim_id, claimed_at, payload_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                "schema:Thing",
+                "schema",
+                "Thing",
+                Option::<String>::None,
+                "adapter_static",
+                "pending",
+                Option::<String>::None,
+                Option::<String>::None,
+                Option::<String>::None
+            ],
+        )
+        .expect("seed pending v4 task");
+        conn.execute(
+            "INSERT INTO verified_fragments (
+                 task_id, kind, target_key, fragment_json, evidence_json,
+                 kept_element_count, updated_at, verified_commit,
+                 nasca_version, verified_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                "route:GET /v4",
+                "route",
+                "GET /v4",
+                "{}",
+                r#"{"kept":[]}"#,
+                1,
+                claimed_at,
+                "deadbeef",
+                "0.1.0",
+                claimed_at
+            ],
+        )
+        .expect("seed v4 fragment");
+        drop(conn);
+
+        let mut store = Store::open(&path).expect("migrate v4 store");
+        assert_eq!(
+            store.schema_version().expect("schema version"),
+            SCHEMA_VERSION
+        );
+        assert!(
+            column_exists(&store.conn, "tasks", "lease_secs").expect("column check"),
+            "v4->v5 migration must add tasks.lease_secs"
+        );
+        let claimed = store
+            .get_task("route:GET /v4")
+            .expect("get claimed task")
+            .expect("claimed task preserved");
+        assert_eq!(claimed.status, TaskStatus::Claimed);
+        assert_eq!(claimed.claim_id.as_deref(), Some("claim-v4"));
+        assert_eq!(claimed.claimed_at.as_deref(), Some(claimed_at.as_str()));
+        assert_eq!(claimed.lease_secs, DEFAULT_LEASE_TTL_SECS);
+        assert_eq!(claimed.payload_json.as_deref(), Some(r#"{"v":4}"#));
+        let pending = store
+            .get_task("schema:Thing")
+            .expect("get pending task")
+            .expect("pending task preserved");
+        assert_eq!(pending.status, TaskStatus::Pending);
+        assert_eq!(pending.lease_secs, DEFAULT_LEASE_TTL_SECS);
+        let fragment = store
+            .get_verified_fragment("route:GET /v4")
+            .expect("get fragment")
+            .expect("fragment preserved");
+        assert_eq!(fragment.verified_commit, "deadbeef");
+
+        // The migrated claimed row is still renewable/completable with the
+        // default lease before its original expiry.
+        let renewed = store
+            .renew_claim_at("claim-v4", None, 1_100)
+            .expect("renew migrated claim");
+        assert_eq!(renewed.task_ids, vec!["route:GET /v4".to_owned()]);
+        assert_eq!(renewed.lease_ttl_secs, DEFAULT_LEASE_TTL_SECS);
+        assert_eq!(
+            renewed.lease_expires_at,
+            format_timestamp(1_100 + DEFAULT_LEASE_TTL_SECS)
         );
     }
 
@@ -2377,10 +2851,18 @@ mod tests {
             .claim_batch_at(None, 0, 300, 1_000)
             .expect_err("zero limit must fail");
         assert!(matches!(zero_limit, StoreError::InvalidValue(_)));
+        let over_max = store
+            .claim_batch_at(None, 1, MAX_LEASE_TTL_SECS + 1, 1_000)
+            .expect_err("over-max ttl must fail");
+        assert!(matches!(over_max, StoreError::InvalidValue(_)));
         let reclaim_negative = store
             .reclaim_stale_claims_at(-1, 1_000)
             .expect_err("negative reclaim ttl must fail");
         assert!(matches!(reclaim_negative, StoreError::InvalidValue(_)));
+        let renew_over_max = store
+            .renew_claim_at("claim", Some(MAX_LEASE_TTL_SECS + 1), 1_000)
+            .expect_err("over-max renew ttl must fail");
+        assert!(matches!(renew_over_max, StoreError::InvalidValue(_)));
 
         let task = store
             .get_task("route:0")
@@ -2388,6 +2870,263 @@ mod tests {
             .expect("task exists");
         assert_eq!(task.status, TaskStatus::Pending);
         assert_eq!(task.claim_id, None);
+    }
+
+    #[test]
+    fn custom_lease_ttl_is_honoured_by_stale_claims_and_reclaim() {
+        let (_dir, mut store) = open_temp_store();
+        store
+            .enqueue_task(&Task::pending("route:0", TaskKind::Route, "GET /0"))
+            .expect("enqueue");
+
+        let claim = store
+            .claim_batch_at(Some(TaskKind::Route), 1, 60, 1_000)
+            .expect("claim with 60s lease");
+        assert_eq!(claim.tasks.len(), 1);
+        let claimed_id = claim.tasks[0].id.clone();
+        assert_eq!(claim.tasks[0].lease_secs, 60);
+
+        // A later caller using the default 300s lease must still honour the
+        // row's persisted 60s lease: not stale at +59s.
+        let early = store
+            .claim_batch_at(Some(TaskKind::Route), 2, 300, 1_059)
+            .expect("early claim");
+        assert!(early.tasks.is_empty());
+        assert_eq!(
+            store
+                .reclaim_stale_claims_at(300, 1_059)
+                .expect("early reclaim"),
+            0
+        );
+
+        // At +60s the 60s lease is stale even with a 300s caller lease.
+        let expired = store
+            .claim_batch_at(Some(TaskKind::Route), 2, 300, 1_060)
+            .expect("reclaim custom lease");
+        assert_eq!(expired.tasks.len(), 1);
+        assert_eq!(expired.tasks[0].id, claimed_id);
+        assert_ne!(expired.claim_id, claim.claim_id);
+        assert_eq!(expired.tasks[0].lease_secs, 300);
+
+        // Explicit reclaim uses the persisted per-row lease as well.
+        let (_dir2, mut store2) = open_temp_store();
+        store2
+            .enqueue_task(&Task::pending("route:1", TaskKind::Route, "GET /1"))
+            .expect("enqueue second");
+        let other = store2
+            .claim_batch_at(Some(TaskKind::Route), 1, 60, 2_000)
+            .expect("claim second with 60s lease");
+        assert_eq!(other.tasks.len(), 1);
+        assert_eq!(
+            store2
+                .reclaim_stale_claims_at(300, 2_059)
+                .expect("early reclaim second"),
+            0
+        );
+        assert_eq!(
+            store2
+                .reclaim_stale_claims_at(300, 2_060)
+                .expect("stale reclaim second"),
+            1
+        );
+        let reclaimed = store2
+            .get_task(&other.tasks[0].id)
+            .expect("get second")
+            .expect("second exists");
+        assert_eq!(reclaimed.status, TaskStatus::Pending);
+        assert_eq!(reclaimed.claimed_at, None);
+        assert_eq!(reclaimed.lease_secs, DEFAULT_LEASE_TTL_SECS);
+    }
+
+    #[test]
+    fn stage_fragment_refreshes_claim_lease_with_persisted_ttl() {
+        let (_dir, mut store) = open_temp_store();
+        let task_id = "route:POST /api/runs";
+        let other_id = "route:POST /api/other";
+        store
+            .enqueue_task(&Task::pending(task_id, TaskKind::Route, "POST /api/runs"))
+            .expect("enqueue");
+        store
+            .enqueue_task(&Task::pending(other_id, TaskKind::Route, "POST /api/other"))
+            .expect("enqueue");
+        let batch = store
+            .claim_batch_at(Some(TaskKind::Route), 2, 120, 1_000)
+            .expect("claim");
+        assert_eq!(batch.tasks.len(), 2);
+        let fragment = VerifiedFragment {
+            task_id: task_id.to_owned(),
+            kind: "route".to_owned(),
+            target_key: "POST /api/runs".to_owned(),
+            fragment_json: r#"{"kind":"route"}"#.to_owned(),
+            evidence_json: r#"{"operation":"cited"}"#.to_owned(),
+            kept_element_count: 1,
+            updated_at: format_timestamp(1_000),
+            verified_commit: String::new(),
+            nasca_version: String::new(),
+            verified_at: String::new(),
+        };
+        let drops = vec![DropRecord::new(
+            task_id,
+            "statusCode",
+            "/paths/~1api~1runs/post/responses/200",
+            "snippetMismatch",
+            "{}",
+            format_timestamp(1_000),
+        )];
+
+        let outcome = store
+            .stage_fragment_at(&fragment, &drops, task_id, &batch.claim_id, 1_100)
+            .expect("stage at +100s");
+        assert_eq!(outcome.lease_expires_at, format_timestamp(1_220));
+        let still_claimed = store
+            .get_task(task_id)
+            .expect("get task")
+            .expect("task exists");
+        assert_eq!(still_claimed.status, TaskStatus::Claimed);
+        assert_eq!(
+            still_claimed.claimed_at.as_deref(),
+            Some(format_timestamp(1_100).as_str())
+        );
+        assert_eq!(still_claimed.lease_secs, 120);
+        // Co-claimed batch rows are also refreshed under the same claim id.
+        let sibling = store
+            .get_task(other_id)
+            .expect("get sibling")
+            .expect("sibling exists");
+        assert_eq!(
+            sibling.claimed_at.as_deref(),
+            Some(format_timestamp(1_100).as_str())
+        );
+
+        // The original expiry (+1120s) no longer reclaims the task; the new
+        // expiry (+1220s) does.
+        assert!(
+            store
+                .claim_batch_at(Some(TaskKind::Route), 2, 300, 1_199)
+                .expect("before refreshed expiry")
+                .tasks
+                .is_empty()
+        );
+        let reclaimed = store
+            .claim_batch_at(Some(TaskKind::Route), 2, 300, 1_220)
+            .expect("at refreshed expiry");
+        assert_eq!(reclaimed.tasks.len(), 2);
+    }
+
+    #[test]
+    fn submit_fragment_refreshes_lease_expiry_and_returns_it() {
+        let (_dir, mut store) = open_temp_store();
+        let task_id = "schema:RunSummary";
+        store
+            .enqueue_task(&Task::pending(task_id, TaskKind::Schema, "RunSummary"))
+            .expect("enqueue");
+        let batch = store.claim_batch_at(None, 1, 120, 1_000).expect("claim");
+        let fragment = VerifiedFragment {
+            task_id: task_id.to_owned(),
+            kind: "schema".to_owned(),
+            target_key: "RunSummary".to_owned(),
+            fragment_json: r#"{"kind":"schema"}"#.to_owned(),
+            evidence_json: r#"{"kept":[]}"#.to_owned(),
+            kept_element_count: 1,
+            updated_at: format_timestamp(1_100),
+            verified_commit: String::new(),
+            nasca_version: String::new(),
+            verified_at: String::new(),
+        };
+        let outcome = store
+            .submit_fragment_at(&fragment, &[], task_id, &batch.claim_id, 1_100)
+            .expect("submit at +100s");
+        assert_eq!(outcome.lease_expires_at, format_timestamp(1_220));
+        assert_eq!(outcome.drops_appended, 0);
+        let done = store
+            .get_task(task_id)
+            .expect("get task")
+            .expect("task exists");
+        assert_eq!(done.status, TaskStatus::Done);
+    }
+
+    #[test]
+    fn renew_claim_refreshes_tasks_and_validates_active_claim() {
+        let (_dir, mut store) = open_temp_store();
+        store
+            .enqueue_task(&Task::pending("schema:A", TaskKind::Schema, "A"))
+            .expect("enqueue A");
+        store
+            .enqueue_task(&Task::pending("schema:B", TaskKind::Schema, "B"))
+            .expect("enqueue B");
+        let batch = store
+            .claim_batch_at(Some(TaskKind::Schema), 2, 300, 1_000)
+            .expect("claim");
+        assert_eq!(batch.tasks.len(), 2);
+
+        let renewal = store
+            .renew_claim_at(&batch.claim_id, Some(120), 1_050)
+            .expect("renew claim");
+        assert_eq!(renewal.claim_id, batch.claim_id);
+        assert_eq!(renewal.task_ids, vec!["schema:A", "schema:B"]);
+        assert_eq!(renewal.claimed_at, format_timestamp(1_050));
+        assert_eq!(renewal.lease_ttl_secs, 120);
+        assert_eq!(renewal.lease_expires_at, format_timestamp(1_170));
+        let task = store
+            .get_task("schema:A")
+            .expect("get A")
+            .expect("A exists");
+        assert_eq!(
+            task.claimed_at.as_deref(),
+            Some(format_timestamp(1_050).as_str())
+        );
+        assert_eq!(task.lease_secs, 120);
+
+        // Renewal without a new lease keeps the persisted 120s lease.
+        let keep = store
+            .renew_claim_at(&batch.claim_id, None, 1_100)
+            .expect("renew keep lease");
+        assert_eq!(keep.lease_ttl_secs, 120);
+        assert_eq!(keep.lease_expires_at, format_timestamp(1_220));
+        assert!(
+            store
+                .claim_batch_at(Some(TaskKind::Schema), 2, 300, 1_219)
+                .expect("before expiry")
+                .tasks
+                .is_empty()
+        );
+        let reclaimed = store
+            .claim_batch_at(Some(TaskKind::Schema), 2, 300, 1_220)
+            .expect("at expiry");
+        assert_eq!(reclaimed.tasks.len(), 2);
+
+        // The old claim id no longer renews after reclaim.
+        let err = store
+            .renew_claim_at(&batch.claim_id, None, 1_221)
+            .expect_err("reclaimed claim");
+        assert!(matches!(
+            err,
+            StoreError::ClaimNotActive { ref claim_id } if claim_id == &batch.claim_id
+        ));
+        let unknown = store
+            .renew_claim_at("claim-does-not-exist", None, 1_221)
+            .expect_err("unknown claim");
+        assert!(matches!(unknown, StoreError::ClaimNotActive { .. }));
+
+        // An expired lease that has not been reclaimed yet is also inactive
+        // for renewal.
+        store
+            .enqueue_task(&Task::pending("schema:C", TaskKind::Schema, "C"))
+            .expect("enqueue C");
+        let expiring = store
+            .claim_batch_at(Some(TaskKind::Schema), 1, 60, 2_000)
+            .expect("claim C");
+        assert_eq!(
+            store
+                .renew_claim_at(&expiring.claim_id, None, 2_059)
+                .expect("renew before expiry")
+                .lease_ttl_secs,
+            60
+        );
+        let expired = store
+            .renew_claim_at(&expiring.claim_id, Some(300), 2_119)
+            .expect_err("expired claim cannot renew");
+        assert!(matches!(expired, StoreError::ClaimNotActive { .. }));
     }
 
     #[test]
@@ -2900,5 +3639,60 @@ mod tests {
         assert_eq!(format_timestamp(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(format_timestamp(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(format_timestamp(-1), "1969-12-31T23:59:59Z");
+    }
+    #[test]
+    fn long_custom_lease_is_not_reclaimed_by_default_ttl() {
+        let (_dir, mut store) = open_temp_store();
+        store
+            .enqueue_task(&Task::pending("route:long", TaskKind::Route, "GET /long"))
+            .expect("enqueue");
+        let claim = store
+            .claim_batch_at(Some(TaskKind::Route), 1, 600, 1_000)
+            .expect("claim 600s");
+        assert_eq!(claim.tasks[0].lease_secs, 600);
+
+        // A caller with the default 300s lease must not reclaim at +300/+301.
+        for now in [1_300, 1_301] {
+            let early = store
+                .claim_batch_at(Some(TaskKind::Route), 1, 300, now)
+                .expect("early claim");
+            assert!(early.tasks.is_empty(), "reclaimed at {now}");
+        }
+        // At its own expiry it is stale.
+        let expired = store
+            .claim_batch_at(Some(TaskKind::Route), 1, 300, 1_600)
+            .expect("reclaim at expiry");
+        assert_eq!(expired.tasks.len(), 1);
+        assert_eq!(expired.tasks[0].id, "route:long");
+    }
+
+    #[test]
+    fn backwards_clock_does_not_shorten_lease() {
+        let (_dir, mut store) = open_temp_store();
+        store
+            .enqueue_task(&Task::pending("route:clock", TaskKind::Route, "GET /clock"))
+            .expect("enqueue");
+        let claim = store
+            .claim_batch_at(Some(TaskKind::Route), 1, 300, 1_000)
+            .expect("claim");
+        let claim_id = claim.claim_id.clone();
+
+        // Clock steps back: renew must keep the later stored claimed_at.
+        let renewal = store
+            .renew_claim_at(&claim_id, None, 900)
+            .expect("renew with backwards clock");
+        assert_eq!(renewal.claimed_at, "1970-01-01T00:16:40Z");
+        assert_eq!(renewal.lease_expires_at, "1970-01-01T00:21:40Z");
+
+        // Same for a refresh under an active claim.
+        store
+            .with_transaction(|tx| tx.refresh_claim_lease(&claim_id, 800))
+            .expect("refresh");
+        let task = store.get_task("route:clock").expect("get").expect("task");
+        assert_eq!(task.claimed_at.as_deref(), Some("1970-01-01T00:16:40Z"));
+        let early = store
+            .claim_batch_at(Some(TaskKind::Route), 1, 300, 1_299)
+            .expect("not stale");
+        assert!(early.tasks.is_empty());
     }
 }

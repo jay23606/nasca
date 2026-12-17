@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `nasca mcp --allow-remote-probes`: server-start opt-in that lets
   `nasca_probe` honour `allow_remote` + `confirm_remote`.
+- Configurable task leases and lease renewal (issue #87): `next --lease-secs N`
+  (MCP `lease_secs`, 1..=86400 seconds, default 300) persists the chosen TTL
+  on each claimed task (schema v5 `tasks.lease_secs`); stale checks use each
+  task's own lease. Every `submit` under a valid claim (including drop-heavy
+  submissions that leave the task claimed) refreshes `claimed_at` and returns
+  `lease_expires_at`; `next` returns `lease_ttl_secs` and `lease_expires_at`.
+  New `nasca renew --claim-id ID [--lease-secs N]` CLI command and
+  `nasca_renew` MCP tool refresh active claim leases (or fail with
+  `claim_not_active`).
 - `nasca mcp --vimanam-bin PATH`: server-configured `vimanam` binary for
   `nasca_check`.
 - `nasca init` adds `.nasca/` to the enclosing git repository's

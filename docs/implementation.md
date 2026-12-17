@@ -430,7 +430,7 @@ earlier relocations persist across runs.
   `previous_commit` / `current_commit` and keeps the old pin instead of
   silently re-pinning. `nasca init --repin` accepts the new SHA.
 
-**Drop-heavy submissions stay claimed (retry loop).** When `dropped > 0`, `submit` still stores the partial verified fragment and its drops atomically, but it does **not** mark the task `done`: the task stays `claimed` under the same `claim_id`/lease and `SubmitResult.task_status` is `"claimed"`. The agent can therefore fix the dropped citations and resubmit the corrected fragment for the same claimed task with the **same** `claim_id` without re-claiming (a fresh `next` cannot re-claim this task because it is not pending; submitting with a different or expired claim id fails with `task_not_claimed`). If the agent dies mid-retry, the ordinary stale-lease reclaim resets the task to `pending` for the next claimer. Only a clean submission (`dropped == 0`) marks the task `done` (`task_status: "done"`). Assembling a workspace that still holds such partial fragments is safe: stored drafts are pruned to the kept pointer set (see §5 "Canonical JSON Pointer identity" and `App::assemble_into`), so dropped elements — including a schema whose declaration was dropped (also excluded from the verified `$ref` schema index) — never reach `openapi.yaml`/`evidence.json`.
+**Drop-heavy submissions stay claimed (retry loop).** When `dropped > 0`, `submit` still stores the partial verified fragment and its drops atomically, but it does **not** mark the task `done`: the task stays `claimed` under the same `claim_id`/lease and `SubmitResult.task_status` is `"claimed"`. `claimed_at` is refreshed to the submission time on every submission under a valid claim, including drop-heavy submissions, using the task's persisted `lease_secs`; the refreshed `lease_expires_at` is returned in `SubmitResult` (and in `next`'s `NextBatch`/`ClaimPayload`). The agent can therefore fix the dropped citations and resubmit the corrected fragment for the same claimed task with the **same** `claim_id` without re-claiming, and a fix-and-resubmit loop extends the lease; submitting with a different claim id, or one already reclaimed after expiry, fails with `task_not_claimed` (an expired-but-unreclaimed lease still submits and refreshes). If the agent dies mid-retry, the ordinary stale-lease reclaim resets the task to `pending` for the next claimer; long drafting can heartbeat with `renew --claim-id` / `nasca_renew`. Only a clean submission (`dropped == 0`) marks the task `done` (`task_status: "done"`). Assembling a workspace that still holds such partial fragments is safe: stored drafts are pruned to the kept pointer set (see §5 "Canonical JSON Pointer identity" and `App::assemble_into`), so dropped elements — including a schema whose declaration was dropped (also excluded from the verified `$ref` schema index) — never reach `openapi.yaml`/`evidence.json`.
 
 ### Assembly outputs, metadata, and overwrite protection (issue #85)
 
@@ -510,8 +510,9 @@ payload rather than trusting the submitted fragment.
 Single SQLite database in WAL mode lets `nasca mcp` (including parallel subagents) and human CLI invocations run concurrently against the same repo without race conditions:
 
 1. **`meta`**: `repo_path TEXT`, `git_commit TEXT`, `adapters_json TEXT`, `created_at TEXT`, plus schema v4 assembly columns `spec_title TEXT`, `spec_version TEXT`, `servers_json TEXT`, and `emitted_outputs_json TEXT` (all nullable; NULL means no persisted override / no recorded emitted outputs). The v3 → v4 migration adds these columns with `ALTER TABLE meta ADD COLUMN ... TEXT` without touching existing rows; re-running `init` preserves their values while refreshing repo/commit/adapters metadata.
-2. **`tasks`**: `id TEXT PRIMARY KEY`, `kind TEXT` (`schema` | `route` | `requeue`), `target_key TEXT`, `transport TEXT`, `discovery_source TEXT`, `status TEXT` (`pending` | `claimed` | `done` | `excluded`), `claim_id TEXT`, `claimed_at TEXT`, `payload_json TEXT`.
-   - Lease TTL (e.g. 5 minutes) allows safe stale-claim recovery if an agent crashes mid-batch.
+2. **`tasks`**: `id TEXT PRIMARY KEY`, `kind TEXT` (`schema` | `route` | `requeue`), `target_key TEXT`, `transport TEXT`, `discovery_source TEXT`, `status TEXT` (`pending` | `claimed` | `done` | `excluded`), `claim_id TEXT`, `claimed_at TEXT`, `lease_secs INTEGER NOT NULL DEFAULT 300`, `payload_json TEXT`.
+   - **Schema v5 migration:** the v4 → v5 migration adds `tasks.lease_secs` with `ALTER TABLE tasks ADD COLUMN lease_secs INTEGER NOT NULL DEFAULT 300`; existing rows keep their status, `claim_id`, and `claimed_at`, and default to the five-minute lease.
+   - **Lease semantics:** leases are configurable via `next --lease-secs N` / MCP `lease_secs` and `renew --lease-secs N` / MCP `lease_secs`, bounded to `1..=86400` seconds (default `300`). Claiming writes the chosen TTL to each claimed row's `lease_secs` and `claimed_at` to the claim time. Stale checks for both claims and explicit reclaim compare each row against its own persisted `lease_secs` (`claimed_at <= now - lease_secs`), so a task claimed with a custom shorter or longer TTL is honoured by callers using any other lease. A claim that crashes without renewal is reclaimed by the next `next` or `reclaim_stale_claims` after that TTL. Every `submit` under a valid claim (including drop-heavy submissions that leave the task claimed) refreshes `claimed_at` to the submission time using the task's persisted `lease_secs` and returns the new `lease_expires_at`; `renew --claim-id ID` refreshes `claimed_at` for every task still claimed under that id (optionally replacing `lease_secs`), returning the refreshed `task_ids`, `claimed_at`, `lease_ttl_secs`, and `lease_expires_at`, and fails with `claim_not_active` when no task is still claimed under the id, or when the lease has already reached its expiry boundary. `next` returns `lease_ttl_secs` and `lease_expires_at` on each `ClaimPayload` and a batch-level `lease_expires_at`.
 3. **`verified_fragments`**: `task_id TEXT PRIMARY KEY`, `kind TEXT`, `target_key TEXT`, `fragment_json TEXT`, `evidence_json TEXT`, `updated_at TEXT`, `kept_element_count INTEGER NOT NULL DEFAULT 1`, plus schema v3 provenance columns `verified_commit TEXT NOT NULL DEFAULT ''`, `nasca_version TEXT NOT NULL DEFAULT ''`, and `verified_at TEXT NOT NULL DEFAULT ''` (kept-element conservation is counted separately from fragment rows). The v2 → v3 migration adds the provenance columns with defaults, preserves existing rows, and backfills `verified_at` from `updated_at` when empty; unverifiable legacy commit/version values stay empty.
 4. **`drops`**: `id INTEGER PRIMARY KEY`, `task_id TEXT`, `element_kind TEXT`, `pointer TEXT`, `drop_reason TEXT`, `citation_json TEXT`, `created_at TEXT` (append-only audit trail ensuring `proposed == kept + dropped`).
 5. **`probe_runs`**: `id INTEGER PRIMARY KEY`, `base_url TEXT`, `started_at TEXT`, `finished_at TEXT`, `summary_json TEXT`.
@@ -528,9 +529,10 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 |---|---|---|---|
 | Init workspace | `nasca init [REPO] [--repin]` | `nasca_init` | Initialize `.nasca/state.db`, pin repo root + git SHA; report drift and keep the old pin unless `--repin`/`repin: true` |
 | Discover | `nasca discover [REPO] [--include GLOB...] [--include-tests]` | `nasca_discover` (`include`, `include_tests`) | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + route exclusions; test code excluded by default with `exclusions_by_reason.test_code` |
-| Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N]` | `nasca_next` | Lease next batch with source spans + verified `$ref` schema index |
+| Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N] [--lease-secs N]` | `nasca_next` (`kind`, `batch`, `lease_secs`) | Lease next batch with source spans, `$ref` schema index, and `lease_ttl_secs`/`lease_expires_at`; `--lease-secs`/`lease_secs` bounded to `1..=86400` (default 300) |
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
-| Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, return counts + `task_status` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
+| Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, refresh `claimed_at` with the task's lease, return counts + `task_status` + `lease_expires_at` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
+| Renew claim | `nasca renew --claim-id ID [--lease-secs N]` | `nasca_renew` (`claim_id`, `lease_secs`) | Refresh `claimed_at` for tasks still claimed under `ID`; optional `--lease-secs`/`lease_secs` (`1..=86400`) replaces the TTL; returns `task_ids`, `claimed_at`, `lease_ttl_secs`, `lease_expires_at`; fails with `claim_not_active` when none are claimed |
 | Verify citations | `nasca verify` | — | Re-verify stored kept elements against the working tree without writing; report stale citations, observed resets, and tasks that would be requeued |
 | Assemble spec | `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]` | `nasca_assemble` (`inline_evidence`, `strict`, `out`, `title`, `api_version`, `server` string-or-array, `force`) | Re-verify citations, drop/requeue stale elements by default (fail with `--strict`), refuse foreign `openapi.yaml`/`evidence.json` unless `--force`/`force`, emit OpenAPI 3.1.0 `openapi.yaml` + `evidence.json` with provenance and configured title/version/servers |
 | Hygiene check | `nasca check [--spec PATH] [--vimanam PATH]` | `nasca_check` | Run `vimanam surface`, ingest Contract v2 JSON, enqueue `requeue` tasks |
@@ -582,8 +584,12 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   output prints `exclusions by reason: ...` when non-empty. `nasca_discover`
   accepts optional `include` string array and `include_tests` boolean
   (default `false`).
-- **Wired tools:** All nine tools from issue #58 are advertised.
-  `nasca_probe` is wired to `App::probe` and returns the same structured
+- **Wired tools:** All nine tools from issue #58 are advertised, plus
+  `nasca_renew` (issue #87), for ten advertised tools including `nasca_next`
+  (`kind`, `batch`, `lease_secs`), `nasca_submit` (refreshes `claimed_at` and
+  returns `lease_expires_at`), and `nasca_renew` (`claim_id`, optional
+  `lease_secs`; returns `RenewResult` or `claim_not_active`). `nasca_probe` is
+  wired to `App::probe` and returns the same structured
   `ProbeAppResult` as `nasca probe --json` (default config
   `nasca.probe.toml` resolved against the configured repository root).
   Unless the server was started with `nasca mcp --allow-remote-probes`, a
@@ -630,8 +636,9 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   `nasca_discover` through the `nasca_next` -> read `source_spans`/`schema_index`
   -> draft typed `DraftFragment` JSON (schema then route) -> `nasca_submit` with
   `claim_id` -> fix `drops[]` loop (a drop-heavy submission stays claimed under
-  the same `claim_id`; the corrected fragment is resubmitted with that claim,
-  without a new `nasca_next`), with `nasca_register_route` for missed or
+  the same `claim_id` and refreshes the lease; the corrected fragment is
+  resubmitted with that claim, without a new `nasca_next`, or `nasca_renew`
+  heartbeats a long draft), with `nasca_register_route` for missed or
   dynamic routes, `nasca_assemble` (optionally `inline_evidence: true`), and
   `nasca_report`, plus optional `nasca_check` (hygiene loop) and
   `nasca_probe` (live probing). It also documents the downstream external

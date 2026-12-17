@@ -460,8 +460,9 @@ zero, never a floating-point NaN), plus sorted `by_element_kind` and
 
 When `dropped > 0`, `submit` still stores the partial verified fragment and its
 drops in one transaction, but it does **not** mark the task `done`. The task
-stays `claimed` under the same `claim_id` and lease, and
-`SubmitResult.task_status` is `"claimed"`.
+stays `claimed` under the same `claim_id` and lease, `SubmitResult.task_status`
+is `"claimed"`, and every submission refreshes `claimed_at` using the task's
+lease and returns the new `lease_expires_at`.
 
 The retry loop is:
 
@@ -471,10 +472,12 @@ The retry loop is:
 3. Resubmit the corrected fragment with the **same** `claim_id`.
 
 No fresh `nasca next` is needed; because the task is still claimed, another
-claim cannot take it, and submitting with a different or expired claim id fails
-with `task_not_claimed`. If the agent dies mid-retry, ordinary stale-lease
-reclaim returns the task to `pending` for the next claimer. Only a clean
-submission (`dropped == 0`) marks the task `done` (`task_status: "done"`).
+claim cannot take it, resubmitting refreshes the lease, and submitting with a
+different or expired claim id fails with `task_not_claimed`. Long drafting can
+heartbeat with `nasca renew --claim-id ID` (or MCP `nasca_renew`). If the agent
+dies mid-retry, ordinary stale-lease reclaim returns the task to `pending` for
+the next claimer. Only a clean submission (`dropped == 0`) marks the task
+`done` (`task_status: "done"`).
 
 Assembling a workspace that still holds partial fragments is safe: stored
 drafts are pruned to their kept pointer set, so dropped elements never reach

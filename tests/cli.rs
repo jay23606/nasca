@@ -221,6 +221,7 @@ fn parser_defaults_and_global_flags() {
         CliCommand::Next(args) => {
             assert!(args.kind.is_none());
             assert_eq!(args.batch, 1);
+            assert_eq!(args.lease_secs, 300);
         }
         other => panic!("expected next, got {other:?}"),
     }
@@ -259,7 +260,15 @@ fn parser_next_flags_and_validation() {
         CliCommand::Next(args) => {
             assert_eq!(args.kind, Some(KindArg::Route));
             assert_eq!(args.batch, 3);
+            assert_eq!(args.lease_secs, 300);
         }
+        other => panic!("expected next, got {other:?}"),
+    }
+
+    let cli =
+        Cli::try_parse_from(["nasca", "next", "--lease-secs", "60"]).expect("parse next lease");
+    match cli.command {
+        CliCommand::Next(args) => assert_eq!(args.lease_secs, 60),
         other => panic!("expected next, got {other:?}"),
     }
 
@@ -283,6 +292,11 @@ fn parser_next_flags_and_validation() {
     let err =
         Cli::try_parse_from(["nasca", "next", "--batch=-1"]).expect_err("reject negative batch");
     assert_eq!(err.kind(), ErrorKind::ValueValidation);
+    for bad in ["0", "-1", "86401", "many"] {
+        let err = Cli::try_parse_from(["nasca", "next", "--lease-secs", bad])
+            .expect_err("reject invalid lease-secs");
+        assert_eq!(err.kind(), ErrorKind::ValueValidation, "value {bad}");
+    }
 }
 
 #[test]
@@ -302,6 +316,39 @@ fn parser_submit_and_assemble_flags() {
     match cli.command {
         CliCommand::Submit(args) => assert_eq!(args.file, PathBuf::from("-")),
         other => panic!("expected submit, got {other:?}"),
+    }
+
+    let cli =
+        Cli::try_parse_from(["nasca", "renew", "--claim-id", "claim-1"]).expect("parse renew");
+    match cli.command {
+        CliCommand::Renew(args) => {
+            assert_eq!(args.claim_id, "claim-1");
+            assert_eq!(args.lease_secs, None);
+        }
+        other => panic!("expected renew, got {other:?}"),
+    }
+    let cli = Cli::try_parse_from([
+        "nasca",
+        "renew",
+        "--claim-id",
+        "claim-1",
+        "--lease-secs",
+        "120",
+    ])
+    .expect("parse renew lease");
+    match cli.command {
+        CliCommand::Renew(args) => {
+            assert_eq!(args.claim_id, "claim-1");
+            assert_eq!(args.lease_secs, Some(120));
+        }
+        other => panic!("expected renew, got {other:?}"),
+    }
+    let err = Cli::try_parse_from(["nasca", "renew"]).expect_err("renew needs claim-id");
+    assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    for bad in ["0", "-1", "86401", "many"] {
+        let err = Cli::try_parse_from(["nasca", "renew", "--claim-id", "c", "--lease-secs", bad])
+            .expect_err("reject invalid renew lease-secs");
+        assert_eq!(err.kind(), ErrorKind::ValueValidation, "value {bad}");
     }
 
     let err = Cli::try_parse_from(["nasca", "submit", "fragment.json"])
@@ -501,6 +548,14 @@ fn next_json_claims_batch_and_human_output() {
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0]["task_id"], "schema:RunSummary");
     assert_eq!(tasks[0]["kind"], "schema");
+    assert_eq!(tasks[0]["lease_ttl_secs"], 300);
+    assert!(
+        tasks[0]["lease_expires_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with('Z')),
+        "next payload missing task lease_expires_at: {batch}"
+    );
+    assert_eq!(batch["lease_expires_at"], tasks[0]["lease_expires_at"]);
     assert_eq!(batch["remaining_counts"]["schema"], 0);
     assert_eq!(batch["remaining_counts"]["route"], 1);
     assert_eq!(batch["remaining_counts"]["total"], 1);
@@ -529,6 +584,94 @@ fn next_json_claims_batch_and_human_output() {
 }
 
 #[test]
+fn next_custom_lease_and_renew_cli() {
+    let (_dir, repo) = axum_repo();
+    init_and_discover(&repo);
+
+    let next = run_args([
+        "next",
+        "--repo",
+        repo_str(&repo),
+        "--lease-secs",
+        "60",
+        "--json",
+    ]);
+    let batch = parse_stdout_json(&next);
+    assert_eq!(batch["tasks"][0]["lease_ttl_secs"], 60);
+    let claim_id = batch["claim_id"].as_str().expect("claim id").to_owned();
+    let expires = batch["tasks"][0]["lease_expires_at"]
+        .as_str()
+        .expect("lease_expires_at");
+    assert!(expires.ends_with('Z'), "{expires}");
+    assert_eq!(batch["lease_expires_at"], expires);
+
+    let renew = run_args([
+        "renew",
+        "--repo",
+        repo_str(&repo),
+        "--claim-id",
+        &claim_id,
+        "--json",
+    ]);
+    let renewal = parse_stdout_json(&renew);
+    assert_eq!(renewal["claim_id"], claim_id);
+    assert_eq!(
+        renewal["task_ids"],
+        serde_json::json!(["schema:RunSummary"])
+    );
+    assert_eq!(renewal["lease_ttl_secs"], 60);
+    assert!(
+        renewal["lease_expires_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with('Z')),
+        "{renewal}"
+    );
+
+    let renew_lease = run_args([
+        "renew",
+        "--repo",
+        repo_str(&repo),
+        "--claim-id",
+        &claim_id,
+        "--lease-secs",
+        "120",
+        "--json",
+    ]);
+    let renewal = parse_stdout_json(&renew_lease);
+    assert_eq!(renewal["lease_ttl_secs"], 120);
+
+    let human = run_args(["renew", "--repo", repo_str(&repo), "--claim-id", &claim_id]);
+    assert_exit_code(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("lease expires:"), "{stdout}");
+
+    let missing = run_args([
+        "renew",
+        "--repo",
+        repo_str(&repo),
+        "--claim-id",
+        "claim-does-not-exist",
+        "--json",
+    ]);
+    assert_exit_code(&missing, 1);
+    let error = parse_stderr_json(&missing);
+    assert_eq!(error["error"]["code"], "claim_not_active");
+
+    let bad = run_args([
+        "renew",
+        "--repo",
+        repo_str(&repo),
+        "--claim-id",
+        &claim_id,
+        "--lease-secs",
+        "0",
+        "--json",
+    ]);
+    assert_exit_code(&bad, 2);
+    assert_eq!(parse_stderr_json(&bad)["error"]["code"], "usage_error");
+}
+
+#[test]
 fn usage_errors_exit_2() {
     let zero_batch = run_args(["next", "--batch", "0"]);
     assert_exit_code(&zero_batch, 2);
@@ -538,6 +681,14 @@ fn usage_errors_exit_2() {
     let bad_kind = run_args(["next", "--kind", "bogus"]);
     assert_exit_code(&bad_kind, 2);
     assert!(bad_kind.stdout.is_empty());
+
+    for bad_lease in ["0", "-1", "86401", "many"] {
+        let output = run_args(["next", "--lease-secs", bad_lease, "--json"]);
+        assert_exit_code(&output, 2);
+        assert!(output.stdout.is_empty());
+        let error = parse_stderr_json(&output);
+        assert_eq!(error["error"]["code"], "usage_error");
+    }
 
     let unknown = run_args(["next", "--bogus"]);
     assert_exit_code(&unknown, 2);
@@ -619,6 +770,12 @@ fn submit_json_from_stdin_and_assemble_writes_outputs() {
     assert_eq!(result["proposed"], 1);
     assert_eq!(result["kept"], 1);
     assert_eq!(result["dropped"], 0);
+    assert!(
+        result["lease_expires_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with('Z')),
+        "submit result missing lease_expires_at: {result}"
+    );
 
     let assemble = run_args(["assemble", "--repo", repo_str(&repo), "--json"]);
     let assembled = parse_stdout_json(&assemble);

@@ -6,11 +6,11 @@ description: Generate a citation-backed OpenAPI 3.1.0 specification from a repos
 # Nasca
 
 Thin skill wrapper over the Nasca MCP server. The server exposes the
-`nasca_spec_repo` MCP prompt and nine tools (`nasca_init`, `nasca_discover`,
-`nasca_next`, `nasca_register_route`, `nasca_submit`, `nasca_assemble`,
-`nasca_check`, `nasca_probe`, `nasca_report`). Read the prompt or follow the
-workflow below. Never hand-write OpenAPI YAML yourself: Nasca emits
-`openapi.yaml` and `evidence.json` only from verified `DraftFragment`
+`nasca_spec_repo` MCP prompt and ten tools (`nasca_init`, `nasca_discover`,
+`nasca_next`, `nasca_register_route`, `nasca_submit`, `nasca_renew`,
+`nasca_assemble`, `nasca_check`, `nasca_probe`, `nasca_report`). Read the prompt
+or follow the workflow below. Never hand-write OpenAPI YAML yourself: Nasca
+emits `openapi.yaml` and `evidence.json` only from verified `DraftFragment`
 submissions.
 
 ## When to use
@@ -52,18 +52,22 @@ order:
 
 1. `nasca_init` if any tool reports `workspace_not_initialized`.
 2. `nasca_discover` with `{"include": [...]}` (empty list scans everything).
-3. Loop on `nasca_next`: claim schema tasks before route tasks; read the
-   self-contained `source_spans` and `schema_index`; draft a typed
+3. Loop on `nasca_next` (optional `lease_secs`, default 300, range
+   1..=86400): claim schema tasks before route tasks; read the self-contained
+   `source_spans`, `schema_index`, and `lease_expires_at`; draft a typed
    `DraftFragment` JSON object (`kind: "schema"` or `kind: "route"`).
 4. `nasca_submit` with the returned `claim_id` and the fragment. The result
-   reports `proposed == kept + dropped`, `task_status`, `kept_elements`, and
-   `drops[]` with exact `drop_reason`s. When `dropped > 0`, `task_status` is
-   `"claimed"`: the task stays claimed under the same `claim_id` (the partial
-   verified fragment and drops are stored), so fix the citations against real
-   source and resubmit the corrected fragment with the **same** `claim_id` —
-   no re-claim. Only if the lease expired and the resubmit fails with
-   `task_not_claimed`, claim the task again. `dropped == 0` marks the task
-   `done` (`task_status: "done"`). Never fabricate citations or elements.
+   reports `proposed == kept + dropped`, `task_status`, `lease_expires_at`,
+   `kept_elements`, and `drops[]` with exact `drop_reason`s. Every submit
+   refreshes `claimed_at` with the task's lease. When `dropped > 0`,
+   `task_status` is `"claimed"`: the task stays claimed under the same
+   `claim_id` (the partial verified fragment and drops are stored), so fix the
+   citations against real source and resubmit the corrected fragment with the
+   **same** `claim_id` — no re-claim. For long drafting, call `nasca_renew`
+   with the `claim_id` (optional `lease_secs`) to heartbeat the lease. Only if
+   the lease expired and the resubmit fails with `task_not_claimed`, claim the
+   task again. `dropped == 0` marks the task `done` (`task_status: "done"`).
+   Never fabricate citations or elements.
 5. For routes missed by adapters (unsupported frameworks or dynamic paths),
    call `nasca_register_route` with a citation-gated operation span, then
    claim and draft the enqueued route task normally.

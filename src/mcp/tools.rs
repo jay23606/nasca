@@ -39,13 +39,13 @@ use serde_json::Value;
 
 use crate::app::{
     App, AppError, AssembleResult, CheckResult, DiscoverSummary, NextBatch, ProbeAppResult,
-    ProbeOptions, RegisterRouteInput, RegisterRouteResult, Report, SubmitResult,
+    ProbeOptions, RegisterRouteInput, RegisterRouteResult, RenewResult, Report, SubmitResult,
 };
 use crate::cli::commands::InitResult;
 use crate::core::discovery::Transport;
 use crate::core::fragment::Citation;
 use crate::io::probe_runner::{BaseUrlPolicy, RunOptions};
-use crate::io::store::TaskKind;
+use crate::io::store::{DEFAULT_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS, TaskKind};
 use crate::io::vimanam::{DEFAULT_VIMANAM_BIN, VimanamOptions};
 
 /// Stable MCP tool names exposed by the Nasca server.
@@ -59,6 +59,8 @@ pub const TOOL_REGISTER_ROUTE: &str = "nasca_register_route";
 /// Stable MCP tool names exposed by the Nasca server.
 pub const TOOL_SUBMIT: &str = "nasca_submit";
 /// Stable MCP tool names exposed by the Nasca server.
+pub const TOOL_RENEW: &str = "nasca_renew";
+/// Stable MCP tool names exposed by the Nasca server.
 pub const TOOL_ASSEMBLE: &str = "nasca_assemble";
 /// Stable MCP tool names exposed by the Nasca server.
 pub const TOOL_CHECK: &str = "nasca_check";
@@ -68,13 +70,14 @@ pub const TOOL_PROBE: &str = "nasca_probe";
 pub const TOOL_REPORT: &str = "nasca_report";
 
 /// All tools advertised by the server, in the order documented in the
-/// blueprint (§7) and issue #58.
-pub const TOOL_NAMES: [&str; 9] = [
+/// blueprint (§7) and issue #58, plus `nasca_renew` (issue #87).
+pub const TOOL_NAMES: [&str; 10] = [
     TOOL_INIT,
     TOOL_DISCOVER,
     TOOL_NEXT,
     TOOL_REGISTER_ROUTE,
     TOOL_SUBMIT,
+    TOOL_RENEW,
     TOOL_ASSEMBLE,
     TOOL_CHECK,
     TOOL_PROBE,
@@ -143,6 +146,7 @@ pub fn app_error_code(err: &AppError) -> &'static str {
         AppError::Citation(_) => "citation_error",
         AppError::TaskNotFound { .. } => "task_not_found",
         AppError::TaskNotClaimed { .. } => "task_not_claimed",
+        AppError::ClaimNotActive { .. } => "claim_not_active",
         AppError::SourceKindMismatch { .. } => "source_kind_mismatch",
         AppError::InvalidStoredFragment { .. } => "invalid_stored_fragment",
         AppError::RegisterRoute(_) => "register_route_error",
@@ -243,10 +247,18 @@ pub struct NextArgs {
     #[serde(default = "default_batch")]
     #[schemars(range(min = 1))]
     pub batch: usize,
+    /// Lease duration in seconds, between 1 and 86400 (default 300).
+    #[serde(default = "default_lease_secs")]
+    #[schemars(range(min = 1, max = 86400))]
+    pub lease_secs: i64,
 }
 
 fn default_batch() -> usize {
     1
+}
+
+fn default_lease_secs() -> i64 {
+    DEFAULT_LEASE_TTL_SECS
 }
 
 impl Default for NextArgs {
@@ -254,6 +266,7 @@ impl Default for NextArgs {
         Self {
             kind: None,
             batch: default_batch(),
+            lease_secs: default_lease_secs(),
         }
     }
 }
@@ -340,6 +353,18 @@ fn submit_fragment_schema(
             { "type": "string" }
         ]
     })
+}
+
+/// Arguments for `nasca_renew`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RenewArgs {
+    /// Claim id returned by `nasca_next` (or the CLI `next --json`).
+    pub claim_id: String,
+    /// Optional replacement lease duration in seconds, between 1 and 86400;
+    /// omitted keeps the lease TTL the tasks were claimed with.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 86400))]
+    pub lease_secs: Option<i64>,
 }
 
 /// Arguments for `nasca_assemble`.
@@ -690,6 +715,20 @@ pub fn run_discover(
     .map_err(ToolError::from)
 }
 
+/// Validate a lease TTL supplied as an MCP tool argument.
+fn validate_lease_secs(lease_secs: i64) -> Result<(), ToolError> {
+    if !(MIN_LEASE_TTL_SECS..=MAX_LEASE_TTL_SECS).contains(&lease_secs) {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            format!(
+                "lease_secs must be between {MIN_LEASE_TTL_SECS} and \
+                 {MAX_LEASE_TTL_SECS}, got {lease_secs}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// `nasca_next`: lease the next batch of tasks.
 pub fn run_next(configured_root: &Path, args: &NextArgs) -> Result<NextBatch, ToolError> {
     let batch = args.batch;
@@ -699,8 +738,9 @@ pub fn run_next(configured_root: &Path, args: &NextArgs) -> Result<NextBatch, To
             "batch must be at least 1",
         ));
     }
+    validate_lease_secs(args.lease_secs)?;
     let mut app = open_existing_workspace(configured_root)?;
-    app.next(args.kind.map(TaskKind::from), batch)
+    app.next_with_lease(args.kind.map(TaskKind::from), batch, args.lease_secs)
         .map_err(ToolError::from)
 }
 
@@ -774,6 +814,16 @@ pub fn run_submit(configured_root: &Path, args: &SubmitArgs) -> Result<SubmitRes
     };
     let mut app = open_existing_workspace(configured_root)?;
     app.submit(&args.claim_id, &payload)
+        .map_err(ToolError::from)
+}
+
+/// `nasca_renew`: refresh the lease for tasks still claimed under a claim id.
+pub fn run_renew(configured_root: &Path, args: &RenewArgs) -> Result<RenewResult, ToolError> {
+    if let Some(lease_secs) = args.lease_secs {
+        validate_lease_secs(lease_secs)?;
+    }
+    let mut app = open_existing_workspace(configured_root)?;
+    app.renew(&args.claim_id, args.lease_secs)
         .map_err(ToolError::from)
 }
 
@@ -1208,6 +1258,7 @@ pub fn register() {
             &NextArgs {
                 kind: None,
                 batch: 0,
+                lease_secs: DEFAULT_LEASE_TTL_SECS,
             },
         )
         .expect_err("zero batch");
@@ -1929,5 +1980,95 @@ async fn test_route() {}
                 .expect("get task")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn tools_next_and_renew_validate_lease_bounds_and_renew_claims() {
+        let (_dir, repo) = axum_repo();
+        run_init(&repo, &InitArgs::default()).expect("init");
+        run_discover(&repo, &DiscoverArgs::default()).expect("discover");
+
+        for bad in [0_i64, -1, MAX_LEASE_TTL_SECS + 1] {
+            let err = run_next(
+                &repo,
+                &NextArgs {
+                    lease_secs: bad,
+                    ..NextArgs::default()
+                },
+            )
+            .expect_err("invalid lease_secs");
+            assert_eq!(err.code, "invalid_arguments", "value {bad}");
+        }
+        let renew_bad = run_renew(
+            &repo,
+            &RenewArgs {
+                claim_id: "claim".to_owned(),
+                lease_secs: Some(MAX_LEASE_TTL_SECS + 1),
+            },
+        )
+        .expect_err("invalid renew lease_secs");
+        assert_eq!(renew_bad.code, "invalid_arguments");
+
+        let batch = run_next(
+            &repo,
+            &NextArgs {
+                lease_secs: 60,
+                ..NextArgs::default()
+            },
+        )
+        .expect("next with 60s lease");
+        assert_eq!(batch.tasks[0].lease_ttl_secs, Some(60));
+        assert!(
+            batch.tasks[0]
+                .lease_expires_at
+                .as_deref()
+                .is_some_and(|value| value.ends_with('Z')),
+            "{:?}",
+            batch.tasks[0].lease_expires_at
+        );
+        assert_eq!(batch.lease_expires_at, batch.tasks[0].lease_expires_at);
+
+        let renewed = run_renew(
+            &repo,
+            &RenewArgs {
+                claim_id: batch.claim_id.clone(),
+                lease_secs: Some(120),
+            },
+        )
+        .expect("renew claim");
+        assert_eq!(renewed.claim_id, batch.claim_id);
+        assert_eq!(renewed.task_ids, vec!["schema:RunSummary".to_owned()]);
+        assert_eq!(renewed.lease_ttl_secs, 120);
+        assert!(renewed.lease_expires_at.ends_with('Z'));
+
+        let submitted = run_submit(
+            &repo,
+            &SubmitArgs {
+                claim_id: batch.claim_id.clone(),
+                fragment: minimal_schema_fragment(AXUM_SOURCE),
+            },
+        )
+        .expect("submit");
+        assert!(submitted.lease_expires_at.ends_with('Z'));
+
+        // The completed task no longer holds the claim.
+        let inactive = run_renew(
+            &repo,
+            &RenewArgs {
+                claim_id: batch.claim_id,
+                lease_secs: None,
+            },
+        )
+        .expect_err("completed claim");
+        assert_eq!(inactive.code, "claim_not_active");
+        let unknown = run_renew(
+            &repo,
+            &RenewArgs {
+                claim_id: "claim-unknown".to_owned(),
+                lease_secs: None,
+            },
+        )
+        .expect_err("unknown claim");
+        assert_eq!(unknown.code, "claim_not_active");
     }
 }

@@ -9,8 +9,9 @@
 //!
 //! - `nasca init [REPO] [--repin]`
 //! - `nasca discover [REPO] [--include GLOB]... [--include-tests]`
-//! - `nasca next [--kind schema|route|requeue] [--batch N]`
+//! - `nasca next [--kind schema|route|requeue] [--batch N] [--lease-secs N]`
 //! - `nasca submit <FILE|-> --claim-id ID`
+//! - `nasca renew --claim-id ID [--lease-secs N]`
 //! - `nasca verify`
 //! - `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]`
 //! - `nasca check [--spec PATH] [--vimanam PATH]`
@@ -58,7 +59,9 @@ use crate::app::{
 use crate::core::discovery::Transport;
 use crate::core::fragment::Citation;
 use crate::io::probe_runner::{BaseUrlPolicy, RunOptions};
-use crate::io::store::{StoreError, TaskKind};
+use crate::io::store::{
+    DEFAULT_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS, StoreError, TaskKind,
+};
 use crate::io::vimanam::VimanamOptions;
 
 /// Top-level `nasca` command line.
@@ -94,6 +97,8 @@ pub enum Command {
     Next(NextArgs),
     /// Verify citations for a DraftFragment JSON payload and store kept elements.
     Submit(SubmitArgs),
+    /// Refresh `claimed_at` for tasks still claimed under a claim id.
+    Renew(RenewArgs),
     /// Re-verify stored citations against the working tree without writing.
     Verify(VerifyArgs),
     /// Emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` from verified fragments.
@@ -162,7 +167,7 @@ impl From<KindArg> for TaskKind {
     }
 }
 
-/// Arguments for `nasca next [--kind ...] [--batch N]`.
+/// Arguments for `nasca next [--kind ...] [--batch N] [--lease-secs N]`.
 #[derive(Debug, Args)]
 pub struct NextArgs {
     /// Restrict the claim to one task kind.
@@ -172,6 +177,15 @@ pub struct NextArgs {
     /// Maximum number of tasks to claim (must be at least 1).
     #[arg(long, default_value_t = 1, value_parser = parse_batch)]
     pub batch: usize,
+
+    /// Lease duration in seconds, between 1 and 86400 (default 300).
+    #[arg(
+        long = "lease-secs",
+        default_value_t = DEFAULT_LEASE_TTL_SECS,
+        allow_hyphen_values = true,
+        value_parser = parse_lease_secs
+    )]
+    pub lease_secs: i64,
 }
 
 /// Arguments for `nasca submit <FILE|-> --claim-id ID`.
@@ -184,6 +198,23 @@ pub struct SubmitArgs {
     /// Claim id returned by `nasca next`.
     #[arg(long = "claim-id", value_name = "ID")]
     pub claim_id: String,
+}
+
+/// Arguments for `nasca renew --claim-id ID [--lease-secs N]`.
+#[derive(Debug, Args)]
+pub struct RenewArgs {
+    /// Claim id returned by `nasca next` whose lease should be renewed.
+    #[arg(long = "claim-id", value_name = "ID")]
+    pub claim_id: String,
+
+    /// Optional replacement lease duration in seconds, between 1 and 86400;
+    /// omitted keeps the lease TTL the task was claimed with.
+    #[arg(
+        long = "lease-secs",
+        allow_hyphen_values = true,
+        value_parser = parse_lease_secs
+    )]
+    pub lease_secs: Option<i64>,
 }
 
 /// Arguments for `nasca verify`.
@@ -461,6 +492,7 @@ impl From<AppError> for CliError {
             AppError::Citation(_) => "citation_error",
             AppError::TaskNotFound { .. } => "task_not_found",
             AppError::TaskNotClaimed { .. } => "task_not_claimed",
+            AppError::ClaimNotActive { .. } => "claim_not_active",
             AppError::SourceKindMismatch { .. } => "source_kind_mismatch",
             AppError::InvalidStoredFragment { .. } => "invalid_stored_fragment",
             AppError::RegisterRoute(_) => "register_route_error",
@@ -507,6 +539,24 @@ fn parse_batch(value: &str) -> Result<usize, String> {
     Ok(batch)
 }
 
+/// Parse a `--lease-secs` value, rejecting zero, out-of-range values
+/// (outside `1..=86400`), and non-integers as clap usage errors (exit code 2).
+fn parse_lease_secs(value: &str) -> Result<i64, String> {
+    let secs: i64 = value.parse().map_err(|_| {
+        format!(
+            "invalid lease duration {value:?}: expected an integer between \
+             {MIN_LEASE_TTL_SECS} and {MAX_LEASE_TTL_SECS}"
+        )
+    })?;
+    if !(MIN_LEASE_TTL_SECS..=MAX_LEASE_TTL_SECS).contains(&secs) {
+        return Err(format!(
+            "lease duration must be between {MIN_LEASE_TTL_SECS} and \
+             {MAX_LEASE_TTL_SECS} seconds, got {secs}"
+        ));
+    }
+    Ok(secs)
+}
+
 /// Parse a `--timeout-secs` value, rejecting zero and non-integers as clap
 /// usage errors (exit code 2).
 fn parse_timeout_secs(value: &str) -> Result<u64, String> {
@@ -551,7 +601,12 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
         }
         Command::Next(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
-            let batch = run_next(&repo, args.kind.map(TaskKind::from), args.batch)?;
+            let batch = run_next(
+                &repo,
+                args.kind.map(TaskKind::from),
+                args.batch,
+                args.lease_secs,
+            )?;
             if json {
                 print_json(&batch)?;
             } else {
@@ -565,6 +620,15 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
                 print_json(&result)?;
             } else {
                 print_submit_human(&result)?;
+            }
+        }
+        Command::Renew(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let result = run_renew(&repo, &args.claim_id, args.lease_secs)?;
+            if json {
+                print_json(&result)?;
+            } else {
+                print_renew_human(&result)?;
             }
         }
         Command::Verify(_args) => {
@@ -737,9 +801,10 @@ fn run_next(
     repo: &Path,
     kind: Option<TaskKind>,
     batch: usize,
+    lease_secs: i64,
 ) -> Result<crate::app::NextBatch, CliError> {
     let mut app = App::open(repo)?;
-    Ok(app.next(kind, batch)?)
+    Ok(app.next_with_lease(kind, batch, lease_secs)?)
 }
 
 fn run_submit(
@@ -750,6 +815,15 @@ fn run_submit(
     let payload = read_fragment_input(file)?;
     let mut app = App::open(repo)?;
     Ok(app.submit(claim_id, &payload)?)
+}
+
+fn run_renew(
+    repo: &Path,
+    claim_id: &str,
+    lease_secs: Option<i64>,
+) -> Result<crate::app::RenewResult, CliError> {
+    let mut app = App::open(repo)?;
+    Ok(app.renew(claim_id, lease_secs)?)
 }
 
 fn run_verify(repo: &Path) -> Result<VerifyResult, CliError> {
@@ -916,6 +990,9 @@ fn print_next_human(batch: &crate::app::NextBatch) -> Result<(), CliError> {
         batch.claim_id,
         batch.tasks.len()
     );
+    if let Some(expires) = &batch.lease_expires_at {
+        out.push_str(&format!("lease expires: {expires}\n"));
+    }
     for task in &batch.tasks {
         out.push_str(&format!(
             "  - {} {} ({})\n",
@@ -936,7 +1013,7 @@ fn print_next_human(batch: &crate::app::NextBatch) -> Result<(), CliError> {
 
 fn print_submit_human(result: &crate::app::SubmitResult) -> Result<(), CliError> {
     let mut out = format!(
-        "task: {}\nclaim id: {}\nkind: {}\ntarget: {}\nproposed: {}\nkept: {}\ndropped: {}\ntask status: {}\n",
+        "task: {}\nclaim id: {}\nkind: {}\ntarget: {}\nproposed: {}\nkept: {}\ndropped: {}\ntask status: {}\nlease expires: {}\n",
         result.task_id,
         result.claim_id,
         result.kind.as_str(),
@@ -945,6 +1022,7 @@ fn print_submit_human(result: &crate::app::SubmitResult) -> Result<(), CliError>
         result.kept,
         result.dropped,
         result.task_status,
+        result.lease_expires_at,
     );
     if result.task_status == "claimed" {
         // Drop-heavy submissions keep the lease so the corrected fragment is
@@ -961,6 +1039,18 @@ fn print_submit_human(result: &crate::app::SubmitResult) -> Result<(), CliError>
         ));
     }
     write_stdout(&out)
+}
+
+fn print_renew_human(result: &crate::app::RenewResult) -> Result<(), CliError> {
+    write_stdout(&format!(
+        "claim id: {}\nrenewed tasks: {}\n  {}\nlease secs: {}\nclaimed at: {}\nlease expires: {}\n",
+        result.claim_id,
+        result.task_ids.len(),
+        result.task_ids.join(", "),
+        result.lease_ttl_secs,
+        result.claimed_at,
+        result.lease_expires_at,
+    ))
 }
 
 fn print_assemble_human(result: &crate::app::AssembleResult) -> Result<(), CliError> {
@@ -1206,6 +1296,20 @@ mod tests {
         assert!(parse_batch("0").is_err());
         assert!(parse_batch("-1").is_err());
         assert!(parse_batch("many").is_err());
+    }
+
+    #[test]
+    fn parse_lease_accepts_bounded_integers_only() {
+        assert_eq!(parse_lease_secs("1"), Ok(1));
+        assert_eq!(parse_lease_secs("60"), Ok(60));
+        assert_eq!(
+            parse_lease_secs(&MAX_LEASE_TTL_SECS.to_string()),
+            Ok(MAX_LEASE_TTL_SECS)
+        );
+        assert!(parse_lease_secs("0").is_err());
+        assert!(parse_lease_secs("-1").is_err());
+        assert!(parse_lease_secs("86401").is_err());
+        assert!(parse_lease_secs("many").is_err());
     }
 
     #[test]

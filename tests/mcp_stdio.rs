@@ -531,6 +531,7 @@ fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
         "nasca_probe",
         "nasca_register_route",
         "nasca_report",
+        "nasca_renew",
         "nasca_submit",
     ];
     expected.sort_unstable();
@@ -940,6 +941,7 @@ fn stdio_server_advertises_and_serves_spec_repo_prompt() {
         "nasca_next",
         "DraftFragment",
         "nasca_submit",
+        "nasca_renew",
         "nasca_assemble",
         "nasca_register_route",
         "nasca_report",
@@ -1102,6 +1104,35 @@ fn stdio_server_registers_fallback_route_and_serves_tool_schemas() {
         next_schema["properties"]["batch"]["minimum"],
         json!(1),
         "{next_schema}"
+    );
+    assert_eq!(
+        next_schema["properties"]["lease_secs"]["default"],
+        json!(300),
+        "{next_schema}"
+    );
+    assert_eq!(
+        next_schema["properties"]["lease_secs"]["minimum"],
+        json!(1),
+        "{next_schema}"
+    );
+    assert_eq!(
+        next_schema["properties"]["lease_secs"]["maximum"],
+        json!(86400),
+        "{next_schema}"
+    );
+    let renew_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "nasca_renew")
+        .expect("nasca_renew")["inputSchema"];
+    assert_eq!(
+        renew_schema["properties"]["lease_secs"]["minimum"],
+        json!(1),
+        "{renew_schema}"
+    );
+    assert_eq!(
+        renew_schema["properties"]["lease_secs"]["maximum"],
+        json!(86400),
+        "{renew_schema}"
     );
     let probe_schema = &tools
         .iter()

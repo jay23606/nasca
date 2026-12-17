@@ -63,7 +63,7 @@ use crate::io::probe_runner::{
 use crate::io::sha256::sha256_hex;
 use crate::io::store::{
     DEFAULT_LEASE_TTL_SECS, DropRecord, Meta, ProbeRun, Store, StoreError, StoreTx, Task, TaskKind,
-    TaskStatus, VerifiedFragment, format_timestamp, unix_now,
+    TaskStatus, VerifiedFragment, format_timestamp, parse_timestamp, timestamp_plus_secs, unix_now,
 };
 pub use crate::io::vimanam::{HygieneFinding, VimanamOptions};
 use crate::io::vimanam::{VimanamError, VimanamRunner, VimanamStatus, derive_hygiene_findings};
@@ -777,6 +777,10 @@ pub struct ClaimPayload {
     /// Lease duration in seconds, populated by [`App::next`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_ttl_secs: Option<i64>,
+    /// Timestamp at which the lease expires (`claimed_at + lease_ttl_secs`,
+    /// fixed-width ISO-8601 UTC), populated by [`App::next`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<String>,
     /// Discovery-time auth hint carried by route payloads, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security: Option<SecurityHint>,
@@ -1160,6 +1164,10 @@ pub fn build_claim_payload_with_schema_index(
         claim_id: claim_id.into(),
         claimed_at: task.claimed_at.clone(),
         lease_ttl_secs: None,
+        lease_expires_at: task
+            .claimed_at
+            .as_deref()
+            .and_then(|claimed_at| timestamp_plus_secs(claimed_at, task.lease_secs)),
         security,
         view_name,
         requeue,
@@ -1314,6 +1322,12 @@ pub enum AppError {
         /// Current task status (`pending`, `claimed`, `done`, `excluded`).
         status: String,
     },
+    /// A renewal found no tasks still claimed under the supplied claim id
+    /// (unknown, completed, released, or already reclaimed/expired).
+    ClaimNotActive {
+        /// Claim id supplied to renew.
+        claim_id: String,
+    },
     /// A submitted schema fragment's `source_kind` disagrees with the stored
     /// `SchemaTaskPayload.source_kind` of its claimed task.
     SourceKindMismatch {
@@ -1435,6 +1449,10 @@ impl fmt::Display for AppError {
                 f,
                 "task {task_id:?} (status {status}) is not claimed by {claim_id:?}"
             ),
+            Self::ClaimNotActive { claim_id } => write!(
+                f,
+                "claim {claim_id:?} has no claimed tasks (invalid or expired)"
+            ),
             Self::SourceKindMismatch {
                 task_id,
                 expected,
@@ -1497,6 +1515,7 @@ impl std::error::Error for AppError {
             | Self::WorkspaceNotOpen { .. }
             | Self::TaskNotFound { .. }
             | Self::TaskNotClaimed { .. }
+            | Self::ClaimNotActive { .. }
             | Self::SourceKindMismatch { .. }
             | Self::InvalidStoredFragment { .. }
             | Self::StaleCitations { .. }
@@ -1514,7 +1533,10 @@ impl std::error::Error for AppError {
 
 impl From<StoreError> for AppError {
     fn from(err: StoreError) -> Self {
-        Self::Store(err)
+        match err {
+            StoreError::ClaimNotActive { claim_id } => Self::ClaimNotActive { claim_id },
+            other => Self::Store(other),
+        }
     }
 }
 
@@ -1614,6 +1636,10 @@ pub struct TaskCounts {
 pub struct NextBatch {
     /// Lease/claim id shared by all tasks in this batch.
     pub claim_id: String,
+    /// Lease expiry shared by the claimed tasks (`claimed_at + lease_ttl_secs`,
+    /// fixed-width ISO-8601 UTC), absent when no task was claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<String>,
     /// Claimed task payloads.
     pub tasks: Vec<ClaimPayload>,
     /// Pending task counts remaining after this claim.
@@ -2420,7 +2446,18 @@ impl App {
     /// error is returned, so a valid co-claimed task is immediately claimable
     /// again rather than waiting for lease expiry.
     pub fn next(&mut self, kind: Option<TaskKind>, batch: usize) -> Result<NextBatch, AppError> {
-        self.next_at(kind, batch, DEFAULT_LEASE_TTL_SECS, unix_now())
+        self.next_with_lease(kind, batch, DEFAULT_LEASE_TTL_SECS)
+    }
+
+    /// Claim the next batch of tasks using an explicit lease TTL (seconds,
+    /// bounded to `1..=86400`) and the system clock.
+    pub fn next_with_lease(
+        &mut self,
+        kind: Option<TaskKind>,
+        batch: usize,
+        lease_ttl_secs: i64,
+    ) -> Result<NextBatch, AppError> {
+        self.next_at(kind, batch, lease_ttl_secs, unix_now())
     }
 
     /// Claim the next batch of tasks with an explicit lease TTL and clock for
@@ -2462,6 +2499,7 @@ impl App {
         } else {
             Some(fresh_index.as_slice())
         };
+        let lease_expires_at = format_timestamp(now_secs.saturating_add(lease_ttl_secs));
 
         let mut tasks = Vec::with_capacity(claim.tasks.len());
         for task in &claim.tasks {
@@ -2477,6 +2515,7 @@ impl App {
                 }
             };
             payload.lease_ttl_secs = Some(lease_ttl_secs);
+            payload.lease_expires_at = Some(lease_expires_at.clone());
             tasks.push(payload);
         }
 
@@ -2499,8 +2538,45 @@ impl App {
 
         Ok(NextBatch {
             claim_id: claim.claim_id,
+            lease_expires_at: if tasks.is_empty() {
+                None
+            } else {
+                Some(lease_expires_at)
+            },
             tasks,
             remaining_counts,
+        })
+    }
+
+    /// Renew an active claim: refresh `claimed_at` for every task still
+    /// claimed under `claim_id` using the system clock, optionally replacing
+    /// their lease TTL with `lease_ttl_secs` (`Some(n)` bounded to
+    /// `1..=86400`; `None` keeps the persisted per-task lease).
+    pub fn renew(
+        &mut self,
+        claim_id: &str,
+        lease_ttl_secs: Option<i64>,
+    ) -> Result<RenewResult, AppError> {
+        self.renew_at(claim_id, lease_ttl_secs, unix_now())
+    }
+
+    /// [`App::renew`] with an explicit clock for deterministic tests.
+    pub fn renew_at(
+        &mut self,
+        claim_id: &str,
+        lease_ttl_secs: Option<i64>,
+        now_secs: i64,
+    ) -> Result<RenewResult, AppError> {
+        let store = self.require_store_mut()?;
+        let renewal = store
+            .renew_claim_at(claim_id, lease_ttl_secs, now_secs)
+            .map_err(AppError::from)?;
+        Ok(RenewResult {
+            claim_id: renewal.claim_id,
+            task_ids: renewal.task_ids,
+            claimed_at: renewal.claimed_at,
+            lease_ttl_secs: renewal.lease_ttl_secs,
+            lease_expires_at: renewal.lease_expires_at,
         })
     }
 
@@ -2520,6 +2596,17 @@ impl App {
     pub fn submit(&mut self, claim_id: &str, payload: &str) -> Result<SubmitResult, AppError> {
         let fragment: DraftFragment = serde_json::from_str(payload)?;
         self.submit_fragment(claim_id, &fragment)
+    }
+
+    /// Submit a `DraftFragment` using an explicit clock (`now_secs`) for
+    /// deterministic lease-refresh tests.
+    pub fn submit_fragment_at(
+        &mut self,
+        claim_id: &str,
+        fragment: &DraftFragment,
+        now_secs: i64,
+    ) -> Result<SubmitResult, AppError> {
+        self.submit_fragment_inner(claim_id, fragment, now_secs)
     }
 
     /// Submit a validated `DraftFragment` for a task claimed under
@@ -2588,13 +2675,18 @@ impl App {
     /// partial verified fragment (upserted under the canonical task id,
     /// replacing any previous draft) and every drop are still stored — so no
     /// evidence is lost — but the task stays `claimed` under the same
-    /// `claim_id` and lease, and `task_status` reports `"claimed"`. This
-    /// keeps the retry loop usable: the agent fixes the cited citations and
+    /// `claim_id` and lease, and `task_status` reports `"claimed"`. Every
+    /// submission under a valid claim refreshes `claimed_at` to the submission
+    /// time using the task's persisted lease TTL (including drop-heavy
+    /// submissions), so a fix-and-resubmit loop extends the lease and
+    /// [`SubmitResult::lease_expires_at`] reports the new expiry. This keeps
+    /// the retry loop usable: the agent fixes the cited citations and
     /// resubmits the corrected fragment with the **same** `claim_id` without
     /// re-claiming (a fresh `nasca_next` would fail with
     /// [`AppError::TaskNotClaimed`], since the task is no longer pending). If
-    /// the agent dies mid-retry, the ordinary stale-lease reclaim resets the
-    /// task to `pending` for the next claimer. Assembling a workspace that
+    /// the agent dies mid-retry or drafts too long, the ordinary stale-lease
+    /// reclaim resets the task to `pending` for the next claimer (or the
+    /// agent can heartbeat with [`App::renew`]). Assembling a workspace that
     /// still holds such partial fragments is safe and documented: stored
     /// drafts are pruned to the kept pointer set, so dropped elements never
     /// reach `openapi.yaml`/`evidence.json` (see [`App::assemble_into`]).
@@ -2610,6 +2702,15 @@ impl App {
         &mut self,
         claim_id: &str,
         fragment: &DraftFragment,
+    ) -> Result<SubmitResult, AppError> {
+        self.submit_fragment_inner(claim_id, fragment, unix_now())
+    }
+
+    fn submit_fragment_inner(
+        &mut self,
+        claim_id: &str,
+        fragment: &DraftFragment,
+        now_secs: i64,
     ) -> Result<SubmitResult, AppError> {
         fragment.validate()?;
         let repo_root = self
@@ -2717,7 +2818,7 @@ impl App {
 
         // Atomic store: fragment upsert + drop appends + claim-checked task
         // completion, all-or-nothing.
-        let now = format_timestamp(unix_now());
+        let now = format_timestamp(now_secs);
         let evidence = FragmentEvidence {
             task_id: task_id.clone(),
             kind: fragment_kind.as_str().to_owned(),
@@ -2746,11 +2847,15 @@ impl App {
         // (`dropped == 0`) marks the task done.
         let complete = dropped_count == 0;
         let store = self.require_store_mut()?;
-        if submit_task_id == task_id {
+        let lease_expires_at = if submit_task_id == task_id {
             if complete {
-                store.submit_fragment(&row, &drop_records, &task_id, claim_id)?;
+                store
+                    .submit_fragment_at(&row, &drop_records, &task_id, claim_id, now_secs)?
+                    .lease_expires_at
             } else {
-                store.stage_fragment(&row, &drop_records, &task_id, claim_id)?;
+                store
+                    .stage_fragment_at(&row, &drop_records, &task_id, claim_id, now_secs)?
+                    .lease_expires_at
             }
         } else {
             // Requeue completion: the fragment row stays under its canonical
@@ -2758,6 +2863,23 @@ impl App {
             // requeue task itself completes — or, with drops, stays claimed
             // for a corrected resubmit — under the same claim checks.
             store.with_transaction(|tx| {
+                let task = tx
+                    .get_task(&submit_task_id)?
+                    .filter(|task| {
+                        task.status == TaskStatus::Claimed
+                            && task.claim_id.as_deref() == Some(claim_id)
+                    })
+                    .ok_or_else(|| {
+                        StoreError::InvalidValue(format!(
+                            "task {submit_task_id:?} is not claimed by {claim_id:?}"
+                        ))
+                    })?;
+                let anchor = task
+                    .claimed_at
+                    .as_deref()
+                    .and_then(parse_timestamp)
+                    .map_or(now_secs, |claimed| now_secs.max(claimed));
+                let lease_expires_at = format_timestamp(anchor.saturating_add(task.lease_secs));
                 tx.upsert_verified_fragment(&row)?;
                 for drop in &drop_records {
                     tx.append_drop(drop)?;
@@ -2773,9 +2895,10 @@ impl App {
                         "task {submit_task_id:?} is not claimed by {claim_id:?}"
                     )));
                 }
-                Ok(())
-            })?;
-        }
+                tx.refresh_claim_lease(claim_id, now_secs)?;
+                Ok(lease_expires_at)
+            })?
+        };
 
         Ok(SubmitResult {
             task_id,
@@ -2790,6 +2913,7 @@ impl App {
             } else {
                 TaskStatus::Claimed.as_str().to_owned()
             },
+            lease_expires_at,
             kept_elements,
             drops,
         })
@@ -3904,6 +4028,22 @@ pub struct FragmentEvidence {
     pub kept: Vec<KeptElementRecord>,
 }
 
+/// Structured result of [`App::renew`]: refreshed lease metadata for every
+/// task still claimed under the claim id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenewResult {
+    /// Renewed claim id.
+    pub claim_id: String,
+    /// Tasks still claimed under the claim id, in insertion order.
+    pub task_ids: Vec<String>,
+    /// Refreshed claim timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub claimed_at: String,
+    /// Lease TTL now recorded on the tasks (seconds).
+    pub lease_ttl_secs: i64,
+    /// Updated lease expiry (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub lease_expires_at: String,
+}
+
 /// Structured result of [`App::submit`] / [`App::submit_fragment`].
 ///
 /// Accounting conservation: `proposed == kept + dropped` (field `proposed`).
@@ -3930,6 +4070,10 @@ pub struct SubmitResult {
     /// lease so a corrected fragment can be resubmitted; the partial
     /// verified fragment and drops were still stored).
     pub task_status: String,
+    /// Lease expiry after this submission's `claimed_at` refresh
+    /// (`YYYY-MM-DDTHH:MM:SSZ`), computed with the task's persisted lease.
+    #[serde(default)]
+    pub lease_expires_at: String,
     /// Kept elements with their pointer, kind, evidence grade, and citation.
     pub kept_elements: Vec<KeptElementRecord>,
     /// Dropped elements with their pointer, kind, exact reason, and citation.
@@ -10716,6 +10860,166 @@ async fn get_runs() -> Json<RunSummary> {
         assert_eq!(task.claim_id, None);
         // The drop audit trail survives the corrected resubmit.
         assert_eq!(app.store().expect("store").count_drops().expect("drops"), 1);
+    }
+
+    #[test]
+    fn next_reports_lease_expiry_and_honours_custom_lease() {
+        let (_dir, repo) = axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+
+        let first = app
+            .next_at(Some(TaskKind::Schema), 1, 60, 1_000)
+            .expect("claim with 60s lease");
+        assert_eq!(first.tasks.len(), 1);
+        assert_eq!(first.tasks[0].lease_ttl_secs, Some(60));
+        assert_eq!(
+            first.tasks[0].lease_expires_at.as_deref(),
+            Some(format_timestamp(1_060).as_str())
+        );
+        assert_eq!(
+            first.lease_expires_at.as_deref(),
+            Some(format_timestamp(1_060).as_str())
+        );
+
+        // A later default-lease claim still uses the persisted 60s lease.
+        let early = app
+            .next_at(Some(TaskKind::Schema), 1, 300, 1_059)
+            .expect("still leased");
+        assert!(early.tasks.is_empty());
+        assert_eq!(early.lease_expires_at, None);
+
+        let reclaimed = app
+            .next_at(Some(TaskKind::Schema), 1, 300, 1_060)
+            .expect("stale custom lease reclaimed");
+        assert_eq!(reclaimed.tasks.len(), 1);
+        assert_ne!(reclaimed.claim_id, first.claim_id);
+        assert_eq!(reclaimed.tasks[0].lease_ttl_secs, Some(300));
+        assert_eq!(
+            reclaimed.tasks[0].lease_expires_at.as_deref(),
+            Some(format_timestamp(1_360).as_str())
+        );
+        assert_eq!(
+            reclaimed.lease_expires_at.as_deref(),
+            Some(format_timestamp(1_360).as_str())
+        );
+    }
+
+    #[test]
+    fn submit_after_four_minutes_refreshes_lease_and_extends_expiry() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let batch = app
+            .next_at(Some(TaskKind::Route), 10, 300, 1_000)
+            .expect("claim route");
+        let mut bad_response = cite_t43("src/server.rs", "Json(summary)");
+        bad_response.snippet = "    not the real line".to_owned();
+        let bad = DraftFragment::Route(Box::new(t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            bad_response,
+        )));
+
+        let first = app
+            .submit_fragment_at(&batch.claim_id, &bad, 1_000)
+            .expect("drop-heavy submit");
+        assert_eq!(first.task_status, "claimed");
+        assert_eq!(first.lease_expires_at, format_timestamp(1_300));
+        let task = app
+            .store()
+            .expect("store")
+            .get_task("route:GET /api/runs")
+            .expect("get task")
+            .expect("task row");
+        assert_eq!(task.status, TaskStatus::Claimed);
+        assert_eq!(
+            task.claimed_at.as_deref(),
+            Some(format_timestamp(1_000).as_str())
+        );
+
+        // Resubmit four minutes later: dropped elements keep the task claimed,
+        // but the lease is refreshed from the new submission time.
+        let resubmit = app
+            .submit_fragment_at(&batch.claim_id, &bad, 1_240)
+            .expect("resubmit after 4 minutes");
+        assert_eq!(resubmit.task_status, "claimed");
+        assert_eq!(resubmit.lease_expires_at, format_timestamp(1_540));
+        let task = app
+            .store()
+            .expect("store")
+            .get_task("route:GET /api/runs")
+            .expect("get task")
+            .expect("task row");
+        assert_eq!(task.status, TaskStatus::Claimed);
+        assert_eq!(task.claim_id.as_deref(), Some(batch.claim_id.as_str()));
+        assert_eq!(
+            task.claimed_at.as_deref(),
+            Some(format_timestamp(1_240).as_str())
+        );
+
+        // Past the original 5-minute expiry but before the refreshed one, no
+        // other claimer may take the task.
+        let after_original = app
+            .next_at(Some(TaskKind::Route), 10, 300, 1_301)
+            .expect("after original expiry");
+        assert!(
+            after_original.tasks.is_empty(),
+            "refreshed lease must extend past the original expiry"
+        );
+        let before_new = app
+            .next_at(Some(TaskKind::Route), 10, 300, 1_539)
+            .expect("before refreshed expiry");
+        assert!(before_new.tasks.is_empty());
+
+        let after_new = app
+            .next_at(Some(TaskKind::Route), 10, 300, 1_540)
+            .expect("at refreshed expiry");
+        assert_eq!(after_new.tasks.len(), 1);
+        assert_ne!(after_new.claim_id, batch.claim_id);
+    }
+
+    #[test]
+    fn renew_at_refreshes_claims_with_optional_lease_and_rejects_inactive() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let batch = app
+            .next_at(Some(TaskKind::Route), 10, 300, 1_000)
+            .expect("claim route");
+
+        let renewed = app
+            .renew_at(&batch.claim_id, Some(120), 1_050)
+            .expect("renew with new ttl");
+        assert_eq!(renewed.claim_id, batch.claim_id);
+        assert_eq!(renewed.task_ids, vec!["route:GET /api/runs".to_owned()]);
+        assert_eq!(renewed.lease_ttl_secs, 120);
+        assert_eq!(renewed.claimed_at, format_timestamp(1_050));
+        assert_eq!(renewed.lease_expires_at, format_timestamp(1_170));
+
+        let kept = app
+            .renew_at(&batch.claim_id, None, 1_100)
+            .expect("renew keeping ttl");
+        assert_eq!(kept.lease_ttl_secs, 120);
+        assert_eq!(kept.lease_expires_at, format_timestamp(1_220));
+
+        let before = app
+            .next_at(Some(TaskKind::Route), 10, 300, 1_219)
+            .expect("before renewed expiry");
+        assert!(before.tasks.is_empty());
+        let reclaimed = app
+            .next_at(Some(TaskKind::Route), 10, 300, 1_220)
+            .expect("at renewed expiry");
+        assert_eq!(reclaimed.tasks.len(), 1);
+        assert_ne!(reclaimed.claim_id, batch.claim_id);
+
+        let err = app
+            .renew_at(&batch.claim_id, None, 1_221)
+            .expect_err("expired claim cannot renew");
+        assert!(matches!(err, AppError::ClaimNotActive { .. }));
+        let err = app
+            .renew_at("claim-unknown", None, 1_221)
+            .expect_err("unknown claim cannot renew");
+        assert!(matches!(err, AppError::ClaimNotActive { .. }));
     }
 
     #[test]

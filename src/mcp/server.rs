@@ -12,13 +12,14 @@
 //!
 //! # Tools
 //!
-//! All nine tools listed in blueprint §7 / issue #58 are advertised:
-//! `nasca_init`, `nasca_discover`, `nasca_next`, `nasca_register_route`,
-//! `nasca_submit`, `nasca_assemble`, `nasca_check`, `nasca_probe`, and
-//! `nasca_report`. `nasca_probe` executes a probe plan through `App::probe`;
-//! `nasca_check` runs `vimanam surface` through `App::check`, enqueueing
-//! requeue tasks for actionable hygiene findings and returning a successful
-//! degraded result when vimanam is missing or too old.
+//! All nine tools listed in blueprint §7 / issue #58 are advertised, plus
+//! `nasca_renew` (issue #87): `nasca_init`, `nasca_discover`, `nasca_next`,
+//! `nasca_register_route`, `nasca_submit`, `nasca_renew`, `nasca_assemble`,
+//! `nasca_check`, `nasca_probe`, and `nasca_report`. `nasca_probe` executes a
+//! probe plan through `App::probe`; `nasca_check` runs `vimanam surface`
+//! through `App::check`, enqueueing requeue tasks for actionable hygiene
+//! findings and returning a successful degraded result when vimanam is
+//! missing or too old.
 //!
 //! Tool calls parse their JSON arguments into typed schemars-derived parameter
 //! structs. Malformed arguments become structured `invalid_arguments` tool
@@ -55,10 +56,10 @@ use serde::de::DeserializeOwned;
 
 use crate::mcp::tools::{
     AssembleArgs, CheckArgs, DiscoverArgs, InitArgs, NextArgs, ProbeArgs, RegisterRouteArgs,
-    ReportArgs, ServerPolicy, SubmitArgs, TOOL_ASSEMBLE, TOOL_CHECK, TOOL_DISCOVER, TOOL_INIT,
-    TOOL_NEXT, TOOL_PROBE, TOOL_REGISTER_ROUTE, TOOL_REPORT, TOOL_SUBMIT, ToolError, run_assemble,
-    run_check, run_discover, run_init, run_next, run_probe, run_register_route, run_report,
-    run_submit, success_result,
+    RenewArgs, ReportArgs, ServerPolicy, SubmitArgs, TOOL_ASSEMBLE, TOOL_CHECK, TOOL_DISCOVER,
+    TOOL_INIT, TOOL_NEXT, TOOL_PROBE, TOOL_REGISTER_ROUTE, TOOL_RENEW, TOOL_REPORT, TOOL_SUBMIT,
+    ToolError, run_assemble, run_check, run_discover, run_init, run_next, run_probe,
+    run_register_route, run_renew, run_report, run_submit, success_result,
 };
 
 /// Errors returned while serving the stdio MCP transport.
@@ -188,7 +189,7 @@ impl NascaServer {
     /// Lease the next batch of pending tasks with source spans and schema index.
     #[tool(
         name = "nasca_next",
-        description = "Lease the next batch of pending tasks with source spans and the verified schema $ref index. Optional kind filters schema|route|requeue; batch defaults to 1."
+        description = "Lease the next batch of pending tasks with source spans and the verified schema $ref index. Optional kind filters schema|route|requeue; batch defaults to 1; lease_secs sets the lease TTL in seconds (1..=86400, default 300). Each task returns claimed_at, lease_ttl_secs, and lease_expires_at."
     )]
     async fn nasca_next(&self, params: Parameters<NextArgs>) -> Result<CallToolResult, ToolError> {
         let result = run_next(&self.repo_root, &params.0)?;
@@ -211,13 +212,26 @@ impl NascaServer {
     /// Verify citations for a DraftFragment payload and store kept elements.
     #[tool(
         name = "nasca_submit",
-        description = "Verify citations in a DraftFragment JSON payload (object or JSON string) for a claim_id from nasca_next, store kept elements, log drops, and return counts. When dropped > 0 the task stays claimed under the same claim_id (task_status \"claimed\") so the corrected fragment can be resubmitted; dropped == 0 marks it done."
+        description = "Verify citations in a DraftFragment JSON payload (object or JSON string) for a claim_id from nasca_next, store kept elements, log drops, and return counts plus lease_expires_at. Every submit refreshes claimed_at using the task's lease. When dropped > 0 the task stays claimed under the same claim_id (task_status \"claimed\") so the corrected fragment can be resubmitted; dropped == 0 marks it done."
     )]
     async fn nasca_submit(
         &self,
         params: Parameters<SubmitArgs>,
     ) -> Result<CallToolResult, ToolError> {
         let result = run_submit(&self.repo_root, &params.0)?;
+        success_result(&result)
+    }
+
+    /// Refresh claimed_at for tasks still claimed under a claim id.
+    #[tool(
+        name = "nasca_renew",
+        description = "Refresh claimed_at for every task still claimed under claim_id and return task_ids, claimed_at, lease_ttl_secs, and lease_expires_at. Optional lease_secs (1..=86400) also replaces the lease TTL; omit it to keep the lease the tasks were claimed with. Fails with claim_not_active when the claim id has no claimed tasks (invalid, completed, or expired/reclaimed)."
+    )]
+    async fn nasca_renew(
+        &self,
+        params: Parameters<RenewArgs>,
+    ) -> Result<CallToolResult, ToolError> {
+        let result = run_renew(&self.repo_root, &params.0)?;
         success_result(&result)
     }
 
@@ -342,6 +356,7 @@ impl ServerHandler for NascaServer {
             TOOL_NEXT => dispatch!(NextArgs, nasca_next),
             TOOL_REGISTER_ROUTE => dispatch!(RegisterRouteArgs, nasca_register_route),
             TOOL_SUBMIT => dispatch!(SubmitArgs, nasca_submit),
+            TOOL_RENEW => dispatch!(RenewArgs, nasca_renew),
             TOOL_ASSEMBLE => dispatch!(AssembleArgs, nasca_assemble),
             TOOL_CHECK => dispatch!(CheckArgs, nasca_check),
             TOOL_PROBE => dispatch!(ProbeArgs, nasca_probe),
@@ -498,7 +513,7 @@ __MAX_TASKS_ARGUMENT__
 
 Workflow:
 1. Initialize if needed. If any tool reports workspace_not_initialized, call nasca_init with {} to initialize the server's configured repository root. Then call nasca_discover with the include argument above (or your own scoped globs).
-2. Loop on nasca_next. Call nasca_next with {} or optional {"kind":"schema"|"route"|"requeue","batch":1}. Nasca claims schema tasks before route tasks, so finish shared component schemas before route fragments that reference them. Each task carries task_id, kind, target_key, claim_id, source_kind (schema tasks only), self-contained source_spans (file/start_line/end_line/snippet for declaration, route, handler, property, and nearby schema spans), and schema_index (verified component schema names available for schema_ref). Stop when the returned tasks list is empty / remaining_counts.total is 0, or when you reach max_tasks if supplied.
+2. Loop on nasca_next. Call nasca_next with {} or optional {"kind":"schema"|"route"|"requeue","batch":1,"lease_secs":300}. lease_secs sets the lease TTL in seconds (1..=86400, default 300). Nasca claims schema tasks before route tasks, so finish shared component schemas before route fragments that reference them. Each task carries task_id, kind, target_key, claim_id, source_kind (schema tasks only), self-contained source_spans (file/start_line/end_line/snippet for declaration, route, handler, property, and nearby schema spans), schema_index (verified component schema names available for schema_ref), lease_ttl_secs, and lease_expires_at. Stop when the returned tasks list is empty / remaining_counts.total is 0, or when you reach max_tasks if supplied.
 3. Read the source and draft a typed DraftFragment JSON object. Use the source_spans excerpts and read the real source files when needed; do not guess behavior.
    - Schema task (shared component schema): {"kind":"schema","task_id":"schema:<Name>","name":"<Name>","source_kind":"deterministic_static|llm_draft (copy the task payload value exactly)","citation":{"file":"...","start_line":N,"end_line":N,"snippet":"..."},"description":"optional inferred text","properties":{"<field>":{"schema_type":"string|integer|number|boolean|array|object|null","required":true,"citation":{"file":"...","start_line":N,"end_line":N,"snippet":"..."},"description":"optional","properties":{},"items":null}}}. source_kind MUST match the task payload exactly (a mismatch fails with source_kind_mismatch); never claim deterministic_static for an LLM draft.
    - Route task (operation): {"kind":"route","task_id":"route:<METHOD> <path>","method":"GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS","path":"/...","transport":"http|sse|websocket|static_fallback","operation_citation":{...route span...},"handler_citation":{...handler span...},"summary":"optional","description":"optional","security":{"scheme":"bearer|api_key|basic|digest|oauth2|openIdConnect","name":"...","header_name":"optional","citation":{...auth guard...}},"parameters":[{"name":"...","in":"query|path|header|cookie","required":true,"schema_type":"string","citation":{...}}],"request_body":{"content_type":"application/json","schema_ref":"<name from schema_index> (OR inline properties, never both)","citation":{...}},"responses":{"200":{"content_type":"application/json","schema_ref":"<name from schema_index> (OR inline properties, never both)","headers":{},"citation":{...}}}}. security, request_body, summary, and description are optional; responses must not be empty. Use exactly one of schema_ref or inline properties per body/response, never both.
@@ -510,7 +525,7 @@ Workflow:
    - Status codes: 200 may cite an explicit 200/status symbol OR an adapter implicit-OK marker (for example Json(, IntoResponse, (StatusCode::OK, self.json(, self.json_message(, web.Response(). Non-200 statuses (201, 204, 400, 401, 404, 422, ...) MUST cite the numeric literal or the framework status symbol (for example StatusCode::CREATED or HTTPStatus.NOT_FOUND); implicit-OK markers never justify non-200 codes.
    - security must cite the actual auth guard, middleware call, or requires_auth declaration.
    - summary and description are optional inferred free text with no citation; they are kept as inferred only when attached to a parent element that passed verification.
-5. Submit and handle drops. Call nasca_submit with {"claim_id":"<claim_id from nasca_next>","fragment":<DraftFragment object>}. The result reports proposed/kept/dropped counts, task_status ("done" or "claimed"), kept_elements, and drops[] with pointer, element_kind, drop_reason (fileMissing, rangeInvalid, spanTooWide, snippetMismatch, anchorMismatch), and citation. If dropped > 0, task_status is "claimed": the task stays claimed under the same claim_id, the partial verified fragment and drops are stored, and you must inspect every drop reason, fix the citation against the real source, and resubmit the corrected fragment with the SAME claim_id (no nasca_next re-claim; only if the lease expired and a resubmit fails with task_not_claimed, claim the task again with nasca_next). Never fabricate citations or smuggle symbols to make a drop pass; omit an element only when the code truly does not support it. When dropped == 0, task_status is "done" and the task is complete.
+5. Submit and handle drops. Call nasca_submit with {"claim_id":"<claim_id from nasca_next>","fragment":<DraftFragment object>}. Every submit refreshes claimed_at with the task's lease TTL; the result reports proposed/kept/dropped counts, task_status ("done" or "claimed"), lease_expires_at, kept_elements, and drops[] with pointer, element_kind, drop_reason (fileMissing, rangeInvalid, spanTooWide, snippetMismatch, anchorMismatch), and citation. If dropped > 0, task_status is "claimed": the task stays claimed under the same claim_id, the partial verified fragment and drops are stored, and you must inspect every drop reason, fix the citation against the real source, and resubmit the corrected fragment with the SAME claim_id (no nasca_next re-claim; only if the lease expired and a resubmit fails with task_not_claimed, claim the task again with nasca_next). For long drafting you can heartbeat with nasca_renew {"claim_id":"..."} and optional lease_secs. Never fabricate citations or smuggle symbols to make a drop pass; omit an element only when the code truly does not support it. When dropped == 0, task_status is "done" and the task is complete.
 6. Missing or dynamic routes. If adapters missed a route or the framework is unsupported, call nasca_register_route with {"method":"...","path":"/...","file":"...","start_line":N,"end_line":N,"snippet":"..."} plus optional handler_file/handler_start_line/handler_end_line/handler_snippet and transport (http, sse, websocket, static_fallback). Its operation citation goes through the same citation gate, and it refuses duplicates or routes already found deterministically. Then claim the new route task with nasca_next and draft it normally.
 7. Repeat the claim -> read spans -> draft -> submit cycle until no pending schema, route, or requeue tasks remain (respecting max_tasks if supplied).
 8. Assemble and report. Call nasca_assemble with {} to write openapi.yaml plus the evidence.json sidecar (under the repository root), or with {"inline_evidence":true} to attach x-evidence extensions inside openapi.yaml. Optional arguments: out (relative directory confined to the repository root, created if missing), title, api_version, server (single URL string or array; persisted in workspace meta and reused on later assemblies), and force (overwrite existing foreign openapi.yaml/evidence.json; without it foreign files fail with foreign_output). Then call nasca_report for route coverage, drop rate, evidence mix, hygiene, and probe stats. Optionally call nasca_check with {} to run vimanam surface on openapi.yaml (assembled on demand if missing) and enqueue requeue tasks for hygiene findings; the binary is resolved from the server's --vimanam-bin, NASCA_VIMANAM_BIN, or PATH (an explicit vimanam argument may only be exactly `vimanam` or exactly the server-configured binary) and capability is probed at runtime, so when vimanam is missing, lacks a functional surface subcommand, or surface is unavailable it returns a successful degraded status with a warning and zero requeues. Optionally call nasca_probe with {"config":"nasca.probe.toml"} (or your plan path) to run a live probe plan; it returns the same structured summary as `nasca probe --json`, upgrades confirmed elements to observed(n), and enqueues requeue tasks for mismatches (remote hosts require both allow_remote and confirm_remote, and only when the server was started with --allow-remote-probes; otherwise the call fails with remote_not_permitted).
@@ -605,6 +620,7 @@ mod tests {
             "nasca_next",
             "DraftFragment",
             "nasca_submit",
+            "nasca_renew",
             "nasca_register_route",
             "nasca_assemble",
             "nasca_report",
@@ -713,6 +729,7 @@ mod tests {
             "nasca_next",
             "DraftFragment",
             "nasca_submit",
+            "nasca_renew",
             "nasca_register_route",
             "nasca_assemble",
             "nasca_report",

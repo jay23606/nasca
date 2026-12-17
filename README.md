@@ -110,9 +110,10 @@ Serve the same operations over newline-delimited JSON-RPC 2.0 on stdio
 
 This generic shape maps into `nexus claude`, `nexus codex`, and
 `nexus opencode`. Tools: `nasca_init`, `nasca_discover`, `nasca_next`,
-`nasca_register_route`, `nasca_submit`, `nasca_assemble`, `nasca_check`,
-`nasca_probe`, `nasca_report`. Built-in prompt: `nasca_spec_repo` (optional
-arguments `include` globs and `max_tasks`). The thin skill wrapper lives at
+`nasca_register_route`, `nasca_submit`, `nasca_renew`, `nasca_assemble`,
+`nasca_check`, `nasca_probe`, `nasca_report`. Built-in prompt: `nasca_spec_repo`
+(optional arguments `include` globs and `max_tasks`). The thin skill wrapper
+lives at
 [`skills/nasca/SKILL.md`](skills/nasca/SKILL.md).
 
 ## Documentation
@@ -199,12 +200,14 @@ Full report: [Home Assistant benchmark](https://vimanam.dev/nasca/benchmarks/hom
 2. **Discover** — adapters (`rust-axum`, `python-ha`) enqueue shared schema
    tasks, route tasks, and exclusions; `--include` globs scope large repos and
    test code is excluded by default (`--include-tests` opts in).
-3. **Next** — claims a batch with a lease, `source_spans`, and the verified
-   `$ref` schema index; schemas are claimed before routes.
+3. **Next** — claims a batch with a configurable lease (`--lease-secs`,
+   default 300s), `source_spans`, and the verified `$ref` schema index;
+   schemas are claimed before routes.
 4. **Draft + submit** — agents draft typed `DraftFragment` JSON; the citation
    gate verifies repo confinement, range and 16-line span cap
    (`end_line - start_line <= 15`), verbatim snippet, comment stripping, and
-   element anchors, logging drops and keeping failed tasks claimed for retry.
+   element anchors, logging drops and keeping failed tasks claimed for retry
+   (each submit refreshes the lease; `renew` heartbeats long drafts).
 5. **Assemble** — the sole emitter writes OpenAPI 3.1.0 `openapi.yaml` and
    `evidence.json` (optional `--inline-evidence` adds `x-evidence`).
 6. **Verify** — `nasca report` summarizes coverage and evidence;

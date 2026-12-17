@@ -204,8 +204,9 @@ inferred description).
 <Aside type="note" title="Drops keep the task claimed">
 If `submit` reports drops, the task stays claimed under the same `claim_id`:
 fix the dropped citations against the real source and resubmit with that same
-`--claim-id`. No new `nasca next` is needed. A drop-heavy submission still
-stores the kept elements and records the drops, so
+`--claim-id`. No new `nasca next` is needed, and each resubmit refreshes the
+lease (or heartbeat with `nasca renew --claim-id`). A drop-heavy submission
+still stores the kept elements and records the drops, so
 `proposed = kept + dropped` is always accounted for.
 </Aside>
 
@@ -300,7 +301,7 @@ fragments without shelling out. Configure a generic MCP server entry:
 }
 ```
 
-The server exposes nine `nasca_*` tools plus the `nasca_spec_repo` prompt and
+The server exposes ten `nasca_*` tools (including `nasca_renew`) plus the `nasca_spec_repo` prompt and
 returns the same JSON payloads as `nasca --json`. See the
 [CLI and MCP reference](./cli-and-mcp.mdx) for every flag, payload shape,
 the MCP tool table and prompt arguments, workspace lifecycle, and the Vimanam
@@ -308,7 +309,7 @@ configuration rules.
 
 ## Next steps
 
-- [CLI and MCP reference](./cli-and-mcp.mdx) — all ten subcommands, error
+- [CLI and MCP reference](./cli-and-mcp.mdx) — all of the CLI subcommands, error
   envelopes, MCP tools and prompt, Vimanam selection.
 - [README](../README.md) — overview, evidence grades, and live scorecards.
 - [Kindread benchmark](./benchmarks/kindread.mdx) and

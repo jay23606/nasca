@@ -27,7 +27,7 @@ Exit codes:
 |---|---|
 | `0` | Success, including clean degradation from `nasca check` and probe mismatch results from `nasca probe`. |
 | `1` | Runtime or application error (`AppError` or CLI I/O failure). Human mode prints `nasca: <message>` to stderr; with `--json`, stdout stays empty and stderr receives one JSON object. |
-| `2` | Clap usage/validation error: unknown flag or subcommand, missing required argument, invalid `--kind`, `--batch` below 1, `--timeout-secs` below 1, invalid `--transport`, partial handler citation flags, and so on. |
+| `2` | Clap usage/validation error: unknown flag or subcommand, missing required argument, invalid `--kind`, `--batch` below 1, `--lease-secs` outside `1..=86400`, `--timeout-secs` below 1, invalid `--transport`, partial handler citation flags, and so on. |
 
 The JSON error envelope on stderr (CLI) and in MCP tool errors is:
 
@@ -44,7 +44,7 @@ With `--json`, usage errors use the code `usage_error` alongside exit code
 `2`; runtime errors use the stable snake_case codes mapped from `AppError`:
 `store_error`, `io_error`, `json_error`, `payload_error`, `adapter_error`,
 `invalid_glob_pattern`, `workspace_not_open`, `emit_error`, `citation_error`,
-`task_not_found`, `task_not_claimed`, `source_kind_mismatch`,
+`task_not_found`, `task_not_claimed`, `claim_not_active`, `source_kind_mismatch`,
 `invalid_stored_fragment`, `register_route_error`, `probe_error`,
 `probe_run_error`, `check_error`, `stale_citations`, `concurrent_modification`,
 `foreign_output`, `invalid_server_url`, and `invalid_arguments` (blank
@@ -200,7 +200,7 @@ exclusion entry counted by reason, including `test_code` source exclusions and
 route exclusions), and `tasks_total` (total task rows in the workspace after
 discovery, including route exclusions but not test-code exclusions).
 
-### `nasca next [--kind schema|route|requeue] [--batch N]`
+### `nasca next [--kind schema|route|requeue] [--batch N] [--lease-secs N]`
 
 Lease the next batch of pending tasks with self-contained source spans and the
 verified `$ref` schema index.
@@ -208,9 +208,13 @@ verified `$ref` schema index.
 **Flags:** `--kind` optionally filters to `schema`, `route`, or `requeue`. With
 no `--kind`, claiming follows strict priority waves: schema tasks first, then
 route tasks, then requeue tasks, returning the first non-empty wave. `--batch`
-defaults to `1` and must be at least `1` (otherwise exit `2`). Each claim
-carries a lease TTL (`lease_ttl_secs: 300` in current workspaces) so stale
-claims can be reclaimed. A malformed stored task payload returns
+defaults to `1` and must be at least `1` (otherwise exit `2`). `--lease-secs`
+sets the lease TTL in seconds; it defaults to `300` and must be between `1` and
+`86400` (otherwise exit `2`). The chosen TTL is persisted on each claimed task
+so stale checks, submit refreshes, and renewals use that same lease. Each
+claim carries `lease_ttl_secs` and `lease_expires_at`
+(`claimed_at + lease_secs`, fixed-width ISO-8601 UTC) so stale claims can be
+reclaimed and agents can plan. A malformed stored task payload returns
 `payload_error` after the whole batch is released back to `pending`.
 
 **Human output:**
@@ -218,6 +222,7 @@ claims can be reclaimed. A malformed stored task payload returns
 ```text
 claim id: claim-...
 claimed tasks: 1
+lease expires: 2026-12-17T04:05:27Z
   - schema RunSummary (schema:RunSummary)
 remaining: schema=0 route=1 requeue=0 total=1
 ```
@@ -227,6 +232,7 @@ remaining: schema=0 route=1 requeue=0 total=1
 ```json
 {
   "claim_id": "claim-...",
+  "lease_expires_at": "2026-12-17T04:05:27Z",
   "tasks": [
     {
       "task_id": "schema:RunSummary",
@@ -238,6 +244,7 @@ remaining: schema=0 route=1 requeue=0 total=1
       "claim_id": "claim-...",
       "claimed_at": "2026-12-17T04:00:27Z",
       "lease_ttl_secs": 300,
+      "lease_expires_at": "2026-12-17T04:05:27Z",
       "source_spans": {
         "declaration_span": {
           "file": "src/server.rs",
@@ -274,17 +281,17 @@ remaining: schema=0 route=1 requeue=0 total=1
 
 **Field shapes:**
 
-- `NextBatch`: `claim_id`, `tasks` (array of claim payloads),
-  `remaining_counts` (`schema`, `route`, `requeue`, `total` pending counts
-  after this claim).
+- `NextBatch`: `claim_id`, `lease_expires_at` (absent when the batch is empty),
+  `tasks` (array of claim payloads), `remaining_counts` (`schema`, `route`,
+  `requeue`, `total` pending counts after this claim).
 - `ClaimPayload`: `task_id`, `kind` (`schema`, `route`, or `requeue`),
   `target_key` (schema name or `METHOD /path`), `transport` (nullable),
   `discovery_source` (e.g. `adapter_static`, `agent_registered`),
   `source_kind` (present on schema tasks: `deterministic_static` or
-  `llm_draft`), `claim_id`, `claimed_at`, `lease_ttl_secs`, optional
-  `security`, optional `view_name`, optional `requeue` (full `RequeuePayload`
-  for requeue tasks), `canonical_task_id`, `canonical_kind`, `source_spans`,
-  and `schema_index`.
+  `llm_draft`), `claim_id`, `claimed_at`, `lease_ttl_secs`,
+  `lease_expires_at`, optional `security`, optional `view_name`, optional
+  `requeue` (full `RequeuePayload` for requeue tasks), `canonical_task_id`,
+  `canonical_kind`, `source_spans`, and `schema_index`.
 - `source_spans`: `route_span`, `handler_span`, `declaration_span`,
   `property_spans` (map keyed by property name), optional `property_metadata`
   (map keyed by effective wire name carrying `rust_name`, `wire_name`,
@@ -317,11 +324,14 @@ conservation `proposed == kept + dropped`. Drop reasons are exact spellings:
 `fileMissing`, `rangeInvalid`, `spanTooWide`, `snippetMismatch`, and
 `anchorMismatch`.
 
-**Task status after submit:** `task_status` is `done` when `dropped == 0`. When
-`dropped > 0`, `task_status` is `claimed`: the partial verified fragment and
-drops were still stored, and the task remains claimed under the same
-`claim_id` lease so the corrected fragment can be resubmitted with the same
-`--claim-id` and no new `next` call.
+**Task status after submit:** every submission under a valid claim refreshes
+`claimed_at` to the submission time using the task's persisted `lease_secs`
+and returns the new `lease_expires_at`, so a fix-and-resubmit loop extends the
+lease. `task_status` is `done` when `dropped == 0`. When `dropped > 0`,
+`task_status` is `claimed`: the partial verified fragment and drops were
+still stored, and the task remains claimed under the same `claim_id` lease so
+the corrected fragment can be resubmitted with the same `--claim-id` and no
+new `next` call.
 
 **Human output:**
 
@@ -334,6 +344,7 @@ proposed: 4
 kept: 4
 dropped: 0
 task status: done
+lease expires: 2026-12-17T04:05:27Z
 ```
 
 When `task_status` is `claimed`, human output also prints a note explaining
@@ -353,6 +364,7 @@ four entries):**
   "kept": 4,
   "dropped": 0,
   "task_status": "done",
+  "lease_expires_at": "2026-12-17T04:05:27Z",
   "kept_elements": [
     {
       "pointer": "/components/schemas/RunSummary",
@@ -372,10 +384,47 @@ four entries):**
 
 Fields: `task_id`, `claim_id`, `kind` (`schema` or `route`), `target_key`,
 `proposed`, `kept`, `dropped`, `task_status` (`done` or `claimed`),
-`kept_elements` (each with `pointer`, `element_kind`, `evidence` spelling such
-as `static`, `cited`, `inferred`, or `observed:N`, and optional `citation`),
-and `drops` (each with `pointer`, `element_kind`, `drop_reason`, and optional
-`citation`).
+`lease_expires_at`, `kept_elements` (each with `pointer`, `element_kind`,
+`evidence` spelling such as `static`, `cited`, `inferred`, or `observed:N`,
+and optional `citation`), and `drops` (each with `pointer`, `element_kind`,
+`drop_reason`, and optional `citation`).
+
+### `nasca renew --claim-id ID [--lease-secs N]`
+
+Refresh `claimed_at` for every task still claimed under `ID` (for example
+while drafting a long fragment) without changing task status.
+
+**Flags:** `--claim-id ID` is required. `--lease-secs N` optionally replaces
+the tasks' lease TTL with `N` seconds between `1` and `86400` (otherwise exit
+`2`); omit it to keep the lease TTL the tasks were claimed with. A claim id
+with no tasks still in `claimed` status (unknown, completed, released, or
+already reclaimed/expired, or with no still-claimed tasks) fails with
+`claim_not_active` (exit `1`). An expired lease that no other claimer has
+reclaimed yet is still `claimed`: `submit` succeeds and refreshes it, while
+`renew` refuses it once `claimed_at + lease_secs <= now`.
+
+**Human output:**
+
+```text
+claim id: claim-...
+renewed tasks: 1
+  schema:RunSummary
+lease secs: 300
+claimed at: 2026-12-17T04:04:00Z
+lease expires: 2026-12-17T04:09:00Z
+```
+
+**`--json` payload (`RenewResult`):**
+
+```json
+{
+  "claim_id": "claim-...",
+  "task_ids": ["schema:RunSummary"],
+  "claimed_at": "2026-12-17T04:04:00Z",
+  "lease_ttl_secs": 300,
+  "lease_expires_at": "2026-12-17T04:09:00Z"
+}
+```
 
 ### `nasca verify`
 
@@ -953,11 +1002,11 @@ the guided workflow. Every tool exposes an object `inputSchema`.
   always opens the configured root, so a nested `repo` creates a separate
   workspace that other tools do not target.
 - **Other tools open an existing workspace only.** `nasca_discover`,
-  `nasca_next`, `nasca_register_route`, `nasca_submit`, `nasca_assemble`,
-  `nasca_check`, `nasca_probe`, and `nasca_report` call `App::open` against
-  the existing `.nasca/state.db`. When the workspace is missing, they return
-  a structured `workspace_not_initialized` tool error telling the caller to
-  run `nasca_init`; they do not auto-initialize.
+  `nasca_next`, `nasca_register_route`, `nasca_submit`, `nasca_renew`,
+  `nasca_assemble`, `nasca_check`, `nasca_probe`, and `nasca_report` call
+  `App::open` against the existing `.nasca/state.db`. When the workspace is
+  missing, they return a structured `workspace_not_initialized` tool error
+  telling the caller to run `nasca_init`; they do not auto-initialize.
 - **CLI difference:** CLI subcommands other than `nasca init` call
   `App::open` through `Store::open_workspace`, which creates `.nasca/state.db`
   and its schema on demand without a pinned `meta` row. Only `nasca init` pins
@@ -992,26 +1041,29 @@ Malformed or invalid arguments use the code `invalid_arguments`; a missing
 workspace uses `workspace_not_initialized`; a remote probe request refused by
 the server-start policy uses `remote_not_permitted`; application errors use the same
 snake_case codes as CLI `--json` (for example `io_error`, `payload_error`,
-`task_not_claimed`, `register_route_error`, `probe_error`, `probe_run_error`,
-`check_error`, `foreign_output`, `invalid_server_url`). Unknown tool names and malformed JSON-RPC requests remain
+`task_not_claimed`, `claim_not_active`, `register_route_error`, `probe_error`,
+`probe_run_error`, `check_error`, `foreign_output`, `invalid_server_url`).
+Unknown tool names and malformed JSON-RPC requests remain
 protocol-level errors (`invalidParams`, JSON-RPC code `-32602`), not tool
 errors.
 
 ### Tools
 
-All nine tools are wired to the real application service layer, including
+All ten tools are wired to the real application service layer, including
 `nasca_check` (which runs the real `vimanam surface` hygiene check and
-degrades cleanly for a missing or incompatible binary) and `nasca_probe`
-(which executes the configured probe plan). Each tool's success payload is the
-same payload as the corresponding CLI `--json` result.
+degrades cleanly for a missing or incompatible binary), `nasca_probe`
+(which executes the configured probe plan), and `nasca_renew` (which refreshes
+active claim leases). Each tool's success payload is the same payload as the
+corresponding CLI `--json` result.
 
 | Tool | Arguments (all optional unless marked) | Success payload | Notes |
 |---|---|---|---|
 | `nasca_init` | `repo` string (must be a relative path inside the configured root), `repin` boolean default `false` | `InitResult` | Explicit workspace initialization; calls `App::init_with_options` on the configured root by default. Drift (`meta.git_commit` != `HEAD`) is reported and keeps the old pin unless `repin` is true. In a git work tree it also appends `.nasca/` to the `info/exclude` file of the enclosing git repository (reported as `git_exclude`, with an absolute `path` whose git directory is canonicalized). That file is outside the configured root when, for example, the root is not the top of its own repository: a subdirectory of a work tree (for example `nasca mcp --repo services/api` in a monorepo), a linked worktree, or a submodule. The repository's own `.git` (a `.git` file, `.git/commondir`, or a symlinked `.git`) decides which git directory that is, so a crafted repository can point it at another git directory; only the `.nasca/` line is appended there, and `path` reports where. If `info/` or `info/exclude` is a symbolic link (or not a directory or regular file), nothing is written and `git_exclude` is `failed`. Apart from creating a missing `info/` directory, this append to the file at the reported `path` is the only `nasca_init` write outside `.nasca/`. |
 | `nasca_discover` | `include` array of strings, `include_tests` boolean default `false` | `DiscoverSummary` | Empty `include` scans the whole repository; same glob semantics as `nasca discover --include`. Test code is excluded with reason `test_code` by default; set `include_tests: true` to scan it (same as `nasca discover --include-tests`). |
-| `nasca_next` | `kind` (`schema`, `route`, or `requeue`), `batch` integer default `1` | `NextBatch` | Schema tasks are claimed before routes unless `kind` filters; `batch: 0` returns `invalid_arguments`. |
+| `nasca_next` | `kind` (`schema`, `route`, or `requeue`), `batch` integer default `1`, `lease_secs` integer default `300` (`1..=86400`) | `NextBatch` | Schema tasks are claimed before routes unless `kind` filters; `batch: 0` or an out-of-range/non-integer `lease_secs` returns `invalid_arguments`; payloads include `lease_ttl_secs` and `lease_expires_at`. |
 | `nasca_register_route` | Required: `method`, `path`, `file`, `start_line`, `end_line`, `snippet`. Optional: `handler_file`, `handler_start_line`, `handler_end_line`, `handler_snippet` (all four together), `transport` (`http`, `sse`, `websocket`, `static_fallback`; alias `static-fallback`) | `RegisterRouteResult` | Same citation gate and duplicate/override checks as the CLI; partial handler citation fields or non-positive line values return `invalid_arguments`. |
-| `nasca_submit` | Required: `claim_id` string, `fragment` (DraftFragment JSON object or a string containing the fragment JSON) | `SubmitResult` | Non-object/non-string `fragment` returns `invalid_arguments`; drops keep the task claimed under `claim_id` with `task_status: "claimed"`. |
+| `nasca_submit` | Required: `claim_id` string, `fragment` (DraftFragment JSON object or a string containing the fragment JSON) | `SubmitResult` | Non-object/non-string `fragment` returns `invalid_arguments`; every valid-claim submit refreshes `claimed_at` with the task's lease and returns `lease_expires_at`; drops keep the task claimed under `claim_id` with `task_status: "claimed"`. |
+| `nasca_renew` | Required: `claim_id` string. Optional: `lease_secs` integer (`1..=86400`) | `RenewResult` | Refreshes `claimed_at` for tasks still claimed under `claim_id`, optionally replacing their lease TTL; out-of-range `lease_secs` returns `invalid_arguments`; no claimed tasks under the id returns `claim_not_active`. |
 | `nasca_assemble` | `inline_evidence` boolean default `false`, `strict` boolean default `false`, `out` string (relative, confined to the configured root; escaping symlinks rejected), `title` string, `api_version` string, `server` string or array of strings, `force` boolean default `false` | `AssembleResult` | Re-verifies stored citations and writes `openapi.yaml` and `evidence.json` (default: configured repository root; `out` selects and creates another root-confined directory); refuses foreign outputs with `foreign_output` unless `force` is true; persists `title`/`api_version`/`server` in workspace metadata and reuses them on later assemblies; blank `title`/`api_version` return `invalid_arguments`; stale citations warn/drop/requeue by default or fail with `stale_citations` when `strict` is true. Invalid server URLs (including whitespace/control characters and `http:///host` forms) return `invalid_server_url`. |
 | `nasca_check` | `spec` string, `vimanam` string, `timeout_secs` integer at least `1` | `CheckResult` | Runs the real external `vimanam surface` check; empty `spec`/`vimanam` or zero `timeout_secs` returns `invalid_arguments`. `spec` must be a relative path inside the configured repository root: absolute paths and `..` return `invalid_arguments` (the CLI `--spec` still accepts absolute paths). `vimanam` may be omitted, exactly `vimanam`, or exactly the server-configured binary (`nasca mcp --vimanam-bin PATH` or `NASCA_VIMANAM_BIN`); any other value, including other program names and any path, returns `invalid_arguments` (the CLI `--vimanam` still accepts any path or name). Bare names (the default `vimanam`, or a bare configured value) are looked up only in absolute `PATH` directories, never in empty or relative entries. Missing/incompatible binary returns a successful `degraded` result with zero requeues. |
 | `nasca_probe` | `config` string default `nasca.probe.toml`, `allow_remote` boolean, `confirm_remote` boolean, `check_unauthenticated` boolean, `timeout_secs` integer at least `1` | `ProbeAppResult` | Default config resolves against the configured repository root; empty `config` or zero `timeout_secs` returns `invalid_arguments`. `allow_remote` and `confirm_remote` only take effect when the server was started with `nasca mcp --allow-remote-probes`; without it, a call that sets either returns `remote_not_permitted` before any network activity. With it, both are still required to permit a remote base URL. A remote plan without both arguments is refused with `probe_error`; missing auth env is `probe_run_error`. |
@@ -1022,9 +1074,10 @@ same payload as the corresponding CLI `--json` result.
 The server advertises the `prompts` capability. `prompts/list` returns one
 built-in prompt, `nasca_spec_repo`, whose description walks an agent from
 `nasca_init` and `nasca_discover` through `nasca_next`, drafting typed
-`DraftFragment` JSON from `source_spans`, `nasca_submit` and drop-retry loops,
-fallback `nasca_register_route`, `nasca_assemble`, `nasca_report`, and
-optional `nasca_check` and `nasca_probe`.
+`DraftFragment` JSON from `source_spans`, `nasca_submit` and drop-retry loops
+(plus `nasca_renew` for long drafts), fallback `nasca_register_route`,
+`nasca_assemble`, `nasca_report`, and optional `nasca_check` and
+`nasca_probe`.
 
 **Arguments:** two optional string arguments, both `required: false`:
 
