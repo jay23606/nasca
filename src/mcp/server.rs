@@ -165,7 +165,7 @@ impl NascaServer {
     /// an optional repo path) and pin repo root + git SHA.
     #[tool(
         name = "nasca_init",
-        description = "Initialize or refresh the Nasca workspace (.nasca/state.db) and pin repo root, git SHA, and detected adapters. In a git work tree it also appends `.nasca/` to the info/exclude file of the enclosing git repository (reported as git_exclude, with its absolute path) unless .nasca/ is already ignored. It never writes through a symbolic link: if info/ or info/exclude is a symlink, git_exclude is failed and nothing is written. That file can be outside the configured root, for example when the root is a subdirectory of a work tree (a service in a monorepo), a linked worktree, or a submodule; the repository's own .git (a .git file, .git/commondir, or a symlinked .git) decides which git directory is used, so a crafted repository can name another git directory, where only the .nasca/ line is appended and the reported path shows where."
+        description = "Initialize or refresh the Nasca workspace (.nasca/state.db) and pin repo root, git SHA, and detected adapters. Re-initializing a workspace pinned at a different git commit reports drift (previous_commit, current_commit, drifted) and keeps the old pin unless repin is true. In a git work tree it also appends `.nasca/` to the info/exclude file of the enclosing git repository (reported as git_exclude, with its absolute path) unless .nasca/ is already ignored. It never writes through a symbolic link: if info/ or info/exclude is a symlink, git_exclude is failed and nothing is written. That file can be outside the configured root, for example when the root is a subdirectory of a work tree (a service in a monorepo), a linked worktree, or a submodule; the repository's own .git (a .git file, .git/commondir, or a symlinked .git) decides which git directory is used, so a crafted repository can name another git directory, where only the .nasca/ line is appended and the reported path shows where."
     )]
     async fn nasca_init(&self, params: Parameters<InitArgs>) -> Result<CallToolResult, ToolError> {
         let result = run_init(&self.repo_root, &params.0)?;
@@ -224,7 +224,7 @@ impl NascaServer {
     /// Emit OpenAPI 3.1 openapi.yaml and evidence.json from verified fragments.
     #[tool(
         name = "nasca_assemble",
-        description = "Emit OpenAPI 3.1.0 openapi.yaml and evidence.json from verified fragments. Set inline_evidence true to attach x-evidence extensions directly."
+        description = "Re-verify stored citations against the working tree and emit OpenAPI 3.1.0 openapi.yaml and evidence.json (with top-level provenance). By default stale citations are dropped, their tasks requeued, observed grades reset on relocated citations, and remaining valid elements assembled; set strict true to fail with stale_citations instead. Set inline_evidence true to attach x-evidence extensions directly."
     )]
     async fn nasca_assemble(
         &self,

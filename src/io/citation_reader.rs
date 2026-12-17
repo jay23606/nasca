@@ -46,10 +46,12 @@
 //! string literals is deliberate; comment text never survives as code
 //! evidence.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::core::citation::{CitationFacts, DropReason, SourceKind, VerifyResult, verify_element};
 use crate::core::evidence::{ElementKind, Evidence};
@@ -2340,13 +2342,54 @@ impl CitationCheck {
     }
 }
 
+/// One cited file loaded once per reader and reused across citation checks.
+#[derive(Debug)]
+struct CachedSource {
+    resolved: PathBuf,
+    content: Vec<u8>,
+    normalized: Vec<Vec<u8>>,
+}
+
 /// Reads cited spans from a repository, enforcing citation-gate rules 1–4
 /// (repo confinement, line range, span cap, snippet match) and hosting the
 /// rule-5 anchor extension point.
-#[derive(Debug, Clone)]
+///
+/// Successful file reads (raw bytes plus normalized lines) are cached per
+/// cited path for the lifetime of the reader, so re-verification of many
+/// elements in the same file avoids repeated filesystem reads and line
+/// normalization.
+///
+/// # Cache snapshot semantics
+///
+/// The cache is a per-reader snapshot: after the first successful read of a
+/// cited path, later checks through the same reader keep observing those
+/// bytes even if the working-tree file changes. Missing or unreadable files
+/// are never cached. Cloning a reader copies the current cache entries into an
+/// independent cache (later invalidation of one clone does not affect the
+/// other). Call [`CitationReader::invalidate`] for one cited path or
+/// [`CitationReader::clear_cache`] for all paths when reusing a reader across
+/// filesystem changes; a freshly constructed reader starts empty. All cache
+/// access is synchronized by a mutex, so a reader can be shared across threads.
+#[derive(Debug)]
 pub struct CitationReader {
     /// Canonicalized repo root; every cited path must resolve inside it.
     repo_root: PathBuf,
+    /// Successful reads keyed by cited path.
+    cache: Mutex<BTreeMap<String, Arc<CachedSource>>>,
+}
+
+impl Clone for CitationReader {
+    fn clone(&self) -> Self {
+        let cache = self
+            .cache
+            .lock()
+            .map(|entries| entries.clone())
+            .unwrap_or_default();
+        Self {
+            repo_root: self.repo_root.clone(),
+            cache: Mutex::new(cache),
+        }
+    }
 }
 
 impl CitationReader {
@@ -2366,6 +2409,7 @@ impl CitationReader {
         }
         Ok(Self {
             repo_root: canonical,
+            cache: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -2373,6 +2417,27 @@ impl CitationReader {
     #[must_use]
     pub fn repo_root(&self) -> &Path {
         &self.repo_root
+    }
+
+    /// Drop the cached read for one cited repo-relative path, if present.
+    ///
+    /// The next lookup of `cited` re-confines and re-reads the file from the
+    /// working tree. Other cached paths are unaffected. This is a no-op when
+    /// the path is not cached or is already missing.
+    pub fn invalidate(&self, cited: &str) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.remove(cited);
+        }
+    }
+
+    /// Drop every cached source read, so subsequent lookups re-read from the
+    /// working tree. Thread-safe: concurrent readers synchronize on the cache
+    /// mutex. If the mutex was poisoned, this is a no-op and future lookups
+    /// fail closed to fresh reads rather than reusing stale cached data.
+    pub fn clear_cache(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
     }
 
     /// Verify citation-gate rules 1–4 only (crate-internal test helper).
@@ -2569,15 +2634,112 @@ impl CitationReader {
         result
     }
 
+    /// Find other positions in the same confined file where this citation's
+    /// exact normalized snippet text still appears.
+    ///
+    /// Used by assembly re-verification to detect a citation whose code merely
+    /// moved (for example lines were inserted above it). Candidates are
+    /// returned nearest-first relative to the original `start_line`, then by
+    /// ascending line. A snippet wider than the citation gate's span cap or a
+    /// missing/unreadable/escaping file yields no candidates.
+    #[must_use]
+    pub fn relocate_citation(&self, citation: &Citation) -> Vec<Citation> {
+        let Ok(cached) = self.load_source(&citation.file) else {
+            return Vec::new();
+        };
+        let file_lines: Vec<&[u8]> = cached.normalized.iter().map(Vec::as_slice).collect();
+        let snippet_lines = normalized_lines(citation.snippet.as_bytes());
+        if snippet_lines.is_empty() || snippet_lines.len() > file_lines.len() {
+            return Vec::new();
+        }
+        let span_lines = snippet_lines.len();
+        if u32::try_from(span_lines.saturating_sub(1)).unwrap_or(u32::MAX) > MAX_SPAN_LINE_DIFF {
+            return Vec::new();
+        }
+        let mut starts: Vec<u32> = (0..=file_lines.len() - span_lines)
+            .filter(|start| file_lines[*start..*start + span_lines] == snippet_lines[..])
+            .map(|start| u32::try_from(start + 1).unwrap_or(u32::MAX))
+            .collect();
+        let original = citation.start_line;
+        starts.sort_by_key(|start| (start.abs_diff(original), *start));
+        starts
+            .into_iter()
+            .filter(|start| {
+                *start != citation.start_line
+                    || u32::try_from(span_lines).map_or(true, |len| {
+                        citation.end_line != citation.start_line.saturating_add(len - 1)
+                    })
+            })
+            .map(|start| Citation {
+                file: citation.file.clone(),
+                start_line: start,
+                end_line: start.saturating_add(span_lines as u32 - 1),
+                snippet: citation.snippet.clone(),
+            })
+            .collect()
+    }
+
+    /// Current normalized source text occupying the citation's original line
+    /// range, bounded by the file length. Returns `None` when the file is
+    /// missing/unreadable/escaping or the range starts outside the file.
+    #[must_use]
+    pub fn source_span_text(&self, citation: &Citation) -> Option<String> {
+        let cached = self.load_source(&citation.file).ok()?;
+        let total = cached.normalized.len();
+        let start = citation.start_line as usize;
+        if start == 0 || start > total {
+            return None;
+        }
+        let end = (citation.end_line as usize).min(total).max(start);
+        let text = cached.normalized[start - 1..end]
+            .iter()
+            .map(|line| String::from_utf8_lossy(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(text)
+    }
+
+    /// Load (or reuse the cached) resolved file, raw content, and normalized
+    /// lines for one cited path.
+    fn load_source(&self, cited: &str) -> Result<Arc<CachedSource>, CitationFailure> {
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(cited).cloned())
+        {
+            return Ok(cached);
+        }
+        let resolved = self.confine(cited)?;
+        let content = fs::read(&resolved).map_err(|error| CitationFailure::UnreadableFile {
+            resolved: resolved.clone(),
+            kind: error.kind(),
+        })?;
+        let normalized = normalized_lines(&content)
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect();
+        let cached = Arc::new(CachedSource {
+            resolved,
+            content,
+            normalized,
+        });
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.insert(cited.to_owned(), Arc::clone(&cached));
+        }
+        Ok(cached)
+    }
+
     fn check(
         &self,
         citation: &Citation,
         anchor: Option<LanguageAnchorPredicate<'_>>,
     ) -> CitationCheck {
         // Rule 1: repo confinement (absolute paths, `..` traversal,
-        // escaping symlinks, existence and regular-file check).
-        let resolved = match self.confine(&citation.file) {
-            Ok(resolved) => resolved,
+        // escaping symlinks, existence and regular-file check), cached per
+        // cited path by `load_source`.
+        let cached = match self.load_source(&citation.file) {
+            Ok(cached) => cached,
             Err(failure) => {
                 return CitationCheck {
                     facts: CitationFacts {
@@ -2591,28 +2753,11 @@ impl CitationReader {
                 };
             }
         };
-
-        let content = match fs::read(&resolved) {
-            Ok(content) => content,
-            Err(error) => {
-                return CitationCheck {
-                    facts: CitationFacts {
-                        file_exists: false,
-                        range_valid: false,
-                        span_within_cap: false,
-                        snippet_matches: false,
-                        anchor_matches: false,
-                    },
-                    failure: Some(CitationFailure::UnreadableFile {
-                        resolved,
-                        kind: error.kind(),
-                    }),
-                };
-            }
-        };
+        let resolved = &cached.resolved;
+        let content = &cached.content;
 
         // Rule 2: range validity and anti-gaming span cap.
-        let file_lines = normalized_lines(&content);
+        let file_lines: Vec<&[u8]> = cached.normalized.iter().map(Vec::as_slice).collect();
         let total_lines = file_lines.len();
         let start = citation.start_line;
         let end = citation.end_line;
@@ -2683,14 +2828,14 @@ impl CitationReader {
                     .map(|line| String::from_utf8_lossy(line))
                     .collect::<Vec<_>>()
                     .join("\n");
-                let is_rust = is_rust_path(&resolved);
+                let is_rust = is_rust_path(resolved);
                 let language = if is_rust {
                     AnchorLanguage::Rust
                 } else {
                     AnchorLanguage::Python
                 };
                 let stripped = strip_comments(&span_text, is_rust);
-                let full_text = String::from_utf8_lossy(&content);
+                let full_text = String::from_utf8_lossy(content);
                 let anchor_text = if is_rust {
                     let initial_state = string_line_state_before(&full_text, start);
                     mask_multiline_raw_strings(&stripped, &span_text, initial_state)
@@ -7351,5 +7496,88 @@ status = f\"{d[\"404\"]}\"
             result.drop_record().map(|d| d.drop_reason),
             Some(DropReason::AnchorMismatch)
         );
+    }
+
+    #[test]
+    fn citation_reader_caches_normalized_lines_per_cited_path() {
+        let (_dir, reader) = repo_with_file("main.rs", "fn handler() {\n    let x = 1;\n}\n");
+        let citation = Citation {
+            file: "main.rs".to_owned(),
+            start_line: 1,
+            end_line: 1,
+            snippet: "fn handler() {".to_owned(),
+        };
+        assert!(reader.verify_citation(&citation, &|_| true).passed());
+        assert_eq!(reader.cache.lock().expect("cache lock").len(), 1);
+        assert!(reader.verify_citation(&citation, &|_| true).passed());
+        assert_eq!(reader.cache.lock().expect("cache lock").len(), 1);
+        let _ = reader.relocate_citation(&citation);
+        let _ = reader.source_span_text(&citation);
+        assert_eq!(
+            reader.cache.lock().expect("cache lock").len(),
+            1,
+            "relocate/source_span must reuse the cached file"
+        );
+        let missing = Citation {
+            file: "missing.rs".to_owned(),
+            start_line: 1,
+            end_line: 1,
+            snippet: "x".to_owned(),
+        };
+        assert!(!reader.verify_citation(&missing, &|_| true).passed());
+        assert_eq!(
+            reader.cache.lock().expect("cache lock").len(),
+            1,
+            "missing files must not add cache entries"
+        );
+    }
+
+    #[test]
+    fn citation_reader_cache_snapshot_invalidate_and_clear() {
+        let (dir, reader) = repo_with_file("main.rs", "fn handler() {\n    let x = 1;\n}\n");
+        let old = Citation {
+            file: "main.rs".to_owned(),
+            start_line: 1,
+            end_line: 1,
+            snippet: "fn handler() {".to_owned(),
+        };
+        let new = Citation {
+            file: "main.rs".to_owned(),
+            start_line: 1,
+            end_line: 1,
+            snippet: "fn changed() {".to_owned(),
+        };
+        assert!(reader.verify_citation(&old, &|_| true).passed());
+        fs::write(
+            dir.path().join("main.rs"),
+            "fn changed() {\n    let x = 2;\n}\n",
+        )
+        .expect("rewrite fixture");
+
+        // Cached snapshot semantics: the existing reader keeps the old bytes
+        // until explicitly invalidated, and the miss is not cached.
+        assert!(reader.verify_citation(&old, &|_| true).passed());
+        assert!(!reader.verify_citation(&new, &|_| true).passed());
+        assert_eq!(reader.cache.lock().expect("cache lock").len(), 1);
+
+        reader.invalidate("main.rs");
+        assert!(reader.cache.lock().expect("cache lock").is_empty());
+        assert!(!reader.verify_citation(&old, &|_| true).passed());
+        assert!(reader.verify_citation(&new, &|_| true).passed());
+
+        // clear_cache also drops entries; a cloned reader keeps its own copy
+        // of the cache until invalidated independently.
+        let clone = reader.clone();
+        fs::write(dir.path().join("main.rs"), "fn third() {\n}\n").expect("rewrite fixture");
+        assert!(reader.verify_citation(&new, &|_| true).passed());
+        assert!(clone.verify_citation(&new, &|_| true).passed());
+        assert!(clone.verify_citation(&new, &|_| true).passed());
+        reader.clear_cache();
+        assert!(reader.cache.lock().expect("cache lock").is_empty());
+        assert!(!reader.verify_citation(&new, &|_| true).passed());
+        // The clone still has its independent snapshot.
+        assert!(clone.verify_citation(&new, &|_| true).passed());
+        clone.clear_cache();
+        assert!(!clone.verify_citation(&new, &|_| true).passed());
     }
 }

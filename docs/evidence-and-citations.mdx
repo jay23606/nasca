@@ -486,6 +486,71 @@ and surviving route parameter evidence pointers are remapped to their new
 indices. A submission for a requeued target updates the canonical fragment
 row under its canonical task id while completing the claimed requeue row.
 
+## Re-verification and provenance
+
+Citations are verified when a fragment is submitted, and verified again against
+the working tree before assembly. Each `verified_fragments` row records the
+verification provenance in schema v3:
+
+- `verified_commit` — the git `HEAD` SHA at submission time (empty outside git
+  or for rows migrated from older schemas);
+- `nasca_version` — the Nasca version that verified the fragment;
+- `verified_at` — fixed-width UTC timestamp of verification (migrated rows
+  backfill from `updated_at`).
+
+`nasca verify` re-runs the citation gate over every stored kept element without
+writing anything and reports:
+
+- `stale[]` — elements whose citation no longer verifies, with canonical
+  `task_id`, `pointer`, `element_kind`, exact `drop_reason`, and bounded
+  sanitized `old_snippet` / `new_snippet` context;
+- `observed_resets[]` — elements whose exact cited snippet still exists at a
+  unique other line in the same file: the citation is updated to the new line
+  range and an `observed:N` grade resets to `cited`; an ambiguous duplicate
+  snippet (more than one candidate passing the full citation gate) is stale
+  instead of relocated;
+- `requeued_tasks[]` / `requeue_task_ids[]` — the canonical task ids and
+  `requeue:<target_key>` task ids that assembly would enqueue.
+
+`nasca assemble` performs the same check before emission:
+
+- **Default (warn):** stale elements are dropped from `evidence.json` /
+  `kept_element_count`, appended to `drops`, and their canonical tasks are
+  requeued with a payload carrying the drop reason, pointer, element kind, and
+  bounded old/new source excerpts. Remaining valid elements still assemble,
+  and `AssembleResult` exposes `stale`, `observed_resets`, `requeued_tasks`,
+  and `requeue_task_ids`.
+- **`--strict`:** any stale citation fails with `stale_citations` before any
+  output file or store row is written or mutated.
+- **Touched-file optimization:** when the row carries a non-empty
+  `verified_commit` that is an ancestor of `HEAD` and the root is the git
+  work-tree top level, only files changed since that commit (`git diff
+  --no-renames --name-only` plus untracked files) are re-verified. The
+  optimization only skips a row when every cited file is tracked in that
+  commit tree (`git ls-tree -r --name-only <verified_commit>`) and unchanged;
+  untracked/absent cited files, renames (old and new paths both listed),
+  git failures, non-top-level repository roots, non-ancestor commits, and rows
+  with empty `verified_commit` (legacy v2 rows) always fall back to full
+  verification. Re-verification requires every citation fact even for
+  `deterministic_static` schema rows (unlike submission's core
+  deterministic-static exemption). Git scans, source reads, relocation
+  decisions, and output temp staging happen outside the SQLite write lock;
+  only a short database-only `IMMEDIATE` transaction re-reads the current
+  fragment rows and `meta`, verifies the snapshot fingerprint (`updated_at`,
+  `evidence_json`, and other row fields), and applies row updates, drops, and
+  requeues if unchanged. A concurrent modification aborts without overwriting
+  the newer row, retries from a fresh snapshot, and ultimately returns
+  `concurrent_modification` if retries are exhausted. Output files are staged
+  and committed as a pair outside the write lock; output failure leaves the
+  store untouched, a failed store commit restores the previous output pair
+  (or removes a newly created pair), and restore failures are appended to the
+  returned error.
+
+`nasca init` does not silently re-pin an existing workspace whose stored
+`meta.git_commit` differs from `HEAD`. It reports `drifted: true` with
+`previous_commit` / `current_commit` and keeps the old pin; pass
+`nasca init --repin` to accept the new SHA explicitly.
+
 ## `evidence.json` sidecar
 
 `nasca assemble` writes `openapi.yaml` and `evidence.json` atomically as a
@@ -496,6 +561,11 @@ sidecar shape is:
 ```json
 {
   "openapi": "3.1.0",
+  "provenance": {
+    "commit": "<git-sha>",
+    "nasca_version": "0.1.0",
+    "generated_at": "2026-12-17T04:00:21Z"
+  },
   "elements": {
     "/components/schemas/RunSummary": {
       "evidence": "static",
@@ -520,6 +590,11 @@ sidecar shape is:
 }
 ```
 
+- `provenance` is top-level and records the working-tree commit SHA
+  (empty outside git), Nasca version, and assembly timestamp. `generated_at`
+  is wall-clock, so it is the only sidecar field that can differ between
+  repeated assemblies of the same fragments; `openapi.yaml` and the sidecar
+  `elements` map remain deterministic.
 - `elements` is a map keyed by canonical pointer, sorted lexicographically.
 - `evidence` uses the exact grade spellings `inferred`, `cited`, `static`, or
   `observed:<count>`.
@@ -531,7 +606,10 @@ sidecar shape is:
   responses/status codes, headers, security requirements, and lifted security
   schemes. Inferred descriptions are emitted only because their parent was
   emitted.
-- Probe upgrades replace the grade while keeping the original citation.
+- Probe upgrades replace the grade while keeping the original citation unless
+  assembly re-verification finds the exact cited snippet at a new line range,
+  in which case the citation is updated and an `observed:N` grade resets to
+  `cited`.
 
 ### Canonical pointer scheme
 

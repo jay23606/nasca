@@ -28,7 +28,10 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 /// Current schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i32 = 2;
+///
+/// v3 adds per-row verification provenance (`verified_commit`,
+/// `nasca_version`, `verified_at`) to `verified_fragments`.
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// Default lease duration for claimed tasks (five minutes).
 pub const DEFAULT_LEASE_TTL_SECS: i64 = 300;
@@ -65,7 +68,10 @@ CREATE TABLE IF NOT EXISTS verified_fragments (
     fragment_json TEXT NOT NULL,
     evidence_json TEXT NOT NULL,
     kept_element_count INTEGER NOT NULL DEFAULT 1,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    verified_commit TEXT NOT NULL DEFAULT '',
+    nasca_version TEXT NOT NULL DEFAULT '',
+    verified_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS drops (
@@ -151,6 +157,20 @@ impl From<std::io::Error> for StoreError {
 
 /// Result alias for state store operations.
 pub type StoreResult<T> = std::result::Result<T, StoreError>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only seam: the next committed transaction on this thread fails
+    /// before the SQLite commit, exercising output-snapshot compensation.
+    static FAIL_NEXT_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only seam that makes the next transaction's commit fail on this
+/// thread after its closure returns `Ok`, leaving closure writes rolled back.
+#[cfg(test)]
+pub(crate) fn fail_next_commit() {
+    FAIL_NEXT_COMMIT.with(|flag| flag.set(true));
+}
 
 /// Task category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -324,6 +344,14 @@ pub struct VerifiedFragment {
     /// an operation plus its verified parameters, request body, and responses).
     pub kept_element_count: usize,
     pub updated_at: String,
+    /// Git commit SHA of the repository when this fragment was verified
+    /// (empty for rows migrated from pre-v3 schemas).
+    pub verified_commit: String,
+    /// Nasca version that verified this fragment (empty for migrated rows).
+    pub nasca_version: String,
+    /// Fixed-width UTC timestamp when the fragment was verified (backfilled
+    /// from `updated_at` for migrated rows).
+    pub verified_at: String,
 }
 
 /// An append-only dropped-element audit record (`drops` table).
@@ -488,6 +516,33 @@ impl Store {
                  ADD COLUMN kept_element_count INTEGER NOT NULL DEFAULT 1;",
             )?;
         }
+        // Version 2 -> 3 migration: verification provenance per fragment row.
+        // Existing rows are preserved; unknown provenance stays empty and the
+        // verification timestamp backfills from `updated_at`.
+        if !column_exists(&tx, "verified_fragments", "verified_commit")? {
+            tx.execute_batch(
+                "ALTER TABLE verified_fragments
+                 ADD COLUMN verified_commit TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        if !column_exists(&tx, "verified_fragments", "nasca_version")? {
+            tx.execute_batch(
+                "ALTER TABLE verified_fragments
+                 ADD COLUMN nasca_version TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        if !column_exists(&tx, "verified_fragments", "verified_at")? {
+            tx.execute_batch(
+                "ALTER TABLE verified_fragments
+                 ADD COLUMN verified_at TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        tx.execute(
+            "UPDATE verified_fragments
+             SET verified_at = updated_at
+             WHERE verified_at = ''",
+            [],
+        )?;
         if version != SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -733,7 +788,8 @@ impl Store {
             .conn
             .query_row(
                 "SELECT task_id, kind, target_key, fragment_json, evidence_json,
-                        kept_element_count, updated_at
+                        kept_element_count, updated_at, verified_commit, nasca_version,
+                        verified_at
                  FROM verified_fragments WHERE task_id = ?1",
                 params![task_id],
                 fragment_from_row,
@@ -746,7 +802,8 @@ impl Store {
     pub fn list_verified_fragments(&self) -> StoreResult<Vec<VerifiedFragment>> {
         let mut stmt = self.conn.prepare(
             "SELECT task_id, kind, target_key, fragment_json, evidence_json,
-                    kept_element_count, updated_at
+                    kept_element_count, updated_at, verified_commit, nasca_version,
+                    verified_at
              FROM verified_fragments ORDER BY task_id",
         )?;
         let rows = stmt.query_map([], fragment_from_row)?;
@@ -927,6 +984,13 @@ impl Store {
         match f(&mut store_tx) {
             Ok(value) => {
                 let StoreTx { tx } = store_tx;
+                #[cfg(test)]
+                if FAIL_NEXT_COMMIT.with(|flag| flag.replace(false)) {
+                    let _ = tx.rollback();
+                    return Err(StoreError::InvalidValue(
+                        "injected commit failure".to_owned(),
+                    ));
+                }
                 tx.commit()?;
                 Ok(value)
             }
@@ -1042,7 +1106,8 @@ impl StoreTx<'_> {
     pub fn list_verified_fragments(&self) -> StoreResult<Vec<VerifiedFragment>> {
         let mut stmt = self.tx.prepare(
             "SELECT task_id, kind, target_key, fragment_json, evidence_json,
-                    kept_element_count, updated_at
+                    kept_element_count, updated_at, verified_commit, nasca_version,
+                    verified_at
              FROM verified_fragments ORDER BY task_id",
         )?;
         let rows = stmt.query_map([], fragment_from_row)?;
@@ -1076,6 +1141,27 @@ impl StoreTx<'_> {
         Ok(held != 0)
     }
 
+    /// Read the workspace metadata row inside the transaction, if initialized.
+    pub fn get_meta(&self) -> StoreResult<Option<Meta>> {
+        let meta = self
+            .tx
+            .query_row(
+                "SELECT repo_path, git_commit, adapters_json, created_at
+                 FROM meta LIMIT 1",
+                [],
+                |row| {
+                    Ok(Meta {
+                        repo_path: row.get(0)?,
+                        git_commit: row.get(1)?,
+                        adapters_json: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(meta)
+    }
+
     /// Fetch a task by id inside the transaction.
     pub fn get_task(&self, task_id: &str) -> StoreResult<Option<Task>> {
         let task = self
@@ -1097,7 +1183,8 @@ impl StoreTx<'_> {
             .tx
             .query_row(
                 "SELECT task_id, kind, target_key, fragment_json, evidence_json,
-                        kept_element_count, updated_at
+                        kept_element_count, updated_at, verified_commit, nasca_version,
+                        verified_at
                  FROM verified_fragments WHERE task_id = ?1",
                 params![task_id],
                 fragment_from_row,
@@ -1246,15 +1333,19 @@ fn upsert_fragment_on(conn: &Connection, fragment: &VerifiedFragment) -> StoreRe
     conn.execute(
         "INSERT INTO verified_fragments (
              task_id, kind, target_key, fragment_json, evidence_json,
-             kept_element_count, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             kept_element_count, updated_at, verified_commit, nasca_version,
+             verified_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(task_id) DO UPDATE SET
              kind = excluded.kind,
              target_key = excluded.target_key,
              fragment_json = excluded.fragment_json,
              evidence_json = excluded.evidence_json,
              kept_element_count = excluded.kept_element_count,
-             updated_at = excluded.updated_at",
+             updated_at = excluded.updated_at,
+             verified_commit = excluded.verified_commit,
+             nasca_version = excluded.nasca_version,
+             verified_at = excluded.verified_at",
         params![
             fragment.task_id,
             fragment.kind,
@@ -1262,7 +1353,10 @@ fn upsert_fragment_on(conn: &Connection, fragment: &VerifiedFragment) -> StoreRe
             fragment.fragment_json,
             fragment.evidence_json,
             kept_element_count,
-            fragment.updated_at
+            fragment.updated_at,
+            fragment.verified_commit,
+            fragment.nasca_version,
+            fragment.verified_at
         ],
     )?;
     Ok(())
@@ -1367,6 +1461,9 @@ fn fragment_from_row(row: &Row<'_>) -> rusqlite::Result<VerifiedFragment> {
         evidence_json: row.get(4)?,
         kept_element_count,
         updated_at: row.get(6)?,
+        verified_commit: row.get(7)?,
+        nasca_version: row.get(8)?,
+        verified_at: row.get(9)?,
     })
 }
 
@@ -1537,11 +1634,198 @@ mod tests {
             evidence_json: "{}".to_owned(),
             kept_element_count: 4,
             updated_at: format_timestamp(1_000),
+            verified_commit: String::new(),
+            nasca_version: String::new(),
+            verified_at: String::new(),
         };
         store
             .upsert_verified_fragment(&fragment)
             .expect("store fragment after migration");
         assert_eq!(store.count_kept_elements().expect("kept elements"), 4);
+    }
+
+    #[test]
+    fn migrates_full_v2_schema_preserving_all_rows_and_provenance_columns() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("state.db");
+        let conn = Connection::open(&path).expect("open raw db");
+        let legacy_time = format_timestamp(1_234);
+        conn.execute_batch(
+            "CREATE TABLE meta (
+                 repo_path TEXT PRIMARY KEY,
+                 git_commit TEXT NOT NULL,
+                 adapters_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL
+             );
+             CREATE TABLE tasks (
+                 id TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL CHECK (kind IN ('schema', 'route', 'requeue')),
+                 target_key TEXT NOT NULL,
+                 transport TEXT,
+                 discovery_source TEXT,
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'claimed', 'done', 'excluded')),
+                 claim_id TEXT,
+                 claimed_at TEXT,
+                 payload_json TEXT
+             );
+             CREATE INDEX idx_tasks_kind_status ON tasks (kind, status);
+             CREATE INDEX idx_tasks_status_claimed_at ON tasks (status, claimed_at);
+             CREATE TABLE verified_fragments (
+                 task_id TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL,
+                 target_key TEXT NOT NULL,
+                 fragment_json TEXT NOT NULL,
+                 evidence_json TEXT NOT NULL,
+                 kept_element_count INTEGER NOT NULL DEFAULT 1,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE TABLE drops (
+                 id INTEGER PRIMARY KEY,
+                 task_id TEXT NOT NULL,
+                 element_kind TEXT NOT NULL,
+                 pointer TEXT NOT NULL,
+                 drop_reason TEXT NOT NULL,
+                 citation_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL
+             );
+             CREATE INDEX idx_drops_task_id ON drops (task_id);
+             CREATE TRIGGER drops_no_update
+             BEFORE UPDATE ON drops
+             BEGIN
+                 SELECT RAISE(ABORT, 'drops table is append-only');
+             END;
+             CREATE TRIGGER drops_no_delete
+             BEFORE DELETE ON drops
+             BEGIN
+                 SELECT RAISE(ABORT, 'drops table is append-only');
+             END;
+             CREATE TABLE probe_runs (
+                 id INTEGER PRIMARY KEY,
+                 base_url TEXT NOT NULL,
+                 started_at TEXT NOT NULL,
+                 finished_at TEXT,
+                 summary_json TEXT
+             );
+             PRAGMA user_version = 2;",
+        )
+        .expect("create full v2 schema");
+        conn.execute(
+            "INSERT INTO meta (repo_path, git_commit, adapters_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params!["/repo", "oldsha", r#"["rust-axum"]"#, legacy_time],
+        )
+        .expect("seed meta");
+        conn.execute(
+            "INSERT INTO tasks (
+                 id, kind, target_key, transport, discovery_source, status,
+                 claim_id, claimed_at, payload_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                "schema:RunSummary",
+                "schema",
+                "RunSummary",
+                Option::<String>::None,
+                "adapter_static",
+                "pending",
+                Option::<String>::None,
+                Option::<String>::None,
+                Option::<String>::None
+            ],
+        )
+        .expect("seed task");
+        conn.execute(
+            "INSERT INTO verified_fragments (
+                 task_id, kind, target_key, fragment_json, evidence_json,
+                 kept_element_count, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                "schema:RunSummary",
+                "schema",
+                "RunSummary",
+                r#"{"kind":"schema"}"#,
+                r#"{"kept":[]}"#,
+                3,
+                legacy_time
+            ],
+        )
+        .expect("seed v2 fragment row");
+        conn.execute(
+            "INSERT INTO drops (
+                 task_id, element_kind, pointer, drop_reason, citation_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                "schema:RunSummary",
+                "requestField",
+                "/components/schemas/RunSummary/properties/old",
+                "fileMissing",
+                "null",
+                legacy_time
+            ],
+        )
+        .expect("seed drop");
+        conn.execute(
+            "INSERT INTO probe_runs (
+                 base_url, started_at, finished_at, summary_json
+             ) VALUES (?1, ?2, ?3, ?4)",
+            params!["http://127.0.0.1:9", legacy_time, legacy_time, "{}"],
+        )
+        .expect("seed probe run");
+        drop(conn);
+
+        let mut store = Store::open(&path).expect("migrate v2 store");
+        assert_eq!(
+            store.schema_version().expect("schema version"),
+            SCHEMA_VERSION
+        );
+        let meta = store.get_meta().expect("get meta").expect("meta row");
+        assert_eq!(meta.repo_path, "/repo");
+        assert_eq!(meta.git_commit, "oldsha");
+        assert_eq!(meta.adapters_json, r#"["rust-axum"]"#);
+        assert_eq!(meta.created_at, legacy_time);
+        let tasks = store.list_tasks(None, None).expect("list tasks");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "schema:RunSummary");
+        let drops = store.list_drops().expect("list drops");
+        assert_eq!(drops.len(), 1);
+        assert_eq!(
+            drops[0].pointer,
+            "/components/schemas/RunSummary/properties/old"
+        );
+        let runs = store.list_probe_runs().expect("list probe runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].base_url, "http://127.0.0.1:9");
+
+        let rows = store.list_verified_fragments().expect("list migrated rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].task_id, "schema:RunSummary");
+        assert_eq!(rows[0].kept_element_count, 3);
+        assert_eq!(rows[0].updated_at, legacy_time);
+        assert_eq!(rows[0].verified_commit, "");
+        assert_eq!(rows[0].nasca_version, "");
+        assert_eq!(rows[0].verified_at, legacy_time);
+
+        // Append-only drop trigger remains intact after migration.
+        let update = store.conn.execute(
+            "UPDATE drops SET pointer = '/changed' WHERE task_id = 'schema:RunSummary'",
+            [],
+        );
+        assert!(update.is_err(), "drops must stay append-only");
+
+        let mut row = rows[0].clone();
+        row.verified_commit = "abc123".to_owned();
+        row.nasca_version = "0.1.0".to_owned();
+        row.verified_at = format_timestamp(2_000);
+        store
+            .upsert_verified_fragment(&row)
+            .expect("upsert migrated row");
+        let fetched = store
+            .get_verified_fragment("schema:RunSummary")
+            .expect("get")
+            .expect("row");
+        assert_eq!(fetched.verified_commit, "abc123");
+        assert_eq!(fetched.nasca_version, "0.1.0");
+        assert_eq!(fetched.verified_at, format_timestamp(2_000));
+        assert_eq!(fetched.kept_element_count, 3);
     }
 
     #[test]
@@ -1927,6 +2211,9 @@ mod tests {
             evidence_json: r#"{"operation":"cited"}"#.to_owned(),
             kept_element_count: 2,
             updated_at: format_timestamp(1_000),
+            verified_commit: String::new(),
+            nasca_version: String::new(),
+            verified_at: String::new(),
         };
         let drops = vec![
             DropRecord::new(
@@ -2004,6 +2291,9 @@ mod tests {
             evidence_json: r#"{"operation":"cited"}"#.to_owned(),
             kept_element_count: 1,
             updated_at: format_timestamp(1_000),
+            verified_commit: String::new(),
+            nasca_version: String::new(),
+            verified_at: String::new(),
         };
         let drops = vec![DropRecord::new(
             task_id,
@@ -2144,6 +2434,9 @@ mod tests {
             evidence_json: r#"{"operation":"cited"}"#.to_owned(),
             kept_element_count: 2,
             updated_at: format_timestamp(1_000),
+            verified_commit: String::new(),
+            nasca_version: String::new(),
+            verified_at: String::new(),
         };
         store
             .upsert_verified_fragment(&first)
@@ -2216,6 +2509,9 @@ mod tests {
                 .to_owned(),
             kept_element_count: 3,
             updated_at: format_timestamp(1_000),
+            verified_commit: String::new(),
+            nasca_version: String::new(),
+            verified_at: String::new(),
         };
         store
             .upsert_verified_fragment(&fragment)

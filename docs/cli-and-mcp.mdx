@@ -46,13 +46,13 @@ With `--json`, usage errors use the code `usage_error` alongside exit code
 `invalid_glob_pattern`, `workspace_not_open`, `emit_error`, `citation_error`,
 `task_not_found`, `task_not_claimed`, `source_kind_mismatch`,
 `invalid_stored_fragment`, `register_route_error`, `probe_error`,
-`probe_run_error`, and `check_error`. The `mcp` entrypoint maps transport
+`probe_run_error`, `check_error`, `stale_citations`, and `concurrent_modification`. The `mcp` entrypoint maps transport
 startup failures to `mcp_error`. Error messages never echo submitted fragment
 payloads or environment secrets.
 
 ## Subcommands
 
-### `nasca init [REPO]`
+### `nasca init [REPO] [--repin]`
 
 Initialize or refresh the workspace at `REPO` (or `--repo`, or `.`).
 
@@ -60,7 +60,12 @@ Initialize or refresh the workspace at `REPO` (or `--repo`, or `.`).
 current git commit (empty string when not a git repository or `git` is
 unavailable), detected adapter ids, and a creation timestamp. Re-running `init`
 is idempotent: it updates metadata in place, preserves the original
-`created_at`, and does not touch tasks or verified fragments.
+`created_at`, and does not touch tasks or verified fragments. On an existing
+workspace whose stored `git_commit` differs from the current `HEAD`, `init`
+reports drift (`drifted: true`, `previous_commit`, `current_commit`) and
+**keeps the old pin** instead of silently re-pinning; human mode warns on
+stderr. Pass `--repin` to accept the new `HEAD` (`repinned: true`). First-init
+behavior is unchanged.
 
 In a git work tree, `init` also appends `.nasca/` to the `info/exclude` file
 of the git repository that encloses the root (located with
@@ -122,14 +127,22 @@ initialized workspace at /path/to/repo
   "repo_root": "/path/to/repo",
   "workspace_path": "/path/to/repo/.nasca/state.db",
   "git_commit": "",
+  "previous_commit": null,
+  "current_commit": "",
+  "drifted": false,
+  "repinned": false,
   "adapters": ["rust-axum"],
   "created_at": "2026-12-17T04:00:21Z",
   "git_exclude": { "state": "not_git_repo" }
 }
 ```
 
-Fields: `repo_root`, `workspace_path`, `git_commit`, `adapters` (array of
-adapter ids), `created_at`, `git_exclude`. `git_exclude.state` is one of:
+Fields: `repo_root`, `workspace_path`, `git_commit` (the pinned commit; the
+preserved old pin on un-repinned drift), `previous_commit` (previously stored
+pin or null on first init), `current_commit` (current `HEAD`), `drifted`
+(stored pin differed from `HEAD`), `repinned` (`--repin` accepted the new
+commit), `adapters` (array of adapter ids), `created_at`, `git_exclude`.
+`git_exclude.state` is one of:
 
 - `added`, with the absolute `path` of the `info/exclude` file written;
 - `already_ignored`: `.nasca/` was already ignored, nothing written;
@@ -352,17 +365,103 @@ as `static`, `cited`, `inferred`, or `observed:N`, and optional `citation`),
 and `drops` (each with `pointer`, `element_kind`, `drop_reason`, and optional
 `citation`).
 
-### `nasca assemble [--inline-evidence]`
+### `nasca verify`
+
+Re-verify every stored kept element against the working tree without writing
+any store rows, drops, requeues, or output files.
+
+The same citation gate rules as submission are applied (repo confinement,
+line range, span cap, verbatim snippet, element-aware anchors over the
+detected adapters, and description parent gating). Unlike submission's core
+`verify_element` deterministic-static exemption (which keeps structural schema
+rows as `static` even when a citation fact fails), re-verification requires
+**all** citation facts — including file existence, range, span cap, snippet,
+and anchor — for every stored row, including `deterministic_static` schema
+rows; any failing fact makes the element stale or a relocation candidate.
+Elements whose exact cited
+snippet moved to another line in the same file are reported as relocated:
+their citation would be updated and any `observed:N` grade reset to `cited`
+(only when exactly one other position passes the full citation gate; ambiguous
+duplicate snippets are stale). Stale elements and the canonical/requeue task
+ids assembly would requeue are reported. When a row's verified commit is a
+non-empty ancestor of `HEAD` and every cited file is tracked in that commit
+tree and unchanged since it (including rename-aware `--no-renames` diffs),
+the row may be skipped; otherwise all rows are checked in full (rows with an
+empty `verified_commit` always verify in full).
+
+**Human output:**
+
+```text
+checked elements: 3
+valid elements: 2
+stale citations: 1
+  schema:RunSummary requestField /components/schemas/RunSummary/properties/seed: snippetMismatch
+observed resets: 1
+  schema:RunSummary /components/schemas/RunSummary/properties/id: observed:2 -> cited
+requeued tasks: schema:RunSummary
+requeue tasks: requeue:RunSummary
+```
+
+**`--json` payload (`VerifyResult`):**
+
+```json
+{
+  "checked_elements": 3,
+  "valid_elements": 2,
+  "stale": [
+    {
+      "task_id": "schema:RunSummary",
+      "target_key": "RunSummary",
+      "pointer": "/components/schemas/RunSummary/properties/seed",
+      "element_kind": "requestField",
+      "drop_reason": "snippetMismatch",
+      "citation": { "file": "src/server.rs", "start_line": 7, "end_line": 7, "snippet": "    pub seed: u64," },
+      "old_snippet": "pub seed: u64,",
+      "new_snippet": "pub struct RunSummary {"
+    }
+  ],
+  "observed_resets": [
+    {
+      "task_id": "schema:RunSummary",
+      "target_key": "RunSummary",
+      "pointer": "/components/schemas/RunSummary/properties/id",
+      "element_kind": "requestField",
+      "previous_evidence": "observed:2",
+      "new_evidence": "cited",
+      "previous_citation": { "file": "src/server.rs", "start_line": 6, "end_line": 6, "snippet": "    pub id: String," },
+      "new_citation": { "file": "src/server.rs", "start_line": 8, "end_line": 8, "snippet": "    pub id: String," }
+    }
+  ],
+  "requeued_tasks": ["schema:RunSummary"],
+  "requeue_task_ids": ["requeue:RunSummary"]
+}
+```
+
+Old/new snippets are bounded and sanitized (control characters stripped,
+excerpt capped).
+
+### `nasca assemble [--inline-evidence] [--strict]`
 
 Emit OpenAPI `3.1.0` `openapi.yaml` plus the `evidence.json` sidecar from all
-verified fragments.
+verified fragments, re-verifying stored citations against the working tree
+first.
 
 **Flags:** `--inline-evidence` attaches `x-evidence` extensions directly in
 `openapi.yaml`. Without it, `openapi.yaml` stays clean and `evidence.json`
-still carries the pointer-to-evidence mapping. An empty workspace still writes
+still carries the pointer-to-evidence mapping plus top-level `provenance`
+(`commit`, `nasca_version`, `generated_at`). An empty workspace still writes
 valid files with empty `paths` and `components`. Assembly is the sole emitter;
 it can fail with `emit_error` on invalid emission conditions such as a
 dangling `$ref` or duplicate schema/operation.
+
+Re-verification behavior is documented in
+[Re-verification and provenance](./evidence-and-citations.mdx#re-verification-and-provenance).
+By default stale citations warn, are dropped from the emitted spec, are
+appended to `drops`, and requeue their canonical task through `requeue:<target_key>`
+with the drop reason, pointer, element kind, and bounded old/new excerpts;
+relocated citations update to the new lines and reset `observed:N` to `cited`.
+With `--strict`, any stale citation fails with `stale_citations` (exit `1`)
+before writing outputs or mutating the store.
 
 **Human output:**
 
@@ -375,7 +474,9 @@ schemas: 1
 evidence elements: 4
 ```
 
-The human `routes:` line prints the emitted operation count
+When stale citations were detected, human output also lists
+`stale citations dropped:`, `observed resets:`, and `requeued tasks:`, and
+warns on stderr. The human `routes:` line prints the emitted operation count
 (`counts.operations`).
 
 **`--json` payload (`AssembleResult`, with `yaml` and `evidence_json`
@@ -402,7 +503,9 @@ truncated here):**
 Fields: `openapi_path`, `evidence_path`, `yaml` (full rendered YAML, identical
 to the written file), `evidence_json` (full rendered sidecar JSON), top-level
 `paths`, `routes`, `schemas`, and `counts` with `paths`, `operations`,
-`schemas`, `evidence_elements`.
+`schemas`, `evidence_elements`. When stale citations or relocations occur, the
+result also includes `stale`, `observed_resets`, `requeued_tasks`, and
+`requeue_task_ids` (omitted when empty).
 
 ### `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
 
@@ -853,12 +956,12 @@ same payload as the corresponding CLI `--json` result.
 
 | Tool | Arguments (all optional unless marked) | Success payload | Notes |
 |---|---|---|---|
-| `nasca_init` | `repo` string (must be a relative path inside the configured root) | `InitResult` | Explicit workspace initialization; calls `App::init` on the configured root by default. In a git work tree it also appends `.nasca/` to the `info/exclude` file of the enclosing git repository (reported as `git_exclude`, with an absolute `path` whose git directory is canonicalized). That file is outside the configured root when, for example, the root is not the top of its own repository: a subdirectory of a work tree (for example `nasca mcp --repo services/api` in a monorepo), a linked worktree, or a submodule. The repository's own `.git` (a `.git` file, `.git/commondir`, or a symlinked `.git`) decides which git directory that is, so a crafted repository can point it at another git directory; only the `.nasca/` line is appended there, and `path` reports where. If `info/` or `info/exclude` is a symbolic link (or not a directory or regular file), nothing is written and `git_exclude` is `failed`. Apart from creating a missing `info/` directory, this append to the file at the reported `path` is the only `nasca_init` write outside `.nasca/`. |
+| `nasca_init` | `repo` string (must be a relative path inside the configured root), `repin` boolean default `false` | `InitResult` | Explicit workspace initialization; calls `App::init_with_options` on the configured root by default. Drift (`meta.git_commit` != `HEAD`) is reported and keeps the old pin unless `repin` is true. In a git work tree it also appends `.nasca/` to the `info/exclude` file of the enclosing git repository (reported as `git_exclude`, with an absolute `path` whose git directory is canonicalized). That file is outside the configured root when, for example, the root is not the top of its own repository: a subdirectory of a work tree (for example `nasca mcp --repo services/api` in a monorepo), a linked worktree, or a submodule. The repository's own `.git` (a `.git` file, `.git/commondir`, or a symlinked `.git`) decides which git directory that is, so a crafted repository can point it at another git directory; only the `.nasca/` line is appended there, and `path` reports where. If `info/` or `info/exclude` is a symbolic link (or not a directory or regular file), nothing is written and `git_exclude` is `failed`. Apart from creating a missing `info/` directory, this append to the file at the reported `path` is the only `nasca_init` write outside `.nasca/`. |
 | `nasca_discover` | `include` array of strings | `DiscoverSummary` | Empty array scans the whole repository; same glob semantics as `nasca discover --include`. |
 | `nasca_next` | `kind` (`schema`, `route`, or `requeue`), `batch` integer default `1` | `NextBatch` | Schema tasks are claimed before routes unless `kind` filters; `batch: 0` returns `invalid_arguments`. |
 | `nasca_register_route` | Required: `method`, `path`, `file`, `start_line`, `end_line`, `snippet`. Optional: `handler_file`, `handler_start_line`, `handler_end_line`, `handler_snippet` (all four together), `transport` (`http`, `sse`, `websocket`, `static_fallback`; alias `static-fallback`) | `RegisterRouteResult` | Same citation gate and duplicate/override checks as the CLI; partial handler citation fields or non-positive line values return `invalid_arguments`. |
 | `nasca_submit` | Required: `claim_id` string, `fragment` (DraftFragment JSON object or a string containing the fragment JSON) | `SubmitResult` | Non-object/non-string `fragment` returns `invalid_arguments`; drops keep the task claimed under `claim_id` with `task_status: "claimed"`. |
-| `nasca_assemble` | `inline_evidence` boolean default `false` | `AssembleResult` | Writes `openapi.yaml` and `evidence.json` under the configured repository root. |
+| `nasca_assemble` | `inline_evidence` boolean default `false`, `strict` boolean default `false` | `AssembleResult` | Re-verifies stored citations and writes `openapi.yaml` and `evidence.json` under the configured repository root; stale citations warn/drop/requeue by default or fail with `stale_citations` when `strict` is true. |
 | `nasca_check` | `spec` string, `vimanam` string, `timeout_secs` integer at least `1` | `CheckResult` | Runs the real external `vimanam surface` check; empty `spec`/`vimanam` or zero `timeout_secs` returns `invalid_arguments`. `spec` must be a relative path inside the configured repository root: absolute paths and `..` return `invalid_arguments` (the CLI `--spec` still accepts absolute paths). `vimanam` may be omitted, exactly `vimanam`, or exactly the server-configured binary (`nasca mcp --vimanam-bin PATH` or `NASCA_VIMANAM_BIN`); any other value, including other program names and any path, returns `invalid_arguments` (the CLI `--vimanam` still accepts any path or name). Bare names (the default `vimanam`, or a bare configured value) are looked up only in absolute `PATH` directories, never in empty or relative entries. Missing/incompatible binary returns a successful `degraded` result with zero requeues. |
 | `nasca_probe` | `config` string default `nasca.probe.toml`, `allow_remote` boolean, `confirm_remote` boolean, `check_unauthenticated` boolean, `timeout_secs` integer at least `1` | `ProbeAppResult` | Default config resolves against the configured repository root; empty `config` or zero `timeout_secs` returns `invalid_arguments`. `allow_remote` and `confirm_remote` only take effect when the server was started with `nasca mcp --allow-remote-probes`; without it, a call that sets either returns `remote_not_permitted` before any network activity. With it, both are still required to permit a remote base URL. A remote plan without both arguments is refused with `probe_error`; missing auth env is `probe_run_error`. |
 | `nasca_report` | none | `Report` | Reads the deterministic scorecard from the workspace store. |

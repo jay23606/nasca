@@ -22,6 +22,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -41,9 +42,11 @@ use crate::core::fragment::{
 };
 use crate::io::citation_reader::{
     AnchorRules, AnchorTarget, CitationError, CitationReader, DroppedElement, ElementRequest,
-    ElementResult, VerifiedElement,
+    ElementResult, VerifiedElement, citation_to_json_string,
 };
-use crate::io::openapi_emit::{EmitError, EmitInput, PointerEvidence, SecurityScheme, emit};
+use crate::io::openapi_emit::{
+    EmitError, EmitInput, EvidenceProvenance, PointerEvidence, SecurityScheme, emit,
+};
 use crate::io::pointer::{
     FragmentElement, append_token, flatten_fragment, route_pointer, schema_pointer, unescape_token,
 };
@@ -96,6 +99,9 @@ impl<'de> Deserialize<'de> for TaskKind {
         Self::parse(&value).map_err(serde::de::Error::custom)
     }
 }
+
+/// Nasca crate version recorded in verification provenance.
+pub const NASCA_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Self-contained source excerpt carried in task and claim payloads.
 ///
@@ -1219,6 +1225,30 @@ pub fn verified_fragment_from_draft(
     kept_element_count: usize,
     updated_at: impl Into<String>,
 ) -> Result<VerifiedFragment, PayloadError> {
+    let updated_at = updated_at.into();
+    let verified_at = updated_at.clone();
+    verified_fragment_from_draft_with_provenance(
+        fragment,
+        evidence_json,
+        kept_element_count,
+        updated_at,
+        String::new(),
+        String::new(),
+        verified_at,
+    )
+}
+
+/// Build a [`VerifiedFragment`] row including verification provenance.
+#[allow(clippy::too_many_arguments)]
+pub fn verified_fragment_from_draft_with_provenance(
+    fragment: &DraftFragment,
+    evidence_json: impl Into<String>,
+    kept_element_count: usize,
+    updated_at: impl Into<String>,
+    verified_commit: impl Into<String>,
+    nasca_version: impl Into<String>,
+    verified_at: impl Into<String>,
+) -> Result<VerifiedFragment, PayloadError> {
     Ok(VerifiedFragment {
         task_id: fragment.task_id().to_owned(),
         kind: fragment.kind().as_str().to_owned(),
@@ -1227,6 +1257,9 @@ pub fn verified_fragment_from_draft(
         evidence_json: evidence_json.into(),
         kept_element_count,
         updated_at: updated_at.into(),
+        verified_commit: verified_commit.into(),
+        nasca_version: nasca_version.into(),
+        verified_at: verified_at.into(),
     })
 }
 
@@ -1306,6 +1339,41 @@ pub enum AppError {
     /// invalid Contract v2 JSON. Missing/old `vimanam` binaries degrade
     /// cleanly instead of returning this error.
     Check(VimanamError),
+    /// `nasca assemble --strict` found stale citations; nothing was written.
+    StaleCitations {
+        /// Number of stale elements detected.
+        count: usize,
+        /// Deterministic stale-citation details (bounded snippets).
+        stale: Vec<StaleCitation>,
+    },
+    /// Stored fragment rows or workspace metadata changed between the
+    /// re-verification snapshot and the short transactional apply, even after
+    /// the bounded retry budget was exhausted. Nothing was overwritten; retry
+    /// assembly.
+    ConcurrentModification {
+        /// Number of optimistic apply attempts made before giving up.
+        attempts: usize,
+        /// Human-readable detail (may include output-restore context).
+        detail: String,
+    },
+}
+
+impl AppError {
+    /// Append `context` after this error while preserving the machine-readable
+    /// error kind for the common assembly failure shapes (store, I/O,
+    /// concurrent modification). Used when compensating output restore itself
+    /// fails, so the restore failure is surfaced instead of swallowed.
+    fn with_appended_context(self, context: &str) -> Self {
+        match self {
+            Self::Store(err) => Self::Store(StoreError::InvalidValue(format!("{err}; {context}"))),
+            Self::Io(err) => Self::Io(std::io::Error::new(err.kind(), format!("{err}; {context}"))),
+            Self::ConcurrentModification { attempts, detail } => Self::ConcurrentModification {
+                attempts,
+                detail: format!("{detail}; {context}"),
+            },
+            other => Self::Io(std::io::Error::other(format!("{other}; {context}"))),
+        }
+    }
 }
 
 impl fmt::Display for AppError {
@@ -1357,6 +1425,18 @@ impl fmt::Display for AppError {
             Self::Probe(err) => write!(f, "probe error: {err}"),
             Self::ProbeRun(err) => write!(f, "probe run error: {err}"),
             Self::Check(err) => write!(f, "check error: {err}"),
+            Self::StaleCitations { count, stale } => {
+                write!(f, "{count} stale citation(s)")?;
+                if let Some(first) = stale.first() {
+                    write!(
+                        f,
+                        ": {} {} at {} ({})",
+                        first.task_id, first.element_kind, first.pointer, first.drop_reason
+                    )?;
+                }
+                Ok(())
+            }
+            Self::ConcurrentModification { detail, .. } => f.write_str(detail),
         }
     }
 }
@@ -1376,7 +1456,9 @@ impl std::error::Error for AppError {
             | Self::TaskNotFound { .. }
             | Self::TaskNotClaimed { .. }
             | Self::SourceKindMismatch { .. }
-            | Self::InvalidStoredFragment { .. } => None,
+            | Self::InvalidStoredFragment { .. }
+            | Self::StaleCitations { .. }
+            | Self::ConcurrentModification { .. } => None,
             Self::RegisterRoute(err) => Some(err),
             Self::Probe(err) => Some(err),
             Self::ProbeRun(err) => Some(err),
@@ -2005,6 +2087,28 @@ pub struct App {
     store: Option<Store>,
 }
 
+/// Structured outcome of [`App::init_with_options`].
+///
+/// `drifted` is true when an existing workspace was pinned at a different git
+/// commit than the current `HEAD`. Without `repin`, the stored pinned commit
+/// is preserved (`pinned_commit == previous_commit`) and `repinned` is false.
+#[derive(Debug)]
+pub struct InitOutcome {
+    /// Live application handle for the initialized workspace.
+    pub app: App,
+    /// Previously pinned commit, when the workspace already had metadata.
+    pub previous_commit: Option<String>,
+    /// Current git `HEAD` (empty when unavailable/not a git repository).
+    pub current_commit: String,
+    /// Commit now stored in `meta.git_commit` (the old pin on un-repinned
+    /// drift, otherwise `current_commit`).
+    pub pinned_commit: String,
+    /// Whether an existing workspace's stored commit differed from `HEAD`.
+    pub drifted: bool,
+    /// Whether this call accepted the new `HEAD` via `repin`.
+    pub repinned: bool,
+}
+
 impl App {
     /// Create an `App` rooted at `repo_root` without opening its workspace.
     ///
@@ -2034,24 +2138,64 @@ impl App {
     ///
     /// Writes the pinned metadata row (`repo_path`, `git_commit`,
     /// `adapters_json`, `created_at`) via [`Store::set_meta`]. Re-init updates
-    /// metadata in place without clobbering tasks or verified fragments.
+    /// metadata in place without clobbering tasks or verified fragments. On an
+    /// existing workspace whose stored `git_commit` differs from `HEAD`, the
+    /// old pin is preserved (not silently re-pinned); use
+    /// [`App::init_with_options`] with `repin = true` to accept the new SHA.
     pub fn init(repo_root: impl AsRef<Path>) -> Result<Self, AppError> {
+        Ok(Self::init_with_options(repo_root, false)?.app)
+    }
+
+    /// Initialize (or re-initialize) the workspace rooted at `repo_root`,
+    /// reporting commit drift and optionally accepting a new commit via
+    /// `repin`.
+    ///
+    /// First initialization pins the current `HEAD` (empty outside git or
+    /// when `git` is unavailable). Re-initializing an existing workspace
+    /// preserves `created_at` and never clobbers tasks or verified fragments.
+    /// When the stored `meta.git_commit` differs from the current `HEAD`, the
+    /// old commit stays pinned unless `repin` is true; [`InitOutcome`] reports
+    /// `drifted`, `previous_commit`, and `current_commit`.
+    pub fn init_with_options(
+        repo_root: impl AsRef<Path>,
+        repin: bool,
+    ) -> Result<InitOutcome, AppError> {
         let repo_root = fs::canonicalize(repo_root.as_ref())?;
         let mut store = Store::open_workspace(&repo_root)?;
-        let existing_created_at = store.get_meta()?.map(|meta| meta.created_at);
+        let previous_meta = store.get_meta()?;
+        let previous_commit = previous_meta.as_ref().map(|meta| meta.git_commit.clone());
+        let current_commit = git_head(&repo_root);
+        let drifted = previous_meta
+            .as_ref()
+            .is_some_and(|meta| meta.git_commit != current_commit);
+        let pinned_commit = if drifted && !repin {
+            previous_commit.clone().unwrap_or_default()
+        } else {
+            current_commit.clone()
+        };
         let registry = AdapterRegistry::with_builtin_adapters();
         let detected = registry.detect_all(&repo_root);
         let adapters_json = serde_json::to_string(&detected)?;
         let meta = Meta {
             repo_path: repo_root.to_string_lossy().into_owned(),
-            git_commit: git_head(&repo_root),
+            git_commit: pinned_commit.clone(),
             adapters_json,
-            created_at: existing_created_at.unwrap_or_else(|| format_timestamp(unix_now())),
+            created_at: previous_meta
+                .map(|meta| meta.created_at)
+                .unwrap_or_else(|| format_timestamp(unix_now())),
         };
         store.set_meta(&meta)?;
-        Ok(Self {
+        let app = Self {
             repo_root: Some(repo_root),
             store: Some(store),
+        };
+        Ok(InitOutcome {
+            app,
+            previous_commit,
+            current_commit,
+            pinned_commit,
+            drifted,
+            repinned: drifted && repin,
         })
     }
 
@@ -2480,10 +2624,13 @@ impl App {
             target_key: target_key.clone(),
             kept: kept_elements.clone(),
         };
-        let row = verified_fragment_from_draft(
+        let row = verified_fragment_from_draft_with_provenance(
             fragment,
             serde_json::to_string(&evidence)?,
             kept_count,
+            now.clone(),
+            git_head(&repo_root),
+            NASCA_VERSION,
             now.clone(),
         )?;
         let drop_records: Vec<DropRecord> = dropped
@@ -2665,21 +2812,84 @@ impl App {
         }
     }
 
+    /// Re-verify every stored kept element against the working tree without
+    /// writing any store rows, drops, requeues, or output files.
+    ///
+    /// Stale citations are reported in [`VerifyResult::stale`] with their
+    /// exact drop reason and bounded old/new source excerpts. Elements whose
+    /// exact cited snippet still appears at another line in the same file are
+    /// treated as relocated: their citation is updated in the returned plan
+    /// (applied only by `assemble`) and any `observed:N` grade resets to
+    /// `cited`, reported in [`VerifyResult::observed_resets`]. Affected
+    /// canonical tasks and their `requeue:<target_key>` ids are listed in
+    /// `requeued_tasks`/`requeue_task_ids`.
+    pub fn verify(&self) -> Result<VerifyResult, AppError> {
+        let repo_root = self
+            .repo_root
+            .clone()
+            .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?;
+        let store = self.require_store()?;
+        let report = reverify_stored_rows(store, &repo_root)?;
+        Ok(report.verify)
+    }
+
     /// Assemble the verified fragments into `openapi.yaml` and
     /// `evidence.json` at the repository root.
     ///
     /// See [`App::assemble_into`]; the repository root (pinned at
     /// [`App::init`]/[`App::open`]) is the default output directory.
     pub fn assemble(&self, inline_evidence: bool) -> Result<AssembleResult, AppError> {
+        self.assemble_with_options(&AssembleOptions {
+            inline_evidence,
+            strict: false,
+        })
+    }
+
+    /// Assemble with explicit [`AssembleOptions`] (inline evidence, strict
+    /// stale-citation failure).
+    pub fn assemble_with_options(
+        &self,
+        options: &AssembleOptions,
+    ) -> Result<AssembleResult, AppError> {
         let repo_root = self
             .repo_root
             .clone()
             .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?;
-        self.assemble_into(&repo_root, inline_evidence)
+        self.assemble_into_with_options(&repo_root, options)
     }
 
     /// Assemble the verified fragments into `openapi.yaml` and
     /// `evidence.json` in `out_dir`.
+    ///
+    /// # Re-verification against the working tree
+    ///
+    /// Before emission, every stored kept element is re-checked against the
+    /// current source with the same citation gate rules used at submission
+    /// (repo confinement, range, span cap, verbatim snippet, and the
+    /// element-aware anchor over the detected adapters; description elements
+    /// stay gated on their parent). The stored rows' verification provenance
+    /// (`verified_commit`, `nasca_version`, `verified_at`) records when each
+    /// fragment was originally verified.
+    ///
+    /// - An element whose citation no longer verifies is dropped from
+    ///   assembly, logged in `drops`, and its canonical task is requeued via a
+    ///   `requeue:<target_key>` task carrying the drop reason, pointer,
+    ///   element kind, and bounded old/new source excerpts. When the stored
+    ///   commit is an ancestor of `HEAD`, rows citing only files unchanged
+    ///   since verification are skipped via `git diff`; any git failure or
+    ///   uncommitted/untracked cited file falls back to full verification.
+    /// - An element whose exact cited snippet still occurs in the same file at
+    ///   a different line is relocated: its citation is updated to the new
+    ///   lines and an `observed:N` grade is reset to `cited`.
+    /// - With `options.strict`, any stale citation returns
+    ///   [`AppError::StaleCitations`] before writing outputs or mutating the
+    ///   store. Otherwise stale elements are warned about, dropped, and their
+    ///   tasks requeued while the remaining valid elements assemble.
+    ///
+    /// The emitted `evidence.json` sidecar carries top-level
+    /// `provenance: { commit, nasca_version, generated_at }` for the current
+    /// working tree while stored rows retain their original verification
+    /// provenance.
     ///
     /// # No fabrication
     ///
@@ -2702,9 +2912,11 @@ impl App {
     ///
     /// # Determinism
     ///
-    /// Output is deterministic ([`emit`] sorts paths, methods, schemas, and
-    /// sidecar keys), so repeated assembly of the same stored fragments
-    /// produces byte-identical files.
+    /// The OpenAPI YAML and sidecar `elements` map are deterministic ([`emit`]
+    /// sorts paths, methods, schemas, and sidecar keys), so repeated assembly
+    /// of the same stored fragments produces byte-identical `openapi.yaml`
+    /// and identical `evidence.json` except for the wall-clock
+    /// `provenance.generated_at` timestamp of the assembly run.
     ///
     /// # Errors
     ///
@@ -2725,112 +2937,158 @@ impl App {
         out_dir: &Path,
         inline_evidence: bool,
     ) -> Result<AssembleResult, AppError> {
+        self.assemble_into_with_options(
+            out_dir,
+            &AssembleOptions {
+                inline_evidence,
+                strict: false,
+            },
+        )
+    }
+
+    /// Assemble with explicit [`AssembleOptions`] into `out_dir`.
+    ///
+    /// Re-verification, git subprocesses, source reads, output staging, and
+    /// output-pair commits all run **outside** the SQLite write lock over a
+    /// snapshot of the stored rows and metadata. The `IMMEDIATE` transaction
+    /// is short and database-only: it re-reads the current fragment rows and
+    /// `meta`, verifies that every snapshot fingerprint (`updated_at`,
+    /// `evidence_json`, and the other row fields) still matches, and applies
+    /// row updates, drops, and requeues only when unchanged. On a concurrent
+    /// modification it rolls back without mutating anything and retries the
+    /// whole pass from a fresh snapshot; if the bounded retry budget is
+    /// exhausted it returns [`AppError::ConcurrentModification`].
+    ///
+    /// Output temp files are staged and the backup/rename pair is committed
+    /// before the short apply transaction. An output failure therefore leaves
+    /// the store untouched and restores the previous pair. If the transaction
+    /// fails or its commit fails, the output snapshot captured before assembly
+    /// is restored (pre-existing pair bytes restored, newly created pair
+    /// removed); a restore failure is appended to the returned error rather
+    /// than swallowed.
+    pub fn assemble_into_with_options(
+        &self,
+        out_dir: &Path,
+        options: &AssembleOptions,
+    ) -> Result<AssembleResult, AppError> {
+        const MAX_ATTEMPTS: usize = 3;
+        let repo_root = self
+            .repo_root
+            .clone()
+            .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?;
         let store = self.require_store()?;
-        let rows = store.list_verified_fragments()?;
-        let mut schemas: Vec<SchemaFragment> = Vec::new();
-        let mut routes: Vec<RouteFragment> = Vec::new();
-        let mut evidence: Vec<PointerEvidence> = Vec::new();
-        for row in &rows {
-            let fragment: DraftFragment =
-                serde_json::from_str(&row.fragment_json).map_err(|err| {
-                    AppError::InvalidStoredFragment {
-                        task_id: row.task_id.clone(),
-                        reason: format!("fragment_json: {err}"),
-                    }
-                })?;
-            let mut stored: FragmentEvidence =
-                serde_json::from_str(&row.evidence_json).map_err(|err| {
-                    AppError::InvalidStoredFragment {
-                        task_id: row.task_id.clone(),
-                        reason: format!("evidence_json: {err}"),
-                    }
-                })?;
-            validate_stored_fragment_identity(row, &fragment, &stored)?;
-            let original_kept: BTreeSet<String> = stored
-                .kept
-                .iter()
-                .map(|kept| kept.pointer.clone())
-                .collect();
-            let parameter_remap = match &fragment {
-                DraftFragment::Route(route) => {
-                    RouteParameterRemap::from_kept(route, &original_kept)
+        let store_path = store.path().to_path_buf();
+        let openapi_path = out_dir.join(OPENAPI_FILENAME);
+        let evidence_path = out_dir.join(EVIDENCE_FILENAME);
+        let output_snapshot = OutputSnapshot::capture(&openapi_path, &evidence_path)?;
+        let mut writer = Store::open(&store_path)?;
+        let mut outputs_committed = false;
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            let plan = match plan_assembly(store, &repo_root) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    return Err(restore_output_on_error(
+                        err,
+                        outputs_committed,
+                        &output_snapshot,
+                        &openapi_path,
+                        &evidence_path,
+                    ));
                 }
-                DraftFragment::Schema(_) => RouteParameterRemap::default(),
             };
-            if let DraftFragment::Route(route) = &fragment {
-                let base = route_pointer(route.method.as_str(), &route.path);
-                parameter_remap.remap_kept_records(&base, &mut stored.kept);
+            #[cfg(test)]
+            run_after_assembly_plan_hook();
+            if options.strict && !plan.report.verify.stale.is_empty() {
+                let err = AppError::StaleCitations {
+                    count: plan.report.verify.stale.len(),
+                    stale: plan.report.verify.stale.clone(),
+                };
+                return Err(restore_output_on_error(
+                    err,
+                    outputs_committed,
+                    &output_snapshot,
+                    &openapi_path,
+                    &evidence_path,
+                ));
             }
-            let kept_pointers: BTreeSet<String> = stored
-                .kept
-                .iter()
-                .map(|kept| kept.pointer.clone())
-                .collect();
-            for kept in &stored.kept {
-                let evidence_grade = parse_evidence(&kept.evidence).ok_or_else(|| {
-                    AppError::InvalidStoredFragment {
-                        task_id: row.task_id.clone(),
-                        reason: format!("unknown evidence spelling {:?}", kept.evidence),
-                    }
-                })?;
-                evidence.push(PointerEvidence {
-                    pointer: kept.pointer.clone(),
-                    evidence: evidence_grade,
-                    citation: kept.citation.clone(),
-                });
-            }
-            if let Some(pruned) =
-                prune_fragment_to_kept(&fragment, &kept_pointers, &parameter_remap)
+            let prepared = match build_assembly_outputs(&plan.report, options, &repo_root, out_dir)
             {
-                match pruned {
-                    DraftFragment::Schema(schema) => schemas.push(schema),
-                    DraftFragment::Route(route) => routes.push(*route),
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    return Err(restore_output_on_error(
+                        err,
+                        outputs_committed,
+                        &output_snapshot,
+                        &openapi_path,
+                        &evidence_path,
+                    ));
+                }
+            };
+            let staged =
+                match stage_assembled_outputs(out_dir, &prepared.yaml, &prepared.evidence_json) {
+                    Ok(staged) => staged,
+                    Err(err) => {
+                        return Err(restore_output_on_error(
+                            err,
+                            outputs_committed,
+                            &output_snapshot,
+                            &openapi_path,
+                            &evidence_path,
+                        ));
+                    }
+                };
+            if let Err(err) =
+                commit_staged_assembled_outputs(out_dir, &staged, &openapi_path, &evidence_path)
+            {
+                // If this was a retry, the commit helper restored the previous
+                // attempt's pair; restore the original pre-assembly snapshot.
+                return Err(restore_output_on_error(
+                    err,
+                    outputs_committed,
+                    &output_snapshot,
+                    &openapi_path,
+                    &evidence_path,
+                ));
+            }
+            outputs_committed = true;
+            let now = format_timestamp(unix_now());
+            let tx_result = writer.with_transaction(|tx| apply_assembly_plan_tx(tx, &plan, &now));
+            match tx_result {
+                Ok(ApplyAssemblyOutcome::Applied) => return Ok(prepared.into_result()),
+                Ok(ApplyAssemblyOutcome::Conflict) => {
+                    if attempts < MAX_ATTEMPTS {
+                        continue;
+                    }
+                    let err = AppError::ConcurrentModification {
+                        attempts,
+                        detail: format!(
+                            "stored fragment rows or workspace metadata changed concurrently \
+                             during all {attempts} assembly attempt(s); no updates were \
+                             applied - retry assembly"
+                        ),
+                    };
+                    return Err(restore_output_on_error(
+                        err,
+                        outputs_committed,
+                        &output_snapshot,
+                        &openapi_path,
+                        &evidence_path,
+                    ));
+                }
+                Err(err) => {
+                    let err = AppError::from(err);
+                    return Err(restore_output_on_error(
+                        err,
+                        outputs_committed,
+                        &output_snapshot,
+                        &openapi_path,
+                        &evidence_path,
+                    ));
                 }
             }
         }
-
-        let security_schemes: Vec<SecurityScheme> = routes
-            .iter()
-            .filter_map(|route| route.security.as_ref())
-            .map(SecurityScheme::from_draft)
-            .collect();
-        let input = EmitInput::new(&schemas, &routes, &evidence)
-            .with_security_schemes(&security_schemes)
-            .with_inline_evidence(inline_evidence);
-        let output = emit(&input)?;
-
-        let path_keys: BTreeSet<&str> = routes.iter().map(|route| route.path.as_str()).collect();
-        let paths = path_keys.len();
-        let operations = routes.len();
-        let schema_count = schemas.len();
-        let evidence_elements = sidecar_element_count(&output.evidence_json)?;
-
-        fs::create_dir_all(out_dir)?;
-        let openapi_path = out_dir.join(OPENAPI_FILENAME);
-        let evidence_path = out_dir.join(EVIDENCE_FILENAME);
-        write_assembled_outputs(
-            out_dir,
-            &openapi_path,
-            &evidence_path,
-            &output.yaml,
-            &output.evidence_json,
-        )?;
-
-        Ok(AssembleResult {
-            openapi_path,
-            evidence_path,
-            yaml: output.yaml,
-            evidence_json: output.evidence_json,
-            paths,
-            routes: operations,
-            schemas: schema_count,
-            counts: AssembleCounts {
-                paths,
-                operations,
-                schemas: schema_count,
-                evidence_elements,
-            },
-        })
     }
 
     /// Register one citation-gated fallback route and enqueue it as a
@@ -3527,6 +3785,86 @@ pub struct AssembleCounts {
     pub evidence_elements: usize,
 }
 
+/// One stale citation detected by re-verifying stored fragments against the
+/// working tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleCitation {
+    /// Canonical owning task id (`schema:<name>` or `route:<METHOD> <path>`).
+    pub task_id: String,
+    /// Canonical target key (schema name or `METHOD /path`).
+    pub target_key: String,
+    /// Canonical RFC 6901 pointer of the stale element.
+    pub pointer: String,
+    /// Stable model spelling of the element kind.
+    pub element_kind: String,
+    /// Exact [`DropReason`] spelling.
+    pub drop_reason: String,
+    /// The stored citation that no longer verifies, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation: Option<Citation>,
+    /// Bounded/sanitized excerpt of the originally cited snippet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_snippet: Option<String>,
+    /// Bounded/sanitized excerpt of the current source at the cited range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_snippet: Option<String>,
+}
+
+/// Evidence reset caused by a citation that still verifies after its lines
+/// moved (snippet found elsewhere in the file); `observed:N` is reset to
+/// `cited` and the citation is updated to the new range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedReset {
+    /// Canonical owning task id.
+    pub task_id: String,
+    /// Canonical target key.
+    pub target_key: String,
+    /// Canonical RFC 6901 pointer of the reset element.
+    pub pointer: String,
+    /// Stable model spelling of the element kind.
+    pub element_kind: String,
+    /// Previous evidence spelling (for example `observed:2`).
+    pub previous_evidence: String,
+    /// New evidence spelling (`cited`).
+    pub new_evidence: String,
+    /// Previous citation (old line range).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_citation: Option<Citation>,
+    /// Updated citation (relocated line range).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_citation: Option<Citation>,
+}
+
+/// Structured result of [`App::verify`] / `nasca verify`: the re-verification
+/// outcome without writing any store or output files.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VerifyResult {
+    /// Number of stored kept elements examined.
+    pub checked_elements: usize,
+    /// Number of stored kept elements that still verify.
+    pub valid_elements: usize,
+    /// Stale elements that assembly would drop (and requeue).
+    pub stale: Vec<StaleCitation>,
+    /// Relocated citations whose `observed:N` grade would reset to `cited`.
+    pub observed_resets: Vec<ObservedReset>,
+    /// Canonical task ids that would be requeued (one per affected task).
+    pub requeued_tasks: Vec<String>,
+    /// Requeue task row ids (`requeue:<target_key>`) that would be written.
+    pub requeue_task_ids: Vec<String>,
+}
+
+/// Options for [`App::assemble_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AssembleOptions {
+    /// Attach `x-evidence` extensions directly in `openapi.yaml`.
+    #[serde(default)]
+    pub inline_evidence: bool,
+    /// Fail with [`AppError::StaleCitations`] instead of warning/dropping when
+    /// any stored citation no longer verifies.
+    #[serde(default)]
+    pub strict: bool,
+}
+
 /// Structured result of [`App::assemble`] / [`App::assemble_into`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssembleResult {
@@ -3546,9 +3884,22 @@ pub struct AssembleResult {
     pub schemas: usize,
     /// Detailed emission counts.
     pub counts: AssembleCounts,
+    /// Stale citations dropped during this assembly (empty when clean).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale: Vec<StaleCitation>,
+    /// Observed grades reset because their citations moved (empty when clean).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_resets: Vec<ObservedReset>,
+    /// Canonical task ids requeued during this assembly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requeued_tasks: Vec<String>,
+    /// `requeue:<target_key>` task ids written during this assembly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requeue_task_ids: Vec<String>,
 }
 
 /// One element proposed to the citation gate for a fragment submission.
+#[derive(Debug, Clone)]
 enum ProposedElement {
     /// Full element-aware verification through
     /// [`CitationReader::verify_element_citation`].
@@ -4355,7 +4706,736 @@ fn validate_stored_fragment_identity(
     Ok(())
 }
 
-/// Old-index to compacted-new-index map for surviving route parameters.
+/// Per-row outcome of re-verifying stored kept elements against the working
+/// tree.
+struct RowReverifyOutcome {
+    row: VerifiedFragment,
+    fragment: DraftFragment,
+    evidence: FragmentEvidence,
+    changed: bool,
+    stale: Vec<StaleCitation>,
+}
+
+/// Result of re-verifying every stored fragment row.
+struct ReverifyReport {
+    rows: Vec<RowReverifyOutcome>,
+    verify: VerifyResult,
+}
+
+fn proposed_pointer(proposal: &ProposedElement) -> &str {
+    match proposal {
+        ProposedElement::Gated(request) => &request.pointer,
+        ProposedElement::FactsOnly { pointer, .. }
+        | ProposedElement::Description { pointer, .. } => pointer,
+    }
+}
+
+/// Bound and sanitize a source excerpt for requeue/verify payloads.
+fn sanitize_excerpt(text: &str) -> String {
+    const MAX_EXCERPT_CHARS: usize = 400;
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in text.chars() {
+        if count >= MAX_EXCERPT_CHARS {
+            truncated = true;
+            break;
+        }
+        match ch {
+            '\n' | '\t' => out.push(ch),
+            ch if ch.is_control() => continue,
+            ch => out.push(ch),
+        }
+        count += 1;
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Rebuild a proposal for a stored kept record that is absent from the
+/// current fragment's flattened proposal list (defensive fallback for old or
+/// hand-edited rows).
+fn fallback_proposal(
+    fragment: &DraftFragment,
+    source_kind: Option<SourceKind>,
+    metadata: &BTreeMap<String, AdapterProperty>,
+    kind: ElementKind,
+    pointer: &str,
+    citation: Citation,
+) -> ProposedElement {
+    match fragment {
+        DraftFragment::Schema(schema) => {
+            let identifier = schema_property_anchor_identifier(pointer, &schema.name, metadata)
+                .unwrap_or_else(|| anchor_identifier_from_pointer(pointer));
+            ProposedElement::Gated(ElementRequest::new(
+                schema.task_id.clone(),
+                kind,
+                pointer.to_owned(),
+                source_kind.unwrap_or(SourceKind::LlmDraft),
+                citation,
+                AnchorTarget::identifier(identifier),
+            ))
+        }
+        DraftFragment::Route(route) => {
+            let source_kind = SourceKind::LlmDraft;
+            match kind {
+                ElementKind::Operation => ProposedElement::Gated(ElementRequest::new(
+                    route.task_id.clone(),
+                    kind,
+                    pointer.to_owned(),
+                    source_kind,
+                    citation,
+                    AnchorTarget::operation(route.method.as_str(), route.path.as_str()),
+                )),
+                ElementKind::Param => {
+                    let index = last_pointer_token(pointer).parse::<usize>().ok();
+                    let name = index
+                        .and_then(|index| route.parameters.get(index))
+                        .map(|parameter| parameter.name.clone())
+                        .unwrap_or_else(|| anchor_identifier_from_pointer(pointer));
+                    ProposedElement::Gated(ElementRequest::new(
+                        route.task_id.clone(),
+                        kind,
+                        pointer.to_owned(),
+                        source_kind,
+                        citation,
+                        AnchorTarget::identifier(name),
+                    ))
+                }
+                ElementKind::RequestField => {
+                    let base = route_pointer(route.method.as_str(), &route.path);
+                    if pointer == append_token(&base, "requestBody") {
+                        match route
+                            .request_body
+                            .as_ref()
+                            .and_then(|body| body.schema_ref.as_deref())
+                        {
+                            Some(schema_ref) => ProposedElement::Gated(ElementRequest::new(
+                                route.task_id.clone(),
+                                kind,
+                                pointer.to_owned(),
+                                source_kind,
+                                citation,
+                                AnchorTarget::identifier(schema_ref),
+                            )),
+                            None => ProposedElement::FactsOnly {
+                                kind,
+                                pointer: pointer.to_owned(),
+                                citation,
+                            },
+                        }
+                    } else {
+                        ProposedElement::Gated(ElementRequest::new(
+                            route.task_id.clone(),
+                            kind,
+                            pointer.to_owned(),
+                            source_kind,
+                            citation,
+                            AnchorTarget::identifier(anchor_identifier_from_pointer(pointer)),
+                        ))
+                    }
+                }
+                ElementKind::StatusCode => {
+                    let status = unescape_token(last_pointer_token(pointer)).unwrap_or_default();
+                    match parse_exact_status_code(&status) {
+                        Some(code) => ProposedElement::Gated(ElementRequest::new(
+                            route.task_id.clone(),
+                            kind,
+                            pointer.to_owned(),
+                            source_kind,
+                            citation,
+                            AnchorTarget::status_code(code),
+                        )),
+                        None => ProposedElement::FactsOnly {
+                            kind,
+                            pointer: pointer.to_owned(),
+                            citation,
+                        },
+                    }
+                }
+                ElementKind::Header | ElementKind::ResponseField => {
+                    ProposedElement::Gated(ElementRequest::new(
+                        route.task_id.clone(),
+                        kind,
+                        pointer.to_owned(),
+                        source_kind,
+                        citation,
+                        AnchorTarget::identifier(anchor_identifier_from_pointer(pointer)),
+                    ))
+                }
+                ElementKind::Security => ProposedElement::Gated(ElementRequest::new(
+                    route.task_id.clone(),
+                    kind,
+                    pointer.to_owned(),
+                    source_kind,
+                    citation,
+                    AnchorTarget::security(),
+                )),
+                ElementKind::Description => ProposedElement::Description {
+                    pointer: pointer.to_owned(),
+                    parent: parent_pointer(pointer)
+                        .map(str::to_owned)
+                        .unwrap_or_default(),
+                },
+            }
+        }
+    }
+}
+
+fn check_proposed_citation(
+    reader: &CitationReader,
+    rules: &AnchorRules<'_>,
+    proposal: &ProposedElement,
+    citation: &Citation,
+) -> crate::io::citation_reader::CitationCheck {
+    match proposal {
+        ProposedElement::Gated(request) => {
+            let mut request = request.clone();
+            request.citation = Some(citation.clone());
+            let outcome = reader.verify_element_citation(&request, rules);
+            match outcome {
+                ElementResult::Kept(kept) => kept.check,
+                ElementResult::Dropped(dropped) => dropped.check,
+            }
+        }
+        ProposedElement::FactsOnly { .. } | ProposedElement::Description { .. } => {
+            reader.verify_citation(citation, &|_| true)
+        }
+    }
+}
+
+fn run_git_output(repo_root: &Path, args: &[&str]) -> Option<String> {
+    let output = git_command(repo_root)
+        .args(args)
+        .env("GIT_PAGER", "cat")
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Changed paths plus the tracked paths present in the base commit tree.
+struct ChangedFiles {
+    /// Paths that differ between `base` and the working tree (renames list
+    /// both the deleted old path and the added new path) plus untracked
+    /// files.
+    changed: BTreeSet<String>,
+    /// Paths tracked as files in `base`'s tree. A cited path absent here
+    /// (for example untracked when verified) fails closed to full
+    /// re-verification rather than trusting the optimization.
+    tracked_in_base: BTreeSet<String>,
+}
+
+/// Files that differ between `base` and the working tree (plus untracked
+/// files), or `None` when the optimization cannot be applied safely.
+fn changed_files_since(repo_root: &Path, base: &str) -> Option<ChangedFiles> {
+    let top = run_git_output(repo_root, &["rev-parse", "--show-toplevel"])?;
+    let top = fs::canonicalize(top.trim()).ok()?;
+    let root = fs::canonicalize(repo_root).ok()?;
+    if top != root {
+        return None;
+    }
+    run_git_output(
+        repo_root,
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+    )?;
+    let ancestor = git_command(repo_root)
+        .args(["merge-base", "--is-ancestor", base, "HEAD"])
+        .output()
+        .ok()?;
+    if !ancestor.status.success() {
+        return None;
+    }
+    let mut tracked_in_base = BTreeSet::new();
+    let tree = run_git_output(repo_root, &["ls-tree", "-r", "--name-only", "-z", base])?;
+    for path in tree.split('\0').filter(|path| !path.is_empty()) {
+        tracked_in_base.insert(path.to_owned());
+    }
+    let mut changed = BTreeSet::new();
+    // `--no-renames` forces a rename to appear as a delete of the old path
+    // plus an add of the new path, so a citation to the old path is never
+    // skipped by rename detection.
+    let diff = run_git_output(
+        repo_root,
+        &["diff", "--no-renames", "--name-only", "-z", base],
+    )?;
+    for path in diff.split('\0').filter(|path| !path.is_empty()) {
+        changed.insert(path.to_owned());
+    }
+    let untracked = run_git_output(
+        repo_root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    for path in untracked.split('\0').filter(|path| !path.is_empty()) {
+        changed.insert(path.to_owned());
+    }
+    Some(ChangedFiles {
+        changed,
+        tracked_in_base,
+    })
+}
+
+/// Precomputed filesystem/git verification context for one re-verification
+/// pass.
+///
+/// Building this context performs every external `git` subprocess, adapter
+/// detection scan, repository canonicalization and file-read setup up front.
+/// Both callers (`verify` and `assemble`) build it from a row snapshot before
+/// any SQLite transaction, and `assemble` never constructs one while holding
+/// the `IMMEDIATE` write lock.
+struct ReverifyContext {
+    reader: CitationReader,
+    rules: CombinedAnchorRules,
+    /// Distinct non-empty `verified_commit` values from the snapshot mapped to
+    /// their precomputed changed-file sets (`None` disables the optimization
+    /// and falls back to full verification).
+    changed_files: BTreeMap<String, Option<ChangedFiles>>,
+}
+
+impl ReverifyContext {
+    fn new(repo_root: &Path, rows: &[VerifiedFragment]) -> Result<Self, AppError> {
+        let reader = CitationReader::new(repo_root)?;
+        let rules = detected_anchor_rules(repo_root);
+        let mut changed_files = BTreeMap::new();
+        for row in rows {
+            if row.verified_commit.is_empty() || changed_files.contains_key(&row.verified_commit) {
+                continue;
+            }
+            let changed = changed_files_since(repo_root, &row.verified_commit);
+            changed_files.insert(row.verified_commit.clone(), changed);
+        }
+        Ok(Self {
+            reader,
+            rules,
+            changed_files,
+        })
+    }
+}
+
+/// Re-verify stored rows using a caller-supplied task lookup and a
+/// precomputed [`ReverifyContext`]. Used by both the read-only `verify` path
+/// and the `assemble` snapshot path outside the write transaction.
+fn reverify_rows(
+    rows: Vec<VerifiedFragment>,
+    get_task: &mut dyn FnMut(&str) -> Result<Option<Task>, StoreError>,
+    context: &ReverifyContext,
+) -> Result<ReverifyReport, AppError> {
+    let reader = &context.reader;
+    let rules = context.rules.rules();
+    let mut outcomes = Vec::with_capacity(rows.len());
+    let mut verify = VerifyResult::default();
+    for row in rows {
+        let fragment: DraftFragment = serde_json::from_str(&row.fragment_json).map_err(|err| {
+            AppError::InvalidStoredFragment {
+                task_id: row.task_id.clone(),
+                reason: format!("fragment_json: {err}"),
+            }
+        })?;
+        let mut evidence: FragmentEvidence =
+            serde_json::from_str(&row.evidence_json).map_err(|err| {
+                AppError::InvalidStoredFragment {
+                    task_id: row.task_id.clone(),
+                    reason: format!("evidence_json: {err}"),
+                }
+            })?;
+        validate_stored_fragment_identity(&row, &fragment, &evidence)?;
+
+        // Rows with no recorded verification commit (for example legacy rows
+        // migrated from schema v2) are verified in full rather than guessing
+        // from `meta.git_commit`.
+        let base = row.verified_commit.clone();
+        let cited_files: BTreeSet<String> = evidence
+            .kept
+            .iter()
+            .filter_map(|kept| kept.citation.as_ref().map(|citation| citation.file.clone()))
+            .collect();
+        let untouched = if base.is_empty() || cited_files.is_empty() {
+            false
+        } else {
+            match context
+                .changed_files
+                .get(&base)
+                .and_then(|changed| changed.as_ref())
+            {
+                Some(files) => cited_files.iter().all(|file| {
+                    !files.changed.contains(file) && files.tracked_in_base.contains(file)
+                }),
+                None => false,
+            }
+        };
+        if untouched {
+            let count = evidence.kept.len();
+            verify.checked_elements += count;
+            verify.valid_elements += count;
+            outcomes.push(RowReverifyOutcome {
+                row,
+                fragment,
+                evidence,
+                changed: false,
+                stale: Vec::new(),
+            });
+            continue;
+        }
+
+        let source_kind = match &fragment {
+            DraftFragment::Schema(schema) => Some(schema.source_kind),
+            DraftFragment::Route(_) => None,
+        };
+        let metadata = match get_task(&row.task_id)? {
+            Some(task) => task
+                .payload_json
+                .as_deref()
+                .and_then(|raw| TaskPayload::from_json(raw).ok())
+                .and_then(|payload| match payload {
+                    TaskPayload::Schema(schema) => Some(schema.source_spans.property_metadata),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            None => BTreeMap::new(),
+        };
+        let mut by_pointer: BTreeMap<String, ProposedElement> =
+            build_proposed_elements(&fragment, source_kind, &metadata)
+                .into_iter()
+                .map(|proposal| (proposed_pointer(&proposal).to_owned(), proposal))
+                .collect();
+        let original_kept = evidence.kept.clone();
+        let original_count = original_kept.len();
+        let mut kept_slots: Vec<Option<KeptElementRecord>> = vec![None; original_count];
+        let mut stale_slots: Vec<Option<StaleCitation>> = vec![None; original_count];
+        let mut resets = Vec::new();
+        let mut structural_surviving: BTreeSet<String> = BTreeSet::new();
+        let invalid_kind = |record: &KeptElementRecord| AppError::InvalidStoredFragment {
+            task_id: row.task_id.clone(),
+            reason: format!(
+                "unknown element kind spelling {:?} at {}",
+                record.element_kind, record.pointer
+            ),
+        };
+        for (index, record) in original_kept.iter().enumerate() {
+            let kind =
+                ElementKind::parse(&record.element_kind).ok_or_else(|| invalid_kind(record))?;
+            if kind == ElementKind::Description {
+                continue;
+            }
+            let Some(citation) = record.citation.clone() else {
+                stale_slots[index] = Some(StaleCitation {
+                    task_id: row.task_id.clone(),
+                    target_key: row.target_key.clone(),
+                    pointer: record.pointer.clone(),
+                    element_kind: record.element_kind.clone(),
+                    drop_reason: DropReason::FileMissing.as_str().to_owned(),
+                    citation: None,
+                    old_snippet: None,
+                    new_snippet: None,
+                });
+                continue;
+            };
+            let proposal = by_pointer.remove(&record.pointer).unwrap_or_else(|| {
+                fallback_proposal(
+                    &fragment,
+                    source_kind,
+                    &metadata,
+                    kind,
+                    &record.pointer,
+                    citation.clone(),
+                )
+            });
+            let check = check_proposed_citation(reader, &rules, &proposal, &citation);
+            if check.passed() {
+                kept_slots[index] = Some(record.clone());
+                structural_surviving.insert(record.pointer.clone());
+                continue;
+            }
+            let direct_reason = check.drop_reason().unwrap_or(DropReason::AnchorMismatch);
+            let mut passing_candidates = Vec::new();
+            if direct_reason != DropReason::FileMissing && direct_reason != DropReason::SpanTooWide
+            {
+                for candidate in reader.relocate_citation(&citation) {
+                    let candidate_check =
+                        check_proposed_citation(reader, &rules, &proposal, &candidate);
+                    if candidate_check.passed() {
+                        passing_candidates.push(candidate);
+                    }
+                }
+            }
+            // Relocation is only safe when exactly one other position in the
+            // same file passes the full citation gate. Zero candidates is
+            // stale; more than one is ambiguous (for example duplicate
+            // snippets in sibling declarations) and also fails closed stale
+            // rather than guessing.
+            let relocated = if passing_candidates.len() == 1 {
+                passing_candidates.pop()
+            } else {
+                None
+            };
+            if let Some(new_citation) = relocated {
+                let mut updated = record.clone();
+                updated.citation = Some(new_citation.clone());
+                let previous_evidence = updated.evidence.clone();
+                if previous_evidence.starts_with("observed:") {
+                    updated.evidence = Evidence::Cited.as_str();
+                    resets.push(ObservedReset {
+                        task_id: row.task_id.clone(),
+                        target_key: row.target_key.clone(),
+                        pointer: record.pointer.clone(),
+                        element_kind: record.element_kind.clone(),
+                        previous_evidence,
+                        new_evidence: updated.evidence.clone(),
+                        previous_citation: Some(citation),
+                        new_citation: Some(new_citation),
+                    });
+                }
+                kept_slots[index] = Some(updated);
+                structural_surviving.insert(record.pointer.clone());
+            } else {
+                stale_slots[index] = Some(StaleCitation {
+                    task_id: row.task_id.clone(),
+                    target_key: row.target_key.clone(),
+                    pointer: record.pointer.clone(),
+                    element_kind: record.element_kind.clone(),
+                    drop_reason: direct_reason.as_str().to_owned(),
+                    citation: Some(citation.clone()),
+                    old_snippet: Some(sanitize_excerpt(&citation.snippet)),
+                    new_snippet: reader
+                        .source_span_text(&citation)
+                        .map(|text| sanitize_excerpt(&text)),
+                });
+            }
+        }
+        for (index, record) in original_kept.iter().enumerate() {
+            if record.element_kind != ElementKind::Description.as_str() {
+                continue;
+            }
+            let parent = parent_pointer(&record.pointer).unwrap_or_default();
+            if structural_surviving.contains(parent) {
+                kept_slots[index] = Some(record.clone());
+            } else {
+                stale_slots[index] = Some(StaleCitation {
+                    task_id: row.task_id.clone(),
+                    target_key: row.target_key.clone(),
+                    pointer: record.pointer.clone(),
+                    element_kind: record.element_kind.clone(),
+                    drop_reason: DropReason::AnchorMismatch.as_str().to_owned(),
+                    citation: record.citation.clone(),
+                    old_snippet: None,
+                    new_snippet: None,
+                });
+            }
+        }
+        let stale: Vec<StaleCitation> = stale_slots.into_iter().flatten().collect();
+        let new_kept: Vec<KeptElementRecord> = kept_slots.into_iter().flatten().collect();
+        let changed = new_kept != evidence.kept;
+        if changed {
+            evidence.kept = new_kept;
+        }
+        verify.checked_elements += original_count;
+        verify.valid_elements += evidence.kept.len();
+        verify.stale.extend(stale.iter().cloned());
+        verify.observed_resets.extend(resets.iter().cloned());
+        if !stale.is_empty() {
+            verify.requeued_tasks.push(row.task_id.clone());
+            verify
+                .requeue_task_ids
+                .push(format!("requeue:{}", row.target_key));
+        }
+        outcomes.push(RowReverifyOutcome {
+            row,
+            fragment,
+            evidence,
+            changed,
+            stale,
+        });
+    }
+    Ok(ReverifyReport {
+        rows: outcomes,
+        verify,
+    })
+}
+
+/// Re-verify every stored row against the working tree (read-only snapshot).
+fn reverify_stored_rows(store: &Store, repo_root: &Path) -> Result<ReverifyReport, AppError> {
+    let rows = store.list_verified_fragments()?;
+    let context = ReverifyContext::new(repo_root, &rows)?;
+    reverify_rows(rows, &mut |task_id| store.get_task(task_id), &context)
+}
+
+/// Snapshot of the stored rows and workspace metadata that an assembly pass
+/// re-verified, paired with its verification decisions.
+///
+/// The snapshot fingerprints (full row contents including `updated_at` and
+/// `evidence_json`, plus the row set and `meta`) are compared inside the short
+/// `IMMEDIATE` apply transaction. Any mismatch aborts before mutating anything
+/// so concurrent submits/probes/assemblies are never overwritten.
+struct AssemblyPlan {
+    snapshot_rows: Vec<VerifiedFragment>,
+    snapshot_meta: Option<Meta>,
+    report: ReverifyReport,
+}
+
+/// Compute an assembly plan entirely outside the write lock: snapshot rows and
+/// metadata, precompute git changed-file sets/anchor rules/CitationReader, and
+/// re-verify every row (including relocation decisions).
+fn plan_assembly(store: &Store, repo_root: &Path) -> Result<AssemblyPlan, AppError> {
+    let rows = store.list_verified_fragments()?;
+    let meta = store.get_meta()?;
+    let context = ReverifyContext::new(repo_root, &rows)?;
+    let report = reverify_rows(
+        rows.clone(),
+        &mut |task_id| store.get_task(task_id),
+        &context,
+    )?;
+    Ok(AssemblyPlan {
+        snapshot_rows: rows,
+        snapshot_meta: meta,
+        report,
+    })
+}
+
+/// Result of applying an assembly plan inside its short transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyAssemblyOutcome {
+    /// Snapshot still matched and mutations (if any) were applied.
+    Applied,
+    /// A fragment row (or row set) or workspace metadata changed after the
+    /// snapshot; no mutations were applied.
+    Conflict,
+}
+
+/// Whether the current rows still match the re-verified snapshot fingerprint.
+fn assembly_rows_unchanged(snapshot: &[VerifiedFragment], current: &[VerifiedFragment]) -> bool {
+    snapshot.len() == current.len()
+        && snapshot.iter().zip(current).all(|(before, after)| {
+            before.task_id == after.task_id
+                && before.kind == after.kind
+                && before.target_key == after.target_key
+                && before.fragment_json == after.fragment_json
+                && before.evidence_json == after.evidence_json
+                && before.kept_element_count == after.kept_element_count
+                && before.updated_at == after.updated_at
+                && before.verified_commit == after.verified_commit
+                && before.nasca_version == after.nasca_version
+                && before.verified_at == after.verified_at
+        })
+}
+
+/// Apply an assembly plan inside the caller's `IMMEDIATE` transaction.
+///
+/// This function is deliberately database-only: it re-reads the current
+/// fragment rows and `meta`, checks the snapshot fingerprint, and applies
+/// precomputed row updates, drops, and requeues only when nothing changed.
+/// No `git` subprocess, source-file read, output staging, or output restore
+/// runs while the write lock is held.
+fn apply_assembly_plan_tx(
+    tx: &mut StoreTx<'_>,
+    plan: &AssemblyPlan,
+    timestamp: &str,
+) -> Result<ApplyAssemblyOutcome, StoreError> {
+    let current_rows = tx.list_verified_fragments()?;
+    let current_meta = tx.get_meta()?;
+    if current_meta != plan.snapshot_meta
+        || !assembly_rows_unchanged(&plan.snapshot_rows, &current_rows)
+    {
+        return Ok(ApplyAssemblyOutcome::Conflict);
+    }
+    if plan.report.rows.iter().any(|outcome| outcome.changed) {
+        apply_verification_mutations_tx(tx, &plan.report.rows, timestamp)?;
+    }
+    Ok(ApplyAssemblyOutcome::Applied)
+}
+
+/// Apply verification-driven row updates, drops, and requeues inside the
+/// caller's transaction.
+fn apply_verification_mutations_tx(
+    tx: &mut StoreTx<'_>,
+    outcomes: &[RowReverifyOutcome],
+    timestamp: &str,
+) -> Result<(), StoreError> {
+    for outcome in outcomes {
+        if outcome.changed {
+            let mut row = outcome.row.clone();
+            row.evidence_json = serde_json::to_string(&outcome.evidence).map_err(|err| {
+                StoreError::InvalidValue(format!(
+                    "failed to serialize evidence_json for task {:?}: {err}",
+                    row.task_id
+                ))
+            })?;
+            row.kept_element_count = outcome.evidence.kept.len();
+            row.updated_at = timestamp.to_owned();
+            tx.upsert_verified_fragment(&row)?;
+        }
+        for stale in &outcome.stale {
+            let citation_json = match &stale.citation {
+                Some(citation) => citation_to_json_string(citation),
+                None => "null".to_owned(),
+            };
+            let drop_record = DropRecord::new(
+                outcome.row.task_id.clone(),
+                stale.element_kind.clone(),
+                stale.pointer.clone(),
+                stale.drop_reason.clone(),
+                citation_json,
+                timestamp.to_owned(),
+            );
+            tx.append_drop(&drop_record)?;
+        }
+        if let Some(stale) = outcome.stale.first() {
+            let requeue_task_id = format!("requeue:{}", outcome.row.target_key);
+            let mut payload = RequeuePayload::new(
+                requeue_task_id.clone(),
+                outcome.row.target_key.clone(),
+                stale.drop_reason.clone(),
+            );
+            payload.pointer = Some(stale.pointer.clone());
+            payload.element_kind = Some(stale.element_kind.clone());
+            payload.expected = stale.old_snippet.clone();
+            payload.observed = stale.new_snippet.clone();
+            payload.canonical_task_id = Some(outcome.row.task_id.clone());
+            payload.canonical_kind =
+                outcome
+                    .row
+                    .task_id
+                    .split_once(':')
+                    .and_then(|(prefix, _)| match prefix {
+                        "route" => Some(TaskKind::Route.as_str().to_owned()),
+                        "schema" => Some(TaskKind::Schema.as_str().to_owned()),
+                        _ => None,
+                    });
+            let mut discovery_source = None;
+            let mut transport = None;
+            if let Some(canonical) = tx.get_task(&outcome.row.task_id)? {
+                discovery_source = canonical.discovery_source.clone();
+                transport = canonical.transport.clone();
+                if let Some(raw) = canonical.payload_json.as_deref()
+                    && let Ok(parsed) = TaskPayload::from_json(raw)
+                {
+                    if let TaskPayload::Schema(schema) = &parsed {
+                        payload = payload.with_source_kind(schema.source_kind);
+                    }
+                    payload.source_spans = parsed.source_spans().clone();
+                    payload.schema_index = parsed.schema_index().to_vec();
+                }
+            }
+            let payload_json = TaskPayload::Requeue(payload)
+                .to_json()
+                .map_err(|err| StoreError::InvalidValue(err.to_string()))?;
+            let mut task = Task::pending(
+                requeue_task_id,
+                TaskKind::Requeue,
+                outcome.row.target_key.clone(),
+            );
+            task.transport = transport;
+            task.discovery_source = discovery_source;
+            task.payload_json = Some(payload_json);
+            tx.enqueue_requeue_task(&task)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default)]
 struct RouteParameterRemap {
     old_to_new: BTreeMap<usize, usize>,
@@ -4444,6 +5524,12 @@ impl RouteParameterRemap {
 
 static ASSEMBLE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Process-local lock around the short filesystem rename/restore critical
+/// sections so concurrent in-process assemblies cannot interleave backup and
+/// target renames. The SQLite write lock is never held across these file
+/// operations; this lock only orders the output-pair commit/restore steps.
+static ASSEMBLE_OUTPUT_LOCK: Mutex<()> = Mutex::new(());
+
 fn temporary_sibling(out_dir: &Path, filename: &str) -> PathBuf {
     let seq = ASSEMBLE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     out_dir.join(format!(".{filename}.tmp-{}-{seq}", std::process::id()))
@@ -4471,6 +5557,9 @@ fn commit_assembled_outputs(
     evidence_path: &Path,
     rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    let _guard = ASSEMBLE_OUTPUT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let openapi_backup = temporary_backup(out_dir, OPENAPI_FILENAME);
     let evidence_backup = temporary_backup(out_dir, EVIDENCE_FILENAME);
     let mut openapi_backed_up = false;
@@ -4534,38 +5623,332 @@ fn commit_assembled_outputs(
     Ok(())
 }
 
-/// Write both assembled outputs to sibling temp files first, then commit the
-/// pair atomically with backup/restore rollback; remove any temporary files
-/// if writing or renaming fails.
-fn write_assembled_outputs(
+/// Sibling temporary files holding the assembled output pair until the pair
+/// is committed into place outside the SQLite write lock.
+struct StagedOutputs {
+    openapi_tmp: PathBuf,
+    evidence_tmp: PathBuf,
+}
+
+impl StagedOutputs {
+    fn cleanup(&self) {
+        let _ = fs::remove_file(&self.openapi_tmp);
+        let _ = fs::remove_file(&self.evidence_tmp);
+    }
+}
+
+/// Write both assembled outputs to sibling temp files outside the store
+/// transaction; commit them into place only once both writes succeed.
+fn stage_assembled_outputs(
     out_dir: &Path,
-    openapi_path: &Path,
-    evidence_path: &Path,
     yaml: &str,
     evidence_json: &str,
-) -> Result<(), AppError> {
+) -> Result<StagedOutputs, AppError> {
     fs::create_dir_all(out_dir)?;
-    let openapi_tmp = temporary_sibling(out_dir, OPENAPI_FILENAME);
-    let evidence_tmp = temporary_sibling(out_dir, EVIDENCE_FILENAME);
-    if let Err(err) = fs::write(&openapi_tmp, yaml.as_bytes()) {
-        let _ = fs::remove_file(&openapi_tmp);
+    let staged = StagedOutputs {
+        openapi_tmp: temporary_sibling(out_dir, OPENAPI_FILENAME),
+        evidence_tmp: temporary_sibling(out_dir, EVIDENCE_FILENAME),
+    };
+    if let Err(err) = fs::write(&staged.openapi_tmp, yaml.as_bytes()) {
+        staged.cleanup();
         return Err(err.into());
     }
-    if let Err(err) = fs::write(&evidence_tmp, evidence_json.as_bytes()) {
-        let _ = fs::remove_file(&openapi_tmp);
-        let _ = fs::remove_file(&evidence_tmp);
+    if let Err(err) = fs::write(&staged.evidence_tmp, evidence_json.as_bytes()) {
+        staged.cleanup();
         return Err(err.into());
     }
+    Ok(staged)
+}
+
+/// Commit a staged output pair atomically with backup/restore rollback,
+/// cleaning up temporary files on failure.
+fn commit_staged_assembled_outputs(
+    out_dir: &Path,
+    staged: &StagedOutputs,
+    openapi_path: &Path,
+    evidence_path: &Path,
+) -> Result<(), AppError> {
     let mut rename = |from: &Path, to: &Path| fs::rename(from, to);
-    commit_assembled_outputs(
+    if let Err(err) = commit_assembled_outputs(
         out_dir,
-        &openapi_tmp,
-        &evidence_tmp,
+        &staged.openapi_tmp,
+        &staged.evidence_tmp,
         openapi_path,
         evidence_path,
         &mut rename,
-    )
-    .map_err(AppError::from)
+    ) {
+        staged.cleanup();
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Result of building assembled output strings before writing them.
+struct PreparedAssembly {
+    openapi_path: PathBuf,
+    evidence_path: PathBuf,
+    yaml: String,
+    evidence_json: String,
+    paths: usize,
+    routes: usize,
+    schemas: usize,
+    counts: AssembleCounts,
+    stale: Vec<StaleCitation>,
+    observed_resets: Vec<ObservedReset>,
+    requeued_tasks: Vec<String>,
+    requeue_task_ids: Vec<String>,
+}
+
+impl PreparedAssembly {
+    fn into_result(self) -> AssembleResult {
+        AssembleResult {
+            openapi_path: self.openapi_path,
+            evidence_path: self.evidence_path,
+            yaml: self.yaml,
+            evidence_json: self.evidence_json,
+            paths: self.paths,
+            routes: self.routes,
+            schemas: self.schemas,
+            counts: self.counts,
+            stale: self.stale,
+            observed_resets: self.observed_resets,
+            requeued_tasks: self.requeued_tasks,
+            requeue_task_ids: self.requeue_task_ids,
+        }
+    }
+}
+
+/// Build the OpenAPI YAML and evidence sidecar strings from a re-verification
+/// report without touching the filesystem or store.
+fn build_assembly_outputs(
+    report: &ReverifyReport,
+    options: &AssembleOptions,
+    repo_root: &Path,
+    out_dir: &Path,
+) -> Result<PreparedAssembly, AppError> {
+    let mut schemas: Vec<SchemaFragment> = Vec::new();
+    let mut routes: Vec<RouteFragment> = Vec::new();
+    let mut evidence: Vec<PointerEvidence> = Vec::new();
+    for outcome in &report.rows {
+        let row = &outcome.row;
+        let fragment = &outcome.fragment;
+        let mut stored = outcome.evidence.clone();
+        let original_kept: BTreeSet<String> = stored
+            .kept
+            .iter()
+            .map(|kept| kept.pointer.clone())
+            .collect();
+        let parameter_remap = match fragment {
+            DraftFragment::Route(route) => RouteParameterRemap::from_kept(route, &original_kept),
+            DraftFragment::Schema(_) => RouteParameterRemap::default(),
+        };
+        if let DraftFragment::Route(route) = fragment {
+            let base = route_pointer(route.method.as_str(), &route.path);
+            parameter_remap.remap_kept_records(&base, &mut stored.kept);
+        }
+        let kept_pointers: BTreeSet<String> = stored
+            .kept
+            .iter()
+            .map(|kept| kept.pointer.clone())
+            .collect();
+        for kept in &stored.kept {
+            let evidence_grade =
+                parse_evidence(&kept.evidence).ok_or_else(|| AppError::InvalidStoredFragment {
+                    task_id: row.task_id.clone(),
+                    reason: format!("unknown evidence spelling {:?}", kept.evidence),
+                })?;
+            evidence.push(PointerEvidence {
+                pointer: kept.pointer.clone(),
+                evidence: evidence_grade,
+                citation: kept.citation.clone(),
+            });
+        }
+        if let Some(pruned) = prune_fragment_to_kept(fragment, &kept_pointers, &parameter_remap) {
+            match pruned {
+                DraftFragment::Schema(schema) => schemas.push(schema),
+                DraftFragment::Route(route) => routes.push(*route),
+            }
+        }
+    }
+
+    let security_schemes: Vec<SecurityScheme> = routes
+        .iter()
+        .filter_map(|route| route.security.as_ref())
+        .map(SecurityScheme::from_draft)
+        .collect();
+    let provenance = EvidenceProvenance {
+        commit: git_head(repo_root),
+        nasca_version: NASCA_VERSION.to_owned(),
+        generated_at: format_timestamp(unix_now()),
+    };
+    let input = EmitInput::new(&schemas, &routes, &evidence)
+        .with_security_schemes(&security_schemes)
+        .with_inline_evidence(options.inline_evidence)
+        .with_provenance(provenance);
+    let output = emit(&input)?;
+
+    let path_keys: BTreeSet<&str> = routes.iter().map(|route| route.path.as_str()).collect();
+    let paths = path_keys.len();
+    let operations = routes.len();
+    let schema_count = schemas.len();
+    let evidence_elements = sidecar_element_count(&output.evidence_json)?;
+
+    Ok(PreparedAssembly {
+        openapi_path: out_dir.join(OPENAPI_FILENAME),
+        evidence_path: out_dir.join(EVIDENCE_FILENAME),
+        yaml: output.yaml,
+        evidence_json: output.evidence_json,
+        paths,
+        routes: operations,
+        schemas: schema_count,
+        counts: AssembleCounts {
+            paths,
+            operations,
+            schemas: schema_count,
+            evidence_elements,
+        },
+        stale: report.verify.stale.clone(),
+        observed_resets: report.verify.observed_resets.clone(),
+        requeued_tasks: report.verify.requeued_tasks.clone(),
+        requeue_task_ids: report.verify.requeue_task_ids.clone(),
+    })
+}
+
+/// Captured state of one pre-existing output path before assembly.
+#[derive(Debug)]
+enum OutputSnapshotEntry {
+    /// No regular file existed at capture time (including a missing path or a
+    /// non-file blocker, which commit leaves untouched and restore skips).
+    Missing,
+    /// A regular file existed; its exact bytes are retained for restoration.
+    Existing(Vec<u8>),
+}
+
+/// Previous output pair contents captured before an assembly so a failed
+/// store commit can compensate by restoring (or removing newly created)
+/// output files.
+#[derive(Debug)]
+struct OutputSnapshot {
+    openapi: OutputSnapshotEntry,
+    evidence: OutputSnapshotEntry,
+}
+
+impl OutputSnapshot {
+    /// Capture both output paths, distinguishing a missing output (or
+    /// non-file blocker) from an existing file that exists but cannot be
+    /// read. Any inspection/read failure returns an error before assembly
+    /// mutates the store or commits outputs.
+    fn capture(openapi_path: &Path, evidence_path: &Path) -> Result<Self, AppError> {
+        fn capture_entry(path: &Path) -> Result<OutputSnapshotEntry, AppError> {
+            let metadata = match fs::metadata(path) {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(OutputSnapshotEntry::Missing);
+                }
+                Err(err) => {
+                    return Err(AppError::Io(std::io::Error::new(
+                        err.kind(),
+                        format!(
+                            "failed to inspect existing output {}: {err}",
+                            path.display()
+                        ),
+                    )));
+                }
+            };
+            if !metadata.is_file() {
+                return Ok(OutputSnapshotEntry::Missing);
+            }
+            let bytes = fs::read(path).map_err(|err| {
+                AppError::Io(std::io::Error::new(
+                    err.kind(),
+                    format!("failed to read existing output {}: {err}", path.display()),
+                ))
+            })?;
+            Ok(OutputSnapshotEntry::Existing(bytes))
+        }
+        Ok(Self {
+            openapi: capture_entry(openapi_path)?,
+            evidence: capture_entry(evidence_path)?,
+        })
+    }
+
+    /// Best-effort restore of the captured pair, returning every failure with
+    /// the affected path so callers can append it to the original error
+    /// instead of swallowing it.
+    fn restore(&self, openapi_path: &Path, evidence_path: &Path) -> Result<(), String> {
+        let _guard = ASSEMBLE_OUTPUT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fn restore_entry(path: &Path, entry: &OutputSnapshotEntry) -> std::io::Result<()> {
+            match entry {
+                OutputSnapshotEntry::Existing(bytes) => fs::write(path, bytes),
+                OutputSnapshotEntry::Missing => match fs::metadata(path) {
+                    Ok(metadata) if metadata.is_file() => fs::remove_file(path),
+                    Ok(_) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
+                },
+            }
+        }
+        let mut failures = Vec::new();
+        if let Err(err) = restore_entry(openapi_path, &self.openapi) {
+            failures.push(format!("{}: {err}", openapi_path.display()));
+        }
+        if let Err(err) = restore_entry(evidence_path, &self.evidence) {
+            failures.push(format!("{}: {err}", evidence_path.display()));
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        }
+    }
+}
+
+/// Restore the pre-assembly output snapshot after a post-commit failure,
+/// appending any restore failure to the original error instead of swallowing
+/// it.
+fn restore_output_on_error(
+    err: AppError,
+    outputs_committed: bool,
+    snapshot: &OutputSnapshot,
+    openapi_path: &Path,
+    evidence_path: &Path,
+) -> AppError {
+    if !outputs_committed {
+        return err;
+    }
+    match snapshot.restore(openapi_path, evidence_path) {
+        Ok(()) => err,
+        Err(restore_error) => err.with_appended_context(&format!(
+            "failed to restore previous output files: {restore_error}"
+        )),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only seam invoked once immediately after the assembly plan is
+    /// computed (outside the write transaction) so tests can commit a
+    /// concurrent submit or probe through another connection and verify the
+    /// optimistic apply detects it and retries without losing the update.
+    static AFTER_ASSEMBLY_PLAN_HOOK:
+        std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_after_assembly_plan_hook(hook: impl FnOnce() + 'static) {
+    AFTER_ASSEMBLY_PLAN_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn run_after_assembly_plan_hook() {
+    let hook = AFTER_ASSEMBLY_PLAN_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// Prune a stored draft down to the elements that passed the citation gate,
@@ -6389,6 +7772,9 @@ class ApiStatusView(HomeAssistantView):
                 ),
                 kept_element_count: 1,
                 updated_at: "2026-01-01T00:00:00Z".to_owned(),
+                verified_commit: String::new(),
+                nasca_version: String::new(),
+                verified_at: String::new(),
             },
             VerifiedFragment {
                 task_id: "schema:CreateRunRequest".to_owned(),
@@ -6401,6 +7787,9 @@ class ApiStatusView(HomeAssistantView):
                 ),
                 kept_element_count: 1,
                 updated_at: "2026-01-01T00:00:00Z".to_owned(),
+                verified_commit: String::new(),
+                nasca_version: String::new(),
+                verified_at: String::new(),
             },
             VerifiedFragment {
                 task_id: "route:GET /health".to_owned(),
@@ -6410,6 +7799,9 @@ class ApiStatusView(HomeAssistantView):
                 evidence_json: "{}".to_owned(),
                 kept_element_count: 1,
                 updated_at: "2026-01-01T00:00:00Z".to_owned(),
+                verified_commit: String::new(),
+                nasca_version: String::new(),
+                verified_at: String::new(),
             },
         ];
         let index = schema_index_from_verified_fragments(&fragments);
@@ -6462,6 +7854,9 @@ class ApiStatusView(HomeAssistantView):
                 ),
                 kept_element_count: 1,
                 updated_at: "2026-01-01T00:00:00Z".to_owned(),
+                verified_commit: String::new(),
+                nasca_version: String::new(),
+                verified_at: String::new(),
             },
             VerifiedFragment {
                 task_id: "schema:Kept".to_owned(),
@@ -6471,6 +7866,9 @@ class ApiStatusView(HomeAssistantView):
                 evidence_json: schema_evidence_with_kept("Kept", &["/components/schemas/Kept"]),
                 kept_element_count: 1,
                 updated_at: "2026-01-01T00:00:00Z".to_owned(),
+                verified_commit: String::new(),
+                nasca_version: String::new(),
+                verified_at: String::new(),
             },
             // Malformed evidence fails closed: not advertised.
             VerifiedFragment {
@@ -6481,6 +7879,9 @@ class ApiStatusView(HomeAssistantView):
                 evidence_json: "not json".to_owned(),
                 kept_element_count: 1,
                 updated_at: "2026-01-01T00:00:00Z".to_owned(),
+                verified_commit: String::new(),
+                nasca_version: String::new(),
+                verified_at: String::new(),
             },
         ];
         let index = schema_index_from_verified_fragments(&fragments);
@@ -9281,19 +10682,42 @@ async fn get_runs() -> Json<RunSummary> {
         assert_eq!(schema_result.dropped, 0);
         assert_eq!(route_result.dropped, 0);
 
+        let stable_sidecar = |evidence_json: &str| -> serde_json::Value {
+            let mut sidecar: serde_json::Value =
+                serde_json::from_str(evidence_json).expect("parse sidecar");
+            let generated_at = sidecar["provenance"]["generated_at"]
+                .as_str()
+                .expect("generated_at")
+                .to_owned();
+            assert!(
+                generated_at.ends_with('Z') && generated_at.len() == 20,
+                "unexpected generated_at {generated_at:?}"
+            );
+            sidecar["provenance"]
+                .as_object_mut()
+                .expect("provenance object")
+                .remove("generated_at");
+            sidecar
+        };
+
         let first = app.assemble(false).expect("first assemble");
         let yaml_first = fs::read_to_string(repo.join(OPENAPI_FILENAME)).expect("read yaml");
         let sidecar_first = fs::read_to_string(repo.join(EVIDENCE_FILENAME)).expect("read sidecar");
+        assert_eq!(yaml_first, first.yaml);
+        assert_eq!(sidecar_first, first.evidence_json);
         let second = app.assemble(false).expect("second assemble");
         assert_eq!(first.yaml, second.yaml);
-        assert_eq!(first.evidence_json, second.evidence_json);
+        assert_eq!(
+            stable_sidecar(&first.evidence_json),
+            stable_sidecar(&second.evidence_json)
+        );
         assert_eq!(first.counts, second.counts);
         assert_eq!(
             yaml_first,
             fs::read_to_string(repo.join(OPENAPI_FILENAME)).expect("read yaml again")
         );
         assert_eq!(
-            sidecar_first,
+            second.evidence_json,
             fs::read_to_string(repo.join(EVIDENCE_FILENAME)).expect("read sidecar again")
         );
         assert!(!first.yaml.contains("x-evidence"));
@@ -9301,7 +10725,10 @@ async fn get_runs() -> Json<RunSummary> {
         let inline = app.assemble(true).expect("inline assemble");
         assert!(inline.yaml.contains("x-evidence:"));
         assert!(inline.yaml.contains("evidence: \"cited\""));
-        assert_eq!(inline.evidence_json, first.evidence_json);
+        assert_eq!(
+            stable_sidecar(&inline.evidence_json),
+            stable_sidecar(&first.evidence_json)
+        );
         assert_eq!(inline.counts, first.counts);
         assert_eq!(
             fs::read_to_string(repo.join(OPENAPI_FILENAME)).expect("read inline yaml"),
@@ -10844,6 +12271,308 @@ async fn get_runs() -> Json<RunSummary> {
                     .expect("snippetMismatch key")
         );
     }
+
+    #[test]
+    fn assemble_commit_failure_restores_preexisting_output_pair() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let _ = submit_t43_schema_and_route(&mut app);
+        let openapi_path = repo.join(OPENAPI_FILENAME);
+        let evidence_path = repo.join(EVIDENCE_FILENAME);
+        fs::write(&openapi_path, b"old-openapi-bytes").expect("old openapi");
+        fs::write(&evidence_path, b"old-evidence-bytes").expect("old evidence");
+
+        crate::io::store::fail_next_commit();
+        let err = app
+            .assemble(false)
+            .expect_err("injected commit failure must fail assembly");
+        assert!(
+            err.to_string().contains("injected commit failure"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read(&openapi_path).expect("openapi"),
+            b"old-openapi-bytes"
+        );
+        assert_eq!(
+            fs::read(&evidence_path).expect("evidence"),
+            b"old-evidence-bytes"
+        );
+        let leaked: Vec<String> = fs::read_dir(&repo)
+            .expect("read repo")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.starts_with(".openapi.yaml.") || name.starts_with(".evidence.json.")
+            })
+            .collect();
+        assert!(leaked.is_empty(), "temp/backup files leaked: {leaked:?}");
+    }
+
+    #[test]
+    fn assemble_commit_failure_removes_newly_created_output_pair() {
+        let (_dir, repo) = t43_axum_repo();
+        let app = App::init(&repo).expect("init workspace");
+        let openapi_path = repo.join(OPENAPI_FILENAME);
+        let evidence_path = repo.join(EVIDENCE_FILENAME);
+        assert!(!openapi_path.exists());
+        assert!(!evidence_path.exists());
+
+        crate::io::store::fail_next_commit();
+        let err = app
+            .assemble(false)
+            .expect_err("injected commit failure must fail assembly");
+        assert!(
+            err.to_string().contains("injected commit failure"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !openapi_path.exists(),
+            "newly created openapi.yaml must be removed after failed commit"
+        );
+        assert!(
+            !evidence_path.exists(),
+            "newly created evidence.json must be removed after failed commit"
+        );
+        let leaked: Vec<String> = fs::read_dir(&repo)
+            .expect("read repo")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.starts_with(".openapi.yaml.") || name.starts_with(".evidence.json.")
+            })
+            .collect();
+        assert!(leaked.is_empty(), "temp/backup files leaked: {leaked:?}");
+    }
+
+    #[test]
+    fn output_snapshot_capture_and_restore_distinguish_missing_and_report_errors() {
+        let dir = tempdir().expect("tempdir");
+        let out = dir.path();
+        let openapi_path = out.join(OPENAPI_FILENAME);
+        let evidence_path = out.join(EVIDENCE_FILENAME);
+
+        let missing = OutputSnapshot::capture(&openapi_path, &evidence_path)
+            .expect("missing outputs capture cleanly");
+        assert!(matches!(missing.openapi, OutputSnapshotEntry::Missing));
+        fs::write(&openapi_path, b"new-openapi").expect("write new openapi");
+        fs::write(&evidence_path, b"new-evidence").expect("write new evidence");
+        missing
+            .restore(&openapi_path, &evidence_path)
+            .expect("missing snapshot restore removes newly created pair");
+        assert!(!openapi_path.exists());
+        assert!(!evidence_path.exists());
+
+        fs::write(&openapi_path, b"old-openapi").expect("write old openapi");
+        let existing = OutputSnapshot::capture(&openapi_path, &evidence_path)
+            .expect("existing outputs capture");
+        assert!(matches!(
+            &existing.openapi,
+            OutputSnapshotEntry::Existing(bytes) if bytes == b"old-openapi"
+        ));
+        fs::remove_file(&openapi_path).expect("remove old openapi");
+        fs::create_dir(&openapi_path).expect("replace with directory blocker");
+        let err = existing
+            .restore(&openapi_path, &evidence_path)
+            .expect_err("restore failure must be reported, not swallowed");
+        assert!(
+            err.contains(OPENAPI_FILENAME),
+            "restore error should name the failing path: {err}"
+        );
+
+        let appended = AppError::Store(StoreError::InvalidValue(
+            "injected commit failure".to_owned(),
+        ))
+        .with_appended_context("failed to restore previous output files: boom");
+        assert!(appended.to_string().contains("injected commit failure"));
+        assert!(appended.to_string().contains("boom"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_snapshot_capture_fails_on_unreadable_existing_output() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().expect("tempdir");
+        let out = dir.path();
+        let openapi_path = out.join(OPENAPI_FILENAME);
+        let loop_path = out.join("loop");
+        symlink("loop", &openapi_path).expect("create symlink loop a");
+        symlink(OPENAPI_FILENAME, &loop_path).expect("create symlink loop b");
+        let err = OutputSnapshot::capture(&openapi_path, &out.join(EVIDENCE_FILENAME))
+            .expect_err("unreadable existing output must fail capture");
+        assert!(
+            err.to_string()
+                .contains("failed to inspect existing output"),
+            "unexpected capture error: {err}"
+        );
+    }
+
+    #[test]
+    fn assemble_apply_detects_row_changed_between_snapshot_and_apply() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let _ = submit_t43_schema_and_route(&mut app);
+
+        // Make the snapshot plan want to mutate the schema row (drop stale
+        // seed), so an unchecked apply would overwrite the concurrent row.
+        fs::write(
+            repo.join("src/server.rs"),
+            T43_AXUM_SOURCE.replace("pub seed: u64,", "pub seed: String,"),
+        )
+        .expect("mutate source");
+        let plan = plan_assembly(app.store().expect("store"), &repo).expect("snapshot plan");
+        assert!(
+            plan.report.rows.iter().any(|outcome| outcome.changed),
+            "snapshot plan should contain a pending row mutation"
+        );
+
+        // Commit a concurrent submit-like update through a separate
+        // connection after the snapshot was computed.
+        let mut other = Store::open_workspace(&repo).expect("second connection");
+        let mut concurrent_row = other
+            .get_verified_fragment("schema:RunSummary")
+            .expect("get row")
+            .expect("row exists");
+        let mut evidence: FragmentEvidence =
+            serde_json::from_str(&concurrent_row.evidence_json).expect("parse evidence");
+        for record in &mut evidence.kept {
+            if record.pointer == "/components/schemas/RunSummary" {
+                record.evidence = "observed:5".to_owned();
+            }
+        }
+        concurrent_row.evidence_json = serde_json::to_string(&evidence).expect("serialize");
+        concurrent_row.updated_at = "2030-01-02T03:04:05Z".to_owned();
+        other
+            .upsert_verified_fragment(&concurrent_row)
+            .expect("commit concurrent row update");
+
+        let store_path = app.store().expect("store").path().to_path_buf();
+        let mut writer = Store::open(&store_path).expect("open writer");
+        let outcome = writer
+            .with_transaction(|tx| apply_assembly_plan_tx(tx, &plan, "2026-01-01T00:00:00Z"))
+            .expect("apply transaction");
+        assert_eq!(outcome, ApplyAssemblyOutcome::Conflict);
+
+        let stored = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("schema:RunSummary")
+            .expect("get row")
+            .expect("row exists");
+        assert_eq!(
+            stored.evidence_json, concurrent_row.evidence_json,
+            "concurrent row update must not be overwritten by stale plan"
+        );
+        assert_eq!(stored.updated_at, "2030-01-02T03:04:05Z");
+        assert_eq!(
+            app.store().expect("store").count_drops().expect("drops"),
+            0,
+            "aborted apply must not append drops"
+        );
+    }
+
+    #[test]
+    fn assemble_retries_when_submit_commits_during_planning() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let schema_batch = app
+            .next(Some(TaskKind::Schema), 10)
+            .expect("claim schema task");
+        app.submit_fragment(
+            &schema_batch.claim_id,
+            &DraftFragment::Schema(t43_schema_fragment()),
+        )
+        .expect("submit schema");
+        let route_batch = app
+            .next(Some(TaskKind::Route), 10)
+            .expect("claim route task");
+        assert_eq!(route_batch.tasks[0].task_id, "route:GET /api/runs");
+        let route_claim = route_batch.claim_id.clone();
+        let route_fragment = DraftFragment::Route(Box::new(t43_full_route()));
+        let repo_for_hook = repo.clone();
+        set_after_assembly_plan_hook(move || {
+            let mut submitter = App::open(&repo_for_hook).expect("open submit connection");
+            let result = submitter
+                .submit_fragment(&route_claim, &route_fragment)
+                .expect("concurrent submit");
+            assert_eq!(result.task_id, "route:GET /api/runs");
+        });
+
+        let assembled = app
+            .assemble(false)
+            .expect("assemble retries after concurrent submit");
+        assert_eq!(assembled.schemas, 1);
+        assert_eq!(assembled.routes, 1);
+        assert!(
+            assembled.yaml.contains("/api/runs"),
+            "retry must emit the concurrently submitted route: {}",
+            assembled.yaml
+        );
+        let stored = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("route:GET /api/runs")
+            .expect("get route row")
+            .expect("concurrently submitted route row must be preserved");
+        assert_eq!(stored.kept_element_count, 11);
+    }
+
+    #[test]
+    fn assemble_retries_when_probe_updates_commit_during_planning() {
+        let (_dir, repo) = t43_axum_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let _ = submit_t43_schema_and_route(&mut app);
+        let server = super::probe_tests::TestServer::start(|_| {
+            (200, r#"{"id":"run-1","seed":7}"#.to_owned())
+        });
+        fs::write(
+            repo.join("nasca.probe.toml"),
+            format!(
+                "base_url = \"{}\"\n[[steps]]\nname = \"get-runs\"\nmethod = \"GET\"\npath = \"/api/runs\"\n",
+                server.base_url
+            ),
+        )
+        .expect("write plan");
+        let repo_for_hook = repo.clone();
+        set_after_assembly_plan_hook(move || {
+            let mut prober = App::open(&repo_for_hook).expect("open probe connection");
+            let probed = prober
+                .probe(Path::new("nasca.probe.toml"), &ProbeOptions::default())
+                .expect("concurrent probe");
+            assert!(
+                probed.updates_applied > 0,
+                "probe must update stored evidence: {probed:?}"
+            );
+        });
+
+        let assembled = app
+            .assemble(false)
+            .expect("assemble retries after concurrent probe update");
+        assert_eq!(assembled.schemas, 1);
+        assert_eq!(assembled.routes, 1);
+        let stored = app
+            .store()
+            .expect("store")
+            .get_verified_fragment("route:GET /api/runs")
+            .expect("get route row")
+            .expect("route row exists");
+        assert!(
+            stored.evidence_json.contains("\"observed:1\""),
+            "concurrent probe evidence update must be preserved: {}",
+            stored.evidence_json
+        );
+        assert!(
+            assembled.evidence_json.contains("\"observed:1\""),
+            "retry assembly must emit the concurrently observed evidence: {}",
+            assembled.evidence_json
+        );
+        let _ = server.finish();
+    }
 }
 
 #[cfg(test)]
@@ -10863,15 +12592,15 @@ mod probe_tests {
     use crate::io::probe_runner::{ProbeError, ProbePlan, ProbeRunError, RunOptions};
     use tempfile::tempdir;
 
-    struct TestServer {
-        base_url: String,
+    pub(super) struct TestServer {
+        pub(super) base_url: String,
         recorded: Arc<Mutex<Vec<String>>>,
         stop: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
     }
 
     impl TestServer {
-        fn start<F>(handler: F) -> Self
+        pub(super) fn start<F>(handler: F) -> Self
         where
             F: Fn(usize) -> (u16, String) + Send + Sync + 'static,
         {
@@ -10911,7 +12640,7 @@ mod probe_tests {
             }
         }
 
-        fn finish(mut self) -> Vec<String> {
+        pub(super) fn finish(mut self) -> Vec<String> {
             self.stop.store(true, Ordering::SeqCst);
             if let Some(handle) = self.handle.take() {
                 handle.join().expect("join server");

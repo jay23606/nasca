@@ -333,6 +333,84 @@ pub trait FrameworkAdapter: Send + Sync {
 
 Every failed element is dropped, logged to `.nasca/state.db` (`drops` table) with its exact `DropReason`, and returned immediately in the tool/CLI response so the agent sees what failed and why.
 
+### Re-verification against the working tree (issue #84)
+
+A fragment's verification provenance is recorded when it is stored: each
+`verified_fragments` row carries `verified_commit` (git `HEAD` at submission),
+`nasca_version`, and `verified_at` (schema v3). The emitted `evidence.json`
+sidecar records top-level `provenance: { commit, nasca_version, generated_at }`
+for the tree that produced it; stored rows keep their original verification
+provenance.
+
+Before emission (`App::assemble` / `assemble_into_with_options`) and in the
+read-only `App::verify` / `nasca verify` command, every stored kept element is
+re-checked against the current source using the same citation gate rules
+(repo confinement, range, span cap, verbatim snippet, and the element-aware
+anchor over the detected adapters; descriptions remain gated on their parent).
+Stored `evidence_json` citations are the authoritative citation strings, so
+earlier relocations persist across runs.
+
+- **Stale elements are dropped and requeued.** An element whose citation no
+  longer verifies is removed from `evidence_json` / `kept_element_count`,
+  appended to `drops` with its exact `DropReason`, and its canonical task is
+  requeued through a pending `requeue:<target_key>` task whose payload carries
+  `reason` (the drop reason), `pointer`, `element_kind`, `expected` (bounded,
+  sanitized old snippet), `observed` (bounded, sanitized current source at the
+  cited range), `canonical_task_id`, and copied canonical source spans/schema
+  index. The canonical task row itself stays intact for the existing requeue
+  submission mapping.
+- **Relocated elements reset `observed:N`.** If the exact normalized cited
+  snippet still occurs elsewhere in the same confined file (for example lines
+  were inserted above it) at **exactly one** other position passing the full
+  anchor gate, the kept citation updates to the new line range and an
+  `observed:N` grade resets to `cited`. Non-observed grades are preserved.
+  Zero passing candidates is stale; multiple passing candidates (for example
+  identical snippets in sibling declarations) are ambiguous and fail closed
+  as stale rather than relocating to an arbitrary duplicate.
+- **Warn by default, fail with `--strict`.** Default assembly emits a warning,
+  drops stale elements, requeues tasks, and continues assembling the remaining
+  valid elements (`AssembleResult.stale`, `observed_resets`,
+  `requeued_tasks`, `requeue_task_ids`). `nasca assemble --strict` (and
+  `AssembleOptions.strict` / MCP `strict: true`) returns
+  `AppError::StaleCitations` (CLI/MCP code `stale_citations`) before writing
+  outputs or mutating the store when any citation is stale.
+- **Touched-file optimization.** When a row carries a non-empty
+  `verified_commit` that is an ancestor of `HEAD` and the repository root is
+  the work-tree top level, `git diff --no-renames --name-only -z
+  <verified_commit>` plus untracked files limits re-verification to rows
+  citing changed files. `--no-renames` ensures a rename lists both the old
+  and new path. The optimization only skips a row when **every** cited file
+  is tracked in the verified commit tree (`git ls-tree -r --name-only -z
+  <verified_commit>`) and absent from the changed set; any untracked/absent
+  cited file, git failure, different root, or non-ancestor commit falls back
+  to full verification. Rows with an empty `verified_commit` (for example
+  migrated schema-v2 rows) always verify in full and never consult
+  `meta.git_commit`.
+- **Snapshot verification, short transactional apply, and output rollback.**
+  Assembly snapshots stored rows and `meta` and computes git changed-file
+  sets, detected anchor rules, `CitationReader` source reads, re-verification
+  decisions, relocation, and output temp staging outside the SQLite write
+  lock. A short database-only `IMMEDIATE` transaction re-reads the current
+  fragment rows and `meta`, checks each row's snapshot fingerprint
+  (`updated_at`, `evidence_json`, and the other row fields), and applies row
+  updates, drops, and requeues only if unchanged. A concurrent modification
+  rolls back without overwriting anything, retries from a fresh snapshot
+  (bounded), and finally returns `AppError::ConcurrentModification`
+  (`concurrent_modification`) if retries are exhausted, so concurrent
+  submits/probes/assemblies cannot lose updates or append duplicate drops.
+  Output files are staged as temp siblings outside the lock and committed as
+  a pair before the short apply transaction: an output failure leaves the
+  store untouched and restores the previous pair, and a failed commit
+  restores the previous output snapshot (pre-existing bytes or removal of
+  newly created files), surfacing any restore failure in the returned error.
+  The sidecar's `provenance.generated_at` is the wall-clock assembly
+  timestamp, so repeated assemblies are byte-identical for `openapi.yaml`
+  and the sidecar `elements` map while `generated_at` may advance.
+- **Init drift.** `nasca init` on an existing workspace whose stored
+  `meta.git_commit` differs from `HEAD` reports `drifted: true` with
+  `previous_commit` / `current_commit` and keeps the old pin instead of
+  silently re-pinning. `nasca init --repin` accepts the new SHA.
+
 **Drop-heavy submissions stay claimed (retry loop).** When `dropped > 0`, `submit` still stores the partial verified fragment and its drops atomically, but it does **not** mark the task `done`: the task stays `claimed` under the same `claim_id`/lease and `SubmitResult.task_status` is `"claimed"`. The agent can therefore fix the dropped citations and resubmit the corrected fragment for the same claimed task with the **same** `claim_id` without re-claiming (a fresh `next` cannot re-claim this task because it is not pending; submitting with a different or expired claim id fails with `task_not_claimed`). If the agent dies mid-retry, the ordinary stale-lease reclaim resets the task to `pending` for the next claimer. Only a clean submission (`dropped == 0`) marks the task `done` (`task_status: "done"`). Assembling a workspace that still holds such partial fragments is safe: stored drafts are pruned to the kept pointer set (see §5 "Canonical JSON Pointer identity" and `App::assemble_into`), so dropped elements — including a schema whose declaration was dropped (also excluded from the verified `$ref` schema index) — never reach `openapi.yaml`/`evidence.json`.
 
 ### Canonical JSON Pointer identity (`src/io/pointer.rs`)
@@ -385,7 +463,7 @@ Single SQLite database in WAL mode lets `nasca mcp` (including parallel subagent
 1. **`meta`**: `repo_path TEXT`, `git_commit TEXT`, `adapters_json TEXT`, `created_at TEXT`.
 2. **`tasks`**: `id TEXT PRIMARY KEY`, `kind TEXT` (`schema` | `route` | `requeue`), `target_key TEXT`, `transport TEXT`, `discovery_source TEXT`, `status TEXT` (`pending` | `claimed` | `done` | `excluded`), `claim_id TEXT`, `claimed_at TEXT`, `payload_json TEXT`.
    - Lease TTL (e.g. 5 minutes) allows safe stale-claim recovery if an agent crashes mid-batch.
-3. **`verified_fragments`**: `task_id TEXT PRIMARY KEY`, `kind TEXT`, `target_key TEXT`, `fragment_json TEXT`, `evidence_json TEXT`, `updated_at TEXT`, `kept_element_count INTEGER NOT NULL DEFAULT 1` (schema v2, so kept-element conservation is counted separately from fragment rows).
+3. **`verified_fragments`**: `task_id TEXT PRIMARY KEY`, `kind TEXT`, `target_key TEXT`, `fragment_json TEXT`, `evidence_json TEXT`, `updated_at TEXT`, `kept_element_count INTEGER NOT NULL DEFAULT 1`, plus schema v3 provenance columns `verified_commit TEXT NOT NULL DEFAULT ''`, `nasca_version TEXT NOT NULL DEFAULT ''`, and `verified_at TEXT NOT NULL DEFAULT ''` (kept-element conservation is counted separately from fragment rows). The v2 → v3 migration adds the provenance columns with defaults, preserves existing rows, and backfills `verified_at` from `updated_at` when empty; unverifiable legacy commit/version values stay empty.
 4. **`drops`**: `id INTEGER PRIMARY KEY`, `task_id TEXT`, `element_kind TEXT`, `pointer TEXT`, `drop_reason TEXT`, `citation_json TEXT`, `created_at TEXT` (append-only audit trail ensuring `proposed == kept + dropped`).
 5. **`probe_runs`**: `id INTEGER PRIMARY KEY`, `base_url TEXT`, `started_at TEXT`, `finished_at TEXT`, `summary_json TEXT`.
 
@@ -399,12 +477,13 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 
 | Operation | CLI Subcommand (`--json` supported on all) | MCP Tool (`nasca mcp`) | Purpose |
 |---|---|---|---|
-| Init workspace | `nasca init [REPO]` | `nasca_init` | Initialize `.nasca/state.db` and pin repo root + git SHA |
+| Init workspace | `nasca init [REPO] [--repin]` | `nasca_init` | Initialize `.nasca/state.db`, pin repo root + git SHA; report drift and keep the old pin unless `--repin`/`repin: true` |
 | Discover | `nasca discover [REPO] [--include GLOB...]` | `nasca_discover` | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + exclusions |
 | Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N]` | `nasca_next` | Lease next batch with source spans + verified `$ref` schema index |
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, return counts + `task_status` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
-| Assemble spec | `nasca assemble [--inline-evidence]` | `nasca_assemble` | Emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` sidecar |
+| Verify citations | `nasca verify` | — | Re-verify stored kept elements against the working tree without writing; report stale citations, observed resets, and tasks that would be requeued |
+| Assemble spec | `nasca assemble [--inline-evidence] [--strict]` | `nasca_assemble` (`strict` optional) | Re-verify citations, drop/requeue stale elements by default (fail with `--strict`), emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` with provenance |
 | Hygiene check | `nasca check [--spec PATH] [--vimanam PATH]` | `nasca_check` | Run `vimanam surface`, ingest Contract v2 JSON, enqueue `requeue` tasks |
 | Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]` | `nasca_probe` | Execute probe plan, persist `probe_runs`, upgrade kept `cited`/`static` → `observed(n)`, enqueue mismatches |
 | Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene & probe stats |
@@ -419,8 +498,9 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   (`--repo`, default `.`) is used by every tool. Stdout carries only protocol
   frames; logs and startup errors go to stderr.
 - **Workspace lifecycle:** `nasca_init` is the explicit initialization
-  entrypoint and calls `App::init` on the configured root or on an optional
-  `repo` path argument. `repo` must be a relative path confined to the
+  entrypoint and calls `App::init_with_options` on the configured root or on
+  an optional `repo` path argument (optional `repin` accepts a new `HEAD` on
+  drift). `repo` must be a relative path confined to the
   configured repository root (absolute paths, `..` traversal, and escaping
   symlinks are rejected with `invalid_arguments`). Nested relative paths are
   allowed and initialize a workspace below the configured root, but every

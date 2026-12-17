@@ -149,6 +149,8 @@ pub fn app_error_code(err: &AppError) -> &'static str {
         AppError::Probe(_) => "probe_error",
         AppError::ProbeRun(_) => "probe_run_error",
         AppError::Check(_) => "check_error",
+        AppError::StaleCitations { .. } => "stale_citations",
+        AppError::ConcurrentModification { .. } => "concurrent_modification",
     }
 }
 
@@ -185,6 +187,10 @@ pub struct InitArgs {
     /// while every other tool targets the configured root.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Accept a new git HEAD when the existing workspace was pinned at a
+    /// different commit (otherwise drift is reported and the old pin kept).
+    #[serde(default)]
+    pub repin: bool,
 }
 
 /// Arguments for `nasca_discover`.
@@ -333,6 +339,10 @@ pub struct AssembleArgs {
     /// Attach `x-evidence` extensions directly in `openapi.yaml`.
     #[serde(default)]
     pub inline_evidence: bool,
+    /// Fail with `stale_citations` when any stored citation no longer verifies
+    /// (default: warn, drop stale elements, requeue their tasks, assemble the rest).
+    #[serde(default)]
+    pub strict: bool,
 }
 
 /// Arguments for `nasca_report`.
@@ -538,7 +548,12 @@ fn open_existing_workspace(repo_root: &Path) -> Result<App, ToolError> {
     App::open(repo_root).map_err(ToolError::from)
 }
 
-fn init_result_from_app(app: App) -> Result<InitResult, ToolError> {
+fn init_result_from_app(outcome: crate::app::InitOutcome) -> Result<InitResult, ToolError> {
+    let previous_commit = outcome.previous_commit;
+    let current_commit = outcome.current_commit;
+    let drifted = outcome.drifted;
+    let repinned = outcome.repinned;
+    let app = outcome.app;
     let repo_root = app
         .repo_root()
         .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?
@@ -557,6 +572,10 @@ fn init_result_from_app(app: App) -> Result<InitResult, ToolError> {
         repo_root,
         workspace_path,
         git_commit: meta.git_commit,
+        previous_commit,
+        current_commit,
+        drifted,
+        repinned,
         adapters,
         created_at: meta.created_at,
         git_exclude,
@@ -566,8 +585,8 @@ fn init_result_from_app(app: App) -> Result<InitResult, ToolError> {
 /// `nasca_init`: initialize (or refresh) the workspace metadata.
 pub fn run_init(configured_root: &Path, args: &InitArgs) -> Result<InitResult, ToolError> {
     let target = resolve_init_root(configured_root, args.repo.as_deref())?;
-    let app = App::init(&target).map_err(ToolError::from)?;
-    init_result_from_app(app)
+    let outcome = App::init_with_options(&target, args.repin).map_err(ToolError::from)?;
+    init_result_from_app(outcome)
 }
 
 /// `nasca_discover`: run adapters and enqueue tasks.
@@ -672,7 +691,11 @@ pub fn run_assemble(
     args: &AssembleArgs,
 ) -> Result<AssembleResult, ToolError> {
     let app = open_existing_workspace(configured_root)?;
-    app.assemble(args.inline_evidence).map_err(ToolError::from)
+    app.assemble_with_options(&crate::app::AssembleOptions {
+        inline_evidence: args.inline_evidence,
+        strict: args.strict,
+    })
+    .map_err(ToolError::from)
 }
 
 /// `nasca_check`: run `vimanam surface` hygiene checks and enqueue requeues.
@@ -777,6 +800,7 @@ mod tests {
     use super::*;
 
     use std::fs;
+    use std::process::{Command, Stdio};
 
     use serde_json::json;
     use tempfile::tempdir;
@@ -868,6 +892,154 @@ pub fn register() {
             "citation": citation_json(source, "src/server.rs", "pub struct RunSummary {"),
             "properties": {},
         })
+    }
+
+    fn mcp_git_available() -> bool {
+        let mut command = Command::new("git");
+        command.arg("--version").stdin(Stdio::null());
+        hermetic_mcp_git(&mut command);
+        command.output().is_ok_and(|out| out.status.success())
+    }
+
+    fn hermetic_mcp_git(command: &mut Command) {
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let home = std::env::temp_dir().join(format!(
+            "nasca-mcp-test-git-home-{}-does-not-exist",
+            std::process::id()
+        ));
+        let temp = std::env::temp_dir();
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                fs::canonicalize(&temp).unwrap_or(temp),
+            )
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"));
+    }
+
+    fn mcp_git(repo: &Path, args: &[&str]) -> String {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+            .args(args)
+            .stdin(Stdio::null());
+        hermetic_mcp_git(&mut command);
+        let output = command.output().expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn mcp_git_commit(repo: &Path, message: &str) -> String {
+        mcp_git(repo, &["add", "-A"]);
+        mcp_git(repo, &["commit", "-q", "-m", message]);
+        mcp_git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    #[test]
+    fn tools_assemble_strict_returns_stale_citations_and_default_drops() {
+        let (_dir, repo) = axum_repo();
+        run_init(&repo, &InitArgs::default()).expect("init");
+        run_discover(&repo, &DiscoverArgs::default()).expect("discover");
+        let batch = run_next(&repo, &NextArgs::default()).expect("next");
+        let submitted = run_submit(
+            &repo,
+            &SubmitArgs {
+                claim_id: batch.claim_id,
+                fragment: minimal_schema_fragment(AXUM_SOURCE),
+            },
+        )
+        .expect("submit");
+        assert_eq!(submitted.kept, 1);
+
+        let stale_source = AXUM_SOURCE.replace("pub struct RunSummary {", "pub struct Changed {");
+        fs::write(repo.join("src/server.rs"), stale_source).expect("write changed source");
+
+        let strict = run_assemble(
+            &repo,
+            &AssembleArgs {
+                inline_evidence: false,
+                strict: true,
+            },
+        )
+        .expect_err("strict assemble must fail on stale citation");
+        assert_eq!(strict.code, "stale_citations");
+        assert!(!repo.join("openapi.yaml").exists());
+        assert!(!repo.join("evidence.json").exists());
+
+        let default = run_assemble(&repo, &AssembleArgs::default()).expect("default assemble");
+        assert_eq!(default.stale.len(), 1);
+        assert_eq!(default.stale[0].pointer, "/components/schemas/RunSummary");
+        assert_eq!(default.stale[0].drop_reason, "snippetMismatch");
+        assert_eq!(default.requeued_tasks, vec!["schema:RunSummary".to_owned()]);
+        assert_eq!(
+            default.requeue_task_ids,
+            vec!["requeue:RunSummary".to_owned()]
+        );
+        assert!(default.openapi_path.is_file());
+        assert!(default.evidence_path.is_file());
+    }
+
+    #[test]
+    fn tools_init_reports_drift_and_repin_accepts_new_head() {
+        if !mcp_git_available() {
+            eprintln!("skipping MCP init repin test: git is not available");
+            return;
+        }
+        let (_dir, repo) = axum_repo();
+        mcp_git(&repo, &["init", "-q"]);
+        let old_sha = mcp_git_commit(&repo, "initial");
+
+        let first = run_init(&repo, &InitArgs::default()).expect("first init");
+        assert_eq!(first.git_commit, old_sha);
+        assert_eq!(first.previous_commit, None);
+        assert_eq!(first.current_commit, old_sha);
+        assert!(!first.drifted);
+        assert!(!first.repinned);
+
+        fs::write(
+            repo.join("src/server.rs"),
+            AXUM_SOURCE.replace("seed: u64", "seed: i64"),
+        )
+        .expect("write changed source");
+        let new_sha = mcp_git_commit(&repo, "second");
+
+        let drifted = run_init(&repo, &InitArgs::default()).expect("drifted init");
+        assert_eq!(drifted.git_commit, old_sha);
+        assert_eq!(drifted.previous_commit, Some(old_sha.clone()));
+        assert_eq!(drifted.current_commit, new_sha);
+        assert!(drifted.drifted);
+        assert!(!drifted.repinned);
+
+        let repinned = run_init(
+            &repo,
+            &InitArgs {
+                repo: None,
+                repin: true,
+            },
+        )
+        .expect("repin init");
+        assert_eq!(repinned.git_commit, new_sha);
+        assert_eq!(repinned.previous_commit, Some(old_sha));
+        assert_eq!(repinned.current_commit, new_sha);
+        assert!(repinned.drifted);
+        assert!(repinned.repinned);
+
+        let stable = run_init(&repo, &InitArgs::default()).expect("stable init");
+        assert_eq!(stable.git_commit, new_sha);
+        assert!(!stable.drifted);
+        assert!(!stable.repinned);
     }
 
     #[test]
@@ -1170,6 +1342,7 @@ pub fn register() {
             &parent,
             &InitArgs {
                 repo: Some("nested".to_owned()),
+                repin: false,
             },
         )
         .expect("nested init");
@@ -1186,6 +1359,7 @@ pub fn register() {
             &parent,
             &InitArgs {
                 repo: Some("   ".to_owned()),
+                repin: false,
             },
         )
         .expect_err("blank repo");
@@ -1299,6 +1473,7 @@ pub fn register() {
             &parent,
             &InitArgs {
                 repo: Some("../nasca-sibling-escape".to_owned()),
+                repin: false,
             },
         )
         .expect_err("parent traversal must be rejected");
@@ -1309,6 +1484,7 @@ pub fn register() {
             &parent,
             &InitArgs {
                 repo: Some(sibling.to_string_lossy().into_owned()),
+                repin: false,
             },
         )
         .expect_err("absolute path must be rejected");

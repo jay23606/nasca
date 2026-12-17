@@ -67,6 +67,59 @@ fn axum_repo() -> (tempfile::TempDir, PathBuf) {
     write_repo(&[("Cargo.toml", AXUM_CARGO), ("src/server.rs", AXUM_SOURCE)])
 }
 
+fn hermetic_git(command: &mut Command) {
+    let temp = std::env::temp_dir();
+    let home = temp.join(format!(
+        "nasca-mcp-stdio-git-home-{}-does-not-exist",
+        std::process::id()
+    ));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            fs::canonicalize(&temp).unwrap_or(temp),
+        )
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"));
+}
+
+fn git_available() -> bool {
+    let mut command = Command::new("git");
+    command.arg("--version");
+    hermetic_git(&mut command);
+    command.output().is_ok_and(|out| out.status.success())
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+        .args(args)
+        .stdin(Stdio::null());
+    hermetic_git(&mut command);
+    let output = command.output().expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn git_commit(repo: &Path, message: &str) -> String {
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-q", "-m", message]);
+    git(repo, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
 struct McpChild {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -650,6 +703,36 @@ fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
     assert_eq!(route_result["task_id"], "route:GET /api/runs");
     assert_eq!(route_result["dropped"], 0);
 
+    // Strict assembly over the stdio JSON-RPC tool path fails with
+    // stale_citations before writing outputs, then succeeds once restored.
+    // Remove the empty on-demand outputs written by the earlier nasca_check
+    // call so the strict failure is unambiguously non-writing.
+    let _ = fs::remove_file(repo.join("openapi.yaml"));
+    let _ = fs::remove_file(repo.join("evidence.json"));
+    let original_source =
+        fs::read_to_string(repo.join("src/server.rs")).expect("read original source");
+    fs::write(
+        repo.join("src/server.rs"),
+        original_source.replace("pub struct RunSummary {", "pub struct Changed {"),
+    )
+    .expect("write stale source");
+    let strict_stale = server.call_tool(100, "nasca_assemble", json!({ "strict": true }));
+    let strict_error = assert_error_tool_result(&strict_stale, "stale_citations");
+    assert!(
+        strict_error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("stale citation")),
+        "{strict_error}"
+    );
+    assert!(!repo.join("openapi.yaml").exists());
+    assert!(!repo.join("evidence.json").exists());
+    fs::write(repo.join("src/server.rs"), &original_source).expect("restore original source");
+    let strict_clean = server.call_tool(101, "nasca_assemble", json!({ "strict": true }));
+    let strict_payload = assert_success_tool_result(&strict_clean);
+    assert_eq!(strict_payload["routes"], 1);
+    assert_eq!(strict_payload["schemas"], 1);
+    assert!(strict_payload["stale"].is_null() || strict_payload["stale"] == json!([]));
+
     // Assemble with the default sidecar and with inline evidence.
     let assemble = server.call_tool(16, "nasca_assemble", json!({}));
     let assembled = assert_success_tool_result(&assemble);
@@ -716,6 +799,69 @@ fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
     let report_after_probe_payload = assert_success_tool_result(&report_after_probe);
     assert_eq!(report_after_probe_payload["probes"]["runs"], 1);
     assert_eq!(report_after_probe_payload["probes"]["finished"], 1);
+
+    server.finish();
+}
+
+#[test]
+fn stdio_server_init_repin_over_jsonrpc() {
+    if !git_available() {
+        eprintln!("skipping MCP stdio repin test: git is not available");
+        return;
+    }
+    let (_dir, repo) = axum_repo();
+    git(&repo, &["init", "-q"]);
+    let old_sha = git_commit(&repo, "initial");
+
+    let mut server = McpChild::spawn(&repo);
+    let init = server.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "nasca-stdio-repin-test", "version": "0.1.0" },
+        }),
+    );
+    assert!(init.get("error").is_none(), "initialize failed: {init}");
+    server.notify("notifications/initialized", json!({}));
+
+    let first = server.call_tool(2, "nasca_init", json!({}));
+    let first_payload = assert_success_tool_result(&first);
+    assert_eq!(first_payload["git_commit"], old_sha);
+    assert_eq!(first_payload["previous_commit"], Value::Null);
+    assert_eq!(first_payload["current_commit"], old_sha);
+    assert_eq!(first_payload["drifted"], false);
+    assert_eq!(first_payload["repinned"], false);
+
+    fs::write(
+        repo.join("src/server.rs"),
+        AXUM_SOURCE.replace("seed: u64", "seed: i64"),
+    )
+    .expect("write changed source");
+    let new_sha = git_commit(&repo, "second");
+
+    let drifted = server.call_tool(3, "nasca_init", json!({}));
+    let drifted_payload = assert_success_tool_result(&drifted);
+    assert_eq!(drifted_payload["git_commit"], old_sha);
+    assert_eq!(drifted_payload["previous_commit"], old_sha);
+    assert_eq!(drifted_payload["current_commit"], new_sha);
+    assert_eq!(drifted_payload["drifted"], true);
+    assert_eq!(drifted_payload["repinned"], false);
+
+    let repinned = server.call_tool(4, "nasca_init", json!({ "repin": true }));
+    let repinned_payload = assert_success_tool_result(&repinned);
+    assert_eq!(repinned_payload["git_commit"], new_sha);
+    assert_eq!(repinned_payload["previous_commit"], old_sha);
+    assert_eq!(repinned_payload["current_commit"], new_sha);
+    assert_eq!(repinned_payload["drifted"], true);
+    assert_eq!(repinned_payload["repinned"], true);
+
+    let stable = server.call_tool(5, "nasca_init", json!({}));
+    let stable_payload = assert_success_tool_result(&stable);
+    assert_eq!(stable_payload["git_commit"], new_sha);
+    assert_eq!(stable_payload["drifted"], false);
+    assert_eq!(stable_payload["repinned"], false);
 
     server.finish();
 }

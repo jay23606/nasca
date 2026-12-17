@@ -68,6 +68,25 @@
 //! }
 //! ```
 //!
+//! When [`EmitInput::with_provenance`] is supplied, the sidecar also carries
+//! an optional top-level `"provenance"` object:
+//!
+//! ```json
+//! {
+//!   "openapi": "3.1.0",
+//!   "provenance": {
+//!     "commit": "<git-sha>",
+//!     "nasca_version": "0.1.0",
+//!     "generated_at": "2026-12-17T04:00:21Z"
+//!   },
+//!   "elements": {}
+//! }
+//! ```
+//!
+//! Without provenance the key is omitted, so the default shape is unchanged
+//! for callers that do not provide it. Given the same input values, [`emit`]
+//! is pure and deterministic; `generated_at` is supplied by the caller.
+//!
 //! - `elements` is a map keyed by canonical pointer, sorted lexicographically.
 //! - `evidence` is [`Evidence::as_str`]: `inferred`, `cited`, `static`, or
 //!   `observed:<count>` (the oracle/`Evidence` spelling, e.g. `observed:3`).
@@ -133,7 +152,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::core::discovery::{Method, Transport};
 use crate::core::evidence::{ElementKind, Evidence, is_admissible, merge_evidence};
@@ -236,6 +255,21 @@ impl SecurityScheme {
     }
 }
 
+/// Provenance recorded at the top level of `evidence.json`.
+///
+/// `commit` is the git SHA of the working tree that was verified/assembled
+/// (empty outside a git repository), `nasca_version` is the crate version,
+/// and `generated_at` is the fixed-width UTC timestamp of the assembly run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EvidenceProvenance {
+    /// Git commit SHA at assembly time (empty when unavailable).
+    pub commit: String,
+    /// Nasca version that assembled the sidecar.
+    pub nasca_version: String,
+    /// Assembly timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub generated_at: String,
+}
+
 /// Input to [`emit`]: verified fragments, verified pointer evidence, and
 /// emission options.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -257,6 +291,8 @@ pub struct EmitInput<'a> {
     /// Canonical pointers whose schema type should be emitted as a JSON Schema
     /// 2020-12 nullable type array (`["<type>", "null"]`).
     pub nullable_pointers: BTreeSet<String>,
+    /// Top-level provenance for `evidence.json` (omitted when `None`).
+    pub provenance: Option<EvidenceProvenance>,
 }
 
 impl<'a> EmitInput<'a> {
@@ -313,6 +349,13 @@ impl<'a> EmitInput<'a> {
         S: Into<String>,
     {
         self.nullable_pointers = pointers.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set top-level `evidence.json` provenance.
+    #[must_use]
+    pub fn with_provenance(mut self, provenance: EvidenceProvenance) -> Self {
+        self.provenance = Some(provenance);
         self
     }
 }
@@ -504,7 +547,7 @@ pub fn emit(input: &EmitInput<'_>) -> Result<EmitOutput, EmitError> {
     }
 
     let yaml = render_yaml(&Yaml::Map(root));
-    let evidence_json = render_evidence_json(&emitter.entries);
+    let evidence_json = render_evidence_json(&emitter.entries, input.provenance.as_ref());
     Ok(EmitOutput {
         yaml,
         evidence_json,
@@ -1340,6 +1383,8 @@ fn citation_yaml(citation: &Citation) -> Yaml {
 #[derive(Serialize)]
 struct SidecarDocument<'a> {
     openapi: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<&'a EvidenceProvenance>,
     elements: BTreeMap<&'a str, SidecarElementJson>,
 }
 
@@ -1357,7 +1402,10 @@ struct SidecarCitationJson {
     end_line: u32,
 }
 
-fn render_evidence_json(entries: &BTreeMap<String, RecordedEntry>) -> String {
+fn render_evidence_json(
+    entries: &BTreeMap<String, RecordedEntry>,
+    provenance: Option<&EvidenceProvenance>,
+) -> String {
     let mut elements = BTreeMap::new();
     for (pointer, entry) in entries {
         elements.insert(
@@ -1374,6 +1422,7 @@ fn render_evidence_json(entries: &BTreeMap<String, RecordedEntry>) -> String {
     }
     let document = SidecarDocument {
         openapi: "3.1.0",
+        provenance,
         elements,
     };
     let mut json = serde_json::to_string_pretty(&document)
@@ -2142,6 +2191,50 @@ components:
 }
 "#;
         assert_eq!(output.evidence_json, expected_json);
+    }
+
+    #[test]
+    fn sidecar_provenance_is_optional_and_preserves_default_shape() {
+        let schemas = vec![schema_fragment()];
+        let without = emit(&EmitInput::new(&schemas, &[], &[])).expect("emit without provenance");
+        let without_json: Value =
+            serde_json::from_str(&without.evidence_json).expect("parse sidecar");
+        assert_eq!(without_json["openapi"], "3.1.0");
+        assert!(
+            without_json.get("provenance").is_none(),
+            "provenance must be omitted when not supplied: {without_json}"
+        );
+        assert!(without_json["elements"].is_object());
+
+        let provenance = EvidenceProvenance {
+            commit: "abc123".to_owned(),
+            nasca_version: "0.1.0".to_owned(),
+            generated_at: "2026-12-17T04:00:21Z".to_owned(),
+        };
+        let with = emit(&EmitInput::new(&schemas, &[], &[]).with_provenance(provenance.clone()))
+            .expect("emit with provenance");
+        let with_json: Value = serde_json::from_str(&with.evidence_json).expect("parse sidecar");
+        assert_eq!(with_json["openapi"], "3.1.0");
+        assert_eq!(with_json["provenance"]["commit"], "abc123");
+        assert_eq!(with_json["provenance"]["nasca_version"], "0.1.0");
+        assert_eq!(
+            with_json["provenance"]["generated_at"],
+            "2026-12-17T04:00:21Z"
+        );
+        assert_eq!(with_json["elements"], without_json["elements"]);
+        assert_eq!(with.yaml, without.yaml);
+
+        // Empty workspace sidecar keeps provenance and an empty elements map.
+        let empty = emit(&EmitInput::new(&[], &[], &[]).with_provenance(provenance))
+            .expect("emit empty with provenance");
+        let empty_json: Value = serde_json::from_str(&empty.evidence_json).expect("parse sidecar");
+        assert_eq!(empty_json["provenance"]["commit"], "abc123");
+        assert!(
+            empty_json["elements"]
+                .as_object()
+                .expect("elements object")
+                .is_empty()
+        );
     }
 
     #[test]

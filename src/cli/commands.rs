@@ -7,11 +7,12 @@
 //! This module owns the commands backed by the [`crate::app::App`] service
 //! layer:
 //!
-//! - `nasca init [REPO]`
+//! - `nasca init [REPO] [--repin]`
 //! - `nasca discover [REPO] [--include GLOB]...`
 //! - `nasca next [--kind schema|route|requeue] [--batch N]`
 //! - `nasca submit <FILE|-> --claim-id ID`
-//! - `nasca assemble [--inline-evidence]`
+//! - `nasca verify`
+//! - `nasca assemble [--inline-evidence] [--strict]`
 //! - `nasca check [--spec PATH] [--vimanam PATH]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
 //! - `nasca report`
@@ -51,8 +52,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{
-    App, AppError, CheckResult, CheckStatus, GitExcludeStatus, ProbeAppResult, ProbeOptions,
-    RegisterRouteInput, RegisterRouteResult, Report,
+    App, AppError, AssembleOptions, CheckResult, CheckStatus, GitExcludeStatus, ProbeAppResult,
+    ProbeOptions, RegisterRouteInput, RegisterRouteResult, Report, VerifyResult,
 };
 use crate::core::discovery::Transport;
 use crate::core::fragment::Citation;
@@ -93,6 +94,8 @@ pub enum Command {
     Next(NextArgs),
     /// Verify citations for a DraftFragment JSON payload and store kept elements.
     Submit(SubmitArgs),
+    /// Re-verify stored citations against the working tree without writing.
+    Verify(VerifyArgs),
     /// Emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` from verified fragments.
     Assemble(AssembleArgs),
     /// Run `vimanam surface` hygiene checks and enqueue requeue tasks.
@@ -107,12 +110,18 @@ pub enum Command {
     Mcp(McpArgs),
 }
 
-/// Arguments for `nasca init [REPO]`.
+/// Arguments for `nasca init [REPO] [--repin]`.
 #[derive(Debug, Args)]
 pub struct InitArgs {
     /// Repository root (overrides global `--repo`; default: current directory).
     #[arg(value_name = "REPO", id = "init_repo")]
     pub repo: Option<PathBuf>,
+
+    /// Accept a new git HEAD when the existing workspace was pinned at a
+    /// different commit (without this flag init reports drift and keeps the
+    /// old pin).
+    #[arg(long = "repin")]
+    pub repin: bool,
 }
 
 /// Arguments for `nasca discover [REPO] [--include GLOB]...`.
@@ -172,12 +181,21 @@ pub struct SubmitArgs {
     pub claim_id: String,
 }
 
-/// Arguments for `nasca assemble [--inline-evidence]`.
+/// Arguments for `nasca verify`.
+#[derive(Debug, Args)]
+pub struct VerifyArgs {}
+
+/// Arguments for `nasca assemble [--inline-evidence] [--strict]`.
 #[derive(Debug, Args)]
 pub struct AssembleArgs {
     /// Attach `x-evidence` extensions directly in `openapi.yaml`.
     #[arg(long = "inline-evidence")]
     pub inline_evidence: bool,
+
+    /// Fail when any stored citation no longer verifies (default: warn, drop
+    /// stale elements, requeue their tasks, and assemble the rest).
+    #[arg(long = "strict")]
+    pub strict: bool,
 }
 
 /// Arguments for `nasca check [--spec PATH] [--vimanam PATH]`.
@@ -350,8 +368,18 @@ pub struct InitResult {
     pub repo_root: PathBuf,
     /// Path of the workspace SQLite database (`.nasca/state.db`).
     pub workspace_path: PathBuf,
-    /// Git commit SHA pinned at initialization (empty outside a git repo).
+    /// Git commit SHA pinned in workspace metadata (the preserved old pin on
+    /// un-repinned drift; empty outside a git repo).
     pub git_commit: String,
+    /// Previously stored pin before this init run (null on first init).
+    pub previous_commit: Option<String>,
+    /// Current git `HEAD` observed during this init run.
+    pub current_commit: String,
+    /// Whether the existing workspace was pinned at a commit different from
+    /// current `HEAD`.
+    pub drifted: bool,
+    /// Whether this run accepted the new `HEAD` (only with `--repin`).
+    pub repinned: bool,
     /// Adapter ids detected for the repository.
     pub adapters: Vec<String>,
     /// Creation timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -407,6 +435,8 @@ impl From<AppError> for CliError {
             AppError::Probe(_) => "probe_error",
             AppError::ProbeRun(_) => "probe_run_error",
             AppError::Check(_) => "check_error",
+            AppError::StaleCitations { .. } => "stale_citations",
+            AppError::ConcurrentModification { .. } => "concurrent_modification",
         };
         Self::new(code, err.to_string())
     }
@@ -468,7 +498,7 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::Init(args) => {
             let repo = resolve_repo(global_repo.as_deref(), args.repo.as_deref());
-            let result = run_init(&repo)?;
+            let result = run_init(&repo, args.repin)?;
             if json {
                 print_json(&result)?;
             } else {
@@ -502,9 +532,18 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
                 print_submit_human(&result)?;
             }
         }
+        Command::Verify(_args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let result = run_verify(&repo)?;
+            if json {
+                print_json(&result)?;
+            } else {
+                print_verify_human(&result)?;
+            }
+        }
         Command::Assemble(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
-            let result = run_assemble(&repo, args.inline_evidence)?;
+            let result = run_assemble(&repo, args.inline_evidence, args.strict)?;
             if json {
                 print_json(&result)?;
             } else {
@@ -613,8 +652,13 @@ fn register_route_input(args: RegisterRouteArgs) -> Result<RegisterRouteInput, C
     })
 }
 
-fn run_init(repo: &Path) -> Result<InitResult, CliError> {
-    let app = App::init(repo)?;
+fn run_init(repo: &Path, repin: bool) -> Result<InitResult, CliError> {
+    let outcome = App::init_with_options(repo, repin)?;
+    let previous_commit = outcome.previous_commit;
+    let current_commit = outcome.current_commit;
+    let drifted = outcome.drifted;
+    let repinned = outcome.repinned;
+    let app = outcome.app;
     let repo_root = app
         .repo_root()
         .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?
@@ -632,6 +676,10 @@ fn run_init(repo: &Path) -> Result<InitResult, CliError> {
         repo_root,
         workspace_path,
         git_commit: meta.git_commit,
+        previous_commit,
+        current_commit,
+        drifted,
+        repinned,
         adapters,
         created_at: meta.created_at,
         git_exclude,
@@ -662,12 +710,21 @@ fn run_submit(
     Ok(app.submit(claim_id, &payload)?)
 }
 
+fn run_verify(repo: &Path) -> Result<VerifyResult, CliError> {
+    let app = App::open(repo)?;
+    Ok(app.verify()?)
+}
+
 fn run_assemble(
     repo: &Path,
     inline_evidence: bool,
+    strict: bool,
 ) -> Result<crate::app::AssembleResult, CliError> {
     let app = App::open(repo)?;
-    Ok(app.assemble(inline_evidence)?)
+    Ok(app.assemble_with_options(&AssembleOptions {
+        inline_evidence,
+        strict,
+    })?)
 }
 
 fn run_check(repo: &Path, options: &VimanamOptions) -> Result<CheckResult, CliError> {
@@ -757,12 +814,35 @@ fn print_init_human(result: &InitResult) -> Result<(), CliError> {
             "(failed; see warning)".to_owned()
         }
     };
-    write_stdout(&format!(
-        "initialized workspace at {}\n  database: {}\n  git commit: {commit}\n  adapters: {adapters}\n  created at: {}\n  git exclude: {git_exclude}\n",
+    let mut out = format!(
+        "initialized workspace at {}\n  database: {}\n  git commit: {commit}\n",
         result.repo_root.display(),
         result.workspace_path.display(),
+    );
+    if result.drifted {
+        let previous = result.previous_commit.as_deref().unwrap_or("(none)");
+        if result.repinned {
+            out.push_str(&format!(
+                "  drift: pinned {previous}, HEAD {} (re-pinned)\n",
+                result.current_commit
+            ));
+        } else {
+            out.push_str(&format!(
+                "  drift: pinned {previous}, HEAD {} (keeping pinned commit; pass --repin to accept)\n",
+                result.current_commit
+            ));
+            eprintln!(
+                "nasca: warning: workspace is pinned at {previous} but HEAD is {}; \
+                 keeping the old pin (run nasca init --repin to accept the new commit)",
+                result.current_commit
+            );
+        }
+    }
+    out.push_str(&format!(
+        "  adapters: {adapters}\n  created at: {}\n  git exclude: {git_exclude}\n",
         result.created_at,
-    ))
+    ));
+    write_stdout(&out)
 }
 
 fn print_discover_human(summary: &crate::app::DiscoverSummary) -> Result<(), CliError> {
@@ -831,7 +911,7 @@ fn print_submit_human(result: &crate::app::SubmitResult) -> Result<(), CliError>
 }
 
 fn print_assemble_human(result: &crate::app::AssembleResult) -> Result<(), CliError> {
-    write_stdout(&format!(
+    let mut out = format!(
         "openapi: {}\nevidence: {}\npaths: {}\nroutes: {}\nschemas: {}\nevidence elements: {}\n",
         result.openapi_path.display(),
         result.evidence_path.display(),
@@ -839,7 +919,76 @@ fn print_assemble_human(result: &crate::app::AssembleResult) -> Result<(), CliEr
         result.counts.operations,
         result.counts.schemas,
         result.counts.evidence_elements,
-    ))
+    );
+    if !result.stale.is_empty() {
+        out.push_str(&format!(
+            "stale citations dropped: {}\n",
+            result.stale.len()
+        ));
+        for stale in &result.stale {
+            out.push_str(&format!(
+                "  {} {} {}: {}\n",
+                stale.task_id, stale.element_kind, stale.pointer, stale.drop_reason
+            ));
+        }
+    }
+    if !result.observed_resets.is_empty() {
+        out.push_str(&format!(
+            "observed resets: {}\n",
+            result.observed_resets.len()
+        ));
+        for reset in &result.observed_resets {
+            out.push_str(&format!(
+                "  {} {}: {} -> {}\n",
+                reset.task_id, reset.pointer, reset.previous_evidence, reset.new_evidence
+            ));
+        }
+    }
+    if !result.requeued_tasks.is_empty() {
+        out.push_str(&format!(
+            "requeued tasks: {}\n",
+            result.requeued_tasks.join(", ")
+        ));
+    }
+    if !result.stale.is_empty() {
+        eprintln!(
+            "nasca: warning: {} stale citation(s) dropped; requeued: {}",
+            result.stale.len(),
+            result.requeued_tasks.join(", ")
+        );
+    }
+    write_stdout(&out)
+}
+
+fn print_verify_human(result: &VerifyResult) -> Result<(), CliError> {
+    let mut out = format!(
+        "checked elements: {}\nvalid elements: {}\nstale citations: {}\n",
+        result.checked_elements,
+        result.valid_elements,
+        result.stale.len()
+    );
+    for stale in &result.stale {
+        out.push_str(&format!(
+            "  {} {} {}: {}\n",
+            stale.task_id, stale.element_kind, stale.pointer, stale.drop_reason
+        ));
+    }
+    out.push_str(&format!(
+        "observed resets: {}\n",
+        result.observed_resets.len()
+    ));
+    for reset in &result.observed_resets {
+        out.push_str(&format!(
+            "  {} {}: {} -> {}\n",
+            reset.task_id, reset.pointer, reset.previous_evidence, reset.new_evidence
+        ));
+    }
+    out.push_str(&format!(
+        "requeued tasks: {}\nrequeue tasks: {}\n",
+        result.requeued_tasks.join(", "),
+        result.requeue_task_ids.join(", ")
+    ));
+    write_stdout(&out)
 }
 
 fn print_check_human(result: &CheckResult) -> Result<(), CliError> {
