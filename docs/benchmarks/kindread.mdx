@@ -1,13 +1,15 @@
 ---
-title: "Kindread Benchmark (T6.1)"
-description: "Measured Nasca discovery, MCP drafting, citation-gate, and assembly results against Kindread (ai-ville) at commit b2895739."
+title: "Kindread Benchmark (T6.1–T6.2)"
+description: "Measured Nasca discovery, MCP drafting, citation-gate, assembly, and live probing results against Kindread (ai-ville) at commit b2895739."
 ---
 
-# Kindread Benchmark (T6.1)
+# Kindread Benchmark (T6.1–T6.2)
 
 Measured end-to-end run of Nasca against Kindread (`ai-ville`):
-`discover -> next -> draft/submit schema and route fragments -> assemble -> report`.
+`discover -> next -> draft/submit schema and route fragments -> assemble -> probe -> report`.
 Every number on this page comes from the run described below; nothing is estimated.
+The T6.1 discovery/drafting scorecard is preserved first, followed by the T6.2
+live-probing measurements against the same workspace copy.
 
 ## Method
 
@@ -120,7 +122,8 @@ needed for `$ref` closure at assembly — are:
 
 ## Measured scorecard
 
-Verbatim `nasca report --json` output for the copy:
+Verbatim `nasca report --json` output for the copy (T6.1 baseline, before the
+T6.2 live probes):
 
 ```json
 {
@@ -195,7 +198,7 @@ Verbatim `nasca report --json` output for the copy:
 - No hygiene requeue tasks were created (`hygiene` is all zero; `nasca_check`
   was not part of this T6.1 run).
 
-### Evidence mix
+### Evidence mix (T6.1 baseline)
 
 | Grade | Elements | Share of report total (1,970) |
 |---|---:|---:|
@@ -210,6 +213,281 @@ cited      251 ███████                                            
 inferred    26 █                                                  1.32%
 observed     0                                                    0.00%
 ```
+
+## Live probing (T6.2)
+
+Measured end-to-end probing against the running Kindread server, reusing the
+T6.1 workspace copy at `/tmp/opencode/kindread-bench` as-is (its
+`.nasca/state.db` already held the 156 schema and 25 route verified fragments,
+plus `openapi.yaml` and `evidence.json`; init/discovery/drafting were not
+re-run). Kindread was built in the copy's `sim/` directory with
+`cargo build --locked` (output under the copy's `/tmp/.../sim/target/`).
+Nothing was written into `/home/nryn/work/ai-ville`; its tree stayed clean at
+`b2895739f575935fedf0779d819f536673036874`.
+
+- **Date:** 2026-12-17
+- **Surface used:** the co-equal CLI `nasca probe --config ... --json` (not
+  the stdio MCP `nasca_probe` tool), then `nasca report --json` and
+  `nasca assemble`.
+- **Probe plans:** written only in the bench copy (not committed):
+  `nasca.probe.toml` (ungated CRUD) and `nasca.probe.gated.toml` (operator
+  auth). No secrets or expanded auth values appear in plans, logs, or
+  `probe_runs.summary_json`.
+
+### Boot and plan
+
+Kindread has no boot-time MockBrain flag: `sim/src/main.rs` always builds the
+live router, and the `POST /api/runs/{id}/start` handler selects `MockBrain`
+when the run's persisted config has `dry_run: true`. The probe's create step
+therefore sends `dry_run: true` (which also resolves every roster model to
+`mock/heuristic`), and the plan creates, reads, and deletes that run without
+calling `/start`; no real model provider was contacted. `Serve` derives
+`allow_ungated_writes: addr.ip().is_loopback()`, so the `127.0.0.1` server
+without `GATE_PASSCODE` serves `/healthz` with `write_gated: false` and accepts
+writes unauthenticated. For the gated run a fresh throwaway passcode was
+generated locally and passed only through `GATE_PASSCODE` (server) and
+`NASCA_PROBE_TOKEN` (nasca process); it is not recorded in this page or logs.
+Kindread's loopback boolean remains `true`, but `require_gate` checks
+`GATE_PASSCODE` first, so every gated route rejects a request without the
+header with `401`; `/healthz` reported `write_gated: true`.
+
+```bash
+cd /tmp/opencode/kindread-bench/sim
+cargo build --locked
+
+# Ungated run: throwaway SQLite DB under /tmp; readiness GET /healthz -> write_gated:false
+./target/debug/kindread-sim serve --host 127.0.0.1 --port 8788 \
+  --db /tmp/opencode/kindread-t62/ungated.db \
+  --workspace /tmp/opencode/kindread-bench --disable-mcp-http &
+
+# Gated run after stopping the ungated server; throwaway passcode from local env only
+export GATE_PASSCODE="$(openssl rand -hex 24)"
+./target/debug/kindread-sim serve --host 127.0.0.1 --port 8788 \
+  --db /tmp/opencode/kindread-t62/gated.db \
+  --workspace /tmp/opencode/kindread-bench --disable-mcp-http &
+
+# Probe plans live only in the bench copy
+nasca --repo /tmp/opencode/kindread-bench --json probe --config nasca.probe.toml
+NASCA_PROBE_TOKEN="$GATE_PASSCODE" nasca --repo /tmp/opencode/kindread-bench \
+  --json probe --config nasca.probe.gated.toml --check-unauthenticated
+```
+
+`nasca.probe.toml` (fixed `seed = 6202`, deterministic `run_id`, `dry_run = true`,
+delete cleanup for re-runs):
+
+```toml
+base_url = "http://127.0.0.1:8788"
+
+[[steps]]
+name = "health"
+method = "GET"
+path = "/healthz"
+expect_status = [200]
+save = { health_status = "$.status" }
+
+[[steps]]
+name = "create-run"
+method = "POST"
+path = "/api/runs"
+expect_status = [201]
+json = { seed = 6202, dry_run = true, run_id = "t62-probe-run", max_days = 1, disaster_mode = "calm" }
+save = { run_id = "$.id", run_status = "$.status" }
+
+[[steps]]
+name = "get-run-config"
+method = "GET"
+path = "/api/runs/{{run_id}}/config"
+expect_status = [200]
+
+[[steps]]
+name = "get-run-metrics"
+method = "GET"
+path = "/api/runs/{{run_id}}/metrics"
+expect_status = [200]
+save = { total_turns = "$.total_turns" }
+
+[[steps]]
+name = "delete-run"
+method = "DELETE"
+path = "/api/runs/{{run_id}}"
+expect_status = [200]
+save = { deleted = "$.deleted" }
+```
+
+`nasca.probe.gated.toml` (`[auth]` header expanded from the environment only):
+
+```toml
+base_url = "http://127.0.0.1:8788"
+
+[auth]
+header = "x-gate-passcode"
+value = "${NASCA_PROBE_TOKEN}"
+
+[[steps]]
+name = "operator-auth"
+method = "POST"
+path = "/api/operator/auth"
+expect_status = [200]
+save = { auth_ok = "$.ok", write_gated = "$.write_gated" }
+
+[[steps]]
+name = "operator-state"
+method = "GET"
+path = "/api/operator/state"
+expect_status = [200]
+save = { state_version = "$.version" }
+```
+
+### Probe run 1 — ungated CRUD lifecycle
+
+`probe_run_id: 1`, `all_statuses_matched: true`, `has_errors: false`;
+`confirmed: 241`, `mismatched: 3`, `skipped: 0`, `updates_applied: 241`,
+`updates_skipped: 0`, `requeues_enqueued: 1`.
+
+| Step | Method + path | Status (expected) | Saved vars | Reconciliation verdict |
+|---|---|---|---|---|
+| `health` | `GET /healthz` | `200` (`200`, matched) | `health_status` | confirmed: 1 status + 8 inline response fields (`cited` -> `observed:1`) |
+| `create-run` | `POST /api/runs` | `201` (`201`, matched) | `run_id`, `run_status` | confirmed: 1 status + 17 `RunSummary` fields via `$ref` (`static` -> `observed:1`) |
+| `get-run-config` | `GET /api/runs/{{run_id}}/config` | `200` (`200`, matched) | — | confirmed: 1 status + 12 `RunConfig` fields via `$ref` (`static` -> `observed:1`) |
+| `get-run-metrics` | `GET /api/runs/{{run_id}}/metrics` | `200` (`200`, matched) | `total_turns` | 1 status + 197 `RunMetrics` fields confirmed; 3 properties `typeMismatch` (requeued) |
+| `delete-run` | `DELETE /api/runs/{{run_id}}` | `200` (`200`, matched) | `deleted` | confirmed: 1 status + 2 inline response fields (`cited` -> `observed:1`) |
+
+The saved `run_id` `t62-probe-run` chained into the config, metrics, and
+delete paths, and the delete step returned `200`; the ungated Kindread SQLite
+`runs` table was empty after the run.
+
+### Probe run 2 — gated auth check
+
+`probe_run_id: 2`, `all_statuses_matched: true`, `has_errors: false`,
+`auth_configured: true`; `confirmed: 16`, `mismatched: 0`, `skipped: 0`,
+`updates_applied: 16`, `updates_skipped: 0`, `requeues_enqueued: 0`.
+
+| Step | Method + path | Status (expected) | Unauthenticated status | Saved vars | Reconciliation verdict |
+|---|---|---|---|---|---|
+| `operator-auth` | `POST /api/operator/auth` | `200` (`200`, matched) | `401` | `auth_ok`, `write_gated` | confirmed: 1 status + 2 inline fields + `security` (`cited` -> `observed:1`) |
+| `operator-state` | `GET /api/operator/state` | `200` (`200`, matched) | `401` | `state_version` | confirmed: 1 status + 10 inline fields + `security` (`cited` -> `observed:1`) |
+
+The unauthenticated check returned **`401`** for both operator steps while the
+authenticated requests succeeded with `200` (so neither `403` nor `429` was
+observed). Reconciliation upgraded both security elements to `observed:1`,
+preserving their `require_gate` citation at `sim/src/server.rs:542-546`:
+
+- `/paths/POST ~1api~1operator~1auth/security`: `cited` -> `observed:1`
+- `/paths/GET ~1api~1operator~1state/security`: `cited` -> `observed:1`
+
+### Evidence mix before/after probing
+
+Before probing, `report.evidence_mix.total` was 1,970 and `evidence.json`
+held 1,971 elements (the extra element is the cited
+`/components/securitySchemes/gatePasscode` entry, as noted for T6.1). After
+both probe runs, the 257 upgraded elements are all `observed:1`; no new
+pointers were appended and no citations changed.
+
+| Grade | Before `report` (total 1,970) | After `report` (total 1,970) | After `evidence.json` (total 1,971) |
+|---|---:|---:|---:|
+| `static` | 1693 | 1467 | 1467 |
+| `cited` | 251 | 220 | 221 |
+| `inferred` | 26 | 26 | 26 |
+| `observed` | 0 | 257 | 257 |
+
+`nasca report --json` after both runs (key sections quoted verbatim):
+
+```json
+{
+  "evidence_mix": {
+    "total": 1970,
+    "static": 1467,
+    "cited": 220,
+    "inferred": 26,
+    "observed": 257
+  },
+  "hygiene": {
+    "requeue_tasks": 1,
+    "pending": 1,
+    "claimed": 0,
+    "done": 0,
+    "excluded": 0,
+    "by_reason": {
+      "typeMismatch": 1
+    },
+    "hygiene_findings": 0,
+    "by_hygiene_finding": {}
+  },
+  "probes": {
+    "runs": 2,
+    "finished": 2,
+    "unfinished": 0
+  }
+}
+```
+
+`nasca assemble` after probing succeeded with the same shape counts:
+`paths: 24`, `operations: 25`, `schemas: 156`, `evidence_elements: 1971`.
+`openapi.yaml` remained **127,475 bytes**; `evidence.json` grew from 425,127
+to **426,186 bytes** as grades changed. Comparing the 1,971 elements before
+and after confirms **257 grade changes, 0 citation differences**, and the
+three mismatched `RunMetrics` properties remained `static`.
+
+Concrete upgraded pointers (original citations preserved):
+
+| Pointer | Before | After | Citation (unchanged) |
+|---|---|---|---|
+| `/paths/GET ~1healthz/responses/200/properties/status` | `cited` | `observed:1` | `sim/src/server.rs:613` |
+| `/paths/POST ~1api~1runs/responses/201` | `cited` | `observed:1` | `sim/src/server.rs:759` |
+| `/components/schemas/RunConfig/properties/dry_run` | `static` | `observed:1` | `sim/src/domain.rs:1680` |
+| `/components/schemas/RunMetrics/properties/total_turns` | `static` | `observed:1` | `sim/src/protocol.rs:1087` |
+| `/paths/POST ~1api~1operator~1auth/security` | `cited` | `observed:1` | `sim/src/server.rs:542-546` |
+
+### Requeues emitted
+
+Run 1 enqueued one pending requeue task, `requeue:RunMetrics` (`target_key:
+RunMetrics`, `reason: typeMismatch`, `http_status: 200`). Three live fields
+in the fresh dry-run metrics response were JSON objects while the T6.1
+drafted schema typed those `BTreeMap` properties as `string`:
+
+- `/components/schemas/RunMetrics/properties/days_survived_by_model`
+  (`expected: string`, `observed: object`)
+- `/components/schemas/RunMetrics/properties/days_survived_by_tribe`
+  (`expected: string`, `observed: object`)
+- `/components/schemas/RunMetrics/properties/model_ancestry_by_generation`
+  (`expected: string`, `observed: object`)
+
+All three share `target_key: RunMetrics`, so reconciliation folded them into
+one requeue task (first witness retained, with sanitized response JSON and
+source spans copied from the canonical schema task). Run 2 enqueued **0**
+requeues; step errors and skipped steps were **0** in both runs.
+
+### What was not probed, and caveats
+
+- **MockBrain run not started.** `dry_run: true` selects the
+  `mock/heuristic` roster and `MockBrain` in the start handler, but the probe
+  plan does not call `/api/runs/{id}/start`. The metrics response therefore
+  reflects the initialized dry-run run (founders persisted, zero turns), not a
+  completed simulation; no LLM provider was called.
+- **Gated boolean caveat.** On loopback Kindread forces
+  `allow_ungated_writes = true`; setting `GATE_PASSCODE` is what makes
+  `require_gate` demand the passcode (verified by `write_gated: true` and the
+  `401` unauthenticated checks). The server was not rebound to a non-loopback
+  address merely to change the boolean.
+- **Not probed by the HTTP plan:** WebSocket `GET /ws/runs/{id}` (the probe
+  runner has no WebSocket handshake), NDJSON `GET /api/runs/{id}/replay/stream`,
+  `GET /api/runs`, `GET /api/runs/{id}/lives` (T6.1 modelled both list routes
+  as scalar `$ref` schemas rather than arrays, so a live probe would mismatch
+  the array wrapper), `GET /api/runs/{id}/replay`, `GET /api/runs/{id}/roster`,
+  `POST /api/runs/{id}/start|pause|stop`, `PUT /api/operator/model-pool`,
+  `POST /api/operator/probe-model`, `POST /api/operator/presets`,
+  `DELETE /api/operator/presets/{name}`, `POST /mcp`,
+  `POST /mcp/{turn_token}`, the test-fixture `POST /chat/completions`, and
+  static fallback `GET /*`. Overall 7 of 25 operations were probed live.
+- **Optional-absent rule.** The probe reconciliation counts an absent
+  documented optional property as confirmed; that is why all 12 `RunConfig`
+  properties and 197 of 200 `RunMetrics` properties upgraded even though the
+  fresh response omits optional fields such as `agent_mode`/`turn_mode` and
+  unused metric maps.
+- **Sanitization.** Stored probe summaries contain step statuses and saved
+  variable *names* only; they omit response bodies, saved values, and the
+  expanded auth header. The requeue payload carries a sanitized response
+  excerpt (no secrets).
 
 ## Citation-gate drops
 
@@ -263,9 +541,11 @@ accepted with zero drops.
   `GET /api/runs` and `GET /api/runs/{id}/lives` reference the item component
   schema directly (`RunSummary`, `LifeRecord`) because the route response body
   contract has no array wrapper.
-- **No probing.** This is the discovery + MCP drafting benchmark; `observed` is
-  0 because no live probe plan was run. Hygiene was not run either (all
-  `hygiene` counters are 0).
+- **T6.1 had no probing.** The T6.1 discovery + MCP drafting baseline had
+  `observed: 0` because no live probe plan was run, and hygiene was not run
+  (all `hygiene` counters were 0). T6.2 live probing against the same copy
+  upgrades 257 elements to `observed:1` and leaves one `requeue:RunMetrics`
+  task; see **Live probing (T6.2)** above.
 
 ## Reproduction
 
