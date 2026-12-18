@@ -1214,12 +1214,12 @@ fn stdio_server_check_success_and_degraded_over_ndjson() {
             "references": []
           },
           {
-            "id": "type_unused",
+            "id": "type_ghost",
             "kind": "type",
-            "name": "Unused",
+            "name": "Ghost",
             "parent": null,
             "services": [],
-            "native": { "format": "openapi", "pointer": "/types/Unused" },
+            "native": { "format": "openapi", "pointer": "/types/Ghost" },
             "attributes": { "type": "object" },
             "references": []
           }
@@ -1288,18 +1288,17 @@ exit 2"#
     assert_eq!(payload["status"]["state"], "ready");
     assert_eq!(payload["version"], "2.7.0");
     assert_eq!(payload["file_sha256"], "mcp-stub-sha");
-    // The stub surface's `/api/runs` operation has no stored route task, so
-    // its finding is skipped rather than requeued unanswerably; only the
-    // unused-component-schema finding enqueues a requeue.
-    assert_eq!(payload["requeues_enqueued"], 1);
-    assert_eq!(payload["findings"].as_array().expect("findings").len(), 1);
-    assert_eq!(payload["findings"][0]["kind"], "unused-component-schema");
+    // The stub surface is foreign to this workspace: its `/api/runs`
+    // operation and `Ghost` schema have no stored route/schema task, so both
+    // findings are skipped rather than requeued unanswerably.
+    assert_eq!(payload["requeues_enqueued"], 0);
+    assert_eq!(payload["findings"].as_array().expect("findings").len(), 0);
     assert!(repo.join("openapi.yaml").is_file());
 
     let report = server.call_tool(4, "nasca_report", json!({}));
     let report_payload = assert_success_tool_result(&report);
-    assert_eq!(report_payload["hygiene"]["requeue_tasks"], 1);
-    assert_eq!(report_payload["hygiene"]["pending"], 1);
+    assert_eq!(report_payload["hygiene"]["requeue_tasks"], 0);
+    assert_eq!(report_payload["hygiene"]["pending"], 0);
 
     let missing = server.call_tool(
         5,

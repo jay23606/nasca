@@ -1009,10 +1009,17 @@ fn run_mcp(repo: &Path, policy: crate::mcp::tools::ServerPolicy) -> Result<(), C
 /// command definition so it always covers every subcommand and flag.
 fn run_completions(shell: Shell) -> Result<(), CliError> {
     let mut command = Cli::command();
+    // Generate fully in memory first: clap_complete writes through `unwrap`
+    // internally, so handing it a real stdout pipe would panic when the
+    // reader has gone away (for example `nasca completions bash | head`).
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut command, "nasca", &mut script);
     let mut out = std::io::stdout().lock();
-    clap_complete::generate(shell, &mut command, "nasca", &mut out);
-    out.flush()?;
-    Ok(())
+    match out.write_all(&script).and_then(|()| out.flush()) {
+        // A closed consumer is normal for a filtered pipeline, not an error.
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        other => other.map_err(CliError::from),
+    }
 }
 
 /// Read the submitted fragment JSON from `file`, or stdin when `file` is `-`.

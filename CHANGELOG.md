@@ -7,8 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-18
+
 ### Added
 
+- `nasca doctor [--vimanam PATH]` workspace and environment diagnosis
+  (issue #113): read-only checks for git/worktree state, workspace schema,
+  metadata and pin, framework adapters, Vimanam availability, probe plan, and
+  MCP configuration, with `ok`/`warn`/`fail` statuses in text and JSON.
+- Probe-plan generation from the assembled spec (issue #88):
+  `nasca probe --plan-from-spec [--out PATH] [--force]` (MCP `nasca_probe`
+  with `plan_from_spec: true`) writes a `nasca.probe.toml` skeleton built from
+  re-verified, pruned stored fragments instead of running a plan.
+- Schema type-mismatch reporting (issue #89): stored verified schema
+  properties are compared against adapter source-type metadata, surfaced in
+  `nasca report` (`type_mismatches`) and on `nasca submit`, and enqueued as
+  `type-mismatch` requeues.
+- Express adapter (`express`) for JavaScript/TypeScript Express apps
+  (issue #94): dependency-free lexical scanning, route and mount discovery,
+  TypeScript `interface`/`type` schema discovery, Express status markers, and
+  default test-code exclusion.
 - `nasca completions <SHELL>` prints clap-generated completion scripts for
   bash, zsh, fish, PowerShell, and Elvish (`clap_complete`).
 - `nasca mcp --allow-remote-probes`: server-start opt-in that lets
@@ -40,6 +58,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Discovery now excludes test code by default (issue #86): `tests/`,
+  `benches/`, `examples/`, and framework-specific test files are recorded as
+  `test_code` exclusions, and `--include-tests` scans them as before. The
+  canonical `GET /*` static fallback now assembles as a top-level
+  `x-static-fallback` object instead of a normal operation.
+- Schema discovery is reachable-first (issue #90): `discover --schemas
+  reachable|all` (MCP `nasca_discover.schemas`) defaults to `reachable`,
+  keeping only schemas in the closure seeded from route `schema_seeds` and
+  parking unreachable ones as `excluded` tasks with reason
+  `unreachable_schema`; `all` restores the pre-#90 behavior, and unknown
+  handler seeds fail open to keeping every discovered schema.
 - A bare `nasca` prints a getting-started block instead of the terse clap
   error (still exit `2`); human `init`/`discover`/empty-`next` output ends with
   next-step hints.
@@ -62,6 +91,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `element_kind: "responseField"` instead of `requestField`.
 - `--help` and MCP tool descriptions say "shared schema tasks" and "route
   tasks" instead of blueprint phase numbers.
+
+### Fixed
+
+- `nasca assemble` re-verifies every kept citation against the working tree
+  before emitting (issue #84): relocated citations update to their new lines,
+  stale citations are dropped from the spec, appended to `drops`, and requeue
+  their canonical task by default, or fail with `stale_citations` under
+  `--strict`. `evidence.json` records top-level provenance (`commit`,
+  `nasca_version`, `generated_at`).
+- `nasca assemble` output safety and metadata (issue #85): `--title`,
+  `--api-version`, and repeatable `--server` persist assembly metadata and
+  emit `servers`; emitted-output SHA-256 hashes are tracked so foreign
+  `openapi.yaml`/`evidence.json` files fail with `foreign_output` instead of
+  being overwritten, unless `--force` is given.
+- Express router mounts resolve across files through static import/export
+  bindings, and identical local paths under different mounts no longer merge
+  into one operation (issue #98).
+- Path templates are normalized to the OpenAPI `{name}` form and `in: path`
+  parameters are enforced at assembly (issue #99): unexpressible templates or
+  parameter mismatches skip the operation, report a path finding, and requeue
+  the canonical route task.
 
 ## [0.1.0]
 
@@ -94,5 +144,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CLI and MCP reference, evidence and citations, adapters, probing, benchmarks,
   and the Lean proofs.
 
-[Unreleased]: https://github.com/noemaforge/nasca/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/noemaforge/nasca/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/noemaforge/nasca/releases/tag/v0.1.1
 [0.1.0]: https://github.com/noemaforge/nasca/releases/tag/v0.1.0

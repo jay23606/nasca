@@ -1,22 +1,24 @@
 # P8 Submission Package — Nasca
 
-> Prepared 2026-12-17 for T8.1 (#79), T8.2 (#80), and T8.3 (#81).
+> Prepared 2026-12-17 for T8.1 (#79), T8.2 (#80), and T8.3 (#81);
+> re-verified 2026-12-18.
 > Ready-to-paste drafts, recording plan, evidence checklists, and a source audit.
-> Committed to the repo (`0d8b929`) but not pushed; the user owns submission
-> and any publication decision.
+> Committed to the repo as of `4ca497f` (one documentation commit pending); the
+> branch is ahead of `origin/main`, and the user owns submission and any
+> publication decision.
 
-**Snapshot verified on 17 Dec 2026 (IST):**
+**Snapshot verified on 18 Dec 2026 (IST) at `4ca497f`:**
 
 | Fact | Value | How checked |
 |---|---|---|
-| Repo / branch | `noemaforge/nasca`, `main` at `0d8b929` | `git log -1` |
-| Remote tip | `origin/main` at `7c588a4` | `git log -1 origin/main` |
-| Local commits not yet pushed | **30** as of `0d8b929` (`origin/main..HEAD`); **31** once the pending remediation commit is committed | `git rev-list --count origin/main..HEAD` |
-| Total commits | **64** as of `0d8b929`; **65** once the pending remediation commit is committed | `git rev-list --count HEAD` |
-| `docs/submission.md` | Committed in `0d8b929` (tracked, not untracked) | `git ls-files docs/submission.md` |
+| Repo / branch | `noemaforge/nasca`, `main` at `4ca497f` | `git log -1` |
+| Remote tip | `origin/main` at `05fc340` | `git log -1 origin/main` |
+| Local commits not yet pushed | **7** as of `4ca497f` (`origin/main..HEAD`); **8** once this documentation update is committed | `git rev-list --count origin/main..HEAD` |
+| Total commits | **89** as of `4ca497f`; **90** once this documentation update is committed | `git rev-list --count HEAD` |
+| `docs/submission.md` | Tracked (committed; updated in the pending documentation commit) | `git ls-files docs/submission.md` |
 | Docs site | <https://vimanam.dev/nasca/> live (HTTP 200) | `curl -sI` |
 | Benchmark pages | <https://vimanam.dev/nasca/benchmarks/kindread/> and <https://vimanam.dev/nasca/benchmarks/home-assistant/> (HTTP 200) | `curl -o /dev/null -w '%{http_code}'` |
-| Vimanam binary used for benchmark evidence | `/home/nryn/work/vimanam/target/debug/vimanam` (`vimanam 2.7.1`, `main` at `b0cab19`) | `vimanam --version`; benchmark provenance |
+| Vimanam binary used for benchmark evidence | `~/work/vimanam/target/debug/vimanam` (`vimanam 2.7.1`) | `vimanam --version`; benchmark provenance |
 | Submission deadline | **Mon 21 Dec 2026, 13:29 IST** (07:59 UTC; Sun 20 Dec 23:59 PT) | Private external brief (not in repo); **not stated in repo docs** |
 | Nexus Pro billing | Free until Tue 22 Dec 2026, 23:59 UTC, then $8/mo unless cancelled | Private external brief (not in repo) — user decision |
 
@@ -32,9 +34,9 @@
 - **Public GitHub repo:** <https://github.com/noemaforge/nasca>
 
 > **Before submitting:** the public repo must include the local commits. `main`
-> is **30 commits ahead** of `origin/main` (`7c588a4`) as of `0d8b929` (31 once
-> the pending remediation commit lands). See §5.1. Do not submit until the push
-> is complete and the repo page shows `0d8b929` (or newer).
+> is **7 commits ahead** of `origin/main` (`05fc340`) as of `4ca497f` (8 once
+> this documentation update is committed). See §5.1. Do not submit until the
+> push is complete and the repo page shows `4ca497f` (or newer).
 >
 > **crates.io:** the crate `nasca` 0.1.0 is published on crates.io
 > (`cargo search nasca` lists `nasca = "0.1.0"`, checked 17 Dec 2026), and
@@ -63,7 +65,7 @@ Nasca is for builders of vibecoded and fast-growing apps, and maintainers of old
 
 **Honest provider split (paste into a disclosure/notes field if one is available; otherwise use in the dashboard activity note):**
 
-> Fireworks Nexus Auto was used for the first build session: commit `a20731c` (2026-12-15 23:49 IST) through `bfe8c1a` (2026-12-16 00:27 IST), 22 commits total. That session produced the repository bootstrap, architecture blueprint and task index, the Lean 4.37.0 proof suite and differential oracle (T1.1–T1.11), the pure Rust core mirror (T2.1–T2.7), and the SQLite WAL state store and leases (T3.1). From commit `c854d97` (2026-12-16 14:39 IST) through `0d8b929` (2026-12-17 10:26 IST), the remaining 42 commits (adapters, CLI, stdio MCP, probing, Vimanam integration, benchmarks, docs/site, and T3.10) were built in an OpenCode session using OpenCode Go models (DeepSeek/Savant), plus the pending remediation commit once committed (43 total from `c854d97`). We do not claim the whole repository was authored 100% inside Nexus.
+> Fireworks Nexus Auto was used for the first build session: commit `a20731c` (2026-12-15 23:49 IST) through `bfe8c1a` (2026-12-16 00:27 IST), 22 commits total. That session produced the repository bootstrap, architecture blueprint and task index, the Lean 4.37.0 proof suite and differential oracle (T1.1–T1.11), the pure Rust core mirror (T2.1–T2.7), and the SQLite WAL state store and leases (T3.1). From commit `c854d97` (2026-12-16 14:39 IST) through `4ca497f` (2026-12-18 21:42 IST), the remaining 66 commits (adapters, CLI, stdio MCP, probing, Vimanam integration, benchmarks, docs/site, doctor, and T3.10) were built in an OpenCode session using OpenCode Go models (DeepSeek/Savant), with one more documentation commit pending. We do not claim the whole repository was authored 100% inside Nexus.
 
 **Evidence boundary flag:** the commit timestamps, task IDs, and counts above are from `git log`; the provider attribution (Nexus Auto early, OpenCode Go DeepSeek/Savant later) comes from the build session record/user, not from git metadata. The repo blueprint's earlier "100% authored through Fireworks Nexus Auto" wording was corrected in commit `0d8b929`; `docs/implementation.md` lines 5 and 13 now record the mixed build. Do not claim 100% Nexus in the submission.
 
@@ -86,7 +88,7 @@ Upload after recording (§2–§3). Paste the HackerSquad video URL here once up
 - **Kindread benchmark:** <https://vimanam.dev/nasca/benchmarks/kindread/>
 - **Home Assistant benchmark:** <https://vimanam.dev/nasca/benchmarks/home-assistant/>
 - **Vimanam (prior work / external dependency):** <https://github.com/noemaforge/vimanam>
-- **Kindread target:** <https://github.com/nrynss/ai-ville> (local `/home/nryn/work/ai-ville`; benchmarked at `b2895739f575935fedf0779d819f536673036874`)
+- **Kindread target:** <https://github.com/nrynss/ai-ville> (local `~/work/ai-ville`; benchmarked at `b2895739f575935fedf0779d819f536673036874`)
 - **Home Assistant target:** <https://github.com/home-assistant/core> (benchmarked at `974e452dfbf6fea1a497b79173a9abb4c988dcf7`)
 
 ---
@@ -106,7 +108,7 @@ Upload after recording (§2–§3). Paste the HackerSquad video URL here once up
 | 0:45–1:20 | Terminal: `git log --oneline --since='2026-12-15 23:45' --until='2026-12-16 00:30'` (scroll the 22 early commits); cut to a slide of the three-layer build loop: Lean specs -> Rust core -> MCP drafting/requeue loops; then show issue numbers `#26`–`#82` in commit subjects. | "How it was built: task-by-task from the blueprint and task index in `docs/tasks.md` — implementation, review, and remediation (RnR) loops, with each task landing as an issue-linked commit and CI checking Rust stable, MSRV, package layout, and the Lean proofs. The early foundation — blueprint, Lean proofs and oracle, Rust core mirror, and SQLite store — was built in Fireworks Nexus Auto on 15–16 December. The later adapters, CLI/MCP, probing, benchmarks, and docs continued in OpenCode with OpenCode Go DeepSeek/Savant models. The drafting loop Nasca exposes to Nexus agents is MCP-native: claim a leased task, read its `source_spans`, submit a citation-gated `DraftFragment`, and retry drops under the same claim." |
 | 1:20–2:05 | **Live run on the Kindread bench copy** (`/tmp/opencode/kindread-bench`). Commands: `$NASCA --repo /tmp/opencode/kindread-bench report`; `$NASCA --repo /tmp/opencode/kindread-bench assemble`; `sed -n '1,40p' /tmp/opencode/kindread-bench/openapi.yaml`; `python3`/`jq` snippet of `evidence.json` showing `cited` + `observed:1` entries with citations. | "Here's the real Kindread run at commit `b2895739`: 25 of 28 route tasks covered, 3 excluded, 156 schemas drafted, 1,970 elements kept with 6 citation-gate drops — a 0.30% drop rate, all anchor mismatches. After two live probe runs against a local Kindread server, 257 of 1,970 elements are `observed:1`, including `POST /api/runs`' 201 response and `RunSummary.id`, while every original `file:line` citation stays intact. This is `openapi.yaml` — 127,475 bytes, 24 paths, 25 operations, 156 schemas — and the `evidence.json` sidecar that says where each piece came from." |
 | 2:05–2:30 | **Citation drop/retry beat.** Show `sqlite3 .nasca/state.db "select task_id, element_kind, drop_reason from drops;"` (6 rows) and the `T6.1` drop table in `docs/benchmarks/kindread.mdx`. Optional small cut: `nasca report` highlighting `dropped=6 kept=1970 proposed=1976 (30 bp)`. | "The gate is not decorative. Six elements were proposed with citations that didn't anchor — for example `GET /api/runs/{id}/lives` cited the handler signature, which has no implicit-OK `Json(` marker. The gate dropped it and kept the task claimed; the agent re-read source, cited `Ok(Json(lives))` at line 1313, and resubmitted under the same claim. All six were fixed, with `proposed = kept + dropped` accounted in SQLite." |
-| 2:30–3:00 | **Probe + Vimanam check + drift.** Show `report` lines for evidence mix (`observed=257`) and probes (`runs=2`); run `$NASCA --repo /tmp/opencode/kindread-bench --json check --vimanam /home/nryn/work/vimanam/target/debug/vimanam` (or show its tail/summary: `findings: 145`, 142 `unused-component-schema`, 3 `missing-response-schema`). Then `$VIM diff /tmp/opencode/kindread-drift-specs/old.yaml /tmp/opencode/kindread-drift-specs/new.yaml --fail-on-breaking` -> exit 3, Markdown "2 breaking". | "Vimanam closes the loop downstream. `nasca check` runs `vimanam surface` and turns 145 hygiene findings into requeue tasks — 142 unreferenced whole-repo schemas and 3 real missing-response-schema gaps. Across two Kindread commits, Nasca regenerated both specs and `vimanam diff` caught 2 breaking changes — `RunMetrics.rumors_true_by_model` and `rumors_false_by_model` removed — and exited 3, ready for CI. Probe confirmed 257 elements live, and mismatches — like three `RunMetrics` map fields typed as strings — were requeued instead of silently upgraded." |
+| 2:30–3:00 | **Probe + Vimanam check + drift.** Show `report` lines for evidence mix (`observed=257`) and probes (`runs=2`); run `$NASCA --repo /tmp/opencode/kindread-bench --json check --vimanam "$VIM"` (or show its tail/summary: `findings: 145`, 142 `unused-component-schema`, 3 `missing-response-schema`). Then `$VIM diff /tmp/opencode/kindread-drift-specs/old.yaml /tmp/opencode/kindread-drift-specs/new.yaml --fail-on-breaking` -> exit 3, Markdown "2 breaking". | "Vimanam closes the loop downstream. `nasca check` runs `vimanam surface` and turns 145 hygiene findings into requeue tasks — 142 unreferenced whole-repo schemas and 3 real missing-response-schema gaps. Across two Kindread commits, Nasca regenerated both specs and `vimanam diff` caught 2 breaking changes — `RunMetrics.rumors_true_by_model` and `rumors_false_by_model` removed — and exited 3, ready for CI. Probe confirmed 257 elements live, and mismatches — like three `RunMetrics` map fields typed as strings — were requeued instead of silently upgraded." |
 | 3:00–3:25 | **Required Nexus line + real example.** Show the 15–16 Dec git log again (22 early commits, `23:49`–`00:27`; the 19-commit `1bf8123`–`bfe8c1a` subset is `00:11`–`00:27`) and highlight the Lean proof files + Rust core modules + `formal/oracle/*.json` oracle replay under `cargo test`. Optionally show `formal/README.md` theorem table. | **"My favorite feature about Fireworks Nexus is…"** (beat) "Nexus Auto's turn-by-turn model selection let one continuous session take Nasca from an empty repo to a proved Lean 4.37.0 trust boundary, the differential oracle, and the matching pure-Rust core — 19 commits in 16 minutes late on 16 December, from `1bf8123` at 00:11 to `bfe8c1a` at 00:27, including citation-gate soundness and `proposed = kept + dropped` conservation. I didn't have to stop and pick a model between proofs, core code, and tests; Nexus routed each turn and the whole formal foundation landed in one pass." |
 | 3:25–3:40 | End card: repo, live docs, benchmark pages, tagline; small note "Built with Fireworks Nexus Auto (early) + OpenCode Go (later) — see disclosure". | "Nasca is at github.com/noemaforge/nasca, with the live docs and both reproducible benchmarks at vimanam.dev/nasca. Nasca draws the lines on the ground; Vimanam flies over them." |
 
@@ -117,7 +119,7 @@ Upload after recording (§2–§3). Paste the HackerSquad video URL here once up
 | Candidate | Script text | Evidence / support | Verdict |
 |---|---|---|---|
 | **A (use this)** | "My favorite feature about Fireworks Nexus is… Nexus Auto's turn-by-turn model selection. It let one continuous session take an empty repo to the proved Lean 4.37.0 trust-boundary models, the differential oracle vectors, and the matching pure-Rust core — 19 commits in about 16 minutes on 16 Dec 2026 (00:11–00:27 IST), including T1.1–T1.11, T2.1–T2.7, and T3.1." | Git history proves the 19 commits and timestamps: `git log --oneline 1bf8123^..bfe8c1a`; the repo docs describe Lean-first proofs/oracle/core (`docs/implementation.md` §3, §12; `formal/README.md`). Build-session attribution to Nexus Auto is from the user/session record, **not** encoded in git commits. | **Best supported.** Concrete, time-stamped, and directly tied to Nexus Auto's defining feature. Flag: say "built in Nexus Auto" only if the user confirms the early session attribution (§6 rows 15–16). |
-| **B (fallback)** | "My favorite feature about Fireworks Nexus is… how cleanly it meets the agent over stdio MCP. Nasca's `nasca_spec_repo` prompt and nine tools plug into `nexus claude`/`codex`/`opencode` with a one-line `nasca mcp --repo .` config, so the same Nexus agent can claim tasks, submit citation-gated fragments, handle requeues, and assemble the Kindread spec — 156 schemas and 25 routes went through that loop." | `README.md` lines 105–126 (MCP config/tools/prompt), `skills/nasca/SKILL.md`, `docs/implementation.md` §7, `docs/benchmarks/kindread.mdx` Method lines 41–48 & TL;DR. Caveat: the Kindread benchmark drafting method describes MCP stdio calls, but the repo does not record which model/provider served those specific drafting calls. | **Viable fallback**, but this is really a Nasca feature that works with Nexus, not a feature of Nexus that helped build Nasca. Use only if A's provider attribution cannot be confirmed. |
+| **B (fallback)** | "My favorite feature about Fireworks Nexus is… how cleanly it meets the agent over stdio MCP. Nasca's `nasca_spec_repo` prompt and ten tools plug into `nexus claude`/`codex`/`opencode` with a one-line `nasca mcp --repo .` config, so the same Nexus agent can claim tasks, submit citation-gated fragments, handle requeues, and assemble the Kindread spec — 156 schemas and 25 routes went through that loop." | `README.md` lines 105–126 (MCP config/tools/prompt), `skills/nasca/SKILL.md`, `docs/implementation.md` §7, `docs/benchmarks/kindread.mdx` Method lines 41–48 & TL;DR. Caveat: the Kindread benchmark drafting method describes MCP stdio calls, but the repo does not record which model/provider served those specific drafting calls. | **Viable fallback**, but this is really a Nasca feature that works with Nexus, not a feature of Nexus that helped build Nasca. Use only if A's provider attribution cannot be confirmed. |
 
 **Claims that cannot be evidenced and must not be added:** "100% of the repo was built in Nexus"; a specific Nexus model name for any commit; "Nexus saved $X" (leave that to the private dashboard screenshot); "prebuilt archives / `cargo binstall` packages"; "Vimanam is bundled"; or "zero human involvement."
 
@@ -141,11 +143,11 @@ Use if the recording runs long or HackerSquad imposes a tighter limit:
 
 Artifacts already present from the benchmark runs (verified 17 Dec 2026):
 
-- Nasca binary: `/home/nryn/work/nasca/target/debug/nasca` (`nasca 0.1.0`). Rebuild if absent: `cd /home/nryn/work/nasca && cargo build --locked`.
+- Nasca binary: `<repo>/target/debug/nasca` (`nasca 0.1.0`). Rebuild if absent: `cd <repo> && cargo build --locked`.
 - Kindread bench copy: `/tmp/opencode/kindread-bench` — includes `.nasca/state.db` (156 schemas + 25 routes drafted, 2 probe runs, 145 hygiene findings), `openapi.yaml` (127,475 bytes), `evidence.json` (426,186 bytes after probing), `nasca.probe.toml`, and `nasca.probe.gated.toml`. `docs/benchmarks/kindread.mdx` says this workspace was intentionally left in place.
 - Kindread server binary (only if doing an optional live probe): `/tmp/opencode/kindread-bench/sim/target/debug/kindread-sim`.
 - Drift specs: `/tmp/opencode/kindread-drift-specs/{old,new}.yaml` plus `diff.json`, `diff-markdown.md`, `diff-report.json`.
-- Vimanam binary: `/home/nryn/work/vimanam/target/debug/vimanam` (`vimanam 2.7.1`).
+- Vimanam binary: `~/work/vimanam/target/debug/vimanam` (`vimanam 2.7.1`).
 - Optional Home Assistant B-roll: `/tmp/opencode/home-assistant-core` with `openapi.yaml`, `evidence.json`, and `ha-skill/`.
 
 **Decision: show stored probe/report outputs live; do not re-run probing on the canonical bench copy.** Re-running `probe` would append a third run and change observed counts/grades. `report` is read-only; `assemble` rewrites the same deterministic `openapi.yaml`/`evidence.json`; `check` is safe on this workspace (it returns the same 145 findings/requeues and preserves existing pending/claimed rows, as verified). If you want a live probe beat, do it on a disposable copy only:
@@ -160,17 +162,17 @@ mkdir -p /tmp/opencode/kindread-t62-demo
   --host 127.0.0.1 --port 8788 \
   --db /tmp/opencode/kindread-t62-demo/ungated.db \
   --workspace /tmp/opencode/kindread-demo --disable-mcp-http &
-NASCA_REPO=/tmp/opencode/kindread-demo /home/nryn/work/nasca/target/debug/nasca \
+NASCA_REPO=/tmp/opencode/kindread-demo "$NASCA" \
   --repo "$NASCA_REPO" --json probe --config nasca.probe.toml
 # Stop kindread-sim before moving on.
 ```
 
-**If the bench workspace is wiped:** init/discover + MCP drafting of 156 schemas + 25 routes + probing + check is far too long for the video. Recreate it **offline** before recording using `docs/benchmarks/kindread.mdx` → **Reproduction** (steps 1–7): copy `ai-ville` at commit `b2895739...` without `.git`/`target`/`node_modules`, `nasca init`, `nasca discover`, drive `nasca mcp` / CLI for all schema and route tasks, assemble, probe with `nasca.probe.toml`, and run `nasca check --vimanam /home/nryn/work/vimanam/target/debug/vimanam`. Only record the fast `report`/`assemble`/inspection/`check`/`diff` beats live.
+**If the bench workspace is wiped:** init/discover + MCP drafting of 156 schemas + 25 routes + probing + check is far too long for the video. Recreate it **offline** before recording using `docs/benchmarks/kindread.mdx` → **Reproduction** (steps 1–7): copy `ai-ville` at commit `b2895739...` without `.git`/`target`/`node_modules`, `nasca init`, `nasca discover`, drive `nasca mcp` / CLI for all schema and route tasks, assemble, probe with `nasca.probe.toml`, and run `nasca check --vimanam "$VIM"`. Only record the fast `report`/`assemble`/inspection/`check`/`diff` beats live.
 
 **Pre-record housekeeping:**
 
 1. Reset terminal font/size and clear scrollback/history (`clear`; do not show `~/.bash_history` or secrets).
-2. `export NASCA=/home/nryn/work/nasca/target/debug/nasca` and `export VIM=/home/nryn/work/vimanam/target/debug/vimanam`.
+2. `export NASCA=<repo>/target/debug/nasca` and `export VIM=~/work/vimanam/target/debug/vimanam`.
 3. Verify: `$NASCA --version`; `$VIM --version`; `ls /tmp/opencode/kindread-bench/{openapi.yaml,evidence.json}`.
 4. Close email/chat/notifications; hide browser tabs with account info; do not open any token/passcode env file.
 5. No tokens or `GATE_PASSCODE` are needed for the on-camera commands. The ungated Kindread probe works on loopback without a passcode, and the recorded probe runs are already in `state.db`. Do not record the gated probe's environment setup or any passcode.
@@ -181,13 +183,13 @@ Run from a clean terminal with a large monospace font. Commands are grouped by s
 
 ```bash
 # --- Scene: setup / versions ---
-export NASCA=/home/nryn/work/nasca/target/debug/nasca
-export VIM=/home/nryn/work/vimanam/target/debug/vimanam
+cd <repo>
+export NASCA="$PWD/target/debug/nasca"
+export VIM=~/work/vimanam/target/debug/vimanam
 $NASCA --version
 $VIM --version
 
 # --- Scene: how it was built (early Nexus session) ---
-cd /home/nryn/work/nasca
 git log --oneline --reverse --since='2026-12-15 23:40' --until='2026-12-16 00:30'
 git log --oneline 1bf8123^..bfe8c1a | wc -l
 ls formal/NascaProofs formal/oracle
@@ -230,7 +232,7 @@ git log --no-walk --format='%h %ad %s' --date=iso 1bf8123 bfe8c1a
 
 - 1920×1080 minimum (2560×1440 preferred), 16–18 pt monospace font (JetBrains Mono, Berkeley Mono, or similar), dark high-contrast theme, zoom so 90–110 columns fit.
 - Hide desktop panels/notifications and browser bookmarks; use one terminal window + one browser window for the docs site end card only.
-- Keep paths readable: `cd /home/nryn/work/nasca` once; use `$NASCA`/`$VIM` variables and `--repo /tmp/opencode/kindread-bench` so commands fit on one line.
+- Keep paths readable: `cd <repo>` once; use `$NASCA`/`$VIM` variables and `--repo /tmp/opencode/kindread-bench` so commands fit on one line.
 - If the terminal prompt shows a username/hostname you would rather not publish, set a simple `PS1='$ '` for the recording.
 - Do not record the dashboard screenshot into the public video; it is a private submission field (§4).
 - End card: **Nasca** · github.com/noemaforge/nasca · vimanam.dev/nasca · Kindread + Home Assistant benchmarks · tagline "Nasca draws the lines on the ground; Vimanam flies over them."
@@ -239,7 +241,7 @@ git log --no-walk --format='%h %ad %s' --date=iso 1bf8123 bfe8c1a
 
 - **Tokens:** none needed on camera. Do not open `nasca.probe.gated.toml`'s environment setup, any `GATE_PASSCODE`, API keys, `.env`, `*.db` secrets, or shell history.
 - **GATE_PASSCODE:** not needed; do not echo or show it. The benchmark record used a throwaway passcode that was never persisted.
-- Blur/avoid any personal email, browser profile, or filesystem paths beyond the demo paths if you prefer; `/home/nryn/...` workspace paths are not secrets but can be replaced with `$NASCA`/`$VIM`.
+- Blur/avoid any personal email, browser profile, or filesystem paths beyond the demo paths if you prefer; workspace paths are not secrets but can be replaced with `$NASCA`/`$VIM`.
 - Check screen-recording metadata before upload; verify no notification popups captured.
 
 ---
@@ -283,19 +285,19 @@ git log --no-walk --format='%h %ad %s' --date=iso 1bf8123 bfe8c1a
 
 ### 5.1 Push local commits (user action — blocked on this)
 
-Verified 17 Dec 2026:
+Verified 18 Dec 2026 at `4ca497f`:
 
-- `origin/main` is `7c588a4` ("formal: re-anchor model read_against after core spelling helpers", 2026-12-16 20:02 +0530).
-- `HEAD` is `0d8b929` ("P8: submission package (fields, video script, checklists) and build-method correction", 2026-12-17 10:26 +0530).
-- **`git rev-list --count origin/main..HEAD` = 30 as of `0d8b929`** (31 once the pending remediation commit is committed).
-- Local work is not on GitHub yet; do not submit the repo link until pushed. `docs/submission.md` is committed (tracked in `0d8b929`), not untracked. Re-check after committing any further work.
+- `origin/main` is `05fc340` ("fix: normalize path templates and enforce path parameters (#99)").
+- `HEAD` is `4ca497f` ("feat: add shell completions and first-run guidance (#119)", 2026-12-18 21:42 +0530).
+- **`git rev-list --count origin/main..HEAD` = 7 as of `4ca497f`** (8 once this documentation update is committed).
+- Local work is not on GitHub yet; do not submit the repo link until pushed. `docs/submission.md` is tracked, not untracked. Re-check after committing any further work.
 
 ```bash
-cd /home/nryn/work/nasca
+cd <repo>
 git status --short
-git rev-list --count origin/main..HEAD     # 30 as of 0d8b929 (31 after remediation commit)
+git rev-list --count origin/main..HEAD     # 7 as of 4ca497f (8 after this update)
 git push origin main
-git log -1 --oneline origin/main           # must show 0d8b929 or newer
+git log -1 --oneline origin/main           # must show 4ca497f or newer
 ```
 
 ### 5.2 Confirm CI green on GitHub after push
@@ -319,12 +321,11 @@ Workflows in `.github/workflows/`:
 - `Cargo.toml` package name is `nasca` version `0.1.0`, published on crates.io; `README.md` and `docs/installation.mdx` document `cargo install nasca --locked`.
 - `cargo search nasca` on 17 Dec 2026 lists `nasca = "0.1.0"`. The crates.io release may be cited; do not claim packaged archives or `cargo binstall` support, and do not run `cargo publish` as part of submission.
 
-### 5.4 Vimanam cross-link patch (separate repo; user decision)
+### 5.4 Vimanam cross-link (separate repo; done)
 
-- `/home/nryn/work/vimanam` has **uncommitted** modification to `site/cloudflare/home/index.html` adding Nasca links in the nav and footer:
-  - `+ <a href="https://vimanam.dev/nasca/">Nasca</a>` (nav and footer; 2 insertions).
-- Not committed and not deployed (`git -C /home/nryn/work/vimanam status --short` -> ` M site/cloudflare/home/index.html`). The Nasca docs site is already live at `vimanam.dev/nasca/` without this homepage cross-link.
-- **User decision:** commit/deploy in the Vimanam repo if you want the homepage link live before judging; not required for the Nasca submission. Do not include this change in the Nasca repo commit.
+- The Nasca links in the Vimanam homepage nav and footer (`site/cloudflare/home/index.html`) are **committed and deployed**: the Vimanam repo is at `20347e7` ("docs(site): link Nasca from the homepage nav and footer") with a clean working tree.
+- Verified with `git -C ~/work/vimanam log -1 --oneline` -> `20347e7` and `git -C ~/work/vimanam status --short` -> empty. The Nasca docs site is live at `vimanam.dev/nasca/`.
+- No further action; do not include Vimanam changes in a Nasca repo commit.
 
 ### 5.5 Deadline and platform timing
 
@@ -338,7 +339,7 @@ Workflows in `.github/workflows/`:
 |---|---|---|
 | Project name / tagline | §1.1 | Ready to paste |
 | Project overview (who/problem/approach) | §1.2 | Ready to paste |
-| Public GitHub repo URL | §1.1; push first per §5.1 | **Blocked on user push (30 commits as of `0d8b929`; 31 after remediation commit)** |
+| Public GitHub repo URL | §1.1; push first per §5.1 | **Blocked on user push (7 commits as of `4ca497f`; 8 after this update)** |
 | Demo video | §2 script + §3 recording checklist | **To record/upload (T8.1)** |
 | Builder / contributors | §1.4 (Narayan SS, solo) | Confirm profile display name |
 | Track | §1.3 (Indie) | Ready |
@@ -352,7 +353,7 @@ Workflows in `.github/workflows/`:
 
 ### 5.7 Automated test confirmation
 
-The remediation changes touch Rust sources (`src/mcp/tools.rs`, `src/mcp/server.rs`, `src/app.rs`, tests) and docs. `cargo test --locked` was run on 2026-12-17 after these changes and passed: 583 library tests, 26 CLI integration tests, 4 MCP stdio tests, 1 real-binary test (skipped pass when `NASCA_TEST_VIMANAM_BIN` is unset), 0 failures; 2 doc-tests ignored. `cargo +1.96 test --locked` and the unpacked-crate `cargo test --locked` also passed with the same counts. Do not commit/push from the remediation agent.
+The latest changes touch Rust sources (`src/app.rs`, `src/cli/commands.rs`, `src/io/vimanam.rs`, tests) and docs. `cargo test --locked` was run on 2026-12-18 and passed: 778 library tests, 64 CLI integration tests, 8 MCP stdio tests, 1 real-binary test (skipped pass when `NASCA_TEST_VIMANAM_BIN` is unset), 0 failures; 2 doc-tests ignored. `cargo +1.96 test --locked` and the unpacked-crate `cargo test --locked` also passed.
 
 ---
 
@@ -376,13 +377,13 @@ Every number, link, and factual claim in the drafts above maps to a source. Item
 | 12 | Home Assistant numbers (if used in end card/overview): 12/12 routes, 18/18 schemas, 185/178/7 drops (3.78%/378 bp), mix 92/69/13/4, 24 findings, skill tree 21 files / 12 operations | `docs/benchmarks/home-assistant.mdx` TL;DR lines 20–31, Method 33–102, Probing 525–543, Hygiene 630–656, Skill tree 698–731 | 10 excluded routes; caveats documented |
 | 13 | Lean 4.37.0, zero Mathlib, zero `sorry`, no `native_decide`, axiom audit, differential oracle replayed under `cargo test` | `README.md` lines 244–249; `formal/README.md`; `docs/implementation.md` §3; `.github/workflows/ci.yml` formal job; `formal/lean-toolchain` | Claim is about formal/ proof suite; no need to overclaim specific theorem names in video beyond ones in `formal/README.md` |
 | 14 | Vimanam 2.7.1 external configurable binary, not bundled crate dependency, standalone works without it; hygiene/skill/diff commands | `docs/implementation.md` line 16, §8; `README.md` lines 22–23, 227–243; benchmark provenance lines 57, 538–543; live `$VIM --version` | Vimanam `b0cab19` main; binary path is run record, not hardcoded requirement |
-| 15 | Provider split: Nexus Auto early 15 Dec 23:49–16 Dec 00:27 (22 commits, `a20731c`..`bfe8c1a`); OpenCode Go DeepSeek/Savant later (`c854d97` 16 Dec 14:39–`0d8b929` 17 Dec 10:26, 42 commits, plus the remediation commit once committed) | Git log timestamps/counts (`git rev-list --count`, `git log --format`); **provider attribution from session record/user** | **Not verifiable from repo metadata.** Confirm before submitting/video. Do not say "100% Nexus". `docs/implementation.md` lines 5 and 13 were corrected to the mixed build in `0d8b929`. |
+| 15 | Provider split: Nexus Auto early 15 Dec 23:49–16 Dec 00:27 (22 commits, `a20731c`..`bfe8c1a`); OpenCode Go DeepSeek/Savant later (`c854d97` 16 Dec 14:39–`4ca497f` 18 Dec 21:42, 66 commits, plus one documentation commit pending) | Git log timestamps/counts (`git rev-list --count`, `git log --format`); **provider attribution from session record/user** | **Not verifiable from repo metadata.** Confirm before submitting/video. Do not say "100% Nexus". `docs/implementation.md` lines 5 and 13 were corrected to the mixed build in `0d8b929`. |
 | 16 | Favorite-feature Candidate A: 19 commits in 16 min, `1bf8123` 00:11:37 to `bfe8c1a` 00:27:28 (T1.1–T1.11, T2.1–T2.7, T3.1) | Git log; `docs/implementation.md` §3/§12; `formal/` tree | Time-span/count verified (`git log --oneline 1bf8123^..bfe8c1a \| wc -l` = 19). "Nexus Auto routed the turns" is session-record attribution |
-| 17 | Candidate B: nine MCP tools + `nasca_spec_repo` prompt; config for `nexus claude`/`codex`/`opencode`; Kindread drafting over MCP stdio | `README.md` lines 105–126; `skills/nasca/SKILL.md`; `docs/implementation.md` §7; `kindread.mdx` lines 41–48 | "Nine tools" listed in README; `nasca_spec_repo` prompt is tenth surface/prompt, not a tool. Do not claim which model served Kindread drafting |
+| 17 | Candidate B: ten MCP tools + `nasca_spec_repo` prompt; config for `nexus claude`/`codex`/`opencode`; Kindread drafting over MCP stdio | `README.md` lines 105–126; `skills/nasca/SKILL.md`; `docs/implementation.md` §7; `kindread.mdx` lines 41–48 | Ten tools listed in README and `skills/nasca/SKILL.md`; `nasca_spec_repo` prompt is an additional surface, not a tool. Do not claim which model served Kindread drafting |
 | 18 | Live docs URL / benchmark URLs HTTP 200 | `curl -sI` 17 Dec 2026; `site/wrangler.toml` routes `vimanam.dev/nasca`, `/nasca/*`; `docs/implementation.md` §11 | Site is live; future CI deploy depends on Cloudflare vars (§5.2) |
-| 19 | Local ahead count 30 as of `0d8b929` (31 after remediation commit); `origin/main` `7c588a4`; `HEAD` `0d8b929`; total commits 64 as of `0d8b929` (65 after remediation commit) | `git rev-list --count origin/main..HEAD`; `git log -1` | `docs/submission.md` is committed in `0d8b929` (not untracked) |
+| 19 | Local ahead count 7 as of `4ca497f` (8 after this documentation update); `origin/main` `05fc340`; `HEAD` `4ca497f`; total commits 89 as of `4ca497f` (90 after this update) | `git rev-list --count origin/main..HEAD`; `git log -1` | `docs/submission.md` is tracked (not untracked) |
 | 20 | Published on crates.io as `nasca` 0.1.0 | `README.md` install section; `docs/installation.mdx`; `cargo search nasca` 17 Dec 2026 | Source crate only; no packaged archives or `cargo binstall` metadata |
-| 21 | Vimanam cross-link patch uncommitted/undeployed | `git -C /home/nryn/work/vimanam status --short` -> ` M site/cloudflare/home/index.html`; diff adds 2 links | User decision; not in Nasca repo |
+| 21 | Vimanam homepage cross-link committed and deployed | `git -C ~/work/vimanam log -1 --oneline` -> `20347e7`; `git -C ~/work/vimanam status --short` -> empty | Done; not in Nasca repo |
 | 22 | Deadline Mon 21 Dec 2026 13:29 IST; intake opens 18 Dec; Nexus Pro free until 22 Dec 23:59 UTC | **External** private external brief (not in repo) | **Not in repo docs**; verify on HackerSquad/official page before relying on it |
 | 23 | Track Indie; solo builder; prior-work credit framing | **External** private external brief (not in repo); `Cargo.toml` author `Narayan SS`; `README.md`/`docs/implementation.md` | User confirm HackerSquad builder profile details |
 | 24 | T8.1/T8.2/T8.3 requirements (video contents, screenshot contents, submission fields) | GitHub issues #79, #80, #81 (`gh issue view 79..81 -R noemaforge/nasca`); `docs/tasks.md` P8 rows lines 117–125 | Requirements draft aligns with issue bodies |
@@ -392,10 +393,10 @@ Every number, link, and factual claim in the drafts above maps to a source. Item
 
 ## 7. Open items requiring the user
 
-1. **Push** the 30 local commits as of `0d8b929` (31 after the remediation commit; `docs/submission.md` is already committed in `0d8b929`) to `origin/main`; then verify CI (`ci.yml` all 4 jobs; `docs.yml` deploy actually ran, not skipped) and that GitHub shows `0d8b929` or newer.
+1. **Push** the 7 local commits as of `4ca497f` (8 after this documentation update) to `origin/main`; then verify CI (`ci.yml` all 4 jobs; `docs.yml` deploy actually ran, not skipped) and that GitHub shows `4ca497f` or newer.
 2. **Confirm model option** (`Open only` vs `Open + closed`) from the Nexus dashboard models list; adjust the coding-agent/mixed-provider wording if the form wants one option.
 3. **Record/upload the demo video** using §2–§3; make sure the exact line "My favorite feature about Fireworks Nexus is…" is audible/visible and Candidate A's attribution is acceptable (or use Candidate B).
 4. **Capture the private redacted dashboard screenshot** + fill the exact dashboard date window in the §4.4 note; keep it out of the public repo.
-5. **Decide on the Vimanam homepage cross-link** (uncommitted in `/home/nryn/work/vimanam`) and whether to cancel Nexus Pro before 22 Dec 23:59 UTC billing.
+5. **Confirm the Vimanam homepage cross-link** (already committed and deployed at `20347e7`) and decide whether to cancel Nexus Pro before 22 Dec 23:59 UTC billing.
 6. **Submit on HackerSquad** when intake opens (18 Dec per external brief; deadline 21 Dec 13:29 IST) with all fields from §1 and §5.6.
 7. The repo blueprint's "100% authored through Fireworks Nexus Auto" wording was corrected in `0d8b929` (`docs/implementation.md` lines 5/13 now record the mixed build). Only private external briefs outside the repo could still carry pre-build wording; no repo doc claims 100% Nexus Auto.

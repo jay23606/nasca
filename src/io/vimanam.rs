@@ -225,9 +225,9 @@ impl VimanamStatus {
         match self {
             Self::Ready { .. } => None,
             Self::Missing => Some(
-                "vimanam binary was not found on PATH; install vimanam with the `surface` \
-                 subcommand, pass --vimanam PATH, or set NASCA_VIMANAM_BIN (hygiene check \
-                 skipped)"
+                "the configured vimanam binary was not found; install vimanam with the \
+                 `surface` subcommand, pass --vimanam PATH, or set NASCA_VIMANAM_BIN (hygiene \
+                 check skipped)"
                     .to_owned(),
             ),
             Self::TooOld { version } => Some(format!(

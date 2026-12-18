@@ -87,7 +87,7 @@ jobs:
       - name: Unpack the packaged crate and run its tests
         run: |
           rm -rf pkg && mkdir pkg
-          tar xzf target/package/nasca-0.1.0.crate -C pkg --strip-components=1
+          tar xzf target/package/nasca-*.crate -C pkg --strip-components=1
           cd pkg
           cargo test --locked
 

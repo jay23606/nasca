@@ -1,0 +1,127 @@
+---
+title: "Nasca 0.1.1"
+description: "Express adapter, reachable schema discovery, type-mismatch reporting, probe plans from the assembled spec, path-template enforcement, doctor and completions."
+sidebar:
+  label: "0.1.1"
+  order: 1
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Nasca 0.1.1 hardens the assembly path, adds the Express adapter, and makes
+discovery and hygiene more precise. The binary still makes no model calls: a
+coding agent drafts typed `DraftFragment` JSON over the CLI or MCP, and the
+deterministic Rust core verifies, drops, and emits.
+
+For the full list, see the [0.1.1 changelog entry](https://github.com/noemaforge/nasca/blob/main/CHANGELOG.md#011---2026-12-18).
+
+Install the current version from crates.io with `cargo install nasca --locked`;
+see [Installation](../installation.mdx) for source builds and prebuilt binary
+status.
+
+## Express adapter
+
+<Badge text="New" variant="success" />
+
+`express` joins `rust-axum` and `python-ha` as a built-in adapter for
+JavaScript/TypeScript Express apps. A dependency-free lexical scanner skips
+comments, strings, template literals, and regex literals; routes are discovered
+from `.get`/`.post`/... calls (including chained `app.route(...)`) and mounted
+routers. Cross-file mounts resolve through static import/export bindings and
+router factories, while unresolvable mounts fail closed with a
+`mounted_router_unresolved` exclusion instead of guessing a prefix. TypeScript
+`interface`/`type` declarations feed shared schema discovery. See
+[Adapters](../adapters.mdx).
+
+## Reachable schema discovery
+
+<Badge text="Changed" variant="note" />
+
+`discover --schemas reachable|all` (MCP `nasca_discover.schemas`) now defaults
+to `reachable`: only schemas in the transitive closure seeded from route
+handler annotations are enqueued, and unreachable ones are parked as
+`excluded` tasks with reason `unreachable_schema`. When a handler seed cannot
+be determined the selection fails open to keeping every discovered schema and
+reports `schema_fallback_all` rather than silently missing a route `$ref`.
+`--schemas all` restores the previous behavior.
+
+## Type-mismatch reporting
+
+<Badge text="New" variant="success" />
+
+Stored verified schema properties are compared against the adapter's source
+type metadata. `nasca report` gains a `type_mismatches` section, `nasca submit`
+returns the mismatches it enqueued, and each mismatch becomes a
+`type-mismatch` requeue task that names the schema, pointer, expected type, and
+observed type.
+
+## Probe plans from the assembled spec
+
+<Badge text="New" variant="success" />
+
+`nasca probe --plan-from-spec [--out PATH] [--force]` (MCP
+`nasca_probe` with `plan_from_spec: true`) writes a `nasca.probe.toml`
+skeleton from the assembled spec's re-verified, pruned stored fragments
+instead of running a plan. It never overwrites an existing file without
+`--force`. See [Probing](../probing.mdx).
+
+## Path templates and path parameters
+
+<Badge text="Fixed" variant="danger" />
+
+Assembly normalizes framework path spellings (`:id`, `<id>`, `{id}`) to the
+OpenAPI `{name}` form and enforces agreement with `in: path` parameters.
+Unexpressible templates (wildcards, optional segments) and missing, undeclared,
+duplicate, or duplicated-template parameters skip the operation, report a path
+finding, and requeue the canonical route task with its source span. A drafted
+`required: false` path parameter is coerced to `required: true`, and a recorded
+source regex fills `schema.pattern` when the draft omits it.
+
+## Assembly hardening
+
+<Badge text="Fixed" variant="danger" />
+
+`nasca assemble` re-verifies every kept citation against the working tree
+before emitting. Relocated citations update to their new lines; stale ones are
+dropped from the spec, recorded in `drops`, and requeue their canonical task,
+or fail the run with `stale_citations` under `--strict`. `evidence.json`
+records top-level provenance (`commit`, `nasca_version`, `generated_at`).
+
+Assembly also tracks the SHA-256 of the files it last emitted per output
+directory, so it refuses to overwrite a foreign `openapi.yaml` or
+`evidence.json` (`foreign_output`) unless `--force` is given. `--title`,
+`--api-version`, and repeatable `--server` persist metadata and emit OpenAPI
+`servers`, and are reused by later assemblies when omitted.
+
+## Doctor and shell completions
+
+<Badge text="New" variant="success" />
+
+`nasca doctor [--vimanam PATH]` prints a read-only readiness checklist for git
+and worktree state, workspace schema/metadata/pin, adapters, Vimanam, the probe
+plan, and MCP configuration, with `ok`/`warn`/`fail` statuses in text or JSON.
+It never opens the workspace database for writing.
+
+`nasca completions <shell>` prints completion scripts for bash, zsh, fish,
+PowerShell, and Elvish, generated from the live clap definition.
+
+## Leases and renewal
+
+<Badge text="New" variant="success" />
+
+`next --lease-secs N` (MCP `lease_secs`) persists a per-task lease TTL
+(1..=86400 seconds, default 300), and stale checks use each task's own lease.
+`submit` under a valid claim refreshes `claimed_at`, and the new
+`nasca renew --claim-id ID [--lease-secs N]` command and `nasca_renew` MCP tool
+refresh an active claim or return `claim_not_active`.
+
+## Known limits
+
+- Express mount resolution is static and bounded: package imports, dynamic
+  prefixes, and computed factories stay fail-closed.
+- Reachable schema selection is a heuristic closure; `--schemas all` remains
+  available when a whole-repo schema inventory is wanted.
+- Hygiene checks still need a compatible external Vimanam binary providing
+  `surface`; without one, `nasca check` reports a degraded warning.
+- Probing remains explicit and localhost-only unless both `--allow-remote` and
+  `--confirm-remote` are passed.

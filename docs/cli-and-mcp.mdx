@@ -1166,7 +1166,7 @@ A degraded result looks like:
 {
   "status": {
     "state": "degraded",
-    "reason": "vimanam binary was not found on PATH; install vimanam with the `surface` subcommand, pass --vimanam PATH, or set NASCA_VIMANAM_BIN (hygiene check skipped)"
+    "reason": "the configured vimanam binary was not found; install vimanam with the `surface` subcommand, pass --vimanam PATH, or set NASCA_VIMANAM_BIN (hygiene check skipped)"
   },
   "version": null,
   "findings": [],
@@ -1218,7 +1218,7 @@ headers. There is no daemon, listening socket, or auth surface.
 
 The `initialize` response advertises both `tools` and `prompts` capabilities.
 `serverInfo` reports `name: "nasca"` and the crate package `version`
-(currently `0.1.0`), and the server instructions tell clients to call
+(currently `0.1.1`), and the server instructions tell clients to call
 `nasca_init` before other tools and to use the `nasca_spec_repo` prompt for
 the guided workflow. Every tool exposes an object `inputSchema`.
 

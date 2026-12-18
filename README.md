@@ -211,11 +211,11 @@ option, how to verify the binary, and where to put completion scripts.
 
 ## Quickstart
 
-Install the binary (Rust 1.96+, binary `nasca` version `0.1.0`):
+Install the binary (Rust 1.96+, binary `nasca` version `0.1.1`):
 
 ```bash
 cargo install nasca --locked
-nasca --version                 # nasca 0.1.0
+nasca --version                 # nasca 0.1.1
 ```
 
 From the root of the repository you want to spec:
@@ -480,11 +480,11 @@ walks the combined loop end to end, including the accept file and the CI gate.
 ## Installation, status, and license
 
 - **Install:** `cargo install nasca --locked` from crates.io (Rust 1.96+,
-  edition 2024, binary `nasca` 0.1.0); from source,
+  edition 2024, binary `nasca` 0.1.1); from source,
   `cargo install --git https://github.com/noemaforge/nasca --locked` or
   `cargo install --path . --locked` from a clone. See the
   [Installation guide](https://vimanam.dev/nasca/installation/).
-- **crates.io:** [`nasca`](https://crates.io/crates/nasca) 0.1.0 is published.
+- **crates.io:** [`nasca`](https://crates.io/crates/nasca) 0.1.1 is published.
 - **Prebuilt binaries:** v0.1.0 has a single Linux x86_64 binary; releases
   after it ship cargo-dist archives and installers for macOS, Linux, and
   Windows.

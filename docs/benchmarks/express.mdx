@@ -6,8 +6,10 @@ description: "Measured Nasca Express-adapter discovery, schema and route draftin
 Measured end-to-end run of Nasca's third built-in adapter (`express`) against a
 public Express repository (`janikdotzel/demo-shop-api`):
 `init -> discover -> next -> draft/submit schema and route fragments -> assemble -> verify -> report`.
-Every number on this page comes from the isolated copy described below;
-nothing is estimated. This run covers discovery, drafting, citation-gate
+Every number on this page comes from the isolated run described below;
+nothing is estimated. The workspace was not retained after the run, so the
+numbers are quoted from the recorded run rather than re-derived from a
+checkout. This run covers discovery, drafting, citation-gate
 accounting, assembly, and verification; it does **not** run live probing,
 `vimanam check`, or a multi-commit drift diff.
 
@@ -39,7 +41,7 @@ drafting rules; only the Express adapter's mount resolution changed.
 
 | Metric | Result |
 |---|---|
-| Target | `janikdotzel/demo-shop-api` at commit `657d83ba73e735e0abe7e417da1580fc66fd2e8f` (isolated clone at `.scratch/express-bench`) |
+| Target | `janikdotzel/demo-shop-api` at commit `657d83ba73e735e0abe7e417da1580fc66fd2e8f` (isolated clone; the workspace was not retained after the run) |
 | Adapter | `adapters_used: ["express"]` |
 | Route tasks | `routes_enqueued: 9`, `exclusions: 0`, `exclusions_by_reason.test_code: 4`; report `route_coverage`: 9 done / 9 total, 0 excluded, 0 pending, 0 claimed |
 | Schema tasks | 9 TypeScript interfaces discovered (`schemas_discovered: 9`, `schemas_enqueued: 9`, `schemas_parked: 0`); `schema_fallback_all: true` with 9 unknown-seed routes |
@@ -47,7 +49,7 @@ drafting rules; only the Express adapter's mount resolution changed.
 | Evidence mix | 45 `static`, 18 `cited`, 0 `inferred`, 0 `observed` (63 report elements) |
 | Assembly | `paths: 6`, `operations: 9`, `schemas: 9`, `evidence_elements: 63`; `openapi.yaml` 3,770 bytes (191 lines), `evidence.json` 13,092 bytes (514 lines) |
 | Verification | `nasca verify --json`: 63 checked, 63 valid, 0 stale, 0 observed resets, 0 requeued |
-| Honest caveats | Paths still use Express `/:id` syntax (`{id}` conversion and path-parameter declarations are issue #99). Route fragments are minimal (operation, handler fallback, status-only response; no request bodies, parameters, or `$ref`s), and inline JS handlers have no `Request`/`Response` generics so `schema_seed_unknown` triggers reachable-mode fail-open. Mount resolution is static and bounded; dynamic prefixes, computed factories, and package imports stay fail-closed. |
+| Honest caveats | Paths in this run still use Express `/:id` syntax because it predates issue #99; current Nasca normalizes them to `{id}` and enforces `in: path` parameters (see Honest limits). Route fragments are minimal (operation, handler fallback, status-only response; no request bodies, parameters, or `$ref`s), and inline JS handlers have no `Request`/`Response` generics so `schema_seed_unknown` triggers reachable-mode fail-open. Mount resolution is static and bounded; dynamic prefixes, computed factories, and package imports stay fail-closed. |
 
 ## Method
 
@@ -58,12 +60,14 @@ drafting rules; only the Express adapter's mount resolution changed.
   commit `cf51d49eacc61d1c457cc81b7e244d31706b32ed` (`cf51d49`); the adapter
   changes for #98 were measured uncommitted (this task does not commit or push).
 - **Source under test:** `janikdotzel/demo-shop-api` at
-  `657d83ba73e735e0abe7e417da1580fc66fd2e8f` (shallow clone under
-  `.scratch/express-bench`; the real GitHub repository was never modified).
+  `657d83ba73e735e0abe7e417da1580fc66fd2e8f` (shallow clone in a temporary
+  workspace that was not retained after the run; the real GitHub repository was
+  never modified).
 - **Pipeline surface:** CLI JSON commands (`nasca --json init`, `discover`,
   `next --kind schema`, `next --kind route`, `submit`, `assemble`, `verify`,
   `report`) in the isolated copy. All workspace state (`.nasca/state.db`,
-  `openapi.yaml`, `evidence.json`) lives only in `.scratch/express-bench`.
+  `openapi.yaml`, `evidence.json`) lived only in that isolated workspace, which
+  was not retained after the run.
 - **Drafting approach:** schema fragments were drafted from each claimed task's
   `source_spans.declaration_span`, `property_spans`, and `property_metadata`
   (`source_kind: deterministic_static`). Route fragments were drafted from
@@ -280,7 +284,7 @@ Schema (`spec.openapis.org/oas/3.1/schema/2025-09-15`, vendored under
 `tests/fixtures/openapi/`) using the `jsonschema` crate 0.66.1 (dev-dependency
 only) and `serde_yaml_ng` 0.10.0:
 
-- **`.scratch/express-bench/openapi.yaml`: 0 schema errors** - structurally
+- **The assembled `openapi.yaml`: 0 schema errors** - structurally
   valid OpenAPI 3.1. The JSON Schema checks document structure, not the prose
   rule that every `{name}` in a path needs a matching parameter, so it does not
   flag Express `:id` segments.
@@ -290,9 +294,9 @@ only) and `serde_yaml_ng` 0.10.0:
   (GET, PATCH, DELETE). `:id` is not an OpenAPI template variable; after #99
   these normalize to `{id}` and the operations are skipped and requeued until
   path parameters are drafted. Every number above predates that enforcement.
-- No assembled specs for the Kindread or Home Assistant benchmark runs were
-  present under `.scratch` at validation time (only the Express workspace
-  existed), so nothing else is claimed.
+- The Express workspace was not retained after the run, and no assembled specs
+  for the Kindread or Home Assistant benchmark runs were available at
+  validation time, so nothing else is claimed.
 
 ### Evidence mix
 
@@ -376,8 +380,8 @@ $NASCA --repo . verify --json
 $NASCA --repo . report --json
 ```
 
-The drafting loop is a scratch script (`.scratch/express-bench/bench.py`, not
-part of the repository) that builds each fragment strictly from the claim's
+The drafting loop was a scratch script (`bench.py` in the temporary workspace,
+not part of the repository and not retained) that builds each fragment strictly from the claim's
 `source_spans`: schema fragments from `declaration_span`,
 `property_spans`, and `property_metadata`; route fragments from
 `route_span`/`handler_span` plus the first response marker in the inline

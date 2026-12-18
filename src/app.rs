@@ -3239,7 +3239,8 @@ impl App {
     /// task id is attributed (collision findings still name every route). A
     /// route finding that cannot be mapped to a stored route task is skipped
     /// rather than enqueued as an unanswerable requeue without a canonical row
-    /// or source spans.
+    /// or source spans, and the same holds for schema findings from a surface
+    /// that names no stored schema task.
     pub fn check(&self, options: &VimanamOptions) -> Result<CheckResult, AppError> {
         let repo_root = self
             .repo_root
@@ -3285,21 +3286,27 @@ impl App {
                 for finding in &mut findings {
                     remap_hygiene_finding_to_raw_route(finding, &raw_routes);
                 }
-                // A route finding that still has no stored task (for example a
-                // surface checked from an external spec) cannot be answered:
-                // skip it instead of enqueueing a requeue without a canonical
-                // row or source spans.
-                let route_task_ids: BTreeSet<String> = {
+                // A route or schema finding that still has no stored task (for
+                // example a surface checked from an external spec) cannot be
+                // answered: skip it instead of enqueueing a requeue without a
+                // canonical row or source spans.
+                let canonical_task_ids: BTreeSet<String> = {
                     let store = self.require_store()?;
-                    store
-                        .list_tasks(Some(TaskKind::Route), None)?
-                        .into_iter()
-                        .map(|task| task.id)
-                        .collect()
+                    let mut ids = BTreeSet::new();
+                    for kind in [TaskKind::Route, TaskKind::Schema] {
+                        ids.extend(
+                            store
+                                .list_tasks(Some(kind), None)?
+                                .into_iter()
+                                .map(|task| task.id),
+                        );
+                    }
+                    ids
                 };
                 findings.retain(|finding| {
-                    !finding.task_id.starts_with("route:")
-                        || route_task_ids.contains(&finding.task_id)
+                    !(finding.task_id.starts_with("route:")
+                        || finding.task_id.starts_with("schema:"))
+                        || canonical_task_ids.contains(&finding.task_id)
                 });
                 normalize_hygiene_findings(&mut findings);
                 let store_path = self.require_store()?.path().to_path_buf();
@@ -16534,6 +16541,7 @@ exit 2"#
         let stub = success_stub(repo);
         let mut app = App::init(repo).expect("init");
         seed_canonical_schema(&mut app, "Unused");
+        seed_canonical_schema(&mut app, "UnusedOther");
         assert!(!repo.join(OPENAPI_FILENAME).exists());
 
         let options = VimanamOptions::default().with_binary(&stub);
@@ -16643,6 +16651,8 @@ exit 2"#
         let repo = dir.path();
         let stub = success_stub(repo);
         let mut app = App::init(repo).expect("init");
+        seed_canonical_schema(&mut app, "Unused");
+        seed_canonical_schema(&mut app, "UnusedOther");
         let options = VimanamOptions::default().with_binary(&stub);
         let first = app.check(&options).expect("first check");
         // The stub surface's route findings have no stored route task and are

@@ -29,23 +29,44 @@ use nasca::io::store::{TaskKind, TaskStatus, VerifiedFragment, format_timestamp}
 use nasca::io::vimanam::{FINDING_MISSING_OPERATION_DESCRIPTION, VimanamOptions};
 use tempfile::tempdir;
 
+/// A real axum registration: the operation anchor is the `.route(...)` line
+/// and the 200 status anchor is the `Json(...)` line, so assembly keeps both
+/// elements instead of dropping them as `anchorMismatch`.
+const SERVER_SOURCE: &str = r#"use axum::{routing::get, Json, Router};
+
+pub fn build() -> Router {
+    Router::new().route("/api/runs", get(list_runs))
+}
+
+async fn list_runs() -> Json<&'static str> {
+    Json("[]")
+}
+"#;
+
 fn seed_bare_route(repo: &Path) -> App {
     fs::create_dir_all(repo.join("src")).expect("create src dir");
-    fs::write(repo.join("src/server.rs"), "pub fn build() {}\n").expect("write source fixture");
+    fs::write(repo.join("src/server.rs"), SERVER_SOURCE).expect("write source fixture");
 
-    let cite = Citation {
+    // Line 4 registers GET /api/runs; line 8 returns the implicit-OK `Json`.
+    let route_cite = Citation {
         file: "src/server.rs".to_owned(),
-        start_line: 1,
-        end_line: 1,
-        snippet: "pub fn build() {}".to_owned(),
+        start_line: 4,
+        end_line: 4,
+        snippet: r#"    Router::new().route("/api/runs", get(list_runs))"#.to_owned(),
+    };
+    let response_cite = Citation {
+        file: "src/server.rs".to_owned(),
+        start_line: 8,
+        end_line: 8,
+        snippet: r#"    Json("[]")"#.to_owned(),
     };
     let input = RouteTaskInput::new(
         Method::Get,
         "/api/runs",
         Transport::Http,
         DiscoverySource::AdapterStatic,
-        cite.clone(),
-        Some(cite.clone()),
+        route_cite.clone(),
+        Some(route_cite.clone()),
     );
     let task = build_route_task(&input, &[]).expect("build route task");
 
@@ -56,8 +77,8 @@ fn seed_bare_route(repo: &Path) -> App {
         method: Method::Get,
         path: "/api/runs".to_owned(),
         transport: Transport::Http,
-        operation_citation: cite.clone(),
-        handler_citation: cite.clone(),
+        operation_citation: route_cite.clone(),
+        handler_citation: route_cite.clone(),
         summary: None,
         description: None,
         security: None,
@@ -70,7 +91,7 @@ fn seed_bare_route(repo: &Path) -> App {
                 schema_ref: None,
                 properties: BTreeMap::new(),
                 headers: BTreeMap::new(),
-                citation: cite.clone(),
+                citation: response_cite.clone(),
                 description: None,
             },
         )]),
@@ -82,13 +103,13 @@ fn seed_bare_route(repo: &Path) -> App {
             pointer: base.clone(),
             element_kind: ElementKind::Operation.as_str().to_owned(),
             evidence: Evidence::Cited.as_str(),
-            citation: Some(cite.clone()),
+            citation: Some(route_cite),
         },
         KeptElementRecord {
             pointer: append_token(&append_token(&base, "responses"), "200"),
             element_kind: ElementKind::StatusCode.as_str().to_owned(),
             evidence: Evidence::Cited.as_str(),
-            citation: Some(cite),
+            citation: Some(response_cite),
         },
     ];
     let evidence = FragmentEvidence {

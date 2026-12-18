@@ -22,7 +22,7 @@ stdout, and stops it when the session ends.
 1. Install the binary and confirm it runs: see
    [Installation](./installation.mdx).
    ```bash
-   nasca --version   # nasca 0.1.0
+   nasca --version   # nasca 0.1.1
    ```
 2. Decide which repository the server should target. `--repo` is the
    repository root Nasca reads and writes `.nasca/state.db` under. `.` resolves
@@ -50,7 +50,7 @@ restarting the agent session) after changing them.
 ### What this page was tested with
 
 The configuration shapes below were checked on **2026-12-18** against the
-versions listed here. The Nasca side was verified separately: `nasca 0.1.0`
+versions listed here. The Nasca side was verified separately: `nasca 0.1.1`
 completed a direct JSON-RPC handshake (`initialize`, `prompts/list` returning
 `nasca_spec_repo`, `tools/list` returning all ten tools, then `nasca_init`,
 `nasca_discover`, and `nasca_next` on a fixture repository).

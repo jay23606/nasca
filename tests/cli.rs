@@ -749,6 +749,37 @@ fn completions_generate_for_every_supported_shell() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn completions_succeeds_when_stdout_reader_is_gone() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    // A socketpair whose peer is already closed behaves like a pipe with no
+    // reader: writes fail with EPIPE (Rust ignores SIGPIPE). This is
+    // deterministic, unlike racing a real `| head` consumer.
+    let (writer, reader) = UnixStream::pair().expect("socketpair");
+    drop(reader);
+    let child = nasca_command()
+        .args(["completions", "bash"])
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn nasca");
+    let output = child.wait_with_output().expect("wait for nasca");
+    assert!(
+        output.status.success(),
+        "completions failed on a closed stdout: {:?}; stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn completions_reject_unknown_or_missing_shell() {
     let unknown = run_args(["completions", "tcsh"]);
@@ -1894,12 +1925,12 @@ const CHECK_STUB_SURFACE: &str = r##"{
         "references": []
       },
       {
-        "id": "type_unused",
+        "id": "type_ghost",
         "kind": "type",
-        "name": "Unused",
+        "name": "Ghost",
         "parent": null,
         "services": [],
-        "native": { "format": "openapi", "pointer": "/types/Unused" },
+        "native": { "format": "openapi", "pointer": "/types/Ghost" },
         "attributes": { "type": "object" },
         "references": []
       }
@@ -1945,12 +1976,11 @@ exit 2"#
     assert_eq!(payload["status"]["state"], "ready");
     assert_eq!(payload["version"], "2.7.0");
     assert_eq!(payload["file_sha256"], "cli-stub-sha");
-    // The stub surface's `/api/runs` operation has no stored route task, so
-    // its finding is skipped rather than requeued unanswerably; only the
-    // unused-component-schema finding enqueues a requeue.
-    assert_eq!(payload["requeues_enqueued"], 1);
-    assert_eq!(payload["findings"].as_array().expect("findings").len(), 1);
-    assert_eq!(payload["findings"][0]["kind"], "unused-component-schema");
+    // The stub surface is foreign to this workspace: its `/api/runs`
+    // operation and `Ghost` schema have no stored route/schema task, so both
+    // findings are skipped rather than requeued unanswerably.
+    assert_eq!(payload["requeues_enqueued"], 0);
+    assert_eq!(payload["findings"].as_array().expect("findings").len(), 0);
     assert!(repo.join("openapi.yaml").is_file());
 
     let human = run_args(["check", "--repo", repo_str(repo), "--vimanam", stub_arg]);
@@ -1963,19 +1993,19 @@ exit 2"#
     let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(stdout.contains("vimanam: 2.7.0"), "{stdout}");
     assert!(stdout.contains("status: ready"), "{stdout}");
-    assert!(stdout.contains("findings: 1"), "{stdout}");
+    assert!(stdout.contains("findings: 0"), "{stdout}");
     assert!(
         !stdout.contains("missing-operation-description"),
         "{stdout}"
     );
-    assert!(stdout.contains("unused-component-schema: 1"), "{stdout}");
-    assert!(stdout.contains("requeues enqueued: 1"), "{stdout}");
+    assert!(!stdout.contains("unused-component-schema"), "{stdout}");
+    assert!(stdout.contains("requeues enqueued: 0"), "{stdout}");
 
     let report = run_args(["report", "--repo", repo_str(repo), "--json"]);
     let report_json = parse_stdout_json(&report);
-    assert_eq!(report_json["hygiene"]["requeue_tasks"], 1);
-    assert_eq!(report_json["hygiene"]["pending"], 1);
-    assert_eq!(report_json["hygiene"]["hygiene_findings"], 1);
+    assert_eq!(report_json["hygiene"]["requeue_tasks"], 0);
+    assert_eq!(report_json["hygiene"]["pending"], 0);
+    assert_eq!(report_json["hygiene"]["hygiene_findings"], 0);
 }
 
 #[cfg(unix)]
@@ -3026,26 +3056,31 @@ fn doctor_warns_when_git_status_fails() {
 #[test]
 fn doctor_inspection_copy_is_owner_only() {
     use std::os::unix::fs::PermissionsExt;
-    let (_dir, repo) = axum_repo();
+    let (dir, repo) = axum_repo();
     run_args(["init", repo_str(&repo), "--json"]);
-    let output = run_args(["doctor", "--repo", repo_str(&repo), "--json"]);
+    let db = repo.join(".nasca/state.db");
+    let mode_before = fs::metadata(&db).expect("db metadata").permissions().mode() & 0o777;
+    // A private TMPDIR keeps the inspection-copy scan isolated from other
+    // doctor tests that create and destroy `nasca-doctor-*` entries.
+    let tmp = dir.path().join("doctor-tmp");
+    fs::create_dir_all(&tmp).expect("tmp dir");
+    let output = nasca_command()
+        .args(["doctor", "--repo", repo_str(&repo), "--json"])
+        .env("TMPDIR", &tmp)
+        .output()
+        .expect("run doctor");
     assert_exit_code(&output, 0);
     // No inspection copies remain after the run.
-    let leftovers: Vec<_> = fs::read_dir(std::env::temp_dir())
-        .expect("temp dir")
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("nasca-doctor-")
-        })
+    let leftovers: Vec<_> = fs::read_dir(&tmp)
+        .expect("tmp dir")
+        .map(|entry| entry.expect("entry").file_name())
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
-    // The workspace itself is untouched and not world-readable by doctor.
-    let db = repo.join(".nasca/state.db");
-    let mode = fs::metadata(&db).expect("db metadata").permissions().mode() & 0o777;
-    assert_eq!(mode, 0o644, "{mode:o}");
+    // The workspace database keeps the permissions `init` gave it: doctor
+    // neither loosens nor tightens them (the expected mode is umask-dependent,
+    // so compare against the pre-run mode rather than a fixed 0o644).
+    let mode_after = fs::metadata(&db).expect("db metadata").permissions().mode() & 0o777;
+    assert_eq!(mode_after, mode_before, "{mode_after:o} != {mode_before:o}");
 }
 
 #[test]
