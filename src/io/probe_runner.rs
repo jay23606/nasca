@@ -689,6 +689,9 @@ fn validate_plan_parts(
 /// Default timeout for one HTTP exchange (connect, response headers, and body).
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default probe-plan filename used by `nasca probe` and `nasca doctor`.
+pub const DEFAULT_PROBE_PLAN_FILE: &str = "nasca.probe.toml";
+
 /// Default upper bound on a probe response body (1 MiB).
 pub const DEFAULT_MAX_RESPONSE_SIZE: usize = 1024 * 1024;
 

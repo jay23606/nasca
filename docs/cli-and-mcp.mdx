@@ -25,8 +25,8 @@ Exit codes:
 
 | Code | Meaning |
 |---|---|
-| `0` | Success, including clean degradation from `nasca check` and probe mismatch results from `nasca probe`. |
-| `1` | Runtime or application error (`AppError` or CLI I/O failure). Human mode prints `nasca: <message>` to stderr; with `--json`, stdout stays empty and stderr receives one JSON object. |
+| `0` | Success, including clean degradation from `nasca check` and probe mismatch results from `nasca probe`. `nasca doctor` also exits `0` when every check is `ok` or `warn`. |
+| `1` | Runtime or application error (`AppError` or CLI I/O failure). Human mode prints `nasca: <message>` to stderr; with `--json`, stdout stays empty and stderr receives one JSON object. `nasca doctor` also exits `1` when a check is a hard failure, after printing its full report (no error envelope). |
 | `2` | Clap usage/validation error: unknown flag or subcommand, missing required argument, invalid `--kind`, `--batch` below 1, `--lease-secs` outside `1..=86400`, `--timeout-secs` below 1, invalid `--transport`, partial handler citation flags, and so on. |
 
 The JSON error envelope on stderr (CLI) and in MCP tool errors is:
@@ -822,6 +822,98 @@ probes: runs=0 finished=0 unfinished=0
   store-id order with optional `id`, `base_url`, `started_at`, optional
   `finished_at`, and optional parsed `summary` (malformed stored JSON is
   preserved as a string).
+
+### `nasca doctor [--vimanam PATH]`
+
+Read-only readiness report for the repository, the workspace, and the local
+integrations. Unlike every other subcommand, `doctor` never opens the
+workspace through `App`: it copies `.nasca/state.db` (plus any `-wal`/`-shm`)
+to a private temporary directory and inspects that copy read-only, so a
+missing workspace or a pending schema migration is **reported**, never
+created or performed, and the real workspace is never written to.
+
+**Flags:** `--vimanam PATH` selects the `vimanam` binary to diagnose, with the
+same precedence as `nasca check` (explicit flag, then `NASCA_VIMANAM_BIN`,
+then `vimanam` on `PATH`). The binary's version and `surface` capability are
+probed at runtime, never hardcoded.
+
+**Checks.** Every item has a stable dotted `id`, a `status` (`ok`, `warn`, or
+`fail`), a one-line `message`, and an optional fix `hint` (always present when
+the status is not `ok`):
+
+| Id | What it reports |
+|---|---|
+| `repository.path` | Whether `--repo` names an existing directory (fail when it does not). |
+| `git.repository` | Whether the root is in a git work tree, the work-tree root, and `HEAD` (warn when git is missing or the path is not a repository). |
+| `git.worktree` | Dirty-tree check scoped to the repository root, with `.nasca/` entries filtered out. Repository-configured content filters are neutralized and the index is not refreshed. |
+| `git.exclude` | Whether `.nasca/` is ignored by `.gitignore`, `info/exclude`, or a global excludes file. |
+| `workspace.database` | Whether `.nasca/state.db` exists and can be read from a private copy (warn when uninitialized, fail when unreadable). |
+| `workspace.schema` | `PRAGMA user_version` versus the supported schema: current, migration pending (warn), or newer than this Nasca (fail). |
+| `workspace.meta` | Whether the `meta` row exists and whether its `repo_path` matches this repository. |
+| `workspace.pin` | Pinned `git_commit` versus `HEAD` (warn on drift, as with `nasca init`). |
+| `workspace.tasks` | Task counts by status, plus a nudge when nothing was discovered yet. |
+| `adapters.detected` | Built-in adapters that matched, or none. Detection is deterministic marker matching, so there is no confidence score. |
+| `adapters.unsupported` | Framework markers (Django, Flask, FastAPI, Rails, Spring Boot, Fastify, Gin, ...) with no built-in adapter. |
+| `vimanam.binary` | Whether the selected binary is found, its version, and whether `surface` is available (warn, never fail). |
+| `probe.plan` | Whether `nasca.probe.toml` exists and is valid, its step count, and whether `base_url` is localhost. |
+| `probe.auth_env` | Missing `[auth]` environment variable **names** only; values are never read or printed. |
+| `spec.openapi`, `spec.evidence` | Presence of the assembled outputs and whether their SHA-256 matches the last Nasca-written hash (foreign or edited files warn). |
+| `mcp.config` | A copy-pasteable MCP client configuration snippet for this machine and repository, pinning the selected `vimanam` binary when one is configured. |
+
+**Exit code:** `0` when every check is `ok` or `warn`; `1` when any check is
+`fail`. Warnings never change the exit code. The report is always printed in
+full; `--json` failure output is the report, not an error envelope.
+
+**Human output** (trimmed):
+
+```text
+[ok  ] git.repository: git repository at /path/to/repo (HEAD 0123456789ab)
+[warn] git.worktree: working tree has 2 changed path(s) (`.nasca/` excluded)
+       hint: commit or stash changes for reproducible citations and pins
+[ok  ] workspace.schema: schema v5 (current)
+[warn] vimanam.binary: vimanam was not found (vimanam)
+       hint: install vimanam, pass `--vimanam PATH`, or set NASCA_VIMANAM_BIN; `nasca check` degrades cleanly without it
+summary: 8 ok, 4 warn, 0 fail
+```
+
+**`--json` payload (`DoctorReport`, trimmed):**
+
+```json
+{
+  "checks": [
+    {
+      "id": "git.repository",
+      "status": "warn",
+      "message": "not a git repository",
+      "hint": "run `git init`; Nasca works without git, but provenance is weaker"
+    },
+    {
+      "id": "workspace.schema",
+      "status": "ok",
+      "message": "schema v5 (current)"
+    }
+  ],
+  "summary": { "ok": 8, "warn": 4, "fail": 0 },
+  "workspace": {
+    "path": "/path/to/repo/.nasca/state.db",
+    "exists": true,
+    "schema_version": 5,
+    "supported_schema_version": 5,
+    "meta_present": true,
+    "repo_path": "/path/to/repo",
+    "pinned_commit": "0123456789abcdef0123456789abcdef01234567",
+    "head_commit": "0123456789abcdef0123456789abcdef01234567",
+    "tasks_total": 3
+  }
+}
+```
+
+Fields: `checks` (array in a stable order), `summary` (`ok`, `warn`, `fail`
+counts), and `workspace` (a read-only snapshot: `path`, `exists`,
+`schema_version`, `supported_schema_version`, `meta_present`, `repo_path`,
+`pinned_commit`, `head_commit`, `tasks_total`; nullable fields are `null` when
+unavailable, and `workspace` itself is `null` when the repository path cannot
+be inspected). `hint` is omitted when there is nothing to do.
 
 ### `nasca probe [--config PATH] [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`
 

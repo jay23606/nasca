@@ -7945,7 +7945,7 @@ const GIT_LOCATION_ENV: &[&str] = &[
 /// entry would otherwise run a `git` planted in the current directory, which
 /// is usually the repository. If no `git` is found, the spawn fails as if git
 /// were not installed (no commit recorded, `git_exclude` is `git_not_found`).
-fn git_command(repo_root: &Path) -> Command {
+pub(crate) fn git_command(repo_root: &Path) -> Command {
     let git = find_git().unwrap_or_else(|| {
         // Never `Command::new("git")`: that would fall back to `execvp`'s
         // own search. A path that does not exist fails like a missing git.

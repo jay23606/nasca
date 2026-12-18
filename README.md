@@ -240,6 +240,7 @@ fixture through the full fragment walkthrough, including a verified
 Optional verification one-liners:
 
 ```bash
+nasca doctor                    # readiness checklist: git, workspace schema/meta/pin, adapters, vimanam, probe plan, MCP config
 nasca check                     # runs vimanam surface dynamically; degrades cleanly if unavailable
 nasca check --vimanam /path/to/vimanam
 NASCA_VIMANAM_BIN=/path/to/vimanam nasca check

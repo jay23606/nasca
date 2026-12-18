@@ -6,8 +6,8 @@
 //!
 //! `clap` parses the subcommands implemented on the shared service layer:
 //! `init`, `discover`, `next`, `submit`, `assemble`, `check`,
-//! `register-route`, `report`, `probe`, and `mcp`. `--json` and `--repo PATH`
-//! are global flags.
+//! `register-route`, `report`, `doctor`, `probe`, and `mcp`. `--json` and
+//! `--repo PATH` are global flags.
 //!
 //! # Workspace creation vs MCP
 //!
@@ -21,7 +21,8 @@
 //!
 //! # Exit codes
 //!
-//! - `0` — success (including `--help`/`--version`).
+//! - `0` — success (including `--help`/`--version`, and `doctor` when no
+//!   check is a hard failure).
 //! - `2` — clap usage or argument validation error. Plain clap text on stderr,
 //!   except when `--json` was passed anywhere on the command line: then a
 //!   structured `{"error":{"code":"usage_error","message":"..."}}` object is
@@ -30,6 +31,10 @@
 //!   `nasca: <message>` to stderr; `--json` mode writes one structured JSON
 //!   object `{"error":{"code":"<kind>","message":"..."}}` to stderr and keeps
 //!   stdout empty.
+//!
+//! `doctor` is the one command that can exit `1` without an error: when one of
+//! its checks is a hard failure it prints the full report (human or `--json`)
+//! and exits `1`; warnings never change the exit code.
 
 use std::ffi::OsString;
 
@@ -75,7 +80,7 @@ where
     };
     let json = cli.json;
     match commands::dispatch(cli) {
-        Ok(()) => 0,
+        Ok(code) => code,
         Err(err) => {
             report_error(&err, json);
             1

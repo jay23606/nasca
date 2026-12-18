@@ -17,6 +17,7 @@
 //! - `nasca check [--spec PATH] [--vimanam PATH]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
 //! - `nasca report`
+//! - `nasca doctor [--vimanam PATH]`
 //! - `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`
 //! - `nasca probe --plan-from-spec [--out PATH] [--force]`
 //! - `nasca mcp [--repo PATH] [--allow-remote-probes] [--vimanam-bin PATH]` (serves the stdio MCP tools + `nasca_spec_repo` prompt)
@@ -61,6 +62,7 @@ use crate::app::{
 };
 use crate::core::discovery::Transport;
 use crate::core::fragment::Citation;
+use crate::doctor::{DoctorOptions, DoctorReport};
 use crate::io::probe_runner::{BaseUrlPolicy, RunOptions};
 use crate::io::store::{
     DEFAULT_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS, StoreError, TaskKind,
@@ -112,6 +114,8 @@ pub enum Command {
     RegisterRoute(RegisterRouteArgs),
     /// Print route coverage, drop rate, evidence mix, hygiene, and probe stats.
     Report(ReportArgs),
+    /// Diagnose repository, workspace, and integration readiness.
+    Doctor(DoctorArgs),
     /// Execute a live probe plan, upgrade cited→observed, and enqueue mismatches.
     Probe(ProbeArgs),
     /// Serve the Nasca MCP tools and nasca_spec_repo prompt over stdio (newline-delimited JSON-RPC 2.0).
@@ -408,8 +412,17 @@ pub struct RegisterRouteArgs {
 #[derive(Debug, Args)]
 pub struct ReportArgs {}
 
+/// Arguments for `nasca doctor`.
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Path or name of the `vimanam` CLI binary (default:
+    /// `NASCA_VIMANAM_BIN`, then `vimanam` on `PATH`), as for `nasca check`.
+    #[arg(long = "vimanam", value_name = "PATH")]
+    pub vimanam: Option<PathBuf>,
+}
+
 /// Default repo-relative probe plan filename.
-pub const DEFAULT_PROBE_CONFIG: &str = "nasca.probe.toml";
+pub const DEFAULT_PROBE_CONFIG: &str = crate::io::probe_runner::DEFAULT_PROBE_PLAN_FILE;
 
 /// Arguments for `nasca probe`.
 #[derive(Debug, Args)]
@@ -634,8 +647,11 @@ fn resolve_repo(global: Option<&Path>, positional: Option<&Path>) -> PathBuf {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
-/// Dispatch an already-parsed [`Cli`].
-pub fn dispatch(cli: Cli) -> Result<(), CliError> {
+/// Dispatch an already-parsed [`Cli`], returning the process exit code.
+///
+/// Most commands return `0` on success; `doctor` returns `1` when a check is a
+/// hard failure (the report is still printed).
+pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
     let json = cli.json;
     let global_repo = cli.repo;
     match cli.command {
@@ -742,6 +758,21 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
                 print_report_human(&report)?;
             }
         }
+        Command::Doctor(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let options = DoctorOptions {
+                vimanam: args.vimanam,
+            };
+            let report = crate::doctor::diagnose(&repo, &options);
+            if json {
+                print_json(&report)?;
+            } else {
+                print_doctor_human(&report)?;
+            }
+            if report.has_failures() {
+                return Ok(1);
+            }
+        }
         Command::Probe(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
             if args.plan_from_spec {
@@ -783,7 +814,7 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
             run_mcp(&repo, policy)?;
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 fn register_route_input(args: RegisterRouteArgs) -> Result<RegisterRouteInput, CliError> {
@@ -1435,6 +1466,26 @@ fn print_report_human(report: &Report) -> Result<(), CliError> {
             out.push_str(&format!("  probe {id} {}: {summary}\n", entry.base_url));
         }
     }
+    write_stdout(&out)
+}
+
+fn print_doctor_human(report: &DoctorReport) -> Result<(), CliError> {
+    let mut out = String::new();
+    for check in &report.checks {
+        out.push_str(&format!(
+            "[{:<4}] {}: {}\n",
+            check.status.as_str(),
+            check.id,
+            check.message
+        ));
+        if let Some(hint) = &check.hint {
+            out.push_str(&format!("       hint: {hint}\n"));
+        }
+    }
+    out.push_str(&format!(
+        "summary: {} ok, {} warn, {} fail\n",
+        report.summary.ok, report.summary.warn, report.summary.fail
+    ));
     write_stdout(&out)
 }
 
