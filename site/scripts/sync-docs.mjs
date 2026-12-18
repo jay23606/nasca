@@ -14,6 +14,7 @@ const contentDocs = join(siteRoot, 'src/content/docs');
 const pages = [
   'installation.mdx',
   'quickstart.mdx',
+  'setup-guides.mdx',
   'evidence-and-citations.mdx',
   'adapters.mdx',
   'framework-support.mdx',

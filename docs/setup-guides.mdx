@@ -1,0 +1,558 @@
+---
+title: "Setup guides for coding agents"
+description: "Connect Nasca's stdio MCP server to Claude Code, Codex, Cursor, or OpenCode: config file locations, copy-pasteable JSON and TOML, verification commands, a first extraction prompt, and troubleshooting."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Nasca has no model client of its own: your coding agent drives it over MCP.
+Every guide on this page configures the same server:
+
+```bash
+nasca mcp --repo .
+```
+
+`nasca mcp` serves the ten Nasca tools and the `nasca_spec_repo` prompt over
+stdio using newline-delimited JSON-RPC 2.0. There is no port, URL, daemon, or
+auth token to configure: the agent starts the process, talks to it on stdin and
+stdout, and stops it when the session ends.
+
+## Before you configure anything
+
+1. Install the binary and confirm it runs: see
+   [Installation](./installation.mdx).
+   ```bash
+   nasca --version   # nasca 0.1.0
+   ```
+2. Decide which repository the server should target. `--repo` is the
+   repository root Nasca reads and writes `.nasca/state.db` under. `.` resolves
+   against the directory the agent starts the server in; use an absolute path
+   when the config is user-wide or the working directory is uncertain.
+3. Know which transport you are configuring: **stdio**, not HTTP. Nasca entries
+   have a command and arguments (or a command array), never a `url` or a port.
+
+Two optional flags belong on the server command, in the same argument list:
+
+| Flag | When to add it |
+|---|---|
+| `--vimanam-bin PATH` | Pin the `vimanam` binary used by `nasca_check` (otherwise `NASCA_VIMANAM_BIN`, then `vimanam` on `PATH`). |
+| `--allow-remote-probes` | Let `nasca_probe` honour `allow_remote` + `confirm_remote` for non-localhost targets. Without it those calls fail with `remote_not_permitted`. Localhost probing is unaffected. |
+
+For example, the full argument list is:
+
+```json
+["mcp", "--repo", ".", "--vimanam-bin", "/usr/local/bin/vimanam", "--allow-remote-probes"]
+```
+
+The flags are read when the server starts, so restart the server (usually by
+restarting the agent session) after changing them.
+
+### What this page was tested with
+
+The configuration shapes below were checked on **2026-12-18** against the
+versions listed here. The Nasca side was verified separately: `nasca 0.1.0`
+completed a direct JSON-RPC handshake (`initialize`, `prompts/list` returning
+`nasca_spec_repo`, `tools/list` returning all ten tools, then `nasca_init`,
+`nasca_discover`, and `nasca_next` on a fixture repository).
+
+| Agent | Version on test machine | Verified | Not verified here |
+|---|---|---|---|
+| Claude Code | 2.1.351 | `claude mcp add --scope project` output and the generated `.mcp.json`; `claude mcp list` pending-approval state; existing user-scope entries in `~/.claude.json` | A full model-driven extraction |
+| Codex | 0.159.3 | `codex mcp add` wrote `[mcp_servers.nasca]`; `codex mcp list` and `codex mcp get` parsed it | A live connection and extraction |
+| Cursor | CLI/app not available to run | Existing `~/.cursor/mcp.json` confirms the `mcpServers` wrapper; `~/.cursor` also holds skills and CLI config | stdio entry fields, tools panel, extraction |
+| OpenCode | 2.6.1 | `opencode mcp add` wrote `mcp.servers.nasca`; `opencode mcp list` showed `✓ nasca connected`; `opencode debug config` printed the loaded config layers; `opencode debug paths` | A full model-driven extraction |
+
+<Aside type="caution">
+These guides give the exact shape each agent reads where it could be verified
+on the test machine. Where a detail could not be checked (notably Cursor's
+stdio fields), the section says so and points at that agent's documentation.
+Follow the agent's own docs for UI steps that change between releases.
+</Aside>
+
+### The ten tools your agent will call
+
+| Tool | Use |
+|---|---|
+| `nasca_init` | Initialize `.nasca/state.db` when another tool reports `workspace_not_initialized`. |
+| `nasca_discover` | Scan the repository and enqueue schema, route, and exclusion tasks. |
+| `nasca_next` | Claim tasks with self-contained `source_spans` and the `$ref` schema index. |
+| `nasca_submit` | Submit a typed `DraftFragment` under a `claim_id`; returns kept and dropped elements. |
+| `nasca_renew` | Heartbeat a long drafting lease. |
+| `nasca_register_route` | Register a citation-gated route the adapters missed. |
+| `nasca_assemble` | Emit `openapi.yaml` and `evidence.json` from verified fragments. |
+| `nasca_check` | Run `vimanam surface` hygiene and requeue findings. |
+| `nasca_probe` | Run a probe plan, or generate one with `plan_from_spec`. |
+| `nasca_report` | Print coverage, drop rate, evidence mix, hygiene, and probe stats. |
+
+The full argument and payload reference is in
+[CLI and MCP Reference](./cli-and-mcp.mdx). The built-in `nasca_spec_repo`
+prompt walks the same workflow and accepts optional `include` globs and
+`max_tasks` arguments.
+
+---
+
+## Claude Code
+
+Tested on 2026-12-18 with Claude Code **2.1.351**; the configuration in this
+section was verified, not a full model session (see the table above).
+
+### Config file
+
+| Scope | Where it lives | How it is written |
+|---|---|---|
+| `project` | `.mcp.json` at the repository root | `claude mcp add --scope project ...`; commit it to share with the team |
+| `user` | `~/.claude.json` | `claude mcp add --scope user ...`; available in every project |
+| `local` (default) | Private per-project config under `~/.claude.json` | `claude mcp add ...` with no scope |
+
+On Windows the user file is `%USERPROFILE%\.claude.json`; the project file is
+still `.mcp.json` in the repository.
+
+### Add the server
+
+```bash
+cd /path/to/repo
+claude mcp add --scope project nasca -- nasca mcp --repo .
+```
+
+The `--` separator matters: everything after it is the server command, so
+`--repo` is not parsed as a Claude Code flag. For a user-wide entry that works
+from any project, use an absolute repository path:
+
+```bash
+claude mcp add --scope user nasca -- nasca mcp --repo /absolute/path/to/repo
+```
+
+### Config snippet
+
+This is the `.mcp.json` shape generated by `--scope project` (the binary path
+is normalized to `nasca`):
+
+```json
+{
+  "mcpServers": {
+    "nasca": {
+      "type": "stdio",
+      "command": "nasca",
+      "args": ["mcp", "--repo", "."],
+      "env": {}
+    }
+  }
+}
+```
+
+To add the optional server flags, extend `args`:
+
+```json
+"args": ["mcp", "--repo", ".", "--vimanam-bin", "/usr/local/bin/vimanam", "--allow-remote-probes"]
+```
+
+### Verify the connection
+
+```bash
+claude mcp get nasca
+claude mcp list
+```
+
+On the test machine a freshly added project server reported (binary path
+shortened to `nasca`):
+
+```text
+nasca: nasca mcp --repo . - ⏸ Pending approval (run `claude` to approve)
+```
+
+Approve it in the `claude` UI once; after that, `claude mcp list` health-checks
+the server. In a folder you have not trusted, Claude Code may show
+`Not checked` instead of starting user or project stdio servers. Remove the
+entry with `claude mcp remove nasca --scope project`.
+
+### Load the skill and run an extraction
+
+Claude Code loads skills from a `skills` directory. From a Nasca checkout,
+install the Nasca skill
+([`skills/nasca/SKILL.md`](https://github.com/noemaforge/nasca/blob/main/skills/nasca/SKILL.md))
+at user level (or copy it into the target repository's `.claude/skills/`):
+
+```bash
+mkdir -p ~/.claude/skills/nasca
+cp <nasca-checkout>/skills/nasca/SKILL.md ~/.claude/skills/nasca/SKILL.md
+```
+
+If your client exposes MCP prompts, select `nasca_spec_repo` (optional `include`
+globs and `max_tasks`). Otherwise paste this first prompt:
+
+```text
+Spec this repository with the Nasca MCP server. If any tool reports
+workspace_not_initialized, call nasca_init once, then call nasca_discover.
+Loop on nasca_next: draft the requested DraftFragment from the cited
+source_spans and submit it with nasca_submit under the returned claim_id. If
+elements are dropped, fix the citations and resubmit under the same claim_id;
+call nasca_renew for long drafts. When no tasks remain, call nasca_assemble,
+then nasca_report, and summarize openapi.yaml, evidence.json, and any remaining
+requeue tasks. Never write OpenAPI YAML by hand.
+```
+
+### Troubleshooting
+
+- **`nasca` is not found.** Claude Code may not inherit your shell `PATH`
+  (especially when launched from a GUI or IDE). Use the absolute binary path in
+  `command`, for example `/Users/you/.cargo/bin/nasca` on macOS or
+  `C:/Users/you/.cargo/bin/nasca.exe` on Windows.
+- **The server shows as pending.** Project-scoped `.mcp.json` servers require
+  approval the first time. Run `claude` in that folder and approve it.
+- **`--repo` was treated as a Claude flag.** Put `--` before the server command
+  in `claude mcp add`.
+- **Wrong scope.** The default is `local` (private to you and this project).
+  Use `--scope project` for `.mcp.json` or `--scope user` for every project.
+- **Any tool returns `workspace_not_initialized`.** Call `nasca_init` first;
+  the MCP server does not auto-initialize a workspace.
+
+---
+
+## Codex
+
+Tested on 2026-12-18 with Codex CLI **0.159.3**; the configuration in this
+section was verified, not a live model session (see the table above).
+
+### Config file
+
+Codex reads MCP servers from `~/.codex/config.toml`
+(`%USERPROFILE%\.codex\config.toml` on Windows) under a
+`[mcp_servers.<name>]` table. `codex mcp add` writes the global config; no
+project-level MCP file was verified in this version.
+
+### Add the server
+
+```bash
+codex mcp add nasca -- nasca mcp --repo .
+```
+
+Because the entry is global, an absolute repository path is safer if you move
+between repositories:
+
+```bash
+codex mcp add nasca -- nasca mcp --repo /absolute/path/to/repo
+```
+
+### Config snippet
+
+The generated TOML shape (the binary path is normalized to `nasca`):
+
+```toml
+[mcp_servers.nasca]
+command = "nasca"
+args = ["mcp", "--repo", "."]
+```
+
+With the optional flags:
+
+```toml
+[mcp_servers.nasca]
+command = "nasca"
+args = ["mcp", "--repo", ".", "--vimanam-bin", "/usr/local/bin/vimanam", "--allow-remote-probes"]
+```
+
+On Windows, prefer forward slashes (`C:/Users/you/.cargo/bin/nasca.exe`) or a
+TOML literal string (`command = 'C:\Users\you\.cargo\bin\nasca.exe'`) so the
+backslashes are not read as escapes.
+
+### Verify the connection
+
+```bash
+codex mcp list
+codex mcp get nasca
+```
+
+Both commands read the configuration; `codex mcp list` does not run a Nasca
+tool. To prove the server itself works, run the exact command from the config
+in a terminal:
+
+```bash
+nasca mcp --repo .   # waits for JSON-RPC on stdin; Ctrl-D exits
+```
+
+If it starts without an error, the remaining failure mode is the agent's
+launch environment (usually `PATH`). Remove the entry with
+`codex mcp remove nasca`.
+
+### Load the skill and run an extraction
+
+Codex loads skills from `~/.codex/skills/` (built-in skills live under
+`.system/`); Codex 0.159.3 has the `skill_search` and
+`skill_mcp_dependency_install` features stable and enabled (`codex features
+list`). From a Nasca checkout, copy the Nasca skill there:
+
+```bash
+mkdir -p ~/.codex/skills/nasca
+cp <nasca-checkout>/skills/nasca/SKILL.md ~/.codex/skills/nasca/SKILL.md
+```
+
+`AGENTS.md` remains an alternative: reference the skill file from your prompt
+or add its guidance to `AGENTS.md`.
+
+If Codex exposes MCP prompts, use `nasca_spec_repo`; otherwise paste the same
+first prompt as above:
+
+```text
+Spec this repository with the Nasca MCP server. If any tool reports
+workspace_not_initialized, call nasca_init once, then call nasca_discover.
+Loop on nasca_next: draft the requested DraftFragment from the cited
+source_spans and submit it with nasca_submit under the returned claim_id. If
+elements are dropped, fix the citations and resubmit under the same claim_id;
+call nasca_renew for long drafts. When no tasks remain, call nasca_assemble,
+then nasca_report, and summarize openapi.yaml, evidence.json, and any remaining
+requeue tasks. Never write OpenAPI YAML by hand.
+```
+
+### Troubleshooting
+
+- **The server does not start in Codex but works in a shell.** Codex may run
+  with a different `PATH`; use an absolute `command`.
+- **`.` points at the wrong repository.** The global entry resolves `.` against
+  Codex's working directory. Use an absolute `--repo`.
+- **TOML parse errors on Windows.** Use forward slashes or a literal string for
+  the path.
+- **`--repo` was treated as a Codex flag.** Keep the `--` in `codex mcp add`.
+- **Any tool returns `workspace_not_initialized`.** Call `nasca_init` first.
+
+---
+
+## Cursor
+
+The Cursor CLI/app was **not available to run on the test machine** (the
+`~/.cursor` directory exists, with `mcp.json`, skills, and CLI config), so only
+the `mcpServers` wrapper was verified, from an existing `~/.cursor/mcp.json`.
+The stdio fields below follow Cursor's documented MCP format; confirm them
+against Cursor's docs if your version differs.
+
+### Config file
+
+- Global: `~/.cursor/mcp.json` (`%USERPROFILE%\.cursor\mcp.json` on Windows).
+- Project: `.cursor/mcp.json` in the repository.
+
+The existing file on the test machine uses the same top-level shape:
+
+```json
+{
+  "mcpServers": {
+    "some-remote-server": {
+      "url": "https://example.com/mcp"
+    }
+  }
+}
+```
+
+### Config snippet
+
+Add a stdio entry next to any existing servers:
+
+```json
+{
+  "mcpServers": {
+    "nasca": {
+      "command": "nasca",
+      "args": ["mcp", "--repo", "."]
+    }
+  }
+}
+```
+
+With the optional flags:
+
+```json
+"args": ["mcp", "--repo", ".", "--vimanam-bin", "/usr/local/bin/vimanam", "--allow-remote-probes"]
+```
+
+<Aside type="note">
+Nasca is a stdio server: use `command` and `args`, not `url`. If you already
+have HTTP servers in this file, keep them; each entry is independent.
+</Aside>
+
+### Verify the connection
+
+Open Cursor's MCP settings (the tools/MCP panel) and confirm `nasca` is listed
+and its tools load. Cursor's UI labels change between releases, so follow
+Cursor's MCP documentation for the exact menu. The `cursor` binary was not on
+`PATH` on the test machine, so this could not be checked from a terminal.
+
+### Load the skill and run an extraction
+
+Cursor keeps skills under `~/.cursor/skills/` (and a `skills-cursor/`
+directory on the test machine); from a Nasca checkout, copy the skill there if
+your Cursor version loads it:
+
+```bash
+mkdir -p ~/.cursor/skills/nasca
+cp <nasca-checkout>/skills/nasca/SKILL.md ~/.cursor/skills/nasca/SKILL.md
+```
+
+Project rules under `.cursor/rules/` can also point at the skill. Then paste
+the first prompt:
+
+```text
+Spec this repository with the Nasca MCP server. If any tool reports
+workspace_not_initialized, call nasca_init once, then call nasca_discover.
+Loop on nasca_next: draft the requested DraftFragment from the cited
+source_spans and submit it with nasca_submit under the returned claim_id. If
+elements are dropped, fix the citations and resubmit under the same claim_id;
+call nasca_renew for long drafts. When no tasks remain, call nasca_assemble,
+then nasca_report, and summarize openapi.yaml, evidence.json, and any remaining
+requeue tasks. Never write OpenAPI YAML by hand.
+```
+
+### Troubleshooting
+
+- **The server does not appear.** Cursor reads strict JSON: no comments and no
+  trailing commas. Restart Cursor after editing `mcp.json`.
+- **`nasca` is not found.** Cursor launched from the desktop may not see your
+  shell `PATH`; use the absolute binary path.
+- **The entry is treated as HTTP.** Remove `url` and `type: "http"`; stdio
+  entries use `command` and `args`.
+- **`.` points at the wrong repository.** Use an absolute `--repo` in the
+  global file.
+- **Any tool returns `workspace_not_initialized`.** Call `nasca_init` first.
+
+---
+
+## OpenCode
+
+Tested on 2026-12-18 with OpenCode **2.6.1**; the configuration in this section
+was verified, not a live model session (see the table above).
+
+### Config file
+
+- Global: `~/.config/opencode/opencode.json` (run `opencode debug paths` to
+  print the exact config directory on your machine).
+- Project: `opencode.json` at the repository root, written by
+  `opencode mcp add` without `--global`.
+
+The `mcp` object in this build nests servers under `mcp.servers`.
+
+### Add the server
+
+```bash
+cd /path/to/repo
+opencode mcp add nasca -- nasca mcp --repo .
+```
+
+Use `--global` to write the user-wide config instead:
+
+```bash
+opencode mcp add --global nasca -- nasca mcp --repo /absolute/path/to/repo
+```
+
+### Config snippet
+
+The project `opencode.json` shape generated by `opencode mcp add` (the binary
+path is normalized to `nasca`):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "nasca": {
+        "type": "local",
+        "command": ["nasca", "mcp", "--repo", "."]
+      }
+    }
+  }
+}
+```
+
+For a local server, `command` is an **array**: executable first, then every
+argument. With the optional flags:
+
+```json
+"command": ["nasca", "mcp", "--repo", ".", "--vimanam-bin", "/usr/local/bin/vimanam", "--allow-remote-probes"]
+```
+
+The global config on the test machine also shows the optional `environment`
+map (note: `environment`, not `env`), for example:
+
+```json
+"environment": {
+  "NASCA_VIMANAM_BIN": "/usr/local/bin/vimanam"
+}
+```
+
+### Verify the connection
+
+```bash
+opencode mcp list
+opencode debug config
+```
+
+`opencode mcp list` lists the merged servers and their connection status; in
+the scratch project on the test machine it printed `✓ nasca connected`
+alongside the other configured servers. `opencode debug config` prints the
+loaded configuration as a JSON array of documents (six on the test machine);
+the project `opencode.json` entry appears in the document whose `path` is that
+file (document index 4 in that run). Search the array for `nasca` rather than
+counting documents. Remove a server by editing the file.
+
+### Load the skill and run an extraction
+
+OpenCode loads skills from its skills directory (`~/.config/opencode/skills/`
+on the test machine). From a Nasca checkout:
+
+```bash
+mkdir -p ~/.config/opencode/skills/nasca
+cp <nasca-checkout>/skills/nasca/SKILL.md ~/.config/opencode/skills/nasca/SKILL.md
+```
+
+Then paste the first prompt (or use `nasca_spec_repo` if your build exposes MCP
+prompts):
+
+```text
+Spec this repository with the Nasca MCP server. If any tool reports
+workspace_not_initialized, call nasca_init once, then call nasca_discover.
+Loop on nasca_next: draft the requested DraftFragment from the cited
+source_spans and submit it with nasca_submit under the returned claim_id. If
+elements are dropped, fix the citations and resubmit under the same claim_id;
+call nasca_renew for long drafts. When no tasks remain, call nasca_assemble,
+then nasca_report, and summarize openapi.yaml, evidence.json, and any remaining
+requeue tasks. Never write OpenAPI YAML by hand.
+```
+
+### Troubleshooting
+
+- **The server is ignored.** Check the nesting: `mcp.servers.nasca`, not a flat
+  `mcp.nasca`.
+- **`command` fails to launch.** For `type: "local"`, `command` must be an
+  array of strings, not a single string.
+- **Environment variables are ignored.** Use `environment`, not `env`.
+- **Nothing appears in `opencode mcp list`.** Confirm the entry in the project
+  `opencode.json` or the global config, then run `opencode reload` or restart
+  the background service with `opencode service restart`.
+- **`.` points at the wrong repository.** Use an absolute `--repo` in the
+  global config.
+- **Any tool returns `workspace_not_initialized`.** Call `nasca_init` first.
+
+---
+
+## If the server does not start
+
+Work through this list before changing anything else:
+
+1. **Run the exact command by hand** from the config:
+   ```bash
+   /absolute/path/to/nasca mcp --repo /absolute/path/to/repo
+   ```
+   It should print nothing and wait for JSON-RPC input; Ctrl-D exits. Errors
+   go to stderr. If this fails, the agent config is not the problem.
+2. **Use the binary's absolute path** in the config (`nasca` may not be on the
+   agent's `PATH`, especially on macOS GUI apps and Windows). In JSON, `~` and
+   `%USERPROFILE%` are not expanded, and backslashes must be escaped
+   (`C:\\Users\\you\\...`) or replaced with forward slashes.
+3. **Check the repository path.** `--repo` must name the repository root. A
+   wrong or relative path can open a workspace in the wrong place. `~` is not
+   expanded in JSON or TOML strings either; write the full path.
+4. **Keep it stdio.** There is no URL, port, or token. Remove any `url` field
+   for Nasca; in OpenCode the type is `local`.
+5. **Initialize over MCP.** `workspace_not_initialized` means you should call
+   `nasca_init`; unlike the CLI, MCP tools do not create a workspace
+   implicitly.
+6. **Restart the agent** after editing its config; MCP servers are started at
+   session start.
+7. **Remote probing is opt-in.** `remote_not_permitted` means the server was
+   started without `--allow-remote-probes`; only the person running the agent
+   can add it and restart.

@@ -119,6 +119,7 @@ export default defineConfig({
           items: [
             { label: 'Installation', slug: 'installation' },
             { label: 'Quickstart', slug: 'quickstart' },
+            { label: 'Agent setup guides', slug: 'setup-guides' },
           ],
         },
         {

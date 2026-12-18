@@ -280,11 +280,17 @@ This generic shape maps into `nexus claude`, `nexus codex`, and
 lives at
 [`skills/nasca/SKILL.md`](skills/nasca/SKILL.md).
 
+Per-agent setup guides with exact config files, snippets, verification
+commands, and troubleshooting: [Agent setup guides](docs/setup-guides.mdx)
+(published at
+[vimanam.dev/nasca/setup-guides](https://vimanam.dev/nasca/setup-guides/)).
+
 ## Documentation
 
 The documentation pages below are published at **[vimanam.dev/nasca](https://vimanam.dev/nasca/)**:
 
 - **[Installation](https://vimanam.dev/nasca/installation/)** — `cargo install nasca --locked` from crates.io, source builds from the public repository or a local clone, and which prebuilt binaries each release ships; shell completions are not available yet.
+- **[Agent setup guides](https://vimanam.dev/nasca/setup-guides/)** — connect the stdio MCP server to Claude Code, Codex, Cursor, or OpenCode: exact config files, JSON/TOML snippets, verification, first prompt, and troubleshooting.
 - **[Quickstart](https://vimanam.dev/nasca/quickstart/)** — install `nasca` and take a small axum fixture from `init` to `assemble` and `report`.
 - **[CLI and MCP reference](https://vimanam.dev/nasca/cli-and-mcp/)** — every subcommand, global flag, JSON payload shape, exit code, MCP tool and prompt, and workspace lifecycle rule.
 - **[Evidence and citations](https://vimanam.dev/nasca/evidence-and-citations/)** — evidence grades, the `DraftFragment` contract, citation gate rules 1-5, drop accounting, and the `evidence.json` sidecar.
