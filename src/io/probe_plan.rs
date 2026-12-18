@@ -1273,6 +1273,7 @@ mod tests {
 
     fn prop(schema_type: SchemaType) -> PropertyDraft {
         PropertyDraft {
+            nullable: false,
             schema_type,
             required: true,
             citation: citation(),
@@ -1414,12 +1415,14 @@ mod tests {
     #[test]
     fn path_param_get_chains_from_list_endpoint_saving_id() {
         let items = PropertyDraft {
+            nullable: false,
             schema_type: SchemaType::Array,
             required: true,
             citation: citation(),
             description: None,
             properties: BTreeMap::new(),
             items: Some(Box::new(PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Object,
                 required: true,
                 citation: citation(),
@@ -1544,6 +1547,7 @@ mod tests {
                 (
                     "tags".to_owned(),
                     PropertyDraft {
+                        nullable: false,
                         schema_type: SchemaType::Array,
                         required: false,
                         citation: citation(),
@@ -1555,6 +1559,7 @@ mod tests {
                 (
                     "meta".to_owned(),
                     PropertyDraft {
+                        nullable: false,
                         schema_type: SchemaType::Object,
                         required: false,
                         citation: citation(),
@@ -2279,12 +2284,14 @@ mod tests {
     #[test]
     fn kindread_like_fixture_generates_every_safe_get_step() {
         let items = PropertyDraft {
+            nullable: false,
             schema_type: SchemaType::Array,
             required: true,
             citation: citation(),
             description: None,
             properties: BTreeMap::new(),
             items: Some(Box::new(PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Object,
                 required: true,
                 citation: citation(),

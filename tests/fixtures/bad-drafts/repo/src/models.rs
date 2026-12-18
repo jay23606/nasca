@@ -9,6 +9,7 @@ pub struct RunSummary {
     pub id: String,
     pub run_id: u64,
     pub created_at: String,
+    pub note: Option<String>,
 }
 
 /// Request body for creating a run.

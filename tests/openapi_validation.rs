@@ -113,6 +113,7 @@ fn run_summary_schema() -> SchemaFragment {
     properties.insert(
         "id".to_owned(),
         PropertyDraft {
+            nullable: false,
             schema_type: SchemaType::String,
             required: true,
             citation: citation("src/domain.rs", 6, "pub id: String,"),
@@ -124,6 +125,7 @@ fn run_summary_schema() -> SchemaFragment {
     properties.insert(
         "seed".to_owned(),
         PropertyDraft {
+            nullable: false,
             schema_type: SchemaType::Integer,
             required: true,
             citation: citation("src/domain.rs", 7, "pub seed: u64,"),

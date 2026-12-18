@@ -248,6 +248,7 @@ mod tests {
 
     fn property(schema_type: SchemaType, required: bool) -> PropertyDraft {
         PropertyDraft {
+            nullable: false,
             schema_type,
             required,
             citation: citation(),

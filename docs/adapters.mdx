@@ -84,9 +84,10 @@ pub struct AdapterDiscovery {
   adapter-derived schemas), `discovery_source`, `declaration_span`,
   `property_spans` keyed by property name, and `property_metadata`
   (`AdapterProperty` entries keyed by effective wire/OpenAPI property name,
-  each with `rust_name`, `wire_name`, `schema_type`, `required`, optional
-  `item_type`, optional `type_name`, and `type_refs` collecting every named
-  type component inside nested generics). `referenced_schemas()` derives the
+  each with `rust_name`, `wire_name`, `schema_type`, `required`, `nullable`
+  (`Option<T>` not omitted by a skip; absent in pre-#101 payloads), optional `item_type`, optional
+  `type_name`, and `type_refs` collecting every named type component inside
+  nested generics). `referenced_schemas()` derives the
   schema's outgoing reference names from that metadata; its `task_id` is
   `schema:<name>`.
 - `AdapterExclusion` carries `method`, `path`, a stable machine-readable
@@ -468,7 +469,7 @@ Additional rules:
   sorted by name. `property_spans` and `property_metadata` are keyed by the
   effective wire name; each span is the exact field declaration window (within
   the citation cap) and each metadata entry records `rust_name`, `wire_name`,
-  `schema_type`, `required`, and optional `item_type`/`type_name`. Flattened
+  `schema_type`, `required`, `nullable`, and optional `item_type`/`type_name`. Flattened
   same-file schemas inline their target's properties with their own spans and
   metadata.
 - A schema property whose wire name comes from `#[serde(rename_all = "...")]`
@@ -611,7 +612,8 @@ wins) and sorted by name. Each schema carries an exact declaration citation,
 one property citation per field/key (clamped to the 16-line citation cap while
 keeping the field name/key inside the span), and per-property
 `AdapterProperty` metadata keyed by the same name with `rust_name == wire_name`
-for Python fields/keys and `type_refs` carrying nested generic references
+for Python fields/keys, `nullable` when the annotation is
+`Optional[...]`/`T | None`, and `type_refs` carrying nested generic references
 (`list`, `Optional`, `dict`, unions). View handlers also record
 `schema_seeds` from parameter/return annotations; handlers with no annotations
 set `schema_seed_unknown` so reachable discovery falls back to all schemas.
@@ -741,8 +743,8 @@ Phase 1.5 schema discovery scans TypeScript `interface X { ... }` and
 - properties expose `AdapterProperty` metadata keyed by name with
   `rust_name == wire_name`, mapped `schema_type` (`string`, `number`,
   `boolean`, `array`, `object`, `null`), `required` (`?` or `| undefined` /
-  `| null` makes a property optional), array `item_type`, and named
-  `type_name`/`type_refs`;
+  `| null` makes a property optional), `nullable` (`| null` only), array
+  `item_type`, and named `type_name`/`type_refs`;
 - `extends` chains are merged (base properties inherited, own properties win),
   with exact declaration and per-property spans within the 16-line cap;
 - schemas are deduplicated by name in sorted file order and sorted by name;

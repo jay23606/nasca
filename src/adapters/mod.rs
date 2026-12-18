@@ -297,6 +297,13 @@ pub struct AdapterProperty {
     pub schema_type: SchemaType,
     /// Whether the parent schema requires this property.
     pub required: bool,
+    /// Whether the source annotation allows JSON `null` as well as its mapped
+    /// type (Rust `Option<T>` without a skip, Python `Optional[...]`/`T |
+    /// None`, TypeScript `T | null`). `None` means unknown: payloads written
+    /// before issue #101 carry no value, and the nullability check skips them
+    /// rather than assuming non-nullable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nullable: Option<bool>,
     /// Element schema type for array properties, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_type: Option<SchemaType>,
@@ -325,10 +332,18 @@ impl AdapterProperty {
             wire_name: wire_name.into(),
             schema_type,
             required,
+            nullable: None,
             item_type: None,
             type_name: None,
             type_refs: Vec::new(),
         }
+    }
+
+    /// Attach whether the source allows JSON `null`.
+    #[must_use]
+    pub fn with_nullable(mut self, nullable: bool) -> Self {
+        self.nullable = Some(nullable);
+        self
     }
 
     /// Attach the array element schema type.

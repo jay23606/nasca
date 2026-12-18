@@ -21,4 +21,5 @@ pub mod doctor;
 pub mod io;
 pub mod mcp;
 pub mod path_parameters;
+pub mod semantic_checks;
 pub mod type_mismatch;

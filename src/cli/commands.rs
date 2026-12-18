@@ -1275,6 +1275,15 @@ fn print_submit_human(result: &crate::app::SubmitResult) -> Result<(), CliError>
             mismatch.drafted_required,
         ));
     }
+    for finding in &result.semantic_findings {
+        out.push_str(&format!(
+            "  semantic finding [{}] {} {}: {}\n",
+            finding.kind.as_str(),
+            finding.task_id,
+            finding.pointer,
+            finding.detail,
+        ));
+    }
     write_stdout(&out)
 }
 
@@ -1549,6 +1558,16 @@ fn print_report_human(report: &Report) -> Result<(), CliError> {
     out.push_str(&format!(
         "  by kind: {}\n",
         format_breakdown(&mismatches.by_kind)
+    ));
+    let semantic = &report.semantic_findings;
+    out.push_str(&format!("semantic findings: total={}\n", semantic.total));
+    out.push_str(&format!(
+        "  by kind: {}\n",
+        format_breakdown(&semantic.by_kind)
+    ));
+    out.push_str(&format!(
+        "  by task: {}\n",
+        format_breakdown(&semantic.by_task)
     ));
     out.push_str(&format!(
         "probes: runs={} finished={} unfinished={}\n",

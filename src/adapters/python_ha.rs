@@ -2235,9 +2235,9 @@ struct PyPropertyInfo {
     name: String,
     schema_type: SchemaType,
     required: bool,
-    /// Whether the annotation itself was `Optional`/`T | None` (read by tests;
-    /// surfaced requiredness already accounts for the containing declaration).
-    #[allow(dead_code)]
+    /// Whether the annotation itself was `Optional`/`T | None` (surfaced as
+    /// [`AdapterProperty::nullable`]; requiredness already accounts for the
+    /// containing declaration).
     optional: bool,
     citation: Citation,
     item_type: Option<SchemaType>,
@@ -2284,6 +2284,7 @@ impl PySchemaDraft {
                 wire_name: property.name.clone(),
                 schema_type: property.schema_type,
                 required: property.required,
+                nullable: Some(property.optional),
                 item_type: property.item_type,
                 type_name: property.type_name,
                 type_refs: property.type_refs,
@@ -5224,7 +5225,7 @@ ENTITY_SCHEMA = vol.Schema({
         let id = &thing.property_metadata["id"];
         assert_eq!(
             id,
-            &AdapterProperty::new("id", "id", SchemaType::String, true)
+            &AdapterProperty::new("id", "id", SchemaType::String, true).with_nullable(false)
         );
         assert_eq!(id.rust_name, "id");
         assert_eq!(id.wire_name, "id");
@@ -5245,12 +5246,14 @@ ENTITY_SCHEMA = vol.Schema({
         assert_eq!(nickname.wire_name, "nickname");
         assert_eq!(nickname.schema_type, SchemaType::String);
         assert!(!nickname.required);
+        assert_eq!(nickname.nullable, Some(true), "Optional[...] allows None");
 
         let config = find_schema(&discovery, "Config");
         let host = &config.property_metadata["host"];
         assert_eq!(host.rust_name, "host");
         assert_eq!(host.schema_type, SchemaType::String);
         assert!(host.required);
+        assert_eq!(host.nullable, Some(false), "a plain str is not Optional");
         let port = &config.property_metadata["port"];
         assert_eq!(port.rust_name, "port");
         assert_eq!(port.schema_type, SchemaType::Integer);
@@ -5259,6 +5262,7 @@ ENTITY_SCHEMA = vol.Schema({
         assert_eq!(timeout.rust_name, "timeout");
         assert_eq!(timeout.schema_type, SchemaType::Number);
         assert!(!timeout.required);
+        assert_eq!(timeout.nullable, Some(true), "Optional[float] allows None");
 
         let vol_schema = find_schema(&discovery, "ENTITY_SCHEMA");
         let entity_id = &vol_schema.property_metadata["entity_id"];

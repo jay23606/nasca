@@ -85,6 +85,7 @@ impl ScriptedDrafter {
             let items = if schema_type == SchemaType::Array {
                 metadata.and_then(|meta| meta.item_type).map(|item_type| {
                     Box::new(PropertyDraft {
+                        nullable: false,
                         schema_type: item_type,
                         required: true,
                         citation: span.clone(),
@@ -99,6 +100,7 @@ impl ScriptedDrafter {
             properties.insert(
                 wire_name.clone(),
                 PropertyDraft {
+                    nullable: metadata.and_then(|meta| meta.nullable).unwrap_or(false),
                     schema_type,
                     required,
                     citation: span.clone(),

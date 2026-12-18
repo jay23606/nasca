@@ -326,9 +326,10 @@ remaining: schema=0 route=1 requeue=0 total=1
 - `source_spans`: `route_span`, `handler_span`, `declaration_span`,
   `property_spans` (map keyed by property name), optional `property_metadata`
   (map keyed by effective wire name carrying `rust_name`, `wire_name`,
-  `schema_type`, `required`, and optional `item_type`/`type_name`), and
-  `nearby_schema_spans` (map keyed by schema name); absent span groups are
-  omitted. Every span is a citation object with `file`, `start_line`,
+  `schema_type`, `required`, `nullable` when the source allows JSON `null` -
+  absent in payloads written before #101 - and optional
+  `item_type`/`type_name`), and `nearby_schema_spans` (map keyed by schema
+  name); absent span groups are omitted. Every span is a citation object with `file`, `start_line`,
   `end_line`, and `snippet`.
 - `schema_index`: entries with `name`, optional `task_id`, optional
   `citation`, and optional `source_kind`. It lists verified component schemas
@@ -417,8 +418,13 @@ Fields: `task_id`, `claim_id`, `kind` (`schema` or `route`), `target_key`,
 `proposed`, `kept`, `dropped`, `task_status` (`done` or `claimed`),
 `lease_expires_at`, `kept_elements` (each with `pointer`, `element_kind`,
 `evidence` spelling such as `static`, `cited`, `inferred`, or `observed:N`,
-and optional `citation`), and `drops` (each with `pointer`, `element_kind`,
-`drop_reason`, and optional `citation`).
+and optional `citation`), `drops` (each with `pointer`, `element_kind`,
+`drop_reason`, and optional `citation`), optional `type_mismatches` (#89), and
+optional `semantic_findings` (#101: each with `kind`
+`nullability-mismatch`/`rename-mismatch`/`status-code-mismatch`/
+`request-response-swap`, `confidence` `error`/`review`, `task_id`,
+`target_key`, `pointer`, `element_kind`, `detail`, and optional
+`expected`/`observed`). Both finding lists are omitted when empty.
 
 ### `nasca renew --claim-id ID [--lease-secs N]`
 
@@ -740,6 +746,12 @@ evidence mix: total=4 static=3 cited=0 inferred=1 observed=0
 hygiene: requeue=0 pending=0 claimed=0 done=0 excluded=0 findings=0
   by reason: (none)
   by hygiene finding: (none)
+type mismatches: total=0
+  by schema: (none)
+  by kind: (none)
+semantic findings: total=0
+  by kind: (none)
+  by task: (none)
 probes: runs=0 finished=0 unfinished=0
 ```
 
@@ -790,6 +802,18 @@ probes: runs=0 finished=0 unfinished=0
     "hygiene_findings": 0,
     "by_hygiene_finding": {}
   },
+  "type_mismatches": {
+    "total": 0,
+    "by_schema": {},
+    "by_kind": {},
+    "examples": []
+  },
+  "semantic_findings": {
+    "total": 0,
+    "by_kind": {},
+    "by_task": {},
+    "examples": []
+  },
   "probes": {
     "runs": 0,
     "finished": 0,
@@ -824,6 +848,18 @@ probes: runs=0 finished=0 unfinished=0
   `by_reason` counts and `hygiene_findings` / `by_hygiene_finding` for
   requeue payloads carrying a Vimanam finding code. Adapter route exclusions
   are counted under `route_coverage`, not `hygiene`.
+- `type_mismatches`: read-only #89 findings derived from stored verified
+  schema fragments against canonical schema task property metadata: `total`,
+  sorted `by_schema`, sorted `by_kind` (`type`, `required`,
+  `type_and_required`), and up to 50 deterministic `examples`. Always
+  serialized (older reports deserialize it as all zeros).
+- `semantic_findings`: read-only #101 findings derived from stored verified
+  schema and route fragments: `total`, sorted `by_kind`
+  (`nullability-mismatch`, `rename-mismatch`, `status-code-mismatch`,
+  `request-response-swap`), sorted `by_task`, and up to 50 deterministic
+  `examples` (each with `kind`, `confidence`, `task_id`, `target_key`,
+  `pointer`, `element_kind`, `detail`, and optional `expected`/`observed`).
+  Always serialized; older reports deserialize it as all zeros.
 - `probes`: `runs` split into `finished` and `unfinished`, plus `entries` in
   store-id order with optional `id`, `base_url`, `started_at`, optional
   `finished_at`, and optional parsed `summary` (malformed stored JSON is
@@ -1104,8 +1140,12 @@ distinct affected canonical route/schema task; existing terminal requeue rows
 reopen to `pending`, while pending/claimed rows keep status and lease.
 
 Local findings are appended to the same list when the surface check is ready:
-`type-mismatch` (stored schema properties versus adapter metadata) and the
-path-template kinds `missing-path-parameter`, `undeclared-path-parameter`,
+`type-mismatch` (stored schema properties versus adapter metadata), the
+semantic kinds `nullability-mismatch`, `rename-mismatch`,
+`status-code-mismatch`, and `request-response-swap` (issue #101: stored schema
+and route fragments versus adapter metadata, handler status markers, and
+request/response schema identity), and the path-template kinds
+`missing-path-parameter`, `undeclared-path-parameter`,
 `duplicate-path-parameter`, `duplicate-path-template`, and
 `unsupported-path-template` (stored route fragments, pointer at the stored raw
 operation base, canonical raw route task id/target key). Surface-derived

@@ -4090,6 +4090,10 @@ struct PropertyInfo {
     name: String,
     schema_type: SchemaType,
     required: bool,
+    /// Whether the field type allows JSON `null` (top-level `Option<T>` with
+    /// no skip that would omit it instead); `None` when the shape cannot say
+    /// (enum discriminators, flattened fields).
+    nullable: Option<bool>,
     citation: Citation,
     item_type: Option<SchemaType>,
     type_name: Option<String>,
@@ -4114,6 +4118,7 @@ impl PropertyInfo {
             name,
             schema_type: ty.schema_type,
             required,
+            nullable: None,
             citation,
             item_type: ty.first_item().map(|item| item.schema_type),
             type_name: ty.type_name.clone(),
@@ -4123,12 +4128,19 @@ impl PropertyInfo {
         }
     }
 
+    /// Mark whether the field type allows JSON `null`.
+    fn with_nullable(mut self, nullable: bool) -> Self {
+        self.nullable = Some(nullable);
+        self
+    }
+
     fn flatten(name: String, ty: &TypeInfo, citation: Citation) -> Self {
         Self {
             rust_name: name.clone(),
             name,
             schema_type: ty.schema_type,
             required: false,
+            nullable: None,
             citation,
             item_type: ty.first_item().map(|item| item.schema_type),
             type_name: ty.type_name.clone(),
@@ -4174,6 +4186,7 @@ impl SchemaDraft {
                 wire_name: property.name.clone(),
                 schema_type: property.schema_type,
                 required: property.required,
+                nullable: property.nullable,
                 item_type: property.item_type,
                 type_name: property.type_name,
                 type_refs: property.type_refs,
@@ -4549,7 +4562,15 @@ fn build_property(
         && serde.skip_serializing_if.is_none()
         && !serde.skip_serializing
         && !serde.skip_deserializing;
+    // `Option<T>` allows null on the wire unless a skip would omit it
+    // instead (one shared schema serves both directions, so a skip in either
+    // direction is enough to make "null" not guaranteed).
+    let nullable = ty.optional
+        && serde.skip_serializing_if.is_none()
+        && !serde.skip_serializing
+        && !serde.skip_deserializing;
     PropertyInfo::direct(rust_name.to_owned(), name, &ty, required, citation)
+        .with_nullable(nullable)
 }
 
 /// Parse named fields inside `open..close` (`{ ... }`).
@@ -5141,6 +5162,12 @@ fn variant_property(variant: &VariantInfo, all_unit: bool) -> PropertyInfo {
             ty.schema_type
         },
         required: false,
+        // A newtype variant's payload keeps its Option nullability; unit
+        // variants are string discriminators with no payload.
+        nullable: match &variant.payload {
+            VariantPayload::Unit => None,
+            _ => Some(ty.optional),
+        },
         citation: variant.citation.clone(),
         item_type: ty.first_item().map(|item| item.schema_type),
         type_name: ty.type_name,
@@ -5164,6 +5191,7 @@ fn enum_properties(
             name: tag.clone(),
             schema_type: SchemaType::String,
             required: true,
+            nullable: None,
             citation: declaration.clone(),
             item_type: None,
             type_name: None,
@@ -5177,6 +5205,7 @@ fn enum_properties(
                 name: content.clone(),
                 schema_type: SchemaType::Object,
                 required: false,
+                nullable: None,
                 citation: declaration.clone(),
                 item_type: None,
                 type_name: None,
@@ -6817,6 +6846,9 @@ pub struct Genome {
 
         // Option and `#[serde(default)]` are not required.
         assert!(!find_property(profile, "nickname").required);
+        // Option also allows null on the wire, unless a skip omits it.
+        assert_eq!(find_property(profile, "nickname").nullable, Some(true));
+        assert_eq!(find_property(profile, "id").nullable, Some(false));
         // `Option<Box<AgentProfile>>` unwraps to the custom type.
         let parent = find_property(profile, "parent");
         assert!(!parent.required);
@@ -6824,6 +6856,11 @@ pub struct Genome {
         assert_eq!(parent.type_name.as_deref(), Some("AgentProfile"));
         // `skip_serializing_if` may omit the property from the wire form.
         assert!(!find_property(profile, "note").required);
+        assert_eq!(
+            find_property(profile, "note").nullable,
+            Some(false),
+            "a skipped Option is omitted, not serialized as null"
+        );
         // Custom struct types map to object with a `$ref`-like type name.
         let genome = find_property(profile, "genome");
         assert_eq!(genome.schema_type, SchemaType::Object);
@@ -6954,7 +6991,7 @@ pub enum RunState {
         let run_id = &summary.property_metadata["runId"];
         assert_eq!(
             run_id,
-            &AdapterProperty::new("run_id", "runId", SchemaType::String, true)
+            &AdapterProperty::new("run_id", "runId", SchemaType::String, true).with_nullable(false)
         );
         assert_eq!(run_id.rust_name, "run_id");
         assert_eq!(run_id.wire_name, "runId");
@@ -7101,6 +7138,22 @@ pub enum Untagged {
             find_property(untagged, "Count").schema_type,
             SchemaType::Integer
         );
+    }
+
+    #[test]
+    fn optional_newtype_variant_records_nullability() {
+        let source = r#"#[derive(Serialize)]
+pub enum Reply {
+    Missing(Option<String>),
+    Present(String),
+    Nothing,
+}
+"#;
+        let drafts = scan_source(source);
+        let reply = find_draft(&drafts, "Reply");
+        assert_eq!(find_property(reply, "Missing").nullable, Some(true));
+        assert_eq!(find_property(reply, "Present").nullable, Some(false));
+        assert_eq!(find_property(reply, "Nothing").nullable, None);
     }
 
     #[test]

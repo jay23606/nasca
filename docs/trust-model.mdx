@@ -15,7 +15,7 @@ themselves see [Evidence and Citations](./evidence-and-citations.mdx),
 | Layer | Guarantees | Does not guarantee |
 | --- | --- | --- |
 | Citation gate | The cited file is inside the repository, the line range is valid and short, the snippet matches the source verbatim, comments are stripped before anchoring, and the element anchor fits. Every proposed element is accounted for as kept or dropped, and each drop carries a reason. | That the claim attached to the citation is correct. A citation proves the span says what it says, not what the drafter concluded from it. |
-| Semantic checks | A small set of mechanical draft-versus-source comparisons: schema type/requiredness (#89, report-only) and path-template parameter pairing (#99, enforced). | Full semantic equivalence. Nullability, renames, status-code consistency, and request/response swaps are not checked yet (#101). |
+| Semantic checks | A small set of mechanical draft-versus-source comparisons: schema type/requiredness (#89, report-only, including TypeScript interface property types), nullability, serialization renames, response status codes, and request/response swaps (#101, report-only), plus path-template parameter pairing (#99, enforced). | Full semantic equivalence. Inline (non-metadata) fields, statuses hidden behind error types or middleware, and findings the #101 heuristics cannot see remain unchecked. |
 | Runtime confirmation | `observed:N` counts `N` confirming live responses for that exact pointer, accumulated across probe runs. Mismatches never upgrade evidence. | That unprobed behaviour is correct, or which run, base URL, and time produced a count. Per-element grades carry no run attribution. |
 | Re-verification | `verify` and `assemble` re-run the full citation gate over every stored kept element against the working tree, and requeue what went stale. | That source outside the cited span did not change and invalidate the claim. Dependency tracking is #103. |
 | Lean models | The pure decision rules behave as stated: merge laws, gate soundness, drop accounting, discovery precedence, assembly provenance, and probe reconciliation. | That the Rust and HTTP code around those rules is correct. The models take computed booleans and enums as inputs. |
@@ -91,6 +91,10 @@ set.
 | Check | Mechanical or interpretive | Enforced how | What is compared | Evidence |
 | --- | --- | --- | --- | --- |
 | Schema type and requiredness (#89) | Mechanical | Report-only finding plus a requeue task; the canonical submission still completes | Drafted property `schema_type` and `required` against adapter `property_metadata` for `deterministic_static` schemas, by effective wire name | [`u64_drafted_as_string_produces_type_mismatch_finding_and_requeue`](https://github.com/noemaforge/nasca/blob/main/tests/issue89.rs#L208), [`correct_type_and_requiredness_produce_no_finding_or_requeue`](https://github.com/noemaforge/nasca/blob/main/tests/issue89.rs#L320), [`option_and_serde_default_requiredness_mismatches_are_reported`](https://github.com/noemaforge/nasca/blob/main/tests/issue89.rs#L349) |
+| Nullability (#101) | Mechanical | Report-only finding plus a requeue task | Drafted `nullable`/`schema_type: null` against adapter `nullable` (`Option<T>`, `Optional[...]`, `T \| null`), only when requiredness already agrees | [`option_drafted_non_nullable_produces_finding_requeue_and_report_count`](https://github.com/noemaforge/nasca/blob/main/tests/issue101.rs#L235), [`correctly_nullable_draft_produces_no_finding`](https://github.com/noemaforge/nasca/blob/main/tests/issue101.rs#L288) |
+| Serialization renames (#101) | Mechanical when metadata exists, interpretive otherwise | Report-only finding plus a requeue task | Drafted property name against `rust_name`/`wire_name` (or the cited declaration token when no metadata exists) | [`declaration_name_instead_of_wire_name_produces_rename_finding`](https://github.com/noemaforge/nasca/blob/main/tests/issue101.rs#L322), [`correct_wire_name_with_rename_all_produces_no_finding`](https://github.com/noemaforge/nasca/blob/main/tests/issue101.rs#L354) |
+| Status codes (#101) | Mechanical for return-position witnesses; interpretive for non-return mentions and 2xx without a marker | Report-only finding plus a requeue task | Documented response keys against the handler body's explicit status symbols/numbers, implicit `200` markers, `NXX`/`default` coverage, and empty response entries | [`undocumented_handler_status_produces_status_finding_and_requeue`](https://github.com/noemaforge/nasca/blob/main/tests/issue101.rs#L371), [`matching_status_draft_produces_no_finding`](https://github.com/noemaforge/nasca/blob/main/tests/issue101.rs#L419) |
+| Request/response swap (#101) | Interpretive | Report-only finding plus a requeue task | Request body `$ref`/inline field set against the operation's responses, and one-sided `Serialize`/`Deserialize` derives of referenced schemas | [`request_body_reusing_response_schema_produces_swap_finding`](https://github.com/noemaforge/nasca/blob/main/tests/issue101.rs#L450), [`correct_request_and_response_schemas_produce_no_swap_finding`](https://github.com/noemaforge/nasca/blob/main/tests/issue101.rs#L500) |
 | Path templates and path parameters (#99) | Mechanical | Hard: the route is omitted from `openapi.yaml`, its task is requeued, and the emitter rejects any remaining mismatch | Every `{name}` has exactly one `in: path` parameter, no undeclared path parameter, no duplicate names or normalized templates, supported template forms only; `required` is coerced to `true` | [`assembly_skips_and_requeues_route_with_missing_path_parameter`](https://github.com/noemaforge/nasca/blob/main/tests/issue99.rs#L318), [`assembly_skips_route_with_undeclared_path_parameter`](https://github.com/noemaforge/nasca/blob/main/tests/issue99.rs#L420), [`assembly_reports_duplicate_path_parameter_and_respects_strict`](https://github.com/noemaforge/nasca/blob/main/tests/issue99.rs#L646), [`duplicate_normalized_templates_are_reported_and_requeued`](https://github.com/noemaforge/nasca/blob/main/tests/issue99.rs#L684), [`assembly_reports_unsupported_path_template`](https://github.com/noemaforge/nasca/blob/main/tests/issue99.rs#L748), [`emitter_rejects_path_parameter_mismatches`](https://github.com/noemaforge/nasca/blob/main/src/io/openapi_emit.rs#L3654) |
 
 Details that matter:
@@ -105,16 +109,26 @@ Details that matter:
   checks the pair. A regex constraint from source fills the parameter schema's
   `pattern` only when `is_plausible_regex` accepts it; converter metadata such
   as `<int:id>` is never used as a pattern.
-- **#101 is not implemented.** The open issue proposes nullability, rename,
-  numeric-versus-string, status-code, request/response swap, and path-parameter
-  regression checks with `error` (mechanical certainty) and `review`
-  (interpretation needed) confidence levels. Some would be mechanical, such as
-  a drafted status code that the handler never returns. Others need
-  interpretation: `Option<T>` currently means *not required*, not *nullable*;
-  a container `rename_all` is a presentation decision; a DTO used in both
-  directions cannot be called a swap from its derives alone. Until they land, a
-  valid citation can still back a wrong type, nullability, rename, status code,
-  or swapped schema.
+- **#101 now covers four checks, report-only.** Nullability compares
+  `Option<T>`/`Optional[...]`/`T | null` metadata with a drafted `nullable`
+  flag (or a `null` type); it only runs when requiredness already agrees,
+  because #89 reports that at the same pointer, and a skipped `Option` counts
+  as absent rather than null. Renames accept the recorded wire name and flag a
+  drafted Rust declaration name (or, without metadata, a wire name with no
+  citable token in the cited snippet). Status codes compare documented keys
+  with explicit handler returns, implicit `200` markers, `NXX`/`default`
+  coverage, and empty response entries; 2xx-without-a-marker is interpretive,
+  and 4xx/5xx are never reported as unsupported because extractors, guards,
+  and middleware produce them outside the handler body. Swaps report a shared
+  request/response `$ref`, identical inline field sets, or a one-sided serde
+  derive. `Option<T>` still means *not required* for #89; nullability is a
+  separate claim and the draft contract now has an optional `nullable`
+  property flag. TypeScript interface property types are compared by #89
+  metadata; union/mapped-type reasoning and checks that need a real type
+  checker remain proposed. A valid citation
+  can still back a wrong rename, status code, or swapped schema when the
+  heuristics have no clear evidence, and every #101 finding is reviewable
+  rather than enforced.
 - **Regex plausibility is not validation.** Path constraints become
   `schema.pattern` only if `is_plausible_regex` accepts them. That check
   rejects obvious non-ECMA forms but is not a full ECMA-262 parser, so a
@@ -305,8 +319,9 @@ unknown. Parked schemas are excluded rows, not deleted ones.
 
 ### What is not detected
 
-Issue #104 proposes an adversarial fixture suite and a published rejection
-scorecard. Until it lands, the current behaviour of its rows is:
+Issue #104's adversarial fixture suite and published rejection scorecard live
+in [Adversarial drafts](./benchmarks/bad-drafts.mdx). The current behaviour of
+its families is:
 
 | Case | Current behaviour |
 | --- | --- |
@@ -317,14 +332,14 @@ scorecard. Until it lands, the current behaviour of its rows is:
 | Unrelated source anchor (valid span, wrong element) | Rejected where an element anchor applies; descriptions are only parent-gated. |
 | Agent-supplied `observed` evidence | Prevented: the draft contract has no evidence field, and only probe reconciliation applies `observed`. |
 | Valid citation, wrong field type or requiredness | Flagged report-only by #89, only for static schema metadata; no property is rejected. |
-| Valid citation, wrong nullability, rename, status code, or swapped schema | Not detected yet (#101). |
+| Valid citation, wrong nullability, rename, status code, or swapped schema | Flagged report-only by #101 heuristics (`error`/`review`); nothing is rejected. |
 | Stale citation after a source edit | Detected and requeued by #84. |
 | Renamed route keeping its old path | Only indirectly: the old citation goes stale when the old path text disappears, but there is no path-to-handler consistency check. |
 | Unprefixed path under an unresolved mount | Express reports an exclusion at the known prefix instead of confirming an unprefixed path; other adapters have their own fail-closed forms. |
 | `{id}` without a path parameter | Rejected at assembly by #99 (skip plus requeue). |
 
-The adversarial scorecard page itself does not exist yet; #104 is the tracking
-issue.
+The measured scorecard, including its known misses, is published in
+[Adversarial drafts](./benchmarks/bad-drafts.mdx).
 
 ### Other limits
 

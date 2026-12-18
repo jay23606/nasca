@@ -1879,6 +1879,7 @@ mod tests {
         properties.insert(
             "id".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: true,
                 citation: citation("sim/src/domain.rs", 121, 121, "    pub id: String,"),
@@ -1890,6 +1891,7 @@ mod tests {
         properties.insert(
             "seed".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Integer,
                 required: true,
                 citation: citation("sim/src/domain.rs", 122, 122, "    pub seed: u64,"),
@@ -1901,12 +1903,14 @@ mod tests {
         properties.insert(
             "tags".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Array,
                 required: false,
                 citation: citation("sim/src/domain.rs", 123, 123, "    pub tags: Vec<String>,"),
                 description: None,
                 properties: BTreeMap::new(),
                 items: Some(Box::new(PropertyDraft {
+                    nullable: false,
                     schema_type: SchemaType::String,
                     required: false,
                     citation: citation("sim/src/domain.rs", 123, 123, "    pub tags: Vec<String>,"),
@@ -1936,6 +1940,7 @@ mod tests {
         properties.insert(
             "seed".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Integer,
                 required: true,
                 citation: citation("sim/src/protocol.rs", 12, 12, "    pub seed: u64,"),
@@ -2030,6 +2035,7 @@ mod tests {
         properties.insert(
             "ok".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Boolean,
                 required: true,
                 citation: citation("sim/src/server.rs", 482, 482, "json!({ \"ok\": true })"),
@@ -2042,6 +2048,7 @@ mod tests {
         headers.insert(
             "X-Request-Id".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: false,
                 citation: citation("sim/src/server.rs", 483, 483, "X-Request-Id"),
@@ -2538,6 +2545,7 @@ components:
         properties.insert(
             "id".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: true,
                 citation: citation("sim/src/domain.rs", 1, 1, "pub id: String,"),
@@ -2865,6 +2873,7 @@ components:
         properties.insert(
             "weird/name~x".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: true,
                 citation: citation("weird file.rs", 1, 1, "field"),
@@ -2885,6 +2894,7 @@ components:
         headers.insert(
             "X-Weird: #1".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: true,
                 citation: citation("weird file.rs", 3, 3, "header"),
@@ -3182,6 +3192,7 @@ components:
         properties.insert(
             "field".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: true,
                 citation: citation("src/weird.rs", 1, 1, "field"),
@@ -3202,6 +3213,7 @@ components:
         headers.insert(
             "X-Ctl\u{7f}\u{80}\u{9f}".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: false,
                 citation: citation("src/weird.rs", 3, 3, "header"),
@@ -3466,6 +3478,7 @@ components:
         body.properties.insert(
             "seed".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Integer,
                 required: true,
                 citation: citation("sim/src/server.rs", 482, 482, "\"seed\": seed"),

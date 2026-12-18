@@ -122,6 +122,8 @@ Common rules:
 
 `properties` maps JSON property names to `PropertyDraft` objects. A property
 has `schema_type`, `required` (defaults to `false`), `citation`, optional
+`nullable` (defaults to `false`; `true` means the value may also be JSON
+`null` and is emitted as a JSON Schema 2020-12 type array), optional
 `description`, optional inline `properties` (object schemas only), and optional
 `items` (array schemas only). Nested fields use the same shape.
 
@@ -411,6 +413,57 @@ is the pointer with its last reference token removed). If the parent was
 dropped, the description is dropped with `anchorMismatch`; earlier rule
 failures keep priority. The parent gate applies regardless of source kind,
 including deterministic static.
+
+## Semantic checks (report-only, issue #101)
+
+The citation gate proves an anchor exists; it cannot prove the claim built on
+it is right. Four deterministic checks compare a draft with source metadata.
+They never drop or rewrite an element, never change a gate decision, and never
+touch a Lean model or oracle vector. A finding is returned in
+`SubmitResult.semantic_findings` and as a hygiene finding that requeues the
+affected canonical task (same grouping/reopen semantics as `type-mismatch`).
+
+| Finding code | Compared | Confidence |
+| --- | --- | --- |
+| `nullability-mismatch` | `PropertyDraft.nullable` (or `schema_type: null`) against `AdapterProperty.nullable` (Rust `Option<T>` without a skip, Python `Optional[...]`/`T \| None`, TypeScript `T \| null`) | `error` |
+| `rename-mismatch` | Drafted property name against adapter `rust_name`/`wire_name`, or against the cited declaration token when no metadata exists | `error` when the draft uses a recorded declaration name whose wire name differs; `review` for other unmatched names |
+| `status-code-mismatch` | Documented response keys against explicit handler status markers, range/default keys, and empty response entries | `error` for a return-position handler status the draft omits; `review` for non-return mentions and otherwise |
+| `request-response-swap` | Request body schema/field set against the operation's responses, and `Serialize`/`Deserialize` derives of referenced schemas | `review` |
+
+Heuristics are deliberately conservative:
+
+- **Nullability** is only compared for top-level schema properties that have
+  adapter metadata, and only when `required` already agrees: a requiredness
+  disagreement is #89's finding at the same pointer. `Option<T>` with
+  `skip_serializing_if`/`skip` is treated as absent, not null. Adapters record
+  `nullable` from `Option<T>`, `Optional`/`T | None`, and `T | null`;
+  `T | undefined` is optionality only.
+- **Renames** accept the recorded wire name as correct (the rename is
+  explained). A draft that uses the Rust declaration name while metadata says
+  the wire name differs is mechanical. Without metadata, a name is only
+  flagged when the comment-stripped cited snippet contains neither the drafted
+  name as a token nor a serde/dict-key rename for it and names a different
+  declaration token.
+- **Status codes** read the handler body from the cited file (bounded to 400
+  lines; Rust/JS balanced braces, Python indentation). A documented 2xx is
+  only reported when the handler has some explicit status evidence; 4xx/5xx
+  are never reported as unsupported because extractors, guards, and error
+  middleware produce them outside the handler body. An empty response entry is
+  only reported when the handler shows a body for that status. Unrelated
+  numeric literals are not statuses: numbers must follow a `status` marker.
+- **Swaps** report a shared request/response `$ref`, identical inline field
+  sets, or a one-sided serde derive (a request `$ref` that is
+  `Serialize`-only, a response `$ref` that is `Deserialize`-only). A schema
+  deriving both is never reported from its derives. An echoed request schema
+  is legal, hence `review`.
+
+Drafted `nullable` flags are also emitted: assembly collects the pointers and
+the OpenAPI emitter writes `type: ["<type>", "null"]` (never the OpenAPI 3.0
+`nullable: true` keyword).
+
+`App::report` exposes `semantic_findings { total, by_kind, by_task, examples }`
+(bounded to 50 examples), derived read-only from stored verified fragments;
+`App::check` appends the same findings to ready vimanam findings.
 
 ## Drop accounting and retry loop
 

@@ -791,6 +791,7 @@ mod tests {
         nested_properties.insert(
             "label".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: true,
                 citation: citation("sim/src/domain.rs", 131),
@@ -803,6 +804,7 @@ mod tests {
         properties.insert(
             "nested".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Object,
                 required: false,
                 citation: citation("sim/src/domain.rs", 130),
@@ -814,12 +816,14 @@ mod tests {
         properties.insert(
             "tags".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Array,
                 required: false,
                 citation: citation("sim/src/domain.rs", 132),
                 description: None,
                 properties: BTreeMap::new(),
                 items: Some(Box::new(PropertyDraft {
+                    nullable: false,
                     schema_type: SchemaType::String,
                     required: false,
                     citation: citation("sim/src/domain.rs", 133),
@@ -916,6 +920,7 @@ mod tests {
         response_properties.insert(
             "error".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: true,
                 citation: citation("sim/src/server.rs", 40),
@@ -927,12 +932,14 @@ mod tests {
         response_properties.insert(
             "tags".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Array,
                 required: false,
                 citation: citation("sim/src/server.rs", 41),
                 description: None,
                 properties: BTreeMap::new(),
                 items: Some(Box::new(PropertyDraft {
+                    nullable: false,
                     schema_type: SchemaType::String,
                     required: false,
                     citation: citation("sim/src/server.rs", 42),
@@ -946,6 +953,7 @@ mod tests {
         nested_header.insert(
             "value".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: true,
                 citation: citation("sim/src/server.rs", 43),
@@ -958,6 +966,7 @@ mod tests {
         headers.insert(
             "X-Rate-Limit".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Object,
                 required: false,
                 citation: citation("sim/src/server.rs", 44),
@@ -970,6 +979,7 @@ mod tests {
         request_properties.insert(
             "seed".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Integer,
                 required: true,
                 citation: citation("sim/src/server.rs", 30),

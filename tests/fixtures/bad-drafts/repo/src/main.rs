@@ -6,6 +6,7 @@
 use axum::{
     Json, Router,
     extract::Path,
+    http::StatusCode,
     routing::get,
 };
 
@@ -39,13 +40,16 @@ async fn create_run(Json(body): Json<CreateRun>) -> Json<RunSummary> {
 }
 
 /// Fetch one run.
-async fn get_run(Path(run_id): Path<u64>) -> Json<RunSummary> {
+async fn get_run(Path(run_id): Path<u64>) -> Result<Json<RunSummary>, StatusCode> {
+    if run_id == 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     // seed is documented here but is not a field of RunSummary
-    Json(RunSummary {
+    Ok(Json(RunSummary {
         id: run_id.to_string(),
         run_id,
         created_at: String::new(),
-    })
+    }))
 }
 
 /// A wire name that exists only inside a string literal.

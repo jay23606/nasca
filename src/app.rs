@@ -75,6 +75,15 @@ use crate::path_parameters::{
     FINDING_DUPLICATE_PATH_TEMPLATE, FINDING_UNSUPPORTED_PATH_TEMPLATE, PathParameterIssue,
     check_path_parameters,
 };
+pub use crate::semantic_checks::{
+    Confidence, DeriveShape, FINDING_NULLABILITY_MISMATCH, FINDING_RENAME_MISMATCH,
+    FINDING_REQUEST_RESPONSE_SWAP, FINDING_STATUS_CODE_MISMATCH, SemanticCheckKind,
+    SemanticFinding, SemanticFindingReport,
+};
+use crate::semantic_checks::{
+    FragmentCheckInput, check_fragment, collect_nullable_pointers, derive_shape, handler_body,
+    handler_status_evidence, language_for_file, normalize_semantic_findings,
+};
 pub use crate::type_mismatch::{
     FINDING_TYPE_MISMATCH, TypeMismatch, TypeMismatchReport, derive_type_mismatches,
 };
@@ -2019,7 +2028,12 @@ pub struct Report {
     pub hygiene: HygieneStats,
     /// Read-only type-mismatch count derived from stored verified schema
     /// fragments against their canonical task property metadata.
+    #[serde(default)]
     pub type_mismatches: TypeMismatchReport,
+    /// Read-only semantic consistency findings (issue #101) derived from
+    /// stored verified schema and route fragments.
+    #[serde(default)]
+    pub semantic_findings: SemanticFindingReport,
     /// Probe-run statistics and summaries.
     pub probes: ProbeStats,
 }
@@ -3034,6 +3048,44 @@ impl App {
             DraftFragment::Route(_) => (None, BTreeMap::new()),
         };
 
+        // Citation gate: combined anchor rules over the built-in adapters
+        // that detect this repository, via `AdapterRegistry::anchor_rules`.
+        // A repository no built-in adapter detects gets the empty policy,
+        // which fails closed for framework-symbol anchors (explicit numeric
+        // status codes still anchor).
+        let reader = CitationReader::new(&repo_root)?;
+        let combined_rules = detected_anchor_rules(&repo_root);
+
+        // Phase 1 report-only semantic checks (issue #101): nullability and
+        // renames for schemas, status codes and request/response swaps for
+        // routes. Nothing is dropped; findings are reported and requeue the
+        // affected canonical task below together with #89's type mismatches.
+        let semantic_findings = match fragment {
+            DraftFragment::Schema(schema)
+                if schema_source_kind == Some(SourceKind::DeterministicStatic) =>
+            {
+                check_fragment(FragmentCheckInput::Schema {
+                    schema,
+                    property_metadata: &schema_property_metadata,
+                })
+            }
+            DraftFragment::Route(route) => {
+                let status_evidence = route_status_evidence(
+                    &repo_root,
+                    &canonical_task,
+                    &combined_rules,
+                    &mut BTreeMap::new(),
+                );
+                let derives = route_schema_derive_shapes(&canonical_task);
+                check_fragment(FragmentCheckInput::Route {
+                    route,
+                    status_evidence: status_evidence.as_ref(),
+                    derives: &derives,
+                })
+            }
+            _ => Vec::new(),
+        };
+
         // Phase 1 report-only type comparison (issue #89): compare the
         // drafted schema properties with the adapter metadata read from the
         // claimed task payload. Nothing is dropped; mismatches are reported
@@ -3046,16 +3098,11 @@ impl App {
             }
             _ => Vec::new(),
         };
-        let type_mismatch_findings: Vec<HygieneFinding> =
+        let mut hygiene_findings: Vec<HygieneFinding> =
             type_mismatches.iter().map(type_mismatch_finding).collect();
+        hygiene_findings.extend(semantic_findings.iter().map(semantic_finding_to_hygiene));
+        normalize_hygiene_findings(&mut hygiene_findings);
 
-        // Citation gate: combined anchor rules over the built-in adapters
-        // that detect this repository, via `AdapterRegistry::anchor_rules`.
-        // A repository no built-in adapter detects gets the empty policy,
-        // which fails closed for framework-symbol anchors (explicit numeric
-        // status codes still anchor).
-        let reader = CitationReader::new(&repo_root)?;
-        let combined_rules = detected_anchor_rules(&repo_root);
         let rules = combined_rules.rules();
         let proposed =
             build_proposed_elements(fragment, schema_source_kind, &schema_property_metadata);
@@ -3142,8 +3189,8 @@ impl App {
                 )));
             }
             tx.refresh_claim_lease(claim_id, now_secs)?;
-            if !type_mismatch_findings.is_empty() {
-                enqueue_hygiene_requeues_tx(tx, &type_mismatch_findings)?;
+            if !hygiene_findings.is_empty() {
+                enqueue_hygiene_requeues_tx(tx, &hygiene_findings)?;
             }
             Ok(lease_expires_at)
         })?;
@@ -3165,6 +3212,7 @@ impl App {
             kept_elements,
             drops,
             type_mismatches,
+            semantic_findings,
         })
     }
 
@@ -3272,9 +3320,14 @@ impl App {
                 let mut findings = derive_hygiene_findings(&surface);
                 let local_findings = self.type_mismatch_findings()?;
                 let path_findings = self.path_parameter_findings()?;
-                if !local_findings.is_empty() || !path_findings.is_empty() {
+                let semantic_findings = self.semantic_hygiene_findings()?;
+                if !local_findings.is_empty()
+                    || !path_findings.is_empty()
+                    || !semantic_findings.is_empty()
+                {
                     findings.extend(local_findings);
                     findings.extend(path_findings);
+                    findings.extend(semantic_findings);
                 }
                 // The assembled spec uses normalized path templates; map each
                 // surface finding back to the stored raw route task so its
@@ -3350,6 +3403,75 @@ impl App {
             .map(type_mismatch_finding)
             .collect();
         normalize_hygiene_findings(&mut findings);
+        Ok(findings)
+    }
+
+    /// Derive sorted semantic-check hygiene findings (issue #101) from stored
+    /// verified fragments: nullability and rename findings for schemas,
+    /// status-code and request/response-swap findings for routes.
+    ///
+    /// Read-only: nothing is requeued. [`App::report`]'s `semantic_findings`
+    /// section and [`App::check`] use this derivation; [`App::submit_fragment`]
+    /// enqueues the same findings at submit time.
+    pub fn semantic_hygiene_findings(&self) -> Result<Vec<HygieneFinding>, AppError> {
+        let mut findings: Vec<HygieneFinding> = self
+            .stored_semantic_findings()?
+            .iter()
+            .map(semantic_finding_to_hygiene)
+            .collect();
+        normalize_hygiene_findings(&mut findings);
+        Ok(findings)
+    }
+
+    /// Read-only semantic findings over stored verified fragments,
+    /// deterministically ordered.
+    fn stored_semantic_findings(&self) -> Result<Vec<SemanticFinding>, AppError> {
+        let store = self.require_store()?;
+        let metadata_by_task = schema_property_metadata_by_task(store)?;
+        let tasks = store.list_tasks(None, None)?;
+        let tasks_by_id: BTreeMap<&str, &Task> =
+            tasks.iter().map(|task| (task.id.as_str(), task)).collect();
+        let repo_root = self.repo_root.clone();
+        let combined_rules = repo_root.as_deref().map(detected_anchor_rules);
+
+        let mut findings = Vec::new();
+        // Handler source files are read once per report, not once per route.
+        let mut source_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for row in &store.list_verified_fragments()? {
+            let fragment: DraftFragment =
+                serde_json::from_str(&row.fragment_json).map_err(|err| {
+                    AppError::InvalidStoredFragment {
+                        task_id: row.task_id.clone(),
+                        reason: format!("fragment_json: {err}"),
+                    }
+                })?;
+            match fragment {
+                DraftFragment::Schema(schema) => {
+                    let Some(metadata) = metadata_by_task.get(&row.task_id) else {
+                        continue;
+                    };
+                    findings.extend(check_fragment(FragmentCheckInput::Schema {
+                        schema: &schema,
+                        property_metadata: metadata,
+                    }));
+                }
+                DraftFragment::Route(route) => {
+                    let task = tasks_by_id.get(row.task_id.as_str()).copied();
+                    let status_evidence = task.and_then(|task| {
+                        let rules = combined_rules.as_ref()?;
+                        let repo_root = repo_root.as_deref()?;
+                        route_status_evidence(repo_root, task, rules, &mut source_cache)
+                    });
+                    let derives = task.map(route_schema_derive_shapes).unwrap_or_default();
+                    findings.extend(check_fragment(FragmentCheckInput::Route {
+                        route: &route,
+                        status_evidence: status_evidence.as_ref(),
+                        derives: &derives,
+                    }));
+                }
+            }
+        }
+        normalize_semantic_findings(&mut findings);
         Ok(findings)
     }
 
@@ -4310,6 +4432,8 @@ impl App {
         };
 
         let type_mismatches = TypeMismatchReport::from_mismatches(stored_type_mismatches(store)?);
+        let semantic_findings =
+            SemanticFindingReport::from_findings(self.stored_semantic_findings()?);
 
         Ok(Report {
             schema_coverage,
@@ -4318,6 +4442,7 @@ impl App {
             evidence_mix,
             hygiene,
             type_mismatches,
+            semantic_findings,
             probes,
         })
     }
@@ -4530,6 +4655,11 @@ pub struct SubmitResult {
     /// canonical task's adapter metadata. Omitted from JSON when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_mismatches: Vec<TypeMismatch>,
+    /// Report-only semantic consistency findings (nullability, renames,
+    /// status codes, request/response swaps) for this submission. Omitted
+    /// from JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semantic_findings: Vec<SemanticFinding>,
 }
 
 /// Counts describing one assembled OpenAPI document.
@@ -5496,23 +5626,7 @@ fn requeue_task_ids_for(findings: &[HygieneFinding]) -> Vec<String> {
 /// Read-only derivation of schema type mismatches from stored verified schema
 /// fragments and the canonical schema task payload property metadata.
 fn stored_type_mismatches(store: &Store) -> Result<Vec<TypeMismatch>, AppError> {
-    let tasks = store.list_tasks(Some(TaskKind::Schema), None)?;
-    let mut metadata_by_task: BTreeMap<String, BTreeMap<String, AdapterProperty>> = BTreeMap::new();
-    for task in &tasks {
-        let Some(raw) = task.payload_json.as_deref() else {
-            continue;
-        };
-        let Ok(TaskPayload::Schema(schema)) = TaskPayload::from_json(raw) else {
-            continue;
-        };
-        if schema.source_kind != SourceKind::DeterministicStatic
-            || schema.task_id != task.id
-            || schema.schema_name != task.target_key
-        {
-            continue;
-        }
-        metadata_by_task.insert(task.id.clone(), schema.source_spans.property_metadata);
-    }
+    let metadata_by_task = schema_property_metadata_by_task(store)?;
 
     let fragments = store.list_verified_fragments()?;
     let mut mismatches = Vec::new();
@@ -5544,6 +5658,107 @@ fn stored_type_mismatches(store: &Store) -> Result<Vec<TypeMismatch>, AppError> 
             .then_with(|| left.property.cmp(&right.property))
     });
     Ok(mismatches)
+}
+
+/// Property metadata of every canonical deterministic schema task, keyed by
+/// task id then effective wire name.
+fn schema_property_metadata_by_task(
+    store: &Store,
+) -> Result<BTreeMap<String, BTreeMap<String, AdapterProperty>>, AppError> {
+    let tasks = store.list_tasks(Some(TaskKind::Schema), None)?;
+    let mut metadata_by_task = BTreeMap::new();
+    for task in &tasks {
+        let Some(raw) = task.payload_json.as_deref() else {
+            continue;
+        };
+        let Ok(TaskPayload::Schema(schema)) = TaskPayload::from_json(raw) else {
+            continue;
+        };
+        if schema.source_kind != SourceKind::DeterministicStatic
+            || schema.task_id != task.id
+            || schema.schema_name != task.target_key
+        {
+            continue;
+        }
+        metadata_by_task.insert(task.id.clone(), schema.source_spans.property_metadata);
+    }
+    Ok(metadata_by_task)
+}
+
+/// Status evidence from the handler cited by a stored route task, when the
+/// handler source is readable and its body window is unambiguous.
+fn route_status_evidence(
+    repo_root: &Path,
+    task: &Task,
+    rules: &CombinedAnchorRules,
+    source_cache: &mut BTreeMap<String, Option<String>>,
+) -> Option<crate::semantic_checks::StatusEvidence> {
+    let payload = task
+        .payload_json
+        .as_deref()
+        .and_then(|raw| TaskPayload::from_json(raw).ok())?;
+    let TaskPayload::Route(route) = payload else {
+        return None;
+    };
+    let handler = route.source_spans.handler_span.as_ref()?;
+    let source = source_cache
+        .entry(handler.file.clone())
+        .or_insert_with(|| fs::read_to_string(repo_root.join(&handler.file)).ok())
+        .as_deref()?;
+    let language = language_for_file(&handler.file);
+    let body = handler_body(source, handler, language)?;
+    Some(handler_status_evidence(&body, language, rules))
+}
+
+/// Derive shapes of schemas referenced by a stored route task, from nearby
+/// schema spans and schema-index citations.
+fn route_schema_derive_shapes(task: &Task) -> BTreeMap<String, DeriveShape> {
+    let mut shapes = BTreeMap::new();
+    let Some(payload) = task
+        .payload_json
+        .as_deref()
+        .and_then(|raw| TaskPayload::from_json(raw).ok())
+    else {
+        return shapes;
+    };
+    let TaskPayload::Route(route) = payload else {
+        return shapes;
+    };
+    let mut snippets: BTreeMap<&str, &str> = BTreeMap::new();
+    for (name, span) in &route.source_spans.nearby_schema_spans {
+        snippets
+            .entry(name.as_str())
+            .or_insert(span.snippet.as_str());
+    }
+    for entry in &route.schema_index {
+        if let Some(citation) = &entry.citation {
+            snippets
+                .entry(entry.name.as_str())
+                .or_insert(citation.snippet.as_str());
+        }
+    }
+    for (name, snippet) in snippets {
+        if let Some(shape) = derive_shape(snippet) {
+            shapes.insert(name.to_owned(), shape);
+        }
+    }
+    shapes
+}
+
+/// Map one semantic finding onto its hygiene finding (the finding code is the
+/// check's kebab-case kind).
+fn semantic_finding_to_hygiene(finding: &SemanticFinding) -> HygieneFinding {
+    HygieneFinding {
+        kind: finding.kind.as_str().to_owned(),
+        task_id: finding.task_id.clone(),
+        target_key: finding.target_key.clone(),
+        pointer: finding.pointer.clone(),
+        element_kind: finding.element_kind.clone(),
+        detail: finding.detail.clone(),
+        dedup_key: finding.dedup_key(),
+        expected: finding.expected.clone(),
+        observed: finding.observed.clone(),
+    }
 }
 
 /// Read-only derivation of path-template findings from stored verified route
@@ -7471,6 +7686,10 @@ fn build_assembly_outputs(
         evidence,
         path_findings,
     } = collect_effective_fragments(report)?;
+    // Drafted `nullable` flags become JSON Schema 2020-12 type arrays in the
+    // emitted document (issue #101); the pointer set is derived from exactly
+    // the fragments being emitted.
+    let nullable_pointers = collect_nullable_pointers(&schemas, &routes);
     let security_schemes: Vec<SecurityScheme> = routes
         .iter()
         .filter_map(|route| route.security.as_ref())
@@ -7487,6 +7706,7 @@ fn build_assembly_outputs(
         .with_version(metadata.api_version.clone())
         .with_servers(metadata.servers.clone())
         .with_inline_evidence(options.inline_evidence)
+        .with_nullable_pointers(nullable_pointers)
         .with_provenance(provenance);
     let output = emit(&input)?;
 
@@ -11098,6 +11318,7 @@ class ApiStatusView(HomeAssistantView):
                 (
                     "id".to_owned(),
                     PropertyDraft {
+                        nullable: false,
                         schema_type: SchemaType::String,
                         required: true,
                         citation: cite_t43("src/server.rs", "pub id: String,"),
@@ -11109,6 +11330,7 @@ class ApiStatusView(HomeAssistantView):
                 (
                     "seed".to_owned(),
                     PropertyDraft {
+                        nullable: false,
                         schema_type: SchemaType::Integer,
                         required: true,
                         citation: cite_t43("src/server.rs", "    pub seed: u64,"),
@@ -11160,6 +11382,7 @@ class ApiStatusView(HomeAssistantView):
         headers.insert(
             "X-Request-Id".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: false,
                 citation: cite_t43("src/server.rs", "\"X-Request-Id\": {}"),
@@ -11720,6 +11943,7 @@ async fn get_runs() -> Json<RunSummary> {
             properties: BTreeMap::from([(
                 "runId".to_owned(),
                 PropertyDraft {
+                    nullable: false,
                     schema_type: SchemaType::String,
                     required: true,
                     citation: run_id,
@@ -11781,6 +12005,7 @@ async fn get_runs() -> Json<RunSummary> {
             properties: BTreeMap::from([(
                 "runId".to_owned(),
                 PropertyDraft {
+                    nullable: false,
                     schema_type: SchemaType::String,
                     required: true,
                     citation: wrong,
@@ -11837,6 +12062,7 @@ async fn get_runs() -> Json<RunSummary> {
             properties: BTreeMap::from([(
                 "id".to_owned(),
                 PropertyDraft {
+                    nullable: false,
                     schema_type: SchemaType::String,
                     required: true,
                     citation: id_span,
@@ -11944,6 +12170,7 @@ async fn get_runs() -> Json<RunSummary> {
         response_properties.insert(
             "ok".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Boolean,
                 required: true,
                 citation: cite_t43("src/server.rs", "let ok = true;"),
@@ -11955,12 +12182,14 @@ async fn get_runs() -> Json<RunSummary> {
         response_properties.insert(
             "tags".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Array,
                 required: false,
                 citation: cite_t43("src/server.rs", "let tags = vec![\"a\"];"),
                 description: None,
                 properties: BTreeMap::new(),
                 items: Some(Box::new(PropertyDraft {
+                    nullable: false,
                     schema_type: SchemaType::String,
                     required: false,
                     citation: cite_t43("src/server.rs", "let tags = vec![\"a\"];"),
@@ -11974,6 +12203,7 @@ async fn get_runs() -> Json<RunSummary> {
         nested.insert(
             "value".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Integer,
                 required: true,
                 citation: cite_t43("src/server.rs", "let value = 1u64;"),
@@ -11985,6 +12215,7 @@ async fn get_runs() -> Json<RunSummary> {
         response_properties.insert(
             "summary".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Object,
                 required: false,
                 citation: cite_t43("src/server.rs", "let summary = RunSummary"),
@@ -11998,6 +12229,7 @@ async fn get_runs() -> Json<RunSummary> {
         headers.insert(
             "X-Request-Id".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Object,
                 required: false,
                 citation: cite_t43("src/server.rs", "\"X-Request-Id\": {}"),
@@ -12005,6 +12237,7 @@ async fn get_runs() -> Json<RunSummary> {
                 properties: BTreeMap::from([(
                     "value".to_owned(),
                     PropertyDraft {
+                        nullable: false,
                         schema_type: SchemaType::Integer,
                         required: true,
                         citation: cite_t43("src/server.rs", "let value = 1u64;"),
@@ -12020,6 +12253,7 @@ async fn get_runs() -> Json<RunSummary> {
         request_properties.insert(
             "seed".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::Integer,
                 required: true,
                 citation: cite_t43("src/server.rs", "    pub seed: u64,"),
@@ -12508,6 +12742,7 @@ async fn get_runs() -> Json<RunSummary> {
             properties: BTreeMap::from([(
                 "seed".to_owned(),
                 PropertyDraft {
+                    nullable: false,
                     schema_type: SchemaType::Integer,
                     required: true,
                     // A comment-only mention of `seed` must not anchor.
@@ -12745,7 +12980,11 @@ async fn get_runs() -> Json<RunSummary> {
         let mut app = App::init(&repo).expect("init workspace");
         app.discover(&[]).expect("discover");
         let route_batch = app.next(Some(TaskKind::Route), 10).expect("claim route");
+        // The full route fixture deliberately reuses the response schema as a
+        // request body; drop it here so the submission is semantically clean
+        // and this test stays about requeue completion.
         let mut route = t43_full_route();
+        route.request_body = None;
         let first = app
             .submit_fragment(
                 &route_batch.claim_id,
@@ -13371,6 +13610,7 @@ async fn get_runs() -> Json<RunSummary> {
                 (
                     "id".to_owned(),
                     PropertyDraft {
+                        nullable: false,
                         schema_type: SchemaType::String,
                         required: true,
                         citation: cite_t43("src/server.rs", "pub id: String,"),
@@ -13382,6 +13622,7 @@ async fn get_runs() -> Json<RunSummary> {
                 (
                     "seed".to_owned(),
                     PropertyDraft {
+                        nullable: false,
                         schema_type: SchemaType::Integer,
                         required: true,
                         citation: bad_seed,
@@ -13666,6 +13907,7 @@ fn require_write_gate() -> bool {
             properties: BTreeMap::from([(
                 "seed".to_owned(),
                 PropertyDraft {
+                    nullable: false,
                     schema_type: SchemaType::Integer,
                     required: true,
                     citation: cite_t43("src/server.rs", "    pub seed: u64,"),
@@ -13684,6 +13926,7 @@ fn require_write_gate() -> bool {
                 (
                     "ok".to_owned(),
                     PropertyDraft {
+                        nullable: false,
                         schema_type: SchemaType::Boolean,
                         required: true,
                         citation: cite_t43("src/server.rs", "let ok = true;"),
@@ -13695,12 +13938,14 @@ fn require_write_gate() -> bool {
                 (
                     "tags".to_owned(),
                     PropertyDraft {
+                        nullable: false,
                         schema_type: SchemaType::Array,
                         required: false,
                         citation: cite_t43("src/server.rs", "let tags = vec![\"a\"];"),
                         description: None,
                         properties: BTreeMap::new(),
                         items: Some(Box::new(PropertyDraft {
+                            nullable: false,
                             schema_type: SchemaType::String,
                             required: false,
                             citation: cite_t43("src/server.rs", "let tags = vec![\"a\"];"),
@@ -14229,6 +14474,7 @@ async fn get_runs() -> Json<RunSummary> {
             properties: BTreeMap::from([(
                 "id".to_owned(),
                 PropertyDraft {
+                    nullable: false,
                     schema_type: SchemaType::String,
                     required: true,
                     citation: cite_in_source(REPORT_SOURCE, "src/server.rs", "pub id: String,"),
@@ -15217,6 +15463,7 @@ mod probe_tests {
             map.insert(
                 (*name).to_owned(),
                 PropertyDraft {
+                    nullable: false,
                     schema_type: *schema_type,
                     required: *required,
                     citation: citation(),
@@ -15254,6 +15501,7 @@ mod probe_tests {
             map.insert(
                 (*name).to_owned(),
                 PropertyDraft {
+                    nullable: false,
                     schema_type: *schema_type,
                     required: *required,
                     citation: citation(),

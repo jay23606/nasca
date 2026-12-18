@@ -5127,6 +5127,7 @@ expect_status = [200]
         snippet: &str,
     ) -> PropertyDraft {
         PropertyDraft {
+            nullable: false,
             schema_type,
             required,
             citation: t53_citation(file, snippet),

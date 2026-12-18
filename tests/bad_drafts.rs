@@ -326,6 +326,34 @@ const CASES: &[Case] = &[
         expected: Expected::Prevented,
         run: case_agent_supplied_observed,
     },
+    Case {
+        name: "nullability-mismatch-finding",
+        area: "submit",
+        what: "`Option<String>` drafted required=false but non-nullable",
+        expected: Expected::Flagged("nullability-mismatch"),
+        run: case_nullability_finding,
+    },
+    Case {
+        name: "rename-mismatch-finding",
+        area: "submit",
+        what: "`created_at` drafted where `rename_all` makes the wire name `createdAt`",
+        expected: Expected::Flagged("rename-mismatch"),
+        run: case_rename_finding,
+    },
+    Case {
+        name: "status-code-mismatch-finding",
+        area: "submit",
+        what: "route documents only 200 while the handler also returns 400",
+        expected: Expected::Flagged("status-code-mismatch"),
+        run: case_status_code_finding,
+    },
+    Case {
+        name: "request-response-swap-finding",
+        area: "submit",
+        what: "request body and response both reference the request schema",
+        expected: Expected::Flagged("request-response-swap"),
+        run: case_request_response_swap_finding,
+    },
     // -- App: assembly -----------------------------------------------------
     Case {
         name: "path-parameter-missing",
@@ -761,6 +789,7 @@ fn schema_fragment(
                 (
                     (*wire).to_owned(),
                     PropertyDraft {
+                        nullable: false,
                         schema_type: *schema_type,
                         required: *required,
                         citation: citation.clone(),
@@ -831,6 +860,7 @@ fn case_serde_rename_wire_name(fixture: &Fixture) -> Actual {
         properties: BTreeMap::from([(
             "createdAt".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: true,
                 citation: fixture.citation("src/models.rs", "pub created_at: String,"),
@@ -871,6 +901,7 @@ fn case_wrong_rust_field(fixture: &Fixture) -> Actual {
         properties: BTreeMap::from([(
             "createdAt".to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: true,
                 citation: fixture.citation("src/models.rs", "pub id: String,"),
@@ -935,6 +966,186 @@ fn case_type_mismatch_finding(fixture: &Fixture) -> Actual {
     assert_eq!(payload.expected.as_deref(), Some("integer"));
     assert_eq!(payload.observed.as_deref(), Some("string"));
     Actual::Flagged("type-mismatch".to_owned())
+}
+
+fn case_nullability_finding(fixture: &Fixture) -> Actual {
+    let mut app = app_with_discovery(fixture);
+    let claim_id = claim_schema(&mut app, "RunSummary");
+    let fragment = schema_fragment(
+        fixture,
+        "RunSummary",
+        &[(
+            "note",
+            SchemaType::String,
+            false,
+            fixture.citation("src/models.rs", "pub note: Option<String>,"),
+        )],
+    );
+    let submitted = app
+        .submit_fragment(&claim_id, &DraftFragment::Schema(fragment))
+        .expect("submit schema");
+    assert_eq!(submitted.dropped, 0, "{submitted:?}");
+    let finding = submitted
+        .semantic_findings
+        .iter()
+        .find(|finding| finding.kind.as_str() == "nullability-mismatch")
+        .unwrap_or_else(|| panic!("no nullability finding: {submitted:?}"));
+    assert_eq!(finding.observed.as_deref(), Some("non-nullable"));
+    let requeue = app
+        .store()
+        .expect("store")
+        .get_task("requeue:RunSummary")
+        .expect("get requeue")
+        .unwrap_or_else(|| panic!("no nullability requeue task"));
+    let TaskPayload::Requeue(payload) =
+        TaskPayload::from_json(requeue.payload_json.as_deref().expect("payload"))
+            .expect("parse requeue payload")
+    else {
+        panic!("expected a requeue payload");
+    };
+    assert_eq!(payload.reason, "nullability-mismatch");
+    Actual::Flagged("nullability-mismatch".to_owned())
+}
+
+fn case_rename_finding(fixture: &Fixture) -> Actual {
+    let mut app = app_with_discovery(fixture);
+    let claim_id = claim_schema(&mut app, "RunSummary");
+    let fragment = schema_fragment(
+        fixture,
+        "RunSummary",
+        &[(
+            "created_at",
+            SchemaType::String,
+            true,
+            fixture.citation("src/models.rs", "pub created_at: String,"),
+        )],
+    );
+    let submitted = app
+        .submit_fragment(&claim_id, &DraftFragment::Schema(fragment))
+        .expect("submit schema");
+    assert_eq!(submitted.dropped, 0, "{submitted:?}");
+    let finding = submitted
+        .semantic_findings
+        .iter()
+        .find(|finding| finding.kind.as_str() == "rename-mismatch")
+        .unwrap_or_else(|| panic!("no rename finding: {submitted:?}"));
+    assert_eq!(finding.expected.as_deref(), Some("createdAt"));
+    Actual::Flagged("rename-mismatch".to_owned())
+}
+
+fn case_status_code_finding(fixture: &Fixture) -> Actual {
+    let mut app = app_with_discovery(fixture);
+    let target = "GET /api/runs/{run_id}";
+    let batch = app.next(Some(TaskKind::Route), 10).expect("claim routes");
+    assert!(
+        batch.tasks.iter().any(|task| task.target_key == target),
+        "route task {target} not claimed: {:?}",
+        batch.tasks
+    );
+    let route = RouteFragment {
+        task_id: format!("route:{target}"),
+        method: Method::Get,
+        path: "/api/runs/{run_id}".to_owned(),
+        transport: Transport::Http,
+        operation_citation: fixture.citation(
+            "src/main.rs",
+            ".route(\"/api/runs/{run_id}\", get(get_run))",
+        ),
+        handler_citation: fixture.citation("src/main.rs", "async fn get_run"),
+        summary: None,
+        description: None,
+        security: None,
+        parameters: vec![nasca::core::fragment::ParameterDraft {
+            name: "run_id".to_owned(),
+            location: nasca::core::fragment::ParameterLocation::Path,
+            required: true,
+            schema_type: SchemaType::Integer,
+            pattern: None,
+            citation: fixture.citation("src/main.rs", "async fn get_run"),
+            description: None,
+        }],
+        request_body: None,
+        // The handler also returns `StatusCode::BAD_REQUEST` on a branch;
+        // the draft documents only the implicit 200.
+        responses: BTreeMap::from([(
+            "200".to_owned(),
+            ResponseDraft {
+                content_type: Some("application/json".to_owned()),
+                schema_ref: Some("RunSummary".to_owned()),
+                properties: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                citation: fixture.citation("src/main.rs", "Json(RunSummary {"),
+                description: None,
+            },
+        )]),
+    };
+    let submitted = app
+        .submit_fragment(&batch.claim_id, &DraftFragment::Route(Box::new(route)))
+        .expect("submit route");
+    assert_eq!(submitted.dropped, 0, "{submitted:?}");
+    let finding = submitted
+        .semantic_findings
+        .iter()
+        .find(|finding| finding.kind.as_str() == "status-code-mismatch")
+        .unwrap_or_else(|| panic!("no status finding: {submitted:?}"));
+    assert_eq!(finding.expected.as_deref(), Some("400"));
+    Actual::Flagged("status-code-mismatch".to_owned())
+}
+
+fn case_request_response_swap_finding(fixture: &Fixture) -> Actual {
+    let mut app = app_with_discovery(fixture);
+    let target = "POST /api/runs";
+    let batch = app.next(Some(TaskKind::Route), 10).expect("claim routes");
+    assert!(
+        batch.tasks.iter().any(|task| task.target_key == target),
+        "route task {target} not claimed: {:?}",
+        batch.tasks
+    );
+    let route = RouteFragment {
+        task_id: format!("route:{target}"),
+        method: Method::Post,
+        path: "/api/runs".to_owned(),
+        transport: Transport::Http,
+        operation_citation: fixture.citation(
+            "src/main.rs",
+            ".route(\"/api/runs\", get(list_runs).post(create_run))",
+        ),
+        handler_citation: fixture.citation("src/main.rs", "async fn create_run"),
+        summary: None,
+        description: None,
+        security: None,
+        parameters: Vec::new(),
+        request_body: Some(nasca::core::fragment::RequestBodyDraft {
+            content_type: "application/json".to_owned(),
+            schema_ref: Some("CreateRun".to_owned()),
+            properties: BTreeMap::new(),
+            citation: fixture.citation("src/main.rs", "Json(body): Json<CreateRun>"),
+            description: None,
+        }),
+        responses: BTreeMap::from([(
+            "200".to_owned(),
+            ResponseDraft {
+                content_type: Some("application/json".to_owned()),
+                schema_ref: Some("CreateRun".to_owned()),
+                properties: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                citation: fixture.citation("src/main.rs", "Json(body): Json<CreateRun>"),
+                description: None,
+            },
+        )]),
+    };
+    let submitted = app
+        .submit_fragment(&batch.claim_id, &DraftFragment::Route(Box::new(route)))
+        .expect("submit route");
+    assert_eq!(submitted.dropped, 0, "{submitted:?}");
+    assert!(
+        submitted
+            .semantic_findings
+            .iter()
+            .any(|finding| finding.kind.as_str() == "request-response-swap"),
+        "no swap finding: {submitted:?}"
+    );
+    Actual::Flagged("request-response-swap".to_owned())
 }
 
 fn case_agent_supplied_observed(fixture: &Fixture) -> Actual {
@@ -1126,6 +1337,7 @@ fn case_probe_mismatch_not_observed(fixture: &Fixture) -> Actual {
             (
                 "id".to_owned(),
                 PropertyDraft {
+                    nullable: false,
                     schema_type: SchemaType::String,
                     required: true,
                     citation: fixture.citation("src/models.rs", "pub id: String,"),
@@ -1137,6 +1349,7 @@ fn case_probe_mismatch_not_observed(fixture: &Fixture) -> Actual {
             (
                 "run_id".to_owned(),
                 PropertyDraft {
+                    nullable: false,
                     schema_type: SchemaType::Integer,
                     required: true,
                     citation: fixture.citation("src/models.rs", "pub run_id: u64,"),
@@ -1371,7 +1584,7 @@ fn replace_published_block(document: &str, generated: &str) -> String {
 
 /// Pinned verdict sets: changing behaviour or adding a case must update this
 /// line deliberately (and the published scorecard with it).
-const PINNED_SETS: &str = "gate: comment-only-anchor, description-parent-unverified, file-missing, non-200-status-implicit-ok, operation-wrong-method, operation-wrong-path, path-traversal, range-invalid, snippet-mismatch, span-too-wide, string-only-anchor, wrong-identifier, wrong-rust-field; downstream: path-parameter-missing, probe-mismatch-not-observed, stale-citation-after-edit, type-mismatch-finding; prevented: agent-supplied-observed; missed: gate-cannot-see-types, request-response-swap, status-200-unrelated-number; passed: description-parent-verified, operation-valid, serde-rename-wire-name, status-200-implicit-ok, valid-identifier-anchor";
+const PINNED_SETS: &str = "gate: comment-only-anchor, description-parent-unverified, file-missing, non-200-status-implicit-ok, operation-wrong-method, operation-wrong-path, path-traversal, range-invalid, snippet-mismatch, span-too-wide, string-only-anchor, wrong-identifier, wrong-rust-field; downstream: nullability-mismatch-finding, path-parameter-missing, probe-mismatch-not-observed, rename-mismatch-finding, request-response-swap-finding, stale-citation-after-edit, status-code-mismatch-finding, type-mismatch-finding; prevented: agent-supplied-observed; missed: gate-cannot-see-types, request-response-swap, status-200-unrelated-number; passed: description-parent-verified, operation-valid, serde-rename-wire-name, status-200-implicit-ok, valid-identifier-anchor";
 
 fn measured_sets(runs: &[CaseRun]) -> String {
     let names = |wanted: Verdict| {

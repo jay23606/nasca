@@ -600,6 +600,7 @@ fn submit_result_type_mismatches_field_is_serde_backward_compatible() {
         kept_elements: Vec::new(),
         drops: Vec::new(),
         type_mismatches: Vec::new(),
+        semantic_findings: Vec::new(),
     };
     let value = serde_json::to_value(&empty).expect("serialize empty");
     assert!(

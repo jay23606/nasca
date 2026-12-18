@@ -1617,6 +1617,7 @@ fn seed_probe_route(repo: &Path) {
         snippet: "pub struct Route {".to_owned(),
     };
     let property = PropertyDraft {
+        nullable: false,
         schema_type: SchemaType::String,
         required: true,
         citation: cite.clone(),

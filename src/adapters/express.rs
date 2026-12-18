@@ -1041,6 +1041,9 @@ fn is_simple_js_ident(text: &str) -> bool {
 struct TsTypeInfo {
     schema_type: SchemaType,
     optional: bool,
+    /// Whether a `null` member appears in the type (distinct from
+    /// `undefined`, which is only optional).
+    nullable: bool,
     item_type: Option<SchemaType>,
     type_name: Option<String>,
     type_refs: Vec<String>,
@@ -1051,6 +1054,7 @@ impl TsTypeInfo {
         Self {
             schema_type,
             optional: false,
+            nullable: false,
             item_type: None,
             type_name: None,
             type_refs: Vec::new(),
@@ -1080,6 +1084,7 @@ struct TsPropertyInfo {
     name: String,
     schema_type: SchemaType,
     required: bool,
+    nullable: bool,
     citation: Citation,
     item_type: Option<SchemaType>,
     type_name: Option<String>,
@@ -1093,6 +1098,7 @@ impl TsPropertyInfo {
             wire_name: self.name.clone(),
             schema_type: self.schema_type,
             required: self.required,
+            nullable: Some(self.nullable),
             item_type: self.item_type,
             type_name: self.type_name.clone(),
             type_refs: self.type_refs.clone(),
@@ -1483,6 +1489,7 @@ fn parse_ts_member(
         name,
         schema_type: ty.schema_type,
         required,
+        nullable: ty.nullable,
         citation,
         item_type: ty.item_type,
         type_name: ty.type_name,
@@ -1612,6 +1619,7 @@ fn find_ts_generic(text: &str) -> Option<(&str, &str)> {
 
 fn parse_ts_union(parts: &[&str]) -> TsTypeInfo {
     let mut optional = false;
+    let mut nullable = false;
     let mut parsed = Vec::new();
     let mut refs = Vec::new();
     for part in parts {
@@ -1619,7 +1627,12 @@ fn parse_ts_union(parts: &[&str]) -> TsTypeInfo {
         if part.is_empty() {
             continue;
         }
-        if matches!(part, "null" | "undefined" | "void") {
+        if part == "null" {
+            optional = true;
+            nullable = true;
+            continue;
+        }
+        if matches!(part, "undefined" | "void") {
             optional = true;
             continue;
         }
@@ -1652,6 +1665,7 @@ fn parse_ts_union(parts: &[&str]) -> TsTypeInfo {
         TsTypeInfo::new(SchemaType::Object)
     };
     result.optional |= optional;
+    result.nullable |= nullable;
     result.with_refs(refs)
 }
 
@@ -1663,6 +1677,7 @@ fn parse_ts_type(text: &str) -> TsTypeInfo {
     if matches!(trimmed, "null" | "undefined") {
         let mut info = TsTypeInfo::new(SchemaType::Null);
         info.optional = true;
+        info.nullable = trimmed == "null";
         return info;
     }
     let union_parts = split_top_level_ts(trimmed, b'|');
@@ -6345,6 +6360,16 @@ export type CreateUserRequest = {
         assert_eq!(
             profile.property_metadata["age"].schema_type,
             SchemaType::Number
+        );
+        assert_eq!(
+            profile.property_metadata["age"].nullable,
+            Some(true),
+            "`number | null` allows null"
+        );
+        assert_eq!(
+            profile.property_metadata["bio"].nullable,
+            Some(false),
+            "`bio?: string` is optional, not nullable"
         );
         assert_eq!(
             profile.property_metadata["active"].schema_type,

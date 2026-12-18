@@ -570,6 +570,13 @@ pub struct PropertyDraft {
     /// Whether the parent schema requires this field.
     #[serde(default)]
     pub required: bool,
+    /// Whether the value may also be JSON `null` (JSON Schema 2020-12
+    /// `type: ["<type>", "null"]`). The drafter sets it; the report-only
+    /// `nullability-mismatch` semantic check compares it with the adapter
+    /// metadata recorded for the source declaration (`Option<T>`,
+    /// `Optional[...]`, `T | null`). Omitted from JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub nullable: bool,
     /// Citation for this field's declaration.
     pub citation: Citation,
     /// Optional inferred description, permitted only under a verified parent.
@@ -1064,6 +1071,11 @@ pub const fn description_evidence(parent_verified: bool) -> Option<Evidence> {
 #[must_use]
 pub const fn inline_field_source_kind() -> SourceKind {
     SourceKind::LlmDraft
+}
+
+/// Serde helper: omit a boolean field when it is `false`.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn require_nonempty(field: &str, value: &str) -> Result<(), FragmentError> {

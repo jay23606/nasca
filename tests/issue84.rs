@@ -269,6 +269,7 @@ fn seed_schema_row(
         property_drafts.insert(
             (*name).to_owned(),
             PropertyDraft {
+                nullable: false,
                 schema_type: SchemaType::String,
                 required: true,
                 citation: citation.clone(),
