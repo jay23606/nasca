@@ -47,6 +47,17 @@ async fn get_runs() -> Json<RunSummary> {
 }
 "#;
 
+const AXUM_ROUTE_ONLY_SOURCE: &str = r#"use axum::{Router, routing::get};
+
+pub fn build() -> Router {
+    Router::new().route("/api/ping", get(ping))
+}
+
+async fn ping() -> &'static str {
+    "pong"
+}
+"#;
+
 fn write_repo(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
     let dir = tempdir().expect("tempdir");
     for (rel, content) in files {
@@ -711,6 +722,153 @@ fn usage_errors_exit_2() {
             .as_str()
             .is_some_and(|message| !message.is_empty())
     );
+}
+
+#[test]
+fn completions_generate_for_every_supported_shell() {
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        let output = run_args(["completions", shell]);
+        assert_exit_code(&output, 0);
+        assert!(
+            output.stderr.is_empty(),
+            "{shell} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.trim().is_empty(), "{shell} produced no completions");
+        assert!(
+            stdout.contains("nasca"),
+            "{shell} completions do not mention nasca: {stdout}"
+        );
+        for sentinel in ["register-route", "completions"] {
+            assert!(
+                stdout.contains(sentinel),
+                "{shell} completions do not mention {sentinel}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn completions_reject_unknown_or_missing_shell() {
+    let unknown = run_args(["completions", "tcsh"]);
+    assert_exit_code(&unknown, 2);
+    assert!(unknown.stdout.is_empty());
+
+    let missing = run_args(["completions"]);
+    assert_exit_code(&missing, 2);
+    assert!(missing.stdout.is_empty());
+}
+
+#[test]
+fn completions_is_listed_in_top_level_help() {
+    let help = run_args(["--help"]);
+    assert_exit_code(&help, 0);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("completions"));
+}
+
+#[test]
+fn no_subcommand_prints_getting_started_guidance() {
+    let output = run_args(Vec::<&str>::new());
+    assert_exit_code(&output, 2);
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for needle in [
+        "nasca init",
+        "nasca discover",
+        "nasca next",
+        "nasca submit",
+        "nasca assemble",
+        "nasca report",
+        "nasca doctor",
+        "nasca mcp",
+        "nasca completions",
+    ] {
+        assert!(stderr.contains(needle), "missing {needle:?} in: {stderr}");
+    }
+    assert!(
+        stderr.contains("https://vimanam.dev/nasca/quickstart/"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn no_subcommand_with_json_still_emits_usage_error() {
+    let output = run_args(["--json"]);
+    assert_exit_code(&output, 2);
+    assert!(output.stdout.is_empty());
+    assert_eq!(parse_stderr_json(&output)["error"]["code"], "usage_error");
+}
+
+#[test]
+fn init_and_discover_print_the_next_step() {
+    let (_dir, repo) = axum_repo();
+    let init = run_args(["init", repo_str(&repo)]);
+    assert_exit_code(&init, 0);
+    let stdout = String::from_utf8_lossy(&init.stdout);
+    assert!(stdout.contains("next: nasca discover"), "{stdout}");
+
+    let discover = run_args(["discover", "--repo", repo_str(&repo)]);
+    assert_exit_code(&discover, 0);
+    let stdout = String::from_utf8_lossy(&discover.stdout);
+    assert!(stdout.contains("next: nasca next"), "{stdout}");
+    assert!(stdout.contains("nasca mcp"), "{stdout}");
+
+    // JSON output stays a pure payload: guidance is human-mode only.
+    let json = run_args(["discover", "--repo", repo_str(&repo), "--json"]);
+    assert_exit_code(&json, 0);
+    let payload = parse_stdout_json(&json);
+    assert!(payload.get("tasks_total").is_some(), "{payload}");
+}
+
+#[test]
+fn next_on_a_fresh_workspace_points_at_init_and_discover() {
+    let (_dir, repo) = axum_repo();
+    let output = run_args(["next", "--repo", repo_str(&repo)]);
+    assert_exit_code(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("no pending tasks"), "{stdout}");
+    assert!(stdout.contains("nasca init"), "{stdout}");
+    assert!(stdout.contains("nasca discover"), "{stdout}");
+}
+
+#[test]
+fn discover_hint_follows_enqueued_task_kinds() {
+    // No adapter work at all: point at register-route instead of `next`.
+    let (_dir, empty) = write_repo(&[("README.md", "# no framework markers\n")]);
+    let discover = run_args(["discover", "--repo", repo_str(&empty)]);
+    assert_exit_code(&discover, 0);
+    let stdout = String::from_utf8_lossy(&discover.stdout);
+    assert!(stdout.contains("next: no tasks enqueued"), "{stdout}");
+    assert!(stdout.contains("register-route"), "{stdout}");
+
+    // Routes but no schemas: the hint must not send the user to `--kind schema`.
+    let (_dir, repo) = write_repo(&[
+        ("Cargo.toml", AXUM_CARGO),
+        ("src/server.rs", AXUM_ROUTE_ONLY_SOURCE),
+    ]);
+    let discover = run_args(["discover", "--repo", repo_str(&repo)]);
+    assert_exit_code(&discover, 0);
+    let stdout = String::from_utf8_lossy(&discover.stdout);
+    assert!(
+        stdout.contains("next: nasca next --kind route --batch 1"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn next_kind_filter_points_at_remaining_work() {
+    let (_dir, repo) = write_repo(&[
+        ("Cargo.toml", AXUM_CARGO),
+        ("src/server.rs", AXUM_ROUTE_ONLY_SOURCE),
+    ]);
+    init_and_discover(&repo);
+    let output = run_args(["next", "--repo", repo_str(&repo), "--kind", "schema"]);
+    assert_exit_code(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("no schema tasks pending"), "{stdout}");
+    assert!(stdout.contains("1 route task remains"), "{stdout}");
+    assert!(stdout.contains("nasca next --kind route"), "{stdout}");
 }
 
 #[test]

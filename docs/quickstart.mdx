@@ -32,6 +32,14 @@ export PATH="$PWD/target/release:$PATH"
 nasca --version   # nasca 0.1.0
 ```
 
+Optional shell completions come from the binary itself:
+`nasca completions bash` (also `zsh`, `fish`, `powershell`, and `elvish`)
+prints a script for your shell; see
+[Installation](./installation.mdx#shell-completions) for where to put it.
+
+Running `nasca` with no arguments prints a short getting-started block with
+this workflow, `nasca doctor`, `nasca mcp`, and `nasca completions`.
+
 The binary makes zero LLM calls and needs
 no API key; your coding agent (or you) supplies typed `DraftFragment` JSON,
 while Nasca verifies citations and emits OpenAPI 3.1.0 itself.
@@ -93,7 +101,8 @@ From the root of the repository you want to spec:
    Creates `.nasca/state.db` and pins the canonical repository root, current
    git commit, and detected adapters. In a git repository it also adds
    `.nasca/` to the enclosing repository's `.git/info/exclude`, so the state
-   database stays out of `git status`.
+   database stays out of `git status`. Human output ends with
+   `next: nasca discover`.
 
 2. **Discover tasks.**
 
@@ -102,7 +111,9 @@ From the root of the repository you want to spec:
    ```
 
    Runs the built-in adapters (`rust-axum`, `python-ha`, `express`) and enqueues schema
-   tasks, route tasks, and route exclusions.
+   tasks, route tasks, and route exclusions. Human output ends with
+   `next: nasca next --kind schema --batch 1` and a
+   `connect your agent: nasca mcp --repo .` line.
 
 3. **Claim a task.**
 

@@ -21,6 +21,8 @@
 //! - `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`
 //! - `nasca probe --plan-from-spec [--out PATH] [--force]`
 //! - `nasca mcp [--repo PATH] [--allow-remote-probes] [--vimanam-bin PATH]` (serves the stdio MCP tools + `nasca_spec_repo` prompt)
+//! - `nasca completions <SHELL>` (prints a completion script for bash, zsh,
+//!   fish, PowerShell, or Elvish)
 //!
 //! # Repository selection
 //!
@@ -51,7 +53,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::SchemaSelection;
@@ -120,6 +123,11 @@ pub enum Command {
     Probe(ProbeArgs),
     /// Serve the Nasca MCP tools and nasca_spec_repo prompt over stdio (newline-delimited JSON-RPC 2.0).
     Mcp(McpArgs),
+    /// Print a shell completion script to stdout.
+    ///
+    /// The script is always raw text: the global `--json` and `--repo` flags
+    /// have no effect on this command.
+    Completions(CompletionsArgs),
 }
 
 /// Arguments for `nasca init [REPO] [--repin]`.
@@ -472,6 +480,14 @@ pub struct ProbeArgs {
     pub force: bool,
 }
 
+/// Arguments for `nasca completions <SHELL>`.
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// Shell to generate completions for.
+    #[arg(value_enum, value_name = "SHELL")]
+    pub shell: Shell,
+}
+
 /// Arguments for `nasca mcp [--repo PATH] [--allow-remote-probes] [--vimanam-bin PATH]`.
 ///
 /// The repository root comes from the global `--repo PATH` flag (default `.`).
@@ -675,16 +691,12 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
         }
         Command::Next(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
-            let batch = run_next(
-                &repo,
-                args.kind.map(TaskKind::from),
-                args.batch,
-                args.lease_secs,
-            )?;
+            let kind = args.kind.map(TaskKind::from);
+            let batch = run_next(&repo, kind, args.batch, args.lease_secs)?;
             if json {
                 print_json(&batch)?;
             } else {
-                print_next_human(&batch)?;
+                print_next_human(&batch, kind)?;
             }
         }
         Command::Submit(args) => {
@@ -812,6 +824,9 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 vimanam_bin: args.vimanam_bin,
             };
             run_mcp(&repo, policy)?;
+        }
+        Command::Completions(args) => {
+            run_completions(args.shell)?;
         }
     }
     Ok(0)
@@ -990,6 +1005,16 @@ fn run_mcp(repo: &Path, policy: crate::mcp::tools::ServerPolicy) -> Result<(), C
         .map_err(|err| CliError::new("mcp_error", err.to_string()))
 }
 
+/// Print the completion script for `shell`, generated from the live clap
+/// command definition so it always covers every subcommand and flag.
+fn run_completions(shell: Shell) -> Result<(), CliError> {
+    let mut command = Cli::command();
+    let mut out = std::io::stdout().lock();
+    clap_complete::generate(shell, &mut command, "nasca", &mut out);
+    out.flush()?;
+    Ok(())
+}
+
 /// Read the submitted fragment JSON from `file`, or stdin when `file` is `-`.
 fn read_fragment_input(file: &Path) -> Result<String, CliError> {
     let mut payload = String::new();
@@ -1073,6 +1098,7 @@ fn print_init_human(result: &InitResult) -> Result<(), CliError> {
         "  adapters: {adapters}\n  created at: {}\n  git exclude: {git_exclude}\n",
         result.created_at,
     ));
+    out.push_str("\nnext: nasca discover\n");
     write_stdout(&out)
 }
 
@@ -1113,10 +1139,30 @@ fn print_discover_human(summary: &crate::app::DiscoverSummary) -> Result<(), Cli
         ));
     }
     out.push_str(&format!("tasks total: {}\n", summary.tasks_total));
+    if summary.schemas_enqueued > 0 {
+        out.push_str("\nnext: nasca next --kind schema --batch 1\n");
+    } else if summary.routes_enqueued > 0 {
+        out.push_str("\nnext: nasca next --kind route --batch 1\n");
+    } else {
+        out.push_str(
+            "\nnext: no tasks enqueued; if routes are missing, register them with \
+             `nasca register-route` (https://vimanam.dev/nasca/adapters/)\n",
+        );
+    }
+    out.push_str(
+        "connect your agent: nasca mcp --repo . \
+         (https://vimanam.dev/nasca/setup-guides/)\n",
+    );
     write_stdout(&out)
 }
 
-fn print_next_human(batch: &crate::app::NextBatch) -> Result<(), CliError> {
+/// `N <kind> task(s)` with correct singular/plural for the next-step hint.
+fn task_count_phrase(kind: TaskKind, count: usize) -> String {
+    let noun = if count == 1 { "task" } else { "tasks" };
+    format!("{count} {} {noun}", kind.as_str())
+}
+
+fn print_next_human(batch: &crate::app::NextBatch, kind: Option<TaskKind>) -> Result<(), CliError> {
     let mut out = format!(
         "claim id: {}\nclaimed tasks: {}\n",
         batch.claim_id,
@@ -1140,6 +1186,47 @@ fn print_next_human(batch: &crate::app::NextBatch) -> Result<(), CliError> {
         batch.remaining_counts.requeue,
         batch.remaining_counts.total,
     ));
+    if batch.tasks.is_empty() && batch.remaining_counts.total == 0 {
+        out.push_str(
+            "no pending tasks: run `nasca init` and `nasca discover` if this is a \
+             fresh repository, or `nasca report` for current coverage\n",
+        );
+    } else if batch.tasks.is_empty()
+        && let Some(kind) = kind
+    {
+        let remaining: Vec<(TaskKind, usize)> = [
+            (TaskKind::Schema, batch.remaining_counts.schema),
+            (TaskKind::Route, batch.remaining_counts.route),
+            (TaskKind::Requeue, batch.remaining_counts.requeue),
+        ]
+        .into_iter()
+        .filter(|(candidate, count)| *candidate != kind && *count > 0)
+        .collect();
+        if !remaining.is_empty() {
+            let detail = remaining
+                .iter()
+                .map(|(kind, count)| task_count_phrase(*kind, *count))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let verb = if remaining.iter().map(|(_, count)| count).sum::<usize>() == 1 {
+                "remains"
+            } else {
+                "remain"
+            };
+            out.push_str(&format!(
+                "no {} tasks pending; {detail} {verb}: ",
+                kind.as_str()
+            ));
+            if remaining.len() == 1 {
+                out.push_str(&format!(
+                    "run `nasca next --kind {}`\n",
+                    remaining[0].0.as_str()
+                ));
+            } else {
+                out.push_str("run `nasca next` without --kind\n");
+            }
+        }
+    }
     write_stdout(&out)
 }
 

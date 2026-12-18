@@ -1,6 +1,6 @@
 ---
 title: "Installation"
-description: "Install the Nasca binary from crates.io with cargo install, or build it from the public repository or a local clone; see which prebuilt binaries each GitHub release ships. Shell completions are not available yet."
+description: "Install the Nasca binary from crates.io with cargo install, or build it from the public repository or a local clone; see which prebuilt binaries each GitHub release ships, and generate shell completions for bash, zsh, fish, PowerShell, or Elvish."
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -11,8 +11,9 @@ runtime. SQLite is bundled through `rusqlite`, and Vimanam is an optional
 external tool, not a dependency.
 
 <Aside type="note">
-The examples below use Unix shell syntax and paths (`~/.cargo/bin`,
-`./target/release/nasca`). On Windows, Cargo installs to `%USERPROFILE%\
+The examples below mostly use Unix shell syntax and paths (`~/.cargo/bin`,
+`./target/release/nasca`), except the PowerShell completion snippet. On
+Windows, Cargo installs to `%USERPROFILE%\
 .cargo\bin` and the binary is `nasca.exe`; CI exercises Linux, while the release
 workflow also builds Windows and macOS artifacts.
 </Aside>
@@ -100,15 +101,58 @@ installs the prebuilt archives instead.
 
 ## Shell completions
 
-Shell completions are **not yet available**: the CLI does not ship completion
-scripts for bash, zsh, or fish. Generate them yourself from `nasca --help`, or
-track the repository for a future `clap_complete` addition.
+`nasca completions <SHELL>` prints a completion script to stdout, generated
+from the same command definition as `nasca --help` (so it always covers every
+subcommand and flag). `SHELL` is one of `bash`, `zsh`, `fish`, `powershell`, or
+`elvish`. `cargo install` does not install completions automatically: generate
+the script after installing and put it where your shell looks for it.
+
+Bash (load it for the current session, or install it for bash-completion):
+
+```bash
+source <(nasca completions bash)
+
+# persistent (bash-completion reads this user directory)
+mkdir -p ~/.local/share/bash-completion/completions
+nasca completions bash > ~/.local/share/bash-completion/completions/nasca
+```
+
+Zsh:
+
+```zsh
+mkdir -p ~/.zsh/completions
+nasca completions zsh > ~/.zsh/completions/_nasca
+# in ~/.zshrc, before compinit:
+fpath=(~/.zsh/completions $fpath)
+```
+
+Fish (loaded automatically from this directory):
+
+```fish
+nasca completions fish > ~/.config/fish/completions/nasca.fish
+```
+
+PowerShell (current session, or the same line in your `$PROFILE`):
+
+```powershell
+nasca completions powershell | Out-String | Invoke-Expression
+```
+
+Elvish:
+
+```sh
+nasca completions elvish > ~/.config/elvish/lib/nasca.elv
+# then add `use nasca` to ~/.config/elvish/rc.elv
+```
+
+Release archives do not bundle completion files; run the command once after
+installing. An unknown shell name is a usage error (exit code `2`).
 
 ## Verify the install
 
 ```bash
 nasca --version   # nasca 0.1.0
-nasca --help      # every subcommand: init, discover, next, submit, assemble, check, register-route, report, probe, mcp
+nasca --help      # every subcommand and flag
 ```
 
 The [Quickstart](./quickstart.mdx) takes it from there: initialize a

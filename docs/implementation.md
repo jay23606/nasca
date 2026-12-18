@@ -645,6 +645,18 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene & probe stats |
 | Diagnose readiness | `nasca doctor [--vimanam PATH]` | — | Read-only checklist of git state, workspace schema/meta/pin/tasks, detected and unsupported adapters, Vimanam availability, probe plan + auth env names, assembled-output hashes, and the MCP config snippet; exits `1` only on hard failures |
 | MCP server | `nasca mcp [--repo PATH] [--allow-remote-probes] [--vimanam-bin PATH]` | *(server entrypoint)* | Serve tools and the `nasca_spec_repo` MCP prompt over `rmcp` stdio |
+| Shell completions | `nasca completions <SHELL>` | — | Print a clap-generated completion script for `bash`, `zsh`, `fish`, `powershell`, or `elvish` to stdout |
+
+Running `nasca` with no subcommand prints a short getting-started block (the
+core `init -> discover -> next -> submit -> assemble -> report` loop plus
+`doctor`, `mcp`, and `completions`) and still exits `2`. It points at the
+quickstart until `nasca demo` (#112) lands. Human-mode `init` and
+`discover` output ends with the next step (`next: nasca discover`, then
+`next: nasca next ...` and a `connect your agent: nasca mcp --repo .` line);
+`--json` payloads are unchanged. `nasca completions <SHELL>` uses
+`clap_complete::Shell` and writes the script to stdout, so it can be redirected
+into a shell's completion directory; release archives do not bundle the
+scripts.
 
 ### MCP tool behavior (T4.6)
 

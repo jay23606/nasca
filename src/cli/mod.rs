@@ -26,7 +26,9 @@
 //! - `2` — clap usage or argument validation error. Plain clap text on stderr,
 //!   except when `--json` was passed anywhere on the command line: then a
 //!   structured `{"error":{"code":"usage_error","message":"..."}}` object is
-//!   written to stderr instead (exit code stays `2`).
+//!   written to stderr instead (exit code stays `2`). Running `nasca` with no
+//!   subcommand prints a short getting-started block instead of the bare clap
+//!   error, but keeps exit code `2`.
 //! - `1` — runtime or [`crate::app::AppError`] failure. Human mode writes
 //!   `nasca: <message>` to stderr; `--json` mode writes one structured JSON
 //!   object `{"error":{"code":"<kind>","message":"..."}}` to stderr and keeps
@@ -39,6 +41,7 @@
 use std::ffi::OsString;
 
 use clap::Parser;
+use clap::error::ErrorKind;
 
 pub mod commands;
 
@@ -72,6 +75,11 @@ where
             }
             if wants_json {
                 report_json_error("usage_error", &err.to_string());
+            } else if matches!(
+                err.kind(),
+                ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) {
+                print_first_run_guidance();
             } else {
                 let _ = err.print();
             }
@@ -86,6 +94,36 @@ where
             1
         }
     }
+}
+
+/// Print a short getting-started block for a bare `nasca` invocation.
+///
+/// The process still exits `2`: this replaces clap's terse
+/// "requires a subcommand" error, not the usage-error exit code.
+// Issue #119 asked for a `nasca demo` pointer, but #112 (the demo command) is
+// still open. Point at the quickstart rather than advertising a command that
+// does not exist; add the demo line once #112 lands.
+fn print_first_run_guidance() {
+    eprintln!(
+        "\
+nasca: no subcommand given
+
+getting started in a repository:
+  nasca init        initialize the workspace (.nasca/state.db)
+  nasca discover    find schemas and routes to spec
+  nasca next        claim a task for your agent to draft
+  nasca submit      verify and store the drafted fragment
+  nasca assemble    write openapi.yaml + evidence.json
+  nasca report      coverage, drop rate, and evidence mix
+
+helpful next:
+  nasca doctor      readiness checklist for this repository
+  nasca mcp         serve Nasca to your coding agent over stdio
+  nasca completions <shell>   print bash/zsh/fish/powershell/elvish completions
+
+docs: https://vimanam.dev/nasca/quickstart/
+run `nasca --help` for every command and flag."
+    );
 }
 
 fn report_error(err: &CliError, json: bool) {

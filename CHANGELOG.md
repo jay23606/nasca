@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nasca completions <SHELL>` prints clap-generated completion scripts for
+  bash, zsh, fish, PowerShell, and Elvish (`clap_complete`).
 - `nasca mcp --allow-remote-probes`: server-start opt-in that lets
   `nasca_probe` honour `allow_remote` + `confirm_remote`.
 - Configurable task leases and lease renewal (issue #87): `next --lease-secs N`
@@ -38,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A bare `nasca` prints a getting-started block instead of the terse clap
+  error (still exit `2`); human `init`/`discover`/empty-`next` output ends with
+  next-step hints.
 - MCP `nasca_probe` refuses `allow_remote`/`confirm_remote` with
   `remote_not_permitted` unless the server was started with
   `--allow-remote-probes`.

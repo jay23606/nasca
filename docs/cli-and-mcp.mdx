@@ -11,6 +11,12 @@ corresponding MCP tool.
 
 For a guided first run, start with the [Quickstart](./quickstart.mdx).
 
+Running `nasca` with no subcommand prints a short getting-started block: the
+core `init -> discover -> next -> submit -> assemble -> report` loop, plus
+`doctor`, `mcp`, and `completions`. It exits `2` like any usage error.
+Human-mode `nasca init` and `nasca discover` output ends with the next step;
+`--json` payloads never include those hints.
+
 ## Global flags and exit codes
 
 Every subcommand accepts these global flags before or after the subcommand
@@ -27,7 +33,7 @@ Exit codes:
 |---|---|
 | `0` | Success, including clean degradation from `nasca check` and probe mismatch results from `nasca probe`. `nasca doctor` also exits `0` when every check is `ok` or `warn`. |
 | `1` | Runtime or application error (`AppError` or CLI I/O failure). Human mode prints `nasca: <message>` to stderr; with `--json`, stdout stays empty and stderr receives one JSON object. `nasca doctor` also exits `1` when a check is a hard failure, after printing its full report (no error envelope). |
-| `2` | Clap usage/validation error: unknown flag or subcommand, missing required argument, invalid `--kind`, `--batch` below 1, `--lease-secs` outside `1..=86400`, `--timeout-secs` below 1, invalid `--transport`, partial handler citation flags, and so on. |
+| `2` | Clap usage/validation error: unknown flag or subcommand, missing required argument, invalid `--kind`, `--batch` below 1, `--lease-secs` outside `1..=86400`, `--timeout-secs` below 1, invalid `--transport`, partial handler citation flags, an unknown `completions` shell, and so on. |
 
 The JSON error envelope on stderr (CLI) and in MCP tool errors is:
 
@@ -1186,6 +1192,18 @@ stdin. See [MCP server](#mcp-server).
 These flags are set by whoever launches the server (usually the MCP client
 configuration a human controls), so tool arguments from the calling agent
 cannot widen them.
+
+### `nasca completions <SHELL>`
+
+Print a shell completion script to stdout, generated from the same clap
+command definition as `nasca --help`, so it covers every subcommand and flag.
+`SHELL` is `bash`, `zsh`, `fish`, `powershell`, or `elvish`; an unknown shell
+(or omitting it) is a clap usage error (exit `2`). The script is raw stdout, not
+a JSON payload: the global `--json` and `--repo` flags have no effect.
+Redirect it to the file your shell
+loads; see
+[Shell completions](./installation.mdx#shell-completions) for per-shell
+instructions. Release archives do not bundle completion files.
 
 ## MCP server
 
