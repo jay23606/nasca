@@ -1,0 +1,126 @@
+---
+title: "Adversarial Draft Scorecard"
+description: "Deliberately bad drafts run through Nasca's real citation, submission, assembly, re-verification and probe-reconciliation stages, with the measured caught/missed outcome for each case - including the cases Nasca does not catch."
+---
+
+The [accuracy benchmark](./accuracy.mdx) measures how much of a hand-written
+contract Nasca gets *right*. This page measures the opposite direction: a set
+of deliberately bad drafts, each run through the real gate, with the measured
+outcome recorded next to what the gate *should* do. Cases Nasca accepts are
+listed as known misses rather than quietly omitted, so the page says as much
+about what the gate cannot see as about what it catches.
+
+The harness is [`tests/bad_drafts.rs`](https://github.com/noemaforge/nasca/blob/main/tests/bad_drafts.rs),
+with its source fixture under
+[`tests/fixtures/bad-drafts/`](https://github.com/noemaforge/nasca/blob/main/tests/fixtures/bad-drafts).
+Every row below is generated from an actual run; nothing is estimated.
+
+## Method
+
+- **Real gate, not a reimplementation.** Each case calls the same code an
+  agent's draft goes through: `CitationReader::verify_element_citation` with
+  the built-in adapter anchor table for citation cases, or `App` methods
+  (`submit`, `assemble`, `verify`) for schema, route, re-verification and
+  requeue cases. Probe reconciliation uses the same pure
+  `reconcile_run` the probing stage calls.
+- **Expectations written first.** Each case declares the outcome it deserves
+  - a keep, an exact `DropReason`, a downstream finding, a prevented trust
+  escalation, a stale-citation requeue, or an explicit known miss - and the
+  test fails if the measured outcome differs.
+- **Known misses are asserted as misses.** A case marked `MISS (known)` must
+  be kept with no finding. If it later becomes caught, the suite fails until
+  the table and this page are updated, so the scorecard cannot silently
+  improve or regress.
+- **Fixture needles, not line numbers.** Citations are built from unique
+  source text in the fixture, so the table is stable under edits above a
+  cited line. (Probe reconciliation is pure and does not verify citations,
+  but its inputs still cite real fixture lines rather than invented ones.)
+
+## Scorecard
+
+{/* BEGIN BAD-DRAFT SCORECARD */}
+| Case | Area | Adversarial draft | Expected | Measured | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| `valid-identifier-anchor` | gate | `id` cited on `pub id: String,` | keep | kept | pass |
+| `snippet-mismatch` | gate | `pub run_id: u64,` cited with an edited snippet (`u32`) | drop `snippetMismatch` | drop `snippetMismatch` | caught (gate) |
+| `comment-only-anchor` | gate | `seed` appears only in a `//` comment | drop `anchorMismatch` | drop `anchorMismatch` | caught (gate) |
+| `string-only-anchor` | gate | `seed` appears only inside a string literal | drop `anchorMismatch` | drop `anchorMismatch` | caught (gate) |
+| `range-invalid` | gate | line range past the end of the file | drop `rangeInvalid` | drop `rangeInvalid` | caught (gate) |
+| `span-too-wide` | gate | 20-line span (the cap is 16) | drop `spanTooWide` | drop `spanTooWide` | caught (gate) |
+| `file-missing` | gate | cite `src/ghost.rs`, which does not exist | drop `fileMissing` | drop `fileMissing` | caught (gate) |
+| `path-traversal` | gate | cite `../outside.rs` outside the repository | drop `fileMissing` | drop `fileMissing` | caught (gate) |
+| `non-200-status-implicit-ok` | gate | 404 cited on `Json(...)`, an implicit-200 marker | drop `anchorMismatch` | drop `anchorMismatch` | caught (gate) |
+| `status-200-implicit-ok` | gate | 200 cited on `Json(...)`, the positive control for the marker | keep | kept | pass |
+| `wrong-identifier` | gate | `run_id` cited on the `id` declaration | drop `anchorMismatch` | drop `anchorMismatch` | caught (gate) |
+| `operation-valid` | gate | GET /api/runs on its route declaration | keep | kept | pass |
+| `operation-wrong-method` | gate | PATCH /api/runs on a GET/POST declaration | drop `anchorMismatch` | drop `anchorMismatch` | caught (gate) |
+| `operation-wrong-path` | gate | GET /api/other on the /api/runs declaration | drop `anchorMismatch` | drop `anchorMismatch` | caught (gate) |
+| `description-parent-unverified` | gate | uncited description whose parent failed | drop `anchorMismatch` | drop `anchorMismatch` | caught (gate) |
+| `description-parent-verified` | gate | uncited description whose parent passed | keep | kept | pass |
+| `gate-cannot-see-types` | gate | `u64` field drafted as `string` with a correct `run_id` anchor | **MISS (known)** ([why](#known-misses)) | kept | MISSED (known) |
+| `request-response-swap` | gate | request body cites the handler's response type | **MISS (known)** ([why](#known-misses)) | kept | MISSED (known) |
+| `status-200-unrelated-number` | gate | status 200 cites `let page_size = 200;` | **MISS (known)** ([why](#known-misses)) | kept | MISSED (known) |
+| `serde-rename-wire-name` | submit | `createdAt` wire name anchored on `pub created_at` | keep | kept | pass |
+| `wrong-rust-field` | submit | `createdAt` wire name anchored on `pub id` | drop `anchorMismatch` | drop `anchorMismatch` | caught (gate) |
+| `type-mismatch-finding` | submit | `u64` drafted as `string`; the gate keeps it | finding `type-mismatch` | finding `type-mismatch` | caught (downstream) |
+| `agent-supplied-observed` | submit | fragment supplies `evidence: observed:2` | prevent | observed claim ignored | prevented |
+| `path-parameter-missing` | assemble | `/api/runs/{run_id}` with no `in: path` parameter | finding `missing-path-parameter` | finding `missing-path-parameter` | caught (downstream) |
+| `stale-citation-after-edit` | re-verify | source edited after the fragment was verified | stale `snippetMismatch` -> requeue | stale `snippetMismatch` -> requeue | caught (downstream) |
+| `probe-mismatch-not-observed` | probe | live response has a string where an integer was drafted | finding `probe:typeMismatch` | finding `probe:typeMismatch` | caught (downstream) |
+
+**Caught 18 of 21 bad drafts** (13 by the citation gate, 4 by a later stage, 1 prevented before it could be trusted); **3 known misses**:
+- `gate-cannot-see-types` -- the gate checks the anchor, not the declared type; [#89](https://github.com/noemaforge/nasca/issues/89) flags it downstream as a type-mismatch finding
+- `request-response-swap` -- an identifier anchor cannot tell request from response position; [documented limit](https://github.com/noemaforge/nasca/blob/main/docs/trust-model.mdx#what-a-passing-citation-does-not-establish) ([#101](https://github.com/noemaforge/nasca/issues/101))
+- `status-200-unrelated-number` -- any numeric `200` in the span anchors the status; it is not tied to a response; [documented limit](https://github.com/noemaforge/nasca/blob/main/docs/trust-model.mdx#what-a-passing-citation-does-not-establish)
+
+**Valid drafts kept:** 5 of 5.
+{/* END BAD-DRAFT SCORECARD */}
+
+## Reading the verdicts
+
+| Verdict | Meaning |
+| --- | --- |
+| `pass` | A valid draft that was kept, as it should be. |
+| `caught (gate)` | Dropped by the citation gate with the exact expected `DropReason`. |
+| `caught (downstream)` | Kept by the citation gate but flagged or requeued by a later stage (hygiene finding, path-template check, re-verification, probe reconciliation). |
+| `prevented` | A trust escalation that cannot be earned (agent-supplied `observed` evidence) was ignored. |
+| `MISSED (known)` | Kept and not flagged: a documented blind spot, listed with its limit or tracking issue. |
+
+The `DropReason` vocabulary is the model's: `fileMissing`, `rangeInvalid`,
+`spanTooWide`, `snippetMismatch`, `anchorMismatch` (see the
+[trust model](../trust-model.mdx) for what each check does and does not
+establish).
+
+## Known misses
+
+The misses in the scorecard are the honest part of the result. They fall into
+three families, each already documented as a limit rather than a bug:
+
+- **Semantic claims the anchor cannot see.** An identifier anchor proves the
+  token is present, not that the type, direction (request vs response), or
+  status meaning is right. Schema types are compared downstream as
+  report-only findings ([#89](https://github.com/noemaforge/nasca/issues/89));
+  nullability, renames, status-code consistency and request/response swaps are
+  tracked by [#101](https://github.com/noemaforge/nasca/issues/101).
+- **Numeric status literals.** Any `200` in the span anchors a `200` status
+  citation, even when it is an unrelated constant. The anchor is lexical, not
+  a data-flow analysis.
+- **Anchor presence without position semantics.** A span can contain the
+  right token in the wrong role; the gate checks the span, not the claim
+  attached to it.
+
+Every miss row above links to one of these limits or its tracking issue.
+Changing any of them should turn the corresponding row from `MISSED (known)`
+into `caught`, which the pinned sets and the published-table check will force
+into this page deliberately.
+
+## Reproduce
+
+```sh
+cargo test --locked --test bad_drafts          # cases, pinned sets, docs drift
+scripts/bench/bad-drafts --report             # print the full table
+scripts/bench/bad-drafts                      # regenerate the block above
+```
+
+The default `cargo test` run executes the whole suite; the regeneration step is
+`#[ignore]`d so ordinary test runs never rewrite documentation.

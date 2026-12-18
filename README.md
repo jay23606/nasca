@@ -301,7 +301,7 @@ The documentation pages below are published at **[vimanam.dev/nasca](https://vim
 - **[Framework adapters](https://vimanam.dev/nasca/adapters/)** — the adapter contract, `rust-axum`, `python-ha`, and `express`, includes and exclusions, and the `register-route` fallback.
 - **[Framework support matrix](https://vimanam.dev/nasca/framework-support/)** — what each adapter discovers, normalizes and excludes, with every cell linked to a test or a documented limit.
 - **[Live probing](https://vimanam.dev/nasca/probing/)** — probe plan TOML, the localhost lock, reconciliation, sanitization, and persistence.
-- **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — method and repo commits, plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)**, **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)**, **[Express](https://vimanam.dev/nasca/benchmarks/express/)**, and **[Accuracy](https://vimanam.dev/nasca/benchmarks/accuracy/)** reports.
+- **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — method and repo commits, plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)**, **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)**, **[Express](https://vimanam.dev/nasca/benchmarks/express/)**, **[Accuracy](https://vimanam.dev/nasca/benchmarks/accuracy/)**, and **[Adversarial draft scorecard](https://vimanam.dev/nasca/benchmarks/bad-drafts/)** reports.
 - **[Nasca ❤️ Lean](https://vimanam.dev/nasca/nasca-hearts-lean/)** — Lean 4 models, the differential oracle, drift and axiom checks, and the theorem table.
 - **[Release notes](https://vimanam.dev/nasca/release-notes/v0-1-0/)** — what shipped in each release; see also [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -397,6 +397,24 @@ Full report: [Express benchmark](https://vimanam.dev/nasca/benchmarks/express/)
 | Evidence | 77/79 expected pointers present in `evidence.json`; 96 proposed / 96 kept / 0 dropped |
 
 Full report: [Accuracy benchmark](https://vimanam.dev/nasca/benchmarks/accuracy/)
+
+### Adversarial drafts (caught vs missed)
+
+| Verdict | Count |
+|---|---|
+| Caught by the citation gate | 13 |
+| Caught by a later stage (hygiene finding, path check, re-verify, probe) | 4 |
+| Prevented before it could be trusted (agent-supplied `observed`) | 1 |
+| **Known misses** (kept, no finding) | **3** |
+| Valid drafts kept | 5/5 |
+
+The misses are deliberate and documented: the gate checks the anchor, not the
+declared type; an identifier anchor cannot tell request from response
+position; and any numeric `200` in a span anchors a `200` status. These counts
+summarize the run; the generated per-case table, with the exact `DropReason`
+or finding for every draft, is in the full report.
+
+Full report: [Adversarial draft scorecard](https://vimanam.dev/nasca/benchmarks/bad-drafts/)
 
 ## How it works
 

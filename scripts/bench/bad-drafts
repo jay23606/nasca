@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+# Adversarial draft scorecard (issue #104). Thin wrapper around the
+# integration test: the table it writes is measured, never estimated.
+#
+# Usage:
+#   scripts/bench/bad-drafts          # regenerate the block in docs/benchmarks/bad-drafts.mdx
+#   scripts/bench/bad-drafts --report # print the full table without writing
+set -eu
+
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$repo_root"
+
+if [ "${1:-}" = "--report" ]; then
+    exec cargo test --locked --test bad_drafts bad_drafts_full_report -- --ignored --nocapture
+fi
+exec cargo test --locked --test bad_drafts regenerate_bad_drafts_scorecard -- --ignored --nocapture

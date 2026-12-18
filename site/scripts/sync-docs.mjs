@@ -24,7 +24,7 @@ const pages = [
   'nasca-hearts-lean.mdx',
   'trust-model.mdx',
 ];
-const benchmarks = ['index.mdx', 'kindread.mdx', 'home-assistant.mdx', 'express.mdx', 'accuracy.mdx'];
+const benchmarks = ['index.mdx', 'kindread.mdx', 'home-assistant.mdx', 'express.mdx', 'accuracy.mdx', 'bad-drafts.mdx'];
 const releaseNotes = (await readdir(join(docsSource, 'release-notes'))).filter((name) =>
   name.endsWith('.mdx'),
 );

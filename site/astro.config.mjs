@@ -156,6 +156,7 @@ export default defineConfig({
             { label: 'Home Assistant benchmark', slug: 'benchmarks/home-assistant' },
             { label: 'Express benchmark', slug: 'benchmarks/express' },
             { label: 'Accuracy benchmark', slug: 'benchmarks/accuracy' },
+            { label: 'Adversarial draft scorecard', slug: 'benchmarks/bad-drafts' },
           ],
         },
       ],

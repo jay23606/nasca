@@ -1,0 +1,8 @@
+[package]
+name = "bad-drafts-fixture"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
