@@ -1,0 +1,494 @@
+---
+title: "Nasca + Vimanam workflow"
+description: "One repository end to end: Nasca drafts, verifies, and assembles an evidence-backed OpenAPI contract, then Vimanam checks its surface, renders an agent skill tree, and classifies breaking drift across dated history."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+**Nasca creates the contract. Vimanam protects it.**
+
+Nasca reads the repository, queues the work it found, gates every drafted
+claim against its source citation, and emits `openapi.yaml` with an
+`evidence.json` sidecar. Vimanam reads that spec and answers the questions the
+contract itself cannot: is the surface structurally healthy, can an agent
+navigate it cheaply, and what breaks if this version replaces the last one?
+
+This page follows one small repository through the whole loop. Every command
+below was run against that example. Absolute paths are shortened to
+`<repo>`; the repository is called `runs-service`.
+
+## Division of responsibility
+
+| Job | Nasca | Vimanam |
+|---|---|---|
+| Reads application source | Yes - adapters discover routes and schemas | No - it only sees the spec |
+| Writes or edits the spec | Sole emitter of `openapi.yaml` and `evidence.json` | Never writes or edits a spec |
+| Ties a claim to source | Citation gate plus `evidence.json` | Not its job |
+| Structural hygiene | Runs the check and files requeue tasks | `surface` reports the findings |
+| Breaking-change detection | Re-verifies its own stored claims | `diff` classifies spec changes as breaking, non-breaking, or review |
+| Change timeline | Records the verified commit per element | `history` walks Git refs and dates the changes |
+| Runtime confirmation | `probe` upgrades confirmed elements to `observed:N` | Not involved |
+| Who acts on a finding | The agent claims the requeue, re-drafts, and resubmits | A reviewer records intentional changes in an accept file |
+
+Neither tool does the other's job. Nasca does not classify API drift, and
+Vimanam does not read your source tree.
+
+## The example repository
+
+`src/server.rs` is a minimal axum service with one route and one response
+schema:
+
+```rust
+use axum::{routing::get, Json, Router};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct RunSummary {
+    pub id: String,
+    pub seed: u64,
+}
+
+pub fn build() -> Router {
+    Router::new()
+        .route("/api/runs", get(list_runs))
+}
+
+async fn list_runs() -> Json<RunSummary> {
+    Json(RunSummary { id: "run".to_owned(), seed: 7 })
+}
+```
+
+Line 5 is the struct declaration, lines 6 and 7 are its properties, line 12
+registers the route, and line 16 returns the response.
+
+## 1. Nasca creates the contract
+
+### Initialize and discover
+
+```bash
+nasca init
+nasca discover
+```
+
+`init` creates `.nasca/state.db`, pins the repository root and current commit,
+and keeps the state database out of `git status`. `discover` runs the built-in
+adapters and enqueues shared schema tasks, route tasks, and exclusions.
+`--include 'src/**'` scopes discovery on a larger repository, and
+`--include-tests` opts test code back in.
+
+### Claim, draft, and submit
+
+An agent claims a task, reads the returned `source_spans`, drafts a typed
+`DraftFragment`, and submits it under the claim id:
+
+```bash
+nasca next --kind schema --batch 1
+nasca submit fragments/run-summary.json --claim-id "$CLAIM_ID"
+
+nasca next --kind route --batch 1
+nasca submit fragments/get-runs.json --claim-id "$CLAIM_ID"
+```
+
+Each `next` prints a fresh claim id. The schema fragment cites the declaration
+and both properties; the route fragment cites the `.route(...)` line, the
+handler, and one `200` response that `$ref`s `RunSummary`. The
+[Quickstart](./quickstart.mdx) has a complete schema fragment, and
+[Evidence and citations](./evidence-and-citations.mdx) documents the route
+variant and the gate rules.
+
+A clean submission accounts for every proposed element (output trimmed to the
+counts):
+
+```text
+task: route:GET /api/runs
+proposed: 3
+kept: 3
+dropped: 0
+task status: done
+```
+
+If a citation is dropped, the task stays claimed: fix the citation against the
+real source and resubmit with the same claim id.
+
+### Assemble and inspect the evidence
+
+```bash
+nasca assemble
+```
+
+```text
+openapi: <repo>/openapi.yaml
+evidence: <repo>/evidence.json
+paths: 1
+routes: 1
+schemas: 1
+evidence elements: 7
+```
+
+`assemble` is the only writer. `evidence.json` maps each canonical JSON
+Pointer to its grade and citation:
+
+| Pointer | Grade | Citation |
+|---|---|---|
+| `/components/schemas/RunSummary` | `static` | `src/server.rs:4-5` |
+| `/components/schemas/RunSummary/properties/id` | `static` | `src/server.rs:6` |
+| `/components/schemas/RunSummary/properties/seed` | `static` | `src/server.rs:7` |
+| `/paths/GET ~1api~1runs` | `cited` | `src/server.rs:12` |
+| `/paths/GET ~1api~1runs/responses/200` | `cited` | `src/server.rs:16` |
+| `/paths/GET ~1api~1runs/summary` | `inferred` | no citation; parent verified |
+| `/components/schemas/RunSummary/description` | `inferred` | no citation; parent verified |
+
+That is the deliverable Vimanam reads next: a spec whose every structural
+element points back into the source tree.
+
+## 2. Vimanam protects the contract
+
+### Choose the binary
+
+Vimanam is an external binary, not a Rust crate dependency. Nasca hardcodes
+neither its path nor a required version. The CLI selects one in this order:
+
+1. `--vimanam PATH` on `nasca check`;
+2. `NASCA_VIMANAM_BIN`;
+3. `vimanam` resolved through `PATH`.
+
+Over MCP the order is: the `nasca_check` tool's `vimanam` argument (which may
+name only the bare name `vimanam` or the server-configured binary), then
+`nasca mcp --vimanam-bin PATH`, then `NASCA_VIMANAM_BIN`, then `PATH`.
+Vimanam's own documentation is at [vimanam.dev](https://vimanam.dev/).
+
+```bash
+nasca check --vimanam /path/to/vimanam
+NASCA_VIMANAM_BIN=/path/to/vimanam nasca check
+nasca check                      # finds vimanam on PATH
+```
+
+The version is read from the selected binary's `--version` output at run time
+and is only reported. Capability is probed behaviorally: `surface --help` must
+exit `0` and its output must be empty or mention `surface`. Any executable that provides the `surface`
+subcommand and emits Contract v2 JSON can be used, so there is no version
+number to pin. When no compatible binary exists, `check` degrades cleanly
+instead of failing:
+
+```text
+status: degraded
+warning: vimanam binary was not found on PATH; install vimanam with the `surface` subcommand, pass --vimanam PATH, or set NASCA_VIMANAM_BIN (hygiene check skipped)
+spec: <repo>/openapi.yaml
+findings: 0
+requeues enqueued: 0
+```
+
+See [Vimanam configuration](./cli-and-mcp.mdx#vimanam-configuration) for the
+full selection and MCP rules.
+
+### Surface hygiene through nasca check
+
+`nasca check` assembles the spec if needed, runs the selected binary's
+`vimanam surface <spec>`, and turns the findings into requeue tasks. Surface
+findings cover `missing-operation-description`, `unresolved-ref`,
+`missing-response-schema`, and `unused-component-schema`; Nasca appends its own
+type-mismatch and path-template findings when the surface check is ready.
+
+On a first pass where the operation had no summary, the check reported:
+
+```text
+vimanam: 2.7.1
+status: ready
+spec: <repo>/openapi.yaml
+file sha256: <sha256>
+findings: 1
+  missing-operation-description: 1
+requeues enqueued: 1
+```
+
+The requeue is a normal task with the finding attached (payload trimmed):
+
+```bash
+nasca next --kind requeue --batch 1
+```
+
+```json
+{
+  "task_id": "requeue:GET /api/runs",
+  "reason": "missing-operation-description",
+  "pointer": "/paths/GET ~1api~1runs",
+  "element_kind": "operation",
+  "expected": "non-empty summary or description",
+  "observed": "missing",
+  "canonical_task_id": "route:GET /api/runs",
+  "canonical_kind": "route"
+}
+```
+
+The agent adds the summary to the route fragment, resubmits under the requeue
+claim, and reassembles. Re-running the check is clean:
+
+```text
+vimanam: 2.7.1
+status: ready
+spec: <repo>/openapi.yaml
+file sha256: <sha256>
+findings: 0
+requeues enqueued: 0
+```
+
+`nasca check` exits `0` for both a clean and a degraded run; a failed `surface`
+execution or invalid Contract JSON is `check_error` (exit `1`).
+
+### Render the agent skill tree
+
+The same spec can be rendered as an agent-navigable documentation tree:
+
+```bash
+vimanam openapi.yaml --output-mode skill -o ./skill-out
+```
+
+```text
+skill-out/
+├── SKILL.md
+├── index.md
+├── api.md
+├── report.md
+├── endpoints/
+│   ├── index.md
+│   └── get-api-runs-840d1758….md
+├── schemas/
+│   └── index.md
+├── services/
+│   ├── index.md
+│   └── api-c8e5998f….md
+└── .vimanam-manifest.json
+```
+
+`SKILL.md` is a small hub: it names the service and points at the operation,
+schema, and service directories with estimated read costs. An agent loads only
+the pages it needs instead of a single large Markdown document. This is an
+external Vimanam CLI command, not a Nasca MCP tool - Nasca's job ends at the
+spec.
+
+### Review breaking drift
+
+A contract is only useful if a change to it is visible. Suppose the source
+evolves:
+
+```diff
+ pub struct RunSummary {
+     pub id: String,
+-    pub seed: u64,
++    pub ordinal: u64,
+ }
+```
+
+```diff
+ async fn list_runs() -> Json<RunSummary> {
+-    Json(RunSummary { id: "run".to_owned(), seed: 7 })
++    Json(RunSummary { id: "run".to_owned(), ordinal: 7 })
+ }
+```
+
+Keep the previous assembled spec as the baseline, re-draft the requeued tasks,
+and assemble the new one:
+
+```bash
+cp openapi.yaml old.yaml
+# ... verify, claim the requeues, resubmit the fragments, assemble ...
+vimanam diff old.yaml openapi.yaml
+```
+
+```text
+# API Diff: runs-service 0.1.0 → 0.1.0
+
+**Summary:** 0 endpoints added, 0 removed, 1 changed; 1 breaking, 2 non-breaking, 0 to review
+
+## Breaking changes (1)
+
+| Change | Endpoint | Detail |
+|--------|----------|--------|
+| Component schema changed | component `RunSummary` | response `/properties/seed` removed (1 operation) |
+```
+
+`--format json` gives machine-readable output with stable, content-derived
+change ids:
+
+```bash
+vimanam diff old.yaml openapi.yaml --format json > diff.json
+```
+
+Summary of `diff.json` (the full document carries the change records):
+
+```json
+{
+  "operations_added": 0,
+  "operations_removed": 0,
+  "operations_changed": 1,
+  "breaking": 2,
+  "non_breaking": 4,
+  "review": 1
+}
+```
+
+The Markdown report uses legacy counts while the JSON summary uses Contract v2
+verdicts, so the two breaking totals differ: Contract v2 counts the component
+fact and its `surface_changed` alias separately. The ids are stable across
+runs, which is what makes an accept file possible.
+
+`--fail-on-breaking` turns the verdict into an exit code:
+
+```bash
+vimanam diff old.yaml openapi.yaml --fail-on-breaking   # exit 3
+```
+
+Exit `0` means no non-accepted breaking change (review items do not count),
+`1` is an input, write, or `--strict-accept` failure, `2` is a usage error, and
+`3` is a breaking change. Known, intentional changes go in a TOML accept file:
+
+```toml
+[[accept]]
+id = "vc2_fab361569efbb10f2ce888715506c725ae523b4b9590b72c20cea1e408abafe1"
+reason = "RunSummary.seed was renamed to ordinal; the old response field is intentionally gone."
+expires = "2027-06-30"
+```
+
+```bash
+vimanam diff old.yaml openapi.yaml --accept accept.toml --fail-on-breaking   # exit 0
+```
+
+Without `--accept`, `.vimanam/accept.toml` is read from the working directory
+if present, so a committed accept file applies automatically. `--strict-accept`
+exits `1` after writing the report when an entry is expired, stale, or
+scope-mismatched. The accept file records a decision; it does not change the
+spec.
+
+### Dated history
+
+`diff` compares two points. `history` walks the refs between them and emits a
+dated JSON timeline with first-seen refs and per-step summaries:
+
+```bash
+vimanam history --spec openapi.yaml \
+  --from-ref "$OLD_REF" --to-ref "$NEW_REF" \
+  --refs commits > history.json
+```
+
+Summary of `history.json` (the full document carries the per-step timeline):
+
+```json
+{ "steps": 2, "changes": 4, "breaking": 1, "non_breaking": 2, "review": 1 }
+```
+
+| Step | Ref | Commit date (UTC) | Endpoints | Estimated tokens | Changes |
+|---|---|---|---:|---:|---|
+| 0 | `e3ba3989355d` (old) | 2026-12-18T14:02:52Z | 1 | 18 | 0 |
+| 1 | `d9f3bde5e128` (new) | 2026-12-18T14:07:19Z | 1 | 18 | 7 records; summary `breaking: 1`, `non_breaking: 2`, `review: 1` |
+
+`--refs` defaults to `tags`; `commits` walks commits touching the spec, and a
+comma-separated list selects exact refs. `--since YYYY-MM-DD` filters steps by
+target commit date, and `--breaking-only` recomputes each step's summary with
+only breaking changes:
+
+```bash
+vimanam history --spec openapi.yaml \
+  --from-ref "$OLD_REF" --to-ref "$NEW_REF" \
+  --refs commits --breaking-only > history-breaking.json
+# summary: {"steps": 2, "changes": 1, "breaking": 1, "non_breaking": 0, "review": 0}
+```
+
+The timeline only sees commits where the spec itself is tracked, which is why
+the CI gate below compares committed specs.
+
+### Put the gate in CI
+
+The Git-ref form of `diff` compares two revisions of one spec path, so no
+snapshot files are needed:
+
+```bash
+nasca assemble --strict
+nasca check --vimanam "$VIMANAM"
+vimanam diff --from-ref "$BASE_REF" --to-ref "$HEAD_REF" \
+  --spec openapi.yaml --fail-on-breaking
+```
+
+In a pull-request checkout, refs are local Git refs: for example `origin/main`
+and `HEAD`. `nasca assemble --strict` fails with `stale_citations` instead
+of dropping stale elements, so a contract that no longer matches its source
+never reaches the diff. If the accept file is committed at
+`.vimanam/accept.toml`, the last command exits `0` for accepted breaks and `3`
+for everything else.
+
+<Aside type="note" title="Exit codes are the interface">
+`nasca check` exits `0` even when Vimanam is missing or finds problems - the
+findings are work items, not a failed command. `--fail-on-breaking` is the
+command that decides whether a contract change blocks a merge.
+</Aside>
+
+## 3. Keep the contract fresh
+
+`nasca verify` re-checks stored citations against the working tree and writes
+nothing. After the field rename above, before the re-draft:
+
+```text
+checked elements: 7
+valid elements: 5
+stale citations: 2
+  route:GET /api/runs statusCode /paths/GET ~1api~1runs/responses/200: snippetMismatch
+  schema:RunSummary requestField /components/schemas/RunSummary/properties/seed: snippetMismatch
+observed resets: 0
+requeued tasks: route:GET /api/runs, schema:RunSummary
+requeue tasks: requeue:GET /api/runs, requeue:RunSummary
+```
+
+`assemble` performs the same re-verification but writes: stale elements are
+dropped from the sidecar, their tasks are requeued, and everything still valid
+is emitted. That is why the spec is never silently shipped with a stale claim:
+
+```bash
+nasca assemble            # warn, drop, requeue, emit the rest
+nasca assemble --strict   # fail with stale_citations instead
+```
+
+The rest of the loop:
+
+```bash
+nasca probe --plan-from-spec   # write a reviewable probe plan from the spec
+nasca report                   # coverage, drop rate, evidence mix, hygiene, probes
+```
+
+`probe --plan-from-spec` writes `nasca.probe.toml` without contacting a server;
+running the plan against a live service upgrades confirmed elements to
+`observed:N`. See [Live probing](./probing.mdx).
+
+A dedicated `refresh` command is planned. Today the refresh is the requeue
+loop: verify, assemble, claim what went stale, and re-draft it.
+
+## Where each responsibility ends
+
+- **A citation is not a claim.** Nasca proves the span, snippet, and anchor;
+  it does not prove the drafted meaning. See the
+  [trust model](./trust-model.mdx).
+- **Surface is not semantics.** Vimanam checks the shape of the spec -
+  descriptions, refs, response schemas, unused components - not whether the
+  API behaves as documented.
+- **A diff is not a decision.** Vimanam classifies what changed; whether the
+  change is acceptable is a human or team decision recorded in the accept
+  file.
+- **History needs committed specs.** The timeline is built from Git refs, so
+  specs that only exist in a working tree have no dated history.
+- **Hygiene needs a compatible Vimanam.** Without one, `nasca check` reports a
+  degraded warning and exits successfully; Nasca still assembles, verifies,
+  probes, and reports.
+- **An evidence-aware change report is future work.** A later report will join
+  Vimanam's change records to Nasca's evidence
+  ([#107](https://github.com/noemaforge/nasca/issues/107)); today the two
+  outputs are reviewed side by side.
+
+## Related pages
+
+- [Quickstart](./quickstart.mdx) - the complete claim, draft, submit, assemble walkthrough.
+- [CLI and MCP reference](./cli-and-mcp.mdx) - `nasca check`, Vimanam selection, MCP tools, exit codes.
+- [Evidence and citations](./evidence-and-citations.mdx) - grades, the `DraftFragment` contract, gate rules.
+- [Trust model and guarantees](./trust-model.mdx) - what each layer promises and does not.
+- [Live probing](./probing.mdx) - probe plans, the localhost lock, reconciliation.
+- [Kindread benchmark](./benchmarks/kindread.mdx#drift) - measured hygiene and two-commit drift with real ids.
+- [Home Assistant benchmark](./benchmarks/home-assistant.mdx) - a second measured hygiene run.
+- [Benchmarks](./benchmarks/index.mdx) - method and commits for every measured run.
+- [README](../README.md) - the one-paragraph summary of the Nasca/Vimanam split.

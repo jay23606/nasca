@@ -14,6 +14,7 @@ const contentDocs = join(siteRoot, 'src/content/docs');
 const pages = [
   'installation.mdx',
   'quickstart.mdx',
+  'nasca-and-vimanam.mdx',
   'setup-guides.mdx',
   'evidence-and-citations.mdx',
   'adapters.mdx',

@@ -1304,7 +1304,7 @@ vimanam diff --from-ref OLD --to-ref NEW --spec openapi.yaml
 vimanam history --from-ref OLD --to-ref NEW --spec openapi.yaml
 ```
 
-The last two are the Vimanam 2.7.x Git-ref forms. `--fail-on-breaking` exits
+The last two are Vimanam's Git-ref forms (the version is read dynamically; no version is required). `--fail-on-breaking` exits
 `3` on breaking changes, `--accept FILE` (or `.vimanam/accept.toml`) accepts
 known changes, and `--refs commits` walks commits touching the spec rather
 than the default tag timeline. Nasca remains useful standalone without any
@@ -1312,6 +1312,7 @@ Vimanam binary installed.
 
 ## Related pages
 
+- [Nasca + Vimanam workflow](./nasca-and-vimanam.mdx)
 - [Quickstart](./quickstart.mdx)
 - [README](../README.md)
 - [Kindread benchmark](./benchmarks/kindread.mdx) and

@@ -292,6 +292,7 @@ The documentation pages below are published at **[vimanam.dev/nasca](https://vim
 - **[Installation](https://vimanam.dev/nasca/installation/)** — `cargo install nasca --locked` from crates.io, source builds from the public repository or a local clone, and which prebuilt binaries each release ships; shell completions are not available yet.
 - **[Agent setup guides](https://vimanam.dev/nasca/setup-guides/)** — connect the stdio MCP server to Claude Code, Codex, Cursor, or OpenCode: exact config files, JSON/TOML snippets, verification, first prompt, and troubleshooting.
 - **[Quickstart](https://vimanam.dev/nasca/quickstart/)** — install `nasca` and take a small axum fixture from `init` to `assemble` and `report`.
+- **[Nasca + Vimanam workflow](https://vimanam.dev/nasca/nasca-and-vimanam/)** — one repository end to end: Nasca creates the contract, then Vimanam checks its surface, renders a skill tree, and classifies breaking drift across dated history.
 - **[CLI and MCP reference](https://vimanam.dev/nasca/cli-and-mcp/)** — every subcommand, global flag, JSON payload shape, exit code, MCP tool and prompt, and workspace lifecycle rule.
 - **[Evidence and citations](https://vimanam.dev/nasca/evidence-and-citations/)** — evidence grades, the `DraftFragment` contract, citation gate rules 1-5, drop accounting, and the `evidence.json` sidecar.
 - **[Trust model and guarantees](https://vimanam.dev/nasca/trust-model/)** — what each layer (citations, semantic checks, probing, re-verification, Lean models) guarantees and does not, with every guarantee linked to a test or proof, plus the known limitations.
@@ -468,8 +469,11 @@ vimanam diff --from-ref OLD --to-ref NEW --spec openapi.yaml
 vimanam history --from-ref OLD --to-ref NEW --spec openapi.yaml
 ```
 
-The last two are the Vimanam 2.7.x Git-ref forms; `--fail-on-breaking` exits
-3 on breaking changes, and `--refs commits` walks commits touching the spec.
+The last two are the Git-ref forms of `diff` and `history`;
+`--fail-on-breaking` exits 3 on breaking changes, and `--refs commits` walks
+commits touching the spec. The
+[Nasca + Vimanam workflow](https://vimanam.dev/nasca/nasca-and-vimanam/) page
+walks the combined loop end to end, including the accept file and the CI gate.
 
 ## Installation, status, and license
 
