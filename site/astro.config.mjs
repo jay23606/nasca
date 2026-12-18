@@ -64,7 +64,7 @@ export default defineConfig({
     starlight({
       title: 'Nasca',
       description:
-        'Generate a citation-backed OpenAPI 3.1.0 spec and evidence.json sidecar from source code with a deterministic Rust core and a zero-LLM CLI and MCP server.',
+        'Generate evidence-backed OpenAPI 3.1 contracts from source code. Deterministic citation verification, live probing, and Lean 4 models. CLI + MCP.',
       favicon: '/favicon.svg',
       logo: {
         src: './src/assets/nasca-mark.svg',

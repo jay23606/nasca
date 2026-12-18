@@ -7,20 +7,183 @@
 [![crates.io](https://img.shields.io/crates/v/nasca.svg)](https://crates.io/crates/nasca)
 [![Release](https://img.shields.io/github/v/release/noemaforge/nasca)](https://github.com/noemaforge/nasca/releases)
 
-**Nasca draws the lines on the ground; Vimanam flies over them.**
+**OpenAPI you can trace back to the code.**
 
-Point Nasca at a codebase with no API spec and get an **OpenAPI 3.1.0**
-document plus an `evidence.json` sidecar where every operation, parameter,
-schema, field, status code, header, and security requirement cites the
-`file:line` it came from. Most codebases have real HTTP APIs but no
-machine-readable contract; hand-written specs drift from the source, and
-model-generated OpenAPI cannot be trusted without provenance. Nasca keeps
-`nasca` free of model calls: your coding agent drafts typed `DraftFragment`
-JSON over MCP or CLI, while a deterministic Rust core verifies every
-citation, drops anything that fails, and emits the OpenAPI document itself.
+_Nasca draws the lines on the ground; Vimanam flies over them._
+
+Give your coding agent a repository. Nasca turns its understanding into an
+OpenAPI 3.1 contract, verifies source citations, and records what has been
+confirmed at runtime. No model calls inside Nasca. No API key required by the
+binary.
+
+You inherited a service with real HTTP routes and no API spec — or one nobody
+trusts any more. Routes hide in framework registration calls, request and
+response shapes are spread across handlers and shared types, and the only
+contract is the code. Hand-writing OpenAPI means re-reading all of it and
+letting it drift; asking a model to write it produces a plausible document
+with no provenance. Nasca lets your coding agent do the reading and drafting,
+then checks every claim against the repository with a deterministic Rust core
+before anything is emitted.
 
 Read the **[Nasca documentation](https://vimanam.dev/nasca/)** for the
 quickstart, the CLI and MCP reference, and the measured benchmarks.
+
+## Why Nasca
+
+1. **Bring your own agent.** `nasca` has no model client. Your agent claims a
+   task, reads its `source_spans`, and submits typed `DraftFragment` JSON over
+   stdio MCP (`nasca mcp --repo .`) or the CLI: `nasca next --kind schema
+   --batch 1`, then `nasca submit - --claim-id "$CLAIM_ID" < fragment.json`.
+2. **Trace every structural claim.** Every operation, parameter, schema,
+   field, status code, header, and security requirement is recorded in
+   `evidence.json` under a canonical JSON Pointer with the `file:line` it came
+   from. Example: `/components/schemas/RunSummary/properties/seed` cites
+   `src/server.rs:7`.
+3. **Reject unsupported drafts.** The citation gate checks repository
+   confinement, line range and the 16-line span cap, verbatim snippets,
+   comment stripping, and element anchors, and accounts for every element as
+   `proposed = kept + dropped`. Example: Kindread proposed 1,976 elements,
+   kept 1,970, and dropped 6 (0.30%, 30 basis points), all `anchorMismatch`;
+   each was fixed and resubmitted under the same claim.
+4. **Verify against reality.** `nasca probe` runs an explicit TOML plan under
+   a localhost lock (a remote host needs both `--allow-remote` and
+   `--confirm-remote`), upgrades confirmed elements to `observed:N` while
+   keeping their citations, and requeues mismatches instead of silently
+   upgrading them. Example: Kindread probed 7 of 25 operations across 2 runs
+   and moved 257 of 1,970 elements to `observed:1`.
+5. **Keep contracts current.** `nasca assemble` re-verifies before writing,
+   `nasca verify` re-checks stored elements against the working tree and
+   reports stale or relocated citations, observed resets, and tasks to
+   requeue, and Vimanam `diff` catches breaking changes downstream. Example:
+   changing `pub seed: u64` to `pub seed: u32` makes the seed citation stale
+   with `snippetMismatch` and requeues `RunSummary` (shown below).
+
+## What traceable output looks like
+
+Captured from a real run of the quickstart fixture with `nasca 0.1.0`:
+`init`, `discover`, one schema fragment and one route fragment through
+`next`/`submit`, then `assemble`. The source and YAML blocks are the raw files;
+the evidence table lists every element in the sidecar.
+
+### Source
+
+`src/server.rs` (the citations below point at these line numbers):
+
+```rust
+use axum::{Router, routing::get, Json};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct RunSummary {
+    pub id: String,
+    pub seed: u64,
+}
+
+pub fn build() -> Router {
+    Router::new()
+        .route("/api/runs", get(get_runs))
+        .route_service("/operator", ServeFile::new("operator.html"))
+}
+
+async fn get_runs() -> Json<RunSummary> {
+    let summary = RunSummary { id: "run".to_owned(), seed: 7 };
+    Json(summary)
+}
+```
+
+### Generated OpenAPI
+
+`openapi.yaml`:
+
+```yaml
+openapi: "3.1.0"
+info:
+  title: "fixture"
+  version: "0.1.0"
+paths:
+  "/api/runs":
+    get:
+      summary: "List simulation runs."
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/RunSummary"
+components:
+  schemas:
+    RunSummary:
+      type: "object"
+      description: "Summary metadata for a run."
+      required:
+        - "id"
+        - "seed"
+      properties:
+        id:
+          type: "string"
+        seed:
+          type: "integer"
+```
+
+### Evidence
+
+`evidence.json`, one row per element:
+
+| JSON Pointer | Grade | Citation |
+|---|---|---|
+| `/components/schemas/RunSummary` | `static` | `src/server.rs:5` |
+| `/components/schemas/RunSummary/description` | `inferred` | no citation; kept because its parent verified |
+| `/components/schemas/RunSummary/properties/id` | `static` | `src/server.rs:6` |
+| `/components/schemas/RunSummary/properties/seed` | `static` | `src/server.rs:7` |
+| `/paths/GET ~1api~1runs` | `cited` | `src/server.rs:12` |
+| `/paths/GET ~1api~1runs/responses/200` | `cited` | `src/server.rs:18` |
+| `/paths/GET ~1api~1runs/summary` | `inferred` | no citation; kept because its parent verified |
+
+`nasca report` for the same run: `drop rate: dropped=0 kept=7 proposed=7
+(0 bp)`.
+
+### When the source changes
+
+Change one line of source after assembly:
+
+```diff
+ pub struct RunSummary {
+     pub id: String,
+-    pub seed: u64,
++    pub seed: u32,
+ }
+```
+
+`nasca verify` re-checks every stored element against the working tree:
+
+```text
+$ nasca verify
+checked elements: 7
+valid elements: 6
+stale citations: 1
+  schema:RunSummary requestField /components/schemas/RunSummary/properties/seed: snippetMismatch
+observed resets: 0
+requeued tasks: schema:RunSummary
+requeue tasks: requeue:RunSummary
+```
+
+The stale element is not silently shipped: `assemble` re-verifies too, drops
+it from the emitted spec, records it in `drops`, and leaves
+`requeue:RunSummary` for the agent. `--strict` turns the same condition into a
+`stale_citations` failure instead, and a relocated citation updates to its new
+lines while resetting `observed:N` to `cited`.
+
+## Trust boundary: Lean 4 proofs
+
+The deterministic core is mirrored by Lean 4.37.0 proofs (no Mathlib) under
+[`formal/`](formal/README.md) for evidence, citations, discovery, merge, and
+probing: theorem table, model boundaries, axiom audit, and check commands. The
+committed differential oracle vectors replay under
+`cargo test --lib formal_oracle`, so the Rust core that ships stays tied to the
+models that were proved. See [Nasca ❤️
+Lean](https://vimanam.dev/nasca/nasca-hearts-lean/) for the rendered theorem
+table and model boundaries.
 
 ## Install
 
@@ -167,8 +330,10 @@ Baseline numbers below were measured before the issue #86 test-code exclusion
 and `x-static-fallback` policy change; current default discovery re-verifies
 24 production route tasks (23 ordinary operations + the `GET /*` fallback
 task; no test-fixture `POST /chat/completions`) with `exclusions_by_reason`
-`route_service: 2, test_code: 52`. See the benchmark annotation for details
-and `--include-tests` opt-in.
+`route_service: 2, test_code: 52`. Post-#90 reachable-schema selection also
+parks unreachable schemas: 156 discovered, 107 reachable and enqueued, 49
+parked; `--schemas all` restores 156 enqueued. See the benchmark annotation for
+details and `--include-tests` opt-in.
 
 | Metric | Result (baseline, pre-#86, except as noted) |
 |---|---|
@@ -198,12 +363,13 @@ Full report: [Home Assistant benchmark](https://vimanam.dev/nasca/benchmarks/hom
 
 | Metric | Result |
 |---|---|
-| Routes | 7 canonical route tasks done out of 9 route tasks (2 `mounted_router_unresolved` exclusions; 4 `test_code` files skipped) |
-| Schemas | 9 TypeScript interfaces discovered and drafted (`static`); 0 parked |
-| Citation-gate drops | proposed 59; kept 59; dropped 0 (0 basis points) |
-| Evidence mix | 45 `static`, 14 `cited`, 0 `inferred`, 0 `observed` |
-| Verification | `nasca verify`: 59/59 elements valid, 0 stale |
-| Caveat | Cross-file router factory mounts are excluded rather than guessed; local router paths are discovered without mount prefixes; route drafts are minimal status-only responses |
+| Routes | `routes_enqueued: 9`, `exclusions: 0`, `exclusions_by_reason.test_code: 4`; report route coverage 9 done / 9 total, 0 excluded, 0 pending, 0 claimed |
+| Schemas | 9 TypeScript interfaces discovered and enqueued (`schemas_discovered: 9`, `schemas_enqueued: 9`, `schemas_parked: 0`); `schema_fallback_all: true` with 9 unknown-seed routes |
+| Citation-gate drops | proposed 63; kept 63; dropped 0 (0 basis points); 18 submission attempts, 0 retries required |
+| Evidence mix | 45 `static`, 18 `cited`, 0 `inferred`, 0 `observed` (63 report elements) |
+| Assembly | `paths: 6`, `operations: 9`, `schemas: 9`, `evidence_elements: 63`; `openapi.yaml` 3,770 bytes (191 lines), `evidence.json` 13,092 bytes (514 lines) |
+| Verification | `nasca verify --json`: 63 checked, 63 valid, 0 stale, 0 observed resets, 0 requeued |
+| Caveat | Mount resolution is static and bounded; dynamic prefixes, computed factories, and package imports stay fail-closed. Paths in this run use Express `/:id` syntax; route drafts are minimal (operation, handler fallback, status-only response; no request bodies, parameters, or `$ref`s) |
 
 Full report: [Express benchmark](https://vimanam.dev/nasca/benchmarks/express/)
 
@@ -239,9 +405,9 @@ Full report: [Express benchmark](https://vimanam.dev/nasca/benchmarks/express/)
 
 ## Honest limits
 
-- **Early development.** Built-in discovery covers Rust `axum` and Python Home
-  Assistant views; other frameworks need the citation-gated `register-route`
-  fallback and agent drafting.
+- **Early development.** Built-in discovery covers Rust `axum`, Python Home
+  Assistant views, and Express; other frameworks need the citation-gated
+  `register-route` fallback and agent drafting.
 - **The binary never drafts text itself.** You need an MCP-capable agent (or
   hand-written fragments) to fill tasks; Nasca verifies and emits.
 - **Discovery is heuristic.** Some registrations are excluded (for example
@@ -269,13 +435,6 @@ vimanam history --from-ref OLD --to-ref NEW --spec openapi.yaml
 
 The last two are the Vimanam 2.7.x Git-ref forms; `--fail-on-breaking` exits
 3 on breaking changes, and `--refs commits` walks commits touching the spec.
-
-## Formal verification
-
-[`formal/README.md`](formal/README.md) documents the Lean 4.37.0 proofs (no
-Mathlib) mirroring `src/core/` for evidence, citations, discovery, merge, and
-probing: theorem table, model boundaries, axiom audit, and check commands.
-Committed oracle vectors replay under `cargo test --lib formal_oracle`.
 
 ## Installation, status, and license
 

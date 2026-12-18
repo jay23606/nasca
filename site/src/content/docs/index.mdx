@@ -1,11 +1,11 @@
 ---
-title: "Citation-backed OpenAPI 3.1.0"
-description: "Generate a citation-backed OpenAPI 3.1.0 spec and evidence.json sidecar from source code with a deterministic Rust core and a zero-LLM CLI and MCP server."
+title: "OpenAPI you can trace back to the code"
+description: "Generate evidence-backed OpenAPI 3.1 contracts from source code. Deterministic citation verification, live probing, and Lean 4 models. CLI + MCP."
 template: splash
 editUrl: https://github.com/noemaforge/nasca/edit/main/site/src/content/docs/index.mdx
 hero:
-  title: "Nasca"
-  tagline: "Draw the lines on the ground: point Nasca at a codebase with no API spec and get an OpenAPI 3.1.0 document plus an evidence.json sidecar where every element cites the file:line it came from."
+  title: "OpenAPI you can trace back to the code."
+  tagline: "Nasca draws the lines on the ground; Vimanam flies over them."
   actions:
     - text: "Quickstart"
       link: "/nasca/quickstart/"
@@ -20,17 +20,24 @@ import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 import InstallSwitcher from '../../components/InstallSwitcher.astro';
 import Mermaid from '../../components/Mermaid.astro';
 
+Give your coding agent a repository. Nasca turns its understanding into an
+OpenAPI 3.1 contract, verifies source citations, and records what has been
+confirmed at runtime. No model calls inside Nasca. No API key required by the
+binary.
+
+You inherited a service with real HTTP routes and no API spec — or one nobody
+trusts any more. Routes hide in framework registration calls, request and
+response shapes are spread across handlers and shared types, and the only
+contract is the code. Hand-writing OpenAPI means re-reading all of it and
+letting it drift; asking a model to write it produces a plausible document
+with no provenance. Nasca lets your coding agent do the reading and drafting,
+then checks every claim against the repository with a deterministic Rust core
+before anything is emitted.
+
 <div class="nasca-meta not-content">
   <span class="nasca-pill">v0.1.0</span>
   <span>Rust 1.96+ · OpenAPI 3.1.0 · CLI + stdio MCP · zero LLM calls in the binary</span>
 </div>
-
-Most codebases have real HTTP APIs but no machine-readable contract;
-hand-written specs drift from the source, and model-generated OpenAPI cannot
-be trusted without provenance. Nasca keeps `nasca` free of model calls: your
-coding agent drafts typed `DraftFragment` JSON over MCP or CLI, while a
-deterministic Rust core verifies every citation, drops anything that fails,
-and emits the OpenAPI document itself.
 
 <div class="nasca-metric-strip not-content">
   <div class="nasca-metric-cell">
@@ -69,10 +76,96 @@ and emits the OpenAPI document itself.
   />
   <LinkCard
     title="Benchmarks"
-    description="Measured end-to-end runs on Kindread and the Home Assistant core REST API, from discovery through probing."
+    description="Measured end-to-end runs on Kindread, the Home Assistant core REST API, and Express, from discovery through probing."
     href="/nasca/benchmarks/"
   />
 </CardGrid>
+
+## Why Nasca
+
+1. **Bring your own agent.** `nasca` has no model client. Point your agent at
+   `nasca mcp --repo .`, or use the CLI: `nasca next --kind schema --batch 1`,
+   then `nasca submit - --claim-id "$CLAIM_ID" < fragment.json`.
+2. **Trace every structural claim.** Every operation, parameter, schema,
+   field, status code, header, and security requirement is a JSON Pointer in
+   `evidence.json` with its `file:line`. Example:
+   `/components/schemas/RunSummary/properties/seed` cites `src/server.rs:7`.
+3. **Reject unsupported drafts.** The citation gate checks repository
+   confinement, line range and the 16-line span cap, verbatim snippets,
+   comment stripping, and element anchors, and accounts for every element as
+   `proposed = kept + dropped`. Example: Kindread proposed 1,976, kept 1,970,
+   dropped 6 (0.30%), all `anchorMismatch`, each fixed under the same claim.
+4. **Verify against reality.** `nasca probe` runs an explicit TOML plan under
+   a localhost lock, upgrades confirmed elements to `observed:N` while keeping
+   their citations, and requeues mismatches instead of silently upgrading
+   them. Example: Kindread probed 7 of 25 operations across 2 runs and moved
+   257 of 1,970 elements to `observed:1`.
+5. **Keep contracts current.** `nasca assemble` re-verifies before writing,
+   `nasca verify` reports stale or relocated citations, observed resets, and
+   tasks to requeue, and Vimanam `diff` catches breaking changes downstream.
+   Example: changing `pub seed: u64` to `pub seed: u32` makes the seed
+   citation stale with `snippetMismatch` and requeues `RunSummary`.
+
+## Trust boundary: Lean 4 proofs
+
+The deterministic core is mirrored by Lean 4.37.0 proofs (no Mathlib) under
+[`formal/`](https://github.com/noemaforge/nasca/blob/main/formal/README.md) for
+evidence, citations, discovery, merge, and probing. The committed differential
+oracle vectors replay under `cargo test --lib formal_oracle`, so the Rust core
+that ships stays tied to the models that were proved. The [Nasca ❤️
+Lean](/nasca/nasca-hearts-lean/) page has the theorem table and model
+boundaries.
+
+## What traceable output looks like
+
+From a real run of the quickstart fixture with `nasca 0.1.0`; the citations
+point at these line numbers.
+
+```rust
+// src/server.rs
+#[derive(Debug, Serialize)]
+pub struct RunSummary {
+    pub id: String,
+    pub seed: u64,
+}
+```
+
+```yaml
+# openapi.yaml (excerpt)
+paths:
+  "/api/runs":
+    get:
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/RunSummary"
+```
+
+| Evidence pointer | Grade | Citation |
+|---|---|---|
+| `/components/schemas/RunSummary/properties/id` | `static` | `src/server.rs:6` |
+| `/components/schemas/RunSummary/properties/seed` | `static` | `src/server.rs:7` |
+| `/paths/GET ~1api~1runs` | `cited` | `src/server.rs:12` |
+| `/paths/GET ~1api~1runs/responses/200` | `cited` | `src/server.rs:18` |
+
+Change one source line and re-check:
+
+```text
+$ nasca verify
+checked elements: 7
+valid elements: 6
+stale citations: 1
+  schema:RunSummary requestField /components/schemas/RunSummary/properties/seed: snippetMismatch
+observed resets: 0
+requeued tasks: schema:RunSummary
+requeue tasks: requeue:RunSummary
+```
+
+The stale element is dropped from the next assembled spec and its task is
+requeued; `--strict` fails with `stale_citations` instead. Relocated citations
+update to their new lines and reset `observed:N` to `cited`.
 
 ## Install
 
@@ -81,20 +174,6 @@ and emits the OpenAPI document itself.
 `nasca` 0.1.0 is on crates.io, and every option above builds from source. The
 [Installation](/nasca/installation/) page covers each one, which prebuilt
 binaries each GitHub release ships, and how to verify the binary.
-
-## Why Nasca
-
-- **Zero LLM calls in the binary.** No model client, no API key.
-- **Deterministic citation gate.** Agents never write raw OpenAPI YAML;
-  `nasca` checks repo-relative `file:line` spans and verbatim snippets, and
-  accounts for every element (`proposed = kept + dropped`).
-- **Evidence sidecar.** `openapi.yaml` stays clean; `evidence.json` maps
-  canonical JSON Pointers to `static`, `cited`, `observed:N`, or `inferred`
-  grades.
-- **Vimanam integration, not a hard dependency.** Optional structural hygiene
-  via a configurable `vimanam` binary; Nasca works standalone without it.
-- **Formal trust boundary.** Lean 4 proofs in `formal/` mirror the pure Rust
-  core, checked by a differential oracle under `cargo test`.
 
 ## How it works
 
@@ -117,13 +196,15 @@ binaries each GitHub release ships, and how to verify the binary.
 
 1. **Init** — `nasca init` creates `.nasca/state.db` (SQLite WAL) and pins
    repo root, git SHA, and detected adapters.
-2. **Discover** — adapters (`rust-axum`, `python-ha`) enqueue shared schema
-   tasks, route tasks, and exclusions; `--include` globs scope large repos.
+2. **Discover** — adapters (`rust-axum`, `python-ha`, `express`) enqueue
+   shared schema tasks, route tasks, and exclusions; `--include` globs scope
+   large repos.
 3. **Next** — claims a batch with a lease, `source_spans`, and the verified
    `$ref` schema index; schemas are claimed before routes.
 4. **Draft and submit** — agents draft typed `DraftFragment` JSON; the
    citation gate verifies repo confinement, range and 16-line span cap
-   (`end_line - start_line <= 15`), verbatim snippet, comment stripping, and element anchors.
+   (`end_line - start_line <= 15`), verbatim snippet, comment stripping, and
+   element anchors.
 5. **Assemble** — the sole emitter writes OpenAPI 3.1.0 `openapi.yaml` and
    `evidence.json` (optional `--inline-evidence` adds `x-evidence`).
 6. **Verify** — `nasca report` summarizes coverage and evidence;
@@ -146,6 +227,11 @@ Every number on the benchmark pages comes from a recorded end-to-end run.
     description="12 of 12 discovered scoped routes covered, 18 schemas, 7 citation-gate drops out of 185 proposed, and 4 elements upgraded by probing."
     href="/nasca/benchmarks/home-assistant/"
   />
+  <LinkCard
+    title="Express (demo-shop-api)"
+    description="9 schemas and 9 canonical routes, 0 drops out of 63 proposed elements, and 45 static plus 18 cited elements assembled."
+    href="/nasca/benchmarks/express/"
+  />
 </CardGrid>
 
 ## Explore the reference
@@ -154,8 +240,8 @@ Every number on the benchmark pages comes from a recorded end-to-end run.
 - [Quickstart](/nasca/quickstart/) — the complete `init -> discover -> next -> submit -> assemble -> report` walkthrough.
 - [CLI and MCP reference](/nasca/cli-and-mcp/) — commands, payloads, MCP tools and the `nasca_spec_repo` prompt.
 - [Evidence and citations](/nasca/evidence-and-citations/) — grades, gate rules, drop accounting, sidecar.
-- [Framework adapters](/nasca/adapters/) — `rust-axum`, `python-ha`, plugin contract, fallback register-route.
+- [Framework adapters](/nasca/adapters/) — `rust-axum`, `python-ha`, `express`, plugin contract, fallback register-route.
 - [Live probing](/nasca/probing/) — probe plan schema, localhost lock, reconciliation, sanitization.
-- [Benchmarks](/nasca/benchmarks/) — method, repo commits, what "observed" means, and the Kindread and Home Assistant reports.
+- [Benchmarks](/nasca/benchmarks/) — method, repo commits, what "observed" means, and the Kindread, Home Assistant, and Express reports.
 - [Nasca ❤️ Lean](/nasca/nasca-hearts-lean/) — Lean 4 models, theorem table, oracle and drift checks.
 - [Release notes](/nasca/release-notes/v0-1-0/) — what shipped in Nasca 0.1.0.
