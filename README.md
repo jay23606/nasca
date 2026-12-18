@@ -290,6 +290,7 @@ The documentation pages below are published at **[vimanam.dev/nasca](https://vim
 - **[Evidence and citations](https://vimanam.dev/nasca/evidence-and-citations/)** — evidence grades, the `DraftFragment` contract, citation gate rules 1-5, drop accounting, and the `evidence.json` sidecar.
 - **[Trust model and guarantees](https://vimanam.dev/nasca/trust-model/)** — what each layer (citations, semantic checks, probing, re-verification, Lean models) guarantees and does not, with every guarantee linked to a test or proof, plus the known limitations.
 - **[Framework adapters](https://vimanam.dev/nasca/adapters/)** — the adapter contract, `rust-axum`, `python-ha`, and `express`, includes and exclusions, and the `register-route` fallback.
+- **[Framework support matrix](https://vimanam.dev/nasca/framework-support/)** — what each adapter discovers, normalizes and excludes, with every cell linked to a test or a documented limit.
 - **[Live probing](https://vimanam.dev/nasca/probing/)** — probe plan TOML, the localhost lock, reconciliation, sanitization, and persistence.
 - **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — method and repo commits, plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)**, **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)**, and **[Express](https://vimanam.dev/nasca/benchmarks/express/)** reports.
 - **[Nasca ❤️ Lean](https://vimanam.dev/nasca/nasca-hearts-lean/)** — Lean 4 models, the differential oracle, drift and axiom checks, and the theorem table.
@@ -403,6 +404,29 @@ Full report: [Express benchmark](https://vimanam.dev/nasca/benchmarks/express/)
 | OpenAPI 3.1.0 + `evidence.json` emission, pointer identity, `$ref` closure | Registers missed or dynamic routes via citation-gated `register-route` |
 | Probe execution, localhost lock, verdict reconciliation, evidence upgrades | Fixes dropped citations under the same claim and responds to probe/hygiene requeues |
 | Vimanam capability probe and `surface` hygiene findings/requeues | Authors probe plans and reviews the final report |
+
+## Framework support
+
+Built-in discovery covers **Rust `axum`**, **Home Assistant (`aiohttp`
+views)** and **Express**; FastAPI and other frameworks use the citation-gated
+`register-route` fallback. The
+[framework support matrix](https://vimanam.dev/nasca/framework-support/) links
+every cell to the test or documented limit behind it.
+
+Summary only: the [full matrix](https://vimanam.dev/nasca/framework-support/) links every cell to its test or documented limit.
+
+| Framework | Routes | Schemas | Nested / cross-file | Test code (#86) | Benchmark |
+|---|---|---|---|---|---|
+| Rust `axum` | ✅ | ✅ `serde` | ⚠️ `.merge` only | ✅ | ✅ [Kindread](https://vimanam.dev/nasca/benchmarks/kindread/) |
+| Home Assistant (`aiohttp`) | ✅ | ✅ `TypedDict` / dataclass / `vol.Schema` | ⚠️ cross-file inheritance | ✅ | ✅ [Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/) |
+| Express | ✅ | ✅ TypeScript interfaces | ✅ cross-file mounts | ✅ | ✅ [Express](https://vimanam.dev/nasca/benchmarks/express/) |
+| FastAPI / other | ⚠️ `register-route` only | ❌ no Pydantic extraction | ❌ | ❌ | ❌ ([#117](https://github.com/noemaforge/nasca/issues/117)) |
+
+Path template normalization (#99) is covered for all three built-in adapters;
+source type checks (#89) are tested for Rust and Python, while Express
+TypeScript metadata is not yet covered by an Express-specific test. Live
+probing is framework-independent. Details and links: [framework support
+matrix](https://vimanam.dev/nasca/framework-support/).
 
 ## Honest limits
 

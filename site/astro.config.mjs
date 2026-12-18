@@ -126,6 +126,7 @@ export default defineConfig({
           items: [
             { label: 'Evidence and citations', slug: 'evidence-and-citations' },
             { label: 'Framework adapters', slug: 'adapters' },
+            { label: 'Framework support matrix', slug: 'framework-support' },
           ],
         },
         {

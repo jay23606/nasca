@@ -1,0 +1,132 @@
+---
+title: "Framework support matrix"
+description: "What each Nasca adapter discovers, normalizes and excludes - every cell linked to the test that proves it or to a documented limit or open issue."
+---
+
+Nasca ships three built-in discovery adapters - `rust-axum`, `python-ha` and
+`express` - plus the citation-gated `register-route` fallback for every other
+framework. This page is the at-a-glance matrix. Every cell is either ✅ backed
+by a test in this repository, or ⚠️/❌ with a documented limit or open issue.
+
+- ✅ - a test exercises it (or a recorded benchmark run exists); the link points at that test or benchmark on `main`.
+- ⚠️ - supported with a limit, or only partly covered; the link points at the
+  limit or issue.
+- ❌ - not supported for this framework; the link points at the documented
+  limit or open issue.
+
+For the adapter contract and scanner details see
+[Framework adapters](./adapters.mdx); for what the citation gate does and does
+not prove see [Trust model and guarantees](./trust-model.mdx).
+
+## Support matrix
+
+| Capability | Rust `axum` | Home Assistant (`aiohttp`) | Express | FastAPI |
+| --- | --- | --- | --- | --- |
+| Route discovery | ✅ [router scanner](https://github.com/noemaforge/nasca/blob/main/src/adapters/rust_axum.rs#L6169) | ✅ [view discovery](https://github.com/noemaforge/nasca/blob/main/src/adapters/python_ha.rs#L3954) | ✅ [routes and handlers](https://github.com/noemaforge/nasca/blob/main/src/adapters/express.rs#L6100) | ⚠️ [register-route fallback](./adapters.mdx#fallback-register-route) only; [#117](https://github.com/noemaforge/nasca/issues/117) proposes an adapter |
+| Schema discovery | ✅ [`serde` structs](https://github.com/noemaforge/nasca/blob/main/src/adapters/rust_axum.rs#L6746) and [enums](https://github.com/noemaforge/nasca/blob/main/src/adapters/rust_axum.rs#L7012) | ✅ [`TypedDict`, dataclass, `vol.Schema`](https://github.com/noemaforge/nasca/blob/main/src/adapters/python_ha.rs#L5187) | ✅ [TypeScript interfaces](https://github.com/noemaforge/nasca/blob/main/src/adapters/express.rs#L6301) | ❌ no Pydantic extraction ([#117](https://github.com/noemaforge/nasca/issues/117)) |
+| Nested / cross-file mounts | ⚠️ [`.merge` scanned, no cross-file expansion](./trust-model.mdx#unresolved-mounts); [`.nest` prefix not applied](./adapters.mdx#route-and-transport-discovery) | ⚠️ [cross-file base classes resolve](https://github.com/noemaforge/nasca/blob/main/src/adapters/python_ha.rs#L4659); [split path/handler excluded](./trust-model.mdx#unresolved-mounts) | ✅ [nested cross-file mounts](https://github.com/noemaforge/nasca/blob/main/src/adapters/express.rs#L6991); [unresolved mounts fail closed](https://github.com/noemaforge/nasca/blob/main/src/adapters/express.rs#L6255) | ❌ no adapter ([#117](https://github.com/noemaforge/nasca/issues/117)) |
+| Path template normalization (#99) | ✅ [axum forms](https://github.com/noemaforge/nasca/blob/main/tests/issue99.rs#L167); [wildcards reported](https://github.com/noemaforge/nasca/blob/main/tests/issue99.rs#L193) | ✅ [aiohttp regex](https://github.com/noemaforge/nasca/blob/main/tests/issue99.rs#L274) | ✅ [Express forms](https://github.com/noemaforge/nasca/blob/main/tests/issue99.rs#L221) | ⚠️ [assembly-time normalization](./adapters.mdx#path-templates-issue-99) of registered paths; no adapter ([#117](https://github.com/noemaforge/nasca/issues/117)) |
+| Source type checks (#89) | ✅ [Rust type mapping](https://github.com/noemaforge/nasca/blob/main/tests/issue89.rs#L459) | ✅ [Python annotations](https://github.com/noemaforge/nasca/blob/main/tests/issue89.rs#L523) | ⚠️ TypeScript metadata is emitted, but there is no Express test ([#100](https://github.com/noemaforge/nasca/issues/100)) | ❌ no schema metadata ([#117](https://github.com/noemaforge/nasca/issues/117)) |
+| Test-code exclusion (#86) | ✅ [axum](https://github.com/noemaforge/nasca/blob/main/src/adapters/rust_axum.rs#L7780) | ✅ [Home Assistant](https://github.com/noemaforge/nasca/blob/main/src/adapters/python_ha.rs#L5807) | ✅ [Express](https://github.com/noemaforge/nasca/blob/main/src/adapters/express.rs#L6450) | ❌ no adapter scanning ([#117](https://github.com/noemaforge/nasca/issues/117)) |
+| Live probing | ✅ [end-to-end probe](https://github.com/noemaforge/nasca/blob/main/src/io/probe_runner.rs#L4225) (framework-independent) | ✅ [end-to-end probe](https://github.com/noemaforge/nasca/blob/main/src/io/probe_runner.rs#L4225) (framework-independent) | ✅ [end-to-end probe](https://github.com/noemaforge/nasca/blob/main/src/io/probe_runner.rs#L4225) (framework-independent; not run in the Express benchmark) | ⚠️ works on an assembled spec, but there is no FastAPI discovery to feed it ([#117](https://github.com/noemaforge/nasca/issues/117)) |
+| Published benchmark | ✅ [Kindread](./benchmarks/kindread.mdx) | ✅ [Home Assistant](./benchmarks/home-assistant.mdx) | ✅ [Express](./benchmarks/express.mdx) | ❌ none; [#117](https://github.com/noemaforge/nasca/issues/117) requires a scored benchmark first |
+
+## Row notes
+
+### Route discovery
+
+All three adapters emit deterministic `AdapterStatic` claims and turn
+unparseable or unanchorable forms into exclusions instead of guessing a route.
+FastAPI has no adapter yet; `nasca register-route` registers one route at a
+time after the citation gate
+([test](https://github.com/noemaforge/nasca/blob/main/tests/cli.rs#L1126)).
+
+### Schema discovery
+
+`rust-axum` reads serde structs and enums; `python-ha` reads `TypedDict`,
+`@dataclass` and `vol.Schema`; `express` reads TypeScript `interface` and
+`type` objects. JSDoc `@typedef` and runtime validators such as zod are not
+interpreted. FastAPI's Pydantic models are not extracted; that is part of
+[#117](https://github.com/noemaforge/nasca/issues/117).
+
+### Nested / cross-file mounts
+
+- **`axum`:** `.merge(...)` is scanned (inline routers included), but a router
+  held in a variable is not expanded across files; it is found by its own file
+  scan and deduplicated by canonical key. `.nest(prefix, router)` is not
+  treated as a mount, so routes inside it keep their local path.
+- **Home Assistant:** there is no mount concept; the closest capability is
+  class inheritance, which resolves base classes across included files. A path
+  declared in one file and a handler inherited from another cannot share one
+  citation span and are excluded rather than mis-cited.
+- **Express:** static import/export bindings, nested `use` mounts and router
+  factories resolve to prefixed paths. Dynamic prefixes, computed factories,
+  package imports and ambiguous exports fail closed as
+  `mounted_router_unresolved` exclusions at the known prefix.
+- **FastAPI:** no mount or router discovery; each route is registered
+  explicitly.
+
+### Path template normalization (#99)
+
+Adapters keep the raw framework spelling as the route identity so anchors
+match source, and the shared normalizer classifies each path. Expressible
+forms (`:id`, `{id}`, `{id:\d+}`, `:id(\d+)`, `<int:id>`) are normalized at
+assembly with regex/converter constraints recorded. Wildcards and optional
+segments become `unsupported_path_template` exclusions. A path registered
+through the fallback is normalized at assembly like every stored route, but
+FastAPI has no adapter to classify it up front.
+
+### Source type checks (#89)
+
+The check compares a drafted schema property's `schema_type` and `required`
+against adapter `property_metadata` for `deterministic_static` schemas. It is
+report-only: the canonical submission still completes and a `type-mismatch`
+finding requeues the schema task. Rust and Python have adapter-specific tests.
+Express TypeScript interfaces carry the same metadata, but no Express test
+exists yet. Pydantic models are not discovered, so there is no FastAPI
+metadata to compare.
+[#101](https://github.com/noemaforge/nasca/issues/101) tracks the semantic
+checks that are still missing (nullability, renames, status codes, swapped
+schemas).
+
+### Test-code exclusion (#86)
+
+Discovery excludes test code by default (`include_tests: false` in
+`DiscoverOptions`) and records every skipped source as a `test_code`
+exclusion.
+`nasca discover --include-tests` (MCP `include_tests: true`) opts back in. The
+classification is heuristic: a mis-classified file can be hidden, and a test
+fixture can still slip in under `--include-tests`.
+
+### Live probing
+
+Probing is framework-independent: `nasca probe` runs an explicit plan against
+a running server and reconciles live responses against already-kept elements
+of the assembled spec, upgrading confirmations to `observed:N` and requeuing
+mismatches. It does not draft new elements and does not care which adapter
+discovered the route. See [Live probing](./probing.mdx) for the plan format,
+localhost lock and reconciliation rules.
+
+## Other adapter differences
+
+- **Transport classification:** `rust-axum` classifies `http`, `sse`,
+  `websocket` and `static_fallback`
+  ([test](https://github.com/noemaforge/nasca/blob/main/src/adapters/rust_axum.rs#L6392));
+  `python-ha` classifies websocket versus HTTP but never SSE
+  ([test](https://github.com/noemaforge/nasca/blob/main/src/adapters/python_ha.rs#L4123));
+  `express` emits `http` for every route
+  ([docs](./adapters.mdx#lexical-scanner-and-route-discovery)); FastAPI has no
+  adapter.
+- **Security hints:** only `python-ha` surfaces a source-derived
+  `requires_auth` hint
+  ([test](https://github.com/noemaforge/nasca/blob/main/src/adapters/python_ha.rs#L4030)).
+  For `axum` and Express, security requirements are drafted and cited by the
+  agent, not discovered.
+
+## Related pages
+
+- [Framework adapters](./adapters.mdx)
+- [Trust model and guarantees](./trust-model.mdx)
+- [Path templates and path parameters](./adapters.mdx#path-templates-issue-99)
+- [Benchmarks](./benchmarks/index.mdx)
+- [README](../README.md)

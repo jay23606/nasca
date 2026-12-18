@@ -380,6 +380,9 @@ repo-relative path). It skips string literals, char literals, comments, and
   Routes in separately defined merged routers are found by their own file
   scans and deduplicated by canonical route key; there is no cross-file
   expansion of a router variable.
+- **`.nest(...)`:** not treated as a mount prefix. Routes inside the nested
+  router are discovered with their local path (for example `/users`, not
+  `/api/users`).
 - **`.route_service(...)`:** excluded with `GET <path>` and reason
   `route_service`.
 - **Unsupported method routers:** a `.route` whose router argument is a
@@ -856,6 +859,7 @@ can never override a deterministic adapter route or emit `observed` evidence.
 
 ## Related pages
 
+- [Framework support matrix](./framework-support.mdx)
 - [Evidence and Citations](./evidence-and-citations.mdx)
 - [Probing](./probing.mdx)
 - [Quickstart](./quickstart.mdx)

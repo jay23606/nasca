@@ -16,6 +16,7 @@ const pages = [
   'quickstart.mdx',
   'evidence-and-citations.mdx',
   'adapters.mdx',
+  'framework-support.mdx',
   'probing.mdx',
   'cli-and-mcp.mdx',
   'nasca-hearts-lean.mdx',
