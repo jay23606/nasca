@@ -301,7 +301,7 @@ The documentation pages below are published at **[vimanam.dev/nasca](https://vim
 - **[Framework adapters](https://vimanam.dev/nasca/adapters/)** — the adapter contract, `rust-axum`, `python-ha`, and `express`, includes and exclusions, and the `register-route` fallback.
 - **[Framework support matrix](https://vimanam.dev/nasca/framework-support/)** — what each adapter discovers, normalizes and excludes, with every cell linked to a test or a documented limit.
 - **[Live probing](https://vimanam.dev/nasca/probing/)** — probe plan TOML, the localhost lock, reconciliation, sanitization, and persistence.
-- **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — method and repo commits, plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)**, **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)**, and **[Express](https://vimanam.dev/nasca/benchmarks/express/)** reports.
+- **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — method and repo commits, plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)**, **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)**, **[Express](https://vimanam.dev/nasca/benchmarks/express/)**, and **[Accuracy](https://vimanam.dev/nasca/benchmarks/accuracy/)** reports.
 - **[Nasca ❤️ Lean](https://vimanam.dev/nasca/nasca-hearts-lean/)** — Lean 4 models, the differential oracle, drift and axiom checks, and the theorem table.
 - **[Release notes](https://vimanam.dev/nasca/release-notes/v0-1-0/)** — what shipped in each release; see also [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -383,6 +383,20 @@ Full report: [Home Assistant benchmark](https://vimanam.dev/nasca/benchmarks/hom
 | Caveat | Mount resolution is static and bounded; dynamic prefixes, computed factories, and package imports stay fail-closed. Paths in this run use Express `/:id` syntax; route drafts are minimal (operation, handler fallback, status-only response; no request bodies, parameters, or `$ref`s) |
 
 Full report: [Express benchmark](https://vimanam.dev/nasca/benchmarks/express/)
+
+### Accuracy (hand-written contracts)
+
+| Metric | Result |
+|---|---|
+| Operations | 16/16 matched by method + normalized path (4 axum, 7 Express, 4 Home Assistant, 1 edge case); precision 1.000 |
+| Parameters | 8/8 matched by name + `in`; requiredness and type agreement 8/8 |
+| Request bodies | 3/3 matched; content type and schema shape agreement 3/3 |
+| Responses | 21/21 response status keys matched; response bodies 9/14 |
+| Schemas | 10/11 component schemas emitted; property presence all expected properties of emitted schemas, TS nullable property 1 type + 1 requiredness miss |
+| Security | 6/8 security requirements matched (framework-default auth has no citable line) |
+| Evidence | 77/79 expected pointers present in `evidence.json`; 96 proposed / 96 kept / 0 dropped |
+
+Full report: [Accuracy benchmark](https://vimanam.dev/nasca/benchmarks/accuracy/)
 
 ## How it works
 

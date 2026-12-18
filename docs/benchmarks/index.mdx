@@ -5,8 +5,8 @@ description: "How the Nasca benchmarks are measured, the repository commits they
 
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-Every number in the Nasca benchmarks comes from a recorded end-to-end run on a
-real repository; nothing is estimated. Three reports are published so far:
+Every number in the Nasca benchmarks comes from a recorded end-to-end run;
+nothing is estimated. Four reports are published so far:
 
 <CardGrid>
   <LinkCard
@@ -23,6 +23,11 @@ real repository; nothing is estimated. Three reports are published so far:
     title="Express (demo-shop-api)"
     href="./express/"
     description="The Express TypeScript adapter on a public API: 9 schemas and 9 canonical routes discovered and drafted under resolved /products, /orders, and /health mounts, 0 drops out of 63 proposed elements, and 45 static plus 18 cited elements assembled."
+  />
+  <LinkCard
+    title="Accuracy (hand-written contracts)"
+    href="./accuracy/"
+    description="Assembled contracts scored against hand-written expected contracts on four fixtures: 16 of 16 operations, 21 of 21 response statuses, 10 of 11 schemas, 6 of 8 security requirements, 3 of 3 request bodies, and 77 of 79 evidence pointers; array wrappers, scalar bodies, parked error schemas, nullability, and framework-default auth are documented misses."
   />
 </CardGrid>
 
@@ -58,6 +63,7 @@ in every run, and the drop rate is `dropped / proposed` in basis points.
 | Kindread (ai-ville) | `ai-ville` at `b2895739f575935fedf0779d819f536673036874` | `nasca 0.1.0`, `noemaforge/nasca` `ae98d2c` | 2.7.1, `noemaforge/vimanam` `main` at `b0cab19` |
 | Home Assistant | `home-assistant/core` at `974e452dfbf6fea1a497b79173a9abb4c988dcf7` | `nasca 0.1.0`, `noemaforge/nasca` `219806a` | 2.7.1, `noemaforge/vimanam` `main` at `b0cab19` |
 | Express (demo-shop-api) | `janikdotzel/demo-shop-api` at `657d83ba73e735e0abe7e417da1580fc66fd2e8f` | `nasca 0.1.0`, issue #98 working tree on `cf51d49` | not run (discovery/drafting/assembly/verify only) |
+| Accuracy fixtures | In-repository fixtures under `tests/fixtures/accuracy/` | `nasca 0.1.1` working tree | not run (in-process pipeline only) |
 
 The Kindread and Home Assistant runs were measured on 2026-12-17; the
 Express run was measured on 2026-12-18 UTC. Vimanam is selected explicitly
@@ -103,6 +109,10 @@ report totals and exclude the extra cited security-scheme element that
 - [Express benchmark](./express.mdx) — TypeScript interface schemas and
   Express route discovery/drafting/assembly, with cross-file router factories
   resolved under their mount prefixes and a before/after comparison.
+- [Accuracy benchmark](./accuracy.mdx) — assembled contracts scored against
+  hand-written expected contracts on four fixtures, with operation, parameter,
+  response, schema, security, and evidence precision/recall and the known
+  misses recorded.
 
 Each report ends with a reproduction section and an honest-limits section.
 Where a number is a limitation of the draft or of discovery, the report says so

@@ -1,0 +1,122 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Run service", "version": "0.3.0" },
+  "paths": {
+    "/api/runs": {
+      "get": {
+        "parameters": [
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer" } },
+          { "name": "cursor", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/RunSummary" }
+                }
+              }
+            }
+          },
+          "401": {}
+        },
+        "security": [{ "bearerAuth": [] }]
+      },
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateRun" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RunSummary" }
+              }
+            }
+          },
+          "401": {}
+        },
+        "security": [{ "bearerAuth": [] }]
+      }
+    },
+    "/api/runs/{id}": {
+      "get": {
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RunSummary" }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorBody" }
+              }
+            }
+          },
+          "401": {}
+        },
+        "security": [{ "bearerAuth": [] }]
+      },
+      "delete": {
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "204": {},
+          "401": {}
+        },
+        "security": [{ "bearerAuth": [] }]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "RunSummary": {
+        "type": "object",
+        "required": ["id", "seed", "createdAt", "tags"],
+        "properties": {
+          "id": { "type": "string" },
+          "seed": { "type": "integer" },
+          "createdAt": { "type": "string" },
+          "tags": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "CreateRun": {
+        "type": "object",
+        "required": ["name", "seed"],
+        "properties": {
+          "name": { "type": "string" },
+          "seed": { "type": "integer" }
+        }
+      },
+      "ListParams": {
+        "type": "object",
+        "properties": {
+          "limit": { "type": "integer" },
+          "cursor": { "type": "string" }
+        }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "required": ["message"],
+        "properties": {
+          "message": { "type": "string" }
+        }
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": { "type": "http", "scheme": "bearer" }
+    }
+  }
+}

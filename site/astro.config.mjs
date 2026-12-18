@@ -155,6 +155,7 @@ export default defineConfig({
             { label: 'Kindread benchmark', slug: 'benchmarks/kindread' },
             { label: 'Home Assistant benchmark', slug: 'benchmarks/home-assistant' },
             { label: 'Express benchmark', slug: 'benchmarks/express' },
+            { label: 'Accuracy benchmark', slug: 'benchmarks/accuracy' },
           ],
         },
       ],
