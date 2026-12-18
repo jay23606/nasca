@@ -61,6 +61,14 @@ Express run was measured on 2026-12-18 UTC. Vimanam is selected explicitly
 (`--vimanam PATH`) in these runs; Nasca does not hardcode a path or version and
 reads the reported version from `--version` at runtime.
 
+Assembled benchmark specs are also validated independently against the
+official OpenAPI 3.1 JSON Schema (`jsonschema` dev-dependency, schema vendored
+from `spec.openapis.org`). At issue #99 validation time only the Express
+assembled spec was present under `.scratch`; its result is recorded in the
+Express report (structurally valid, with path-template findings listed there).
+No assembled spec artifact existed for the Kindread or Home Assistant runs, so
+those reports record no validation result rather than claiming one.
+
 ## What "observed" means
 
 `observed:N` is an evidence grade, not a drafting input. A live probe sends a

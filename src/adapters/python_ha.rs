@@ -122,13 +122,17 @@ use crate::io::citation_reader::{
 
 use super::{
     AdapterDiscovery, AdapterError, AdapterExclusion, AdapterProperty, AdapterRoute, AdapterSchema,
-    DiscoverOptions, FrameworkAdapter, GlobPattern, SecurityHint, route_key,
+    DiscoverOptions, FrameworkAdapter, GlobPattern, SecurityHint,
+    path_template::normalize_path_template, route_key,
 };
 
 const REASON_MISSING_URL: &str = "missing_url";
 const REASON_DYNAMIC_URL: &str = "dynamic_url";
 const REASON_MISSING_METHODS: &str = "missing_methods";
 const REASON_INVALID_URL: &str = "invalid_url";
+/// Route path uses a framework form OpenAPI cannot express faithfully
+/// (wildcard/catch-all); reported instead of inventing a path.
+const REASON_UNSUPPORTED_PATH_TEMPLATE: &str = "unsupported_path_template";
 const REASON_OPERATION_SPAN_CAP: &str = "operation_citation_exceeds_span_cap";
 const REASON_OPERATION_ANCHOR: &str = "operation_anchor_unavailable";
 const REASON_HANDLER_SPAN_CAP: &str = "handler_citation_exceeds_span_cap";
@@ -1937,6 +1941,19 @@ fn collect_view_routes(
                 );
                 continue;
             }
+            // Wildcard/catch-all aiohttp templates cannot be expressed as an
+            // OpenAPI path template; report them instead of inventing a path.
+            let template = normalize_path_template(entry.path);
+            if !template.is_expressible() {
+                push_exclusion(
+                    exclusions,
+                    seen_exclusions,
+                    method.decl.method,
+                    entry.path,
+                    REASON_UNSUPPORTED_PATH_TEMPLATE,
+                );
+                continue;
+            }
             if !handler_fits {
                 push_exclusion(
                     exclusions,
@@ -1985,10 +2002,12 @@ fn collect_view_routes(
                         if let Some(name) = &view.name_attr {
                             route = route.with_view_name(name.clone());
                         }
-                        route = route.with_schema_seeds(
-                            method.decl.schema_seeds.iter().cloned(),
-                            method.decl.schema_seed_unknown,
-                        );
+                        route = route
+                            .with_path_constraints(template.constraints.clone())
+                            .with_schema_seeds(
+                                method.decl.schema_seeds.iter().cloned(),
+                                method.decl.schema_seed_unknown,
+                            );
                         routes.push(route);
                     }
                 }

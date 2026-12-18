@@ -22,6 +22,14 @@
 //! a deterministic FNV-1a identity), so two adapters spelling the same route
 //! as `/api/runs/{id}`, `/api/runs/:id`, and `/api/runs/<id>` collapse to one
 //! route.
+//!
+//! Raw spellings stay the task identity. Before enqueueing, every adapter runs
+//! [`path_template::normalize_path_template`] to classify its path: expressible
+//! forms (`:id`, `{id}`, `{id:\d+}`, `:id(\d+)`, ...) stay raw here and are
+//! normalized when the OpenAPI document is emitted, regex/converter
+//! constraints are recorded on [`AdapterRoute::path_constraints`], and
+//! unexpressible forms (wildcards, optional segments) are reported as
+//! [`AdapterExclusion`]s with reason `unsupported_path_template`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -41,6 +49,16 @@ pub mod fallback;
 pub mod glob;
 pub mod python_ha;
 pub mod rust_axum;
+
+/// Shared path-template normalization (see
+/// [`crate::core::path_template`]); adapters call it to classify each
+/// framework spelling before emitting a route.
+pub mod path_template {
+    pub use crate::core::path_template::{
+        PathTemplate, PathTemplateIssue, REASON_INVALID_PARAMETER, REASON_MODIFIER,
+        REASON_OPTIONAL_PARAMETER, REASON_WILDCARD, normalize_path_template,
+    };
+}
 
 pub use express::ExpressAdapter;
 pub use fallback::{
@@ -150,6 +168,12 @@ pub struct AdapterRoute {
     /// (inline/unknown handler, opaque return type, or unannotated Python
     /// handler), which makes reachable-only schema selection fail open.
     pub schema_seed_unknown: bool,
+    /// Regex/converter constraints recorded while normalizing the route path
+    /// (for example `id -> \d+` for aiohttp `{id:\d+}` or Express
+    /// `:id(\d+)`). Keyed by the normalized parameter name; carried into the
+    /// route task payload so a drafter can express the constraint on the
+    /// parameter schema.
+    pub path_constraints: BTreeMap<String, String>,
 }
 
 impl AdapterRoute {
@@ -175,6 +199,7 @@ impl AdapterRoute {
             view_name: None,
             schema_seeds: Vec::new(),
             schema_seed_unknown: false,
+            path_constraints: BTreeMap::new(),
         }
     }
 
@@ -219,6 +244,13 @@ impl AdapterRoute {
         seeds.dedup();
         self.schema_seeds = seeds;
         self.schema_seed_unknown = unknown;
+        self
+    }
+
+    /// Attach regex/converter constraints recorded while normalizing the path.
+    #[must_use]
+    pub fn with_path_constraints(mut self, constraints: BTreeMap<String, String>) -> Self {
+        self.path_constraints = constraints;
         self
     }
 

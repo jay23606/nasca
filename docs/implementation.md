@@ -209,6 +209,39 @@ pub trait FrameworkAdapter: Send + Sync {
 }
 ```
 
+### Path templates (issue #99)
+
+Adapters report the **raw framework spelling** as the route path (`/users/:id`,
+`/files/*rest`, `/api/raw/{id:\d+}`). That raw spelling stays the task identity
+(`route:GET /users/:id`) so operation anchors keep matching the source text.
+Every adapter runs the shared, pure normalizer
+(`src/core/path_template.rs`, re-exported as `adapters::path_template`) over
+each discovered path before enqueueing it:
+
+| Framework spelling | Normalized template | Recorded |
+|---|---|---|
+| axum 0.7 / Express `:id` | `/users/{id}` | parameter `id` |
+| axum 0.8 / aiohttp `{id}` | `/users/{id}` | parameter `id` |
+| aiohttp `{id:\d+}` | `/users/{id}` | constraint `id -> \d+` |
+| Express `:id(\d+)` | `/users/{id}` | constraint `id -> \d+` |
+| Flask-style `<int:id>` | `/users/{id}` | converter `id -> int` |
+| axum `*rest` / `{*rest}`, Express `*` / `*name` | reported, not normalized | `unsupported_path_template` |
+| Express `:id?` | reported, not normalized | `unsupported_path_template` |
+
+Unsupported forms become [`AdapterExclusion`]s with the stable reason
+`unsupported_path_template` (and the raw path), never an invented path.
+Regex/converter constraints are stored on `AdapterRoute::path_constraints` and
+carried into `RouteTaskPayload.path_constraints` so a drafter can express them
+on the parameter schema; assembly also fills `schema.pattern` from the recorded
+constraint when a matching path parameter omits it - only for regex
+constraints (never converter names like `<int:id>`), only when the regex is
+plausibly ECMA-262, anchored as `^(?:...)$`. Regex parameters
+(`:id(\d+)`, `{id:\d+}`) are deliberately **normalized** rather than excluded:
+OpenAPI can express both the template and the constraint, unlike optional
+segments and wildcards. Assembly performs the actual OpenAPI path
+normalization and the path-parameter enforcement described in §5; a stored
+route that still carries an unsupported form is skipped and requeued there.
+
 ### Built-in v1 Adapters
 
 1. **`rust-axum` (`src/adapters/rust_axum.rs`)** — primary target: **Kindread (`ai-ville`)**
@@ -353,6 +386,53 @@ pub trait FrameworkAdapter: Send + Sync {
 *(Inline object fields are also permitted on `request_body` / `responses` when no shared struct exists — e.g., `serde_json::json!{}` or Python dict literals — with each property carrying its own `citation`, verified as `cited` rather than `static`. A `request_body` must pick exactly one shape: `schema_ref` **or** non-empty inline properties, never both and never neither; a response may pick either shape (never both) or have neither for a status-only entry.)*
 
 *A route `security` requirement may also carry an optional `"header_name"` string (for `api_key` schemes) naming the header that carries the key, e.g. `"header_name": "X-API-Key"`; when absent, the emitter falls back to the scheme `name` as the OpenAPI `apiKey` header name.*
+
+### Path templates and path parameters (issue #99)
+
+OpenAPI 3.1 requires every `{name}` in a path template to have exactly one
+matching `in: path`, `required: true` parameter, and forbids an `in: path`
+parameter the template does not declare. Nasca enforces this on the path it
+actually emits:
+
+- **Raw identity, normalized emission.** A route task keeps the adapter's raw
+  spelling (`route:GET /users/:id`, `:id(\d+)`, ...) so the operation citation
+  still anchors on the source declaration. Assembly normalizes the path with
+  the shared `core::path_template` normalizer (`/users/:id` -> `/users/{id}`,
+  `{id:\d+}` -> `{id}` recording the regex, `:id(\d+)` -> `{id}`) and remaps
+  the stored kept-element pointers from the raw operation base to the
+  normalized base, so `evidence.json` pointers match the emitted
+  `openapi.yaml`. `RouteFragment.task_id` is rewritten to the normalized
+  `route:METHOD /path` for emission only; the canonical task row, requeue
+  finding `task_id`, and `target_key` keep the raw spelling.
+- **One behaviour: skip + requeue, never emit an invalid pair.** A route whose
+  template variables and `in: path` parameters disagree is omitted from
+  `paths` and its canonical task is requeued through the same hygiene-requeue
+  mechanism as other findings (one `requeue:<target_key>` row, terminal rows
+  reopened, payload seeded with the canonical route span so the agent can cite
+  it). `openapi.yaml` therefore only ever contains valid path/parameter pairs.
+  `--strict` continues to govern stale citations only; path findings always
+  skip and requeue.
+- **Finding codes:** `missing-path-parameter` (template variable with no
+  parameter; detail includes any recorded source regex), `undeclared-path-parameter`
+  (`in: path` parameter absent from the template), `duplicate-path-parameter`
+  (same name declared more than once), `unsupported-path-template`
+  (wildcard/optional form), and `duplicate-path-template` (two stored routes
+  normalize to the same `METHOD /path`; all colliding tasks are requeued and
+  none is emitted). The requeue payload's `pointer` is the stored fragment's
+  raw operation base, `element_kind` is `param` (or `operation` for the
+  template findings), and `hygiene_finding` carries the code.
+- **Auto-supply and coercion.** A matching parameter the fragment already
+  declares is consumed by name (no synthetic parameter is invented). An
+  `in: path` parameter drafted `required: false` is coerced to `true`
+  (OpenAPI requires it) rather than flagged, and a recorded regex constraint
+  fills the parameter's `schema.pattern` when the draft omits it.
+- **Second line of defence in the emitter.** `openapi_emit::emit` rejects an
+  unnormalized path (`UnnormalizedPath`), an unexpressible form
+  (`UnsupportedPathTemplate`), and any remaining parameter mismatch
+  (`PathParameterMismatch`), so no caller can write an invalid combination.
+- **Exemption:** the canonical axum static fallback (`transport =
+  static_fallback`, path `/*`) emits under `x-static-fallback`, not `paths`,
+  and is not subject to path-parameter rules.
 
 ### Citation Gate Rules (`src/io/citation_reader.rs`)
 
@@ -559,8 +639,8 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, refresh `claimed_at` with the task's lease, return counts + `task_status` + `lease_expires_at` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
 | Renew claim | `nasca renew --claim-id ID [--lease-secs N]` | `nasca_renew` (`claim_id`, `lease_secs`) | Refresh `claimed_at` for tasks still claimed under `ID`; optional `--lease-secs`/`lease_secs` (`1..=86400`) replaces the TTL; returns `task_ids`, `claimed_at`, `lease_ttl_secs`, `lease_expires_at`; fails with `claim_not_active` when none are claimed |
 | Verify citations | `nasca verify` | — | Re-verify stored kept elements against the working tree without writing; report stale citations, observed resets, and tasks that would be requeued |
-| Assemble spec | `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]` | `nasca_assemble` (`inline_evidence`, `strict`, `out`, `title`, `api_version`, `server` string-or-array, `force`) | Re-verify citations, drop/requeue stale elements by default (fail with `--strict`), refuse foreign `openapi.yaml`/`evidence.json` unless `--force`/`force`, emit OpenAPI 3.1.0 `openapi.yaml` + `evidence.json` with provenance and configured title/version/servers |
-| Hygiene check | `nasca check [--spec PATH] [--vimanam PATH]` | `nasca_check` | Run `vimanam surface`, ingest Contract v2 JSON, enqueue `requeue` tasks |
+| Assemble spec | `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]` | `nasca_assemble` (`inline_evidence`, `strict`, `out`, `title`, `api_version`, `server` string-or-array, `force`) | Re-verify citations, drop/requeue stale elements by default (fail with `--strict`), skip/requeue routes with path-template or path-parameter findings (`path_findings`), refuse foreign `openapi.yaml`/`evidence.json` unless `--force`/`force`, emit OpenAPI 3.1.0 `openapi.yaml` + `evidence.json` with provenance and configured title/version/servers |
+| Hygiene check | `nasca check [--spec PATH] [--vimanam PATH]` | `nasca_check` | Run `vimanam surface`, ingest Contract v2 JSON, append local `type-mismatch` and path-template findings, enqueue `requeue` tasks |
 | Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`; `nasca probe --plan-from-spec [--out PATH] [--force]` | `nasca_probe` (`config`, `allow_remote`, `confirm_remote`, `check_unauthenticated`, `timeout_secs`; or `plan_from_spec`, `out`, `force`) | Execute probe plan, persist `probe_runs`, upgrade kept `cited`/`static` → `observed(n)`, enqueue mismatches; `--plan-from-spec`/`plan_from_spec: true` instead generates a `nasca.probe.toml` skeleton from the assembled spec (mutually exclusive with plan execution; existing output fails with `output_exists` unless forced) |
 | Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene & probe stats |
 | MCP server | `nasca mcp [--repo PATH] [--allow-remote-probes] [--vimanam-bin PATH]` | *(server entrypoint)* | Serve tools and the `nasca_spec_repo` MCP prompt over `rmcp` stdio |
@@ -652,7 +732,13 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
   `strict`, `out` (confined to the configured root like `spec`), `title`,
   `api_version`, `server` (a single URL string or an array), and `force`.
   Foreign files in the target output directory fail with `foreign_output`;
-  invalid server URLs fail with `invalid_server_url`. A missing or incompatible `vimanam` returns a
+  invalid server URLs fail with `invalid_server_url`. The `AssembleResult`
+  optionally carries `path_findings` (skipped/requeued routes with
+  `missing-path-parameter`, `undeclared-path-parameter`,
+  `duplicate-path-parameter`, or `unsupported-path-template`) and
+  `path_requeue_task_ids`; route claim payloads carry `path_constraints` when
+  an adapter recorded a regex/converter constraint (for example aiohttp
+  `{id:\d+}`). A missing or incompatible `vimanam` returns a
   successful structured result with `status.state = "degraded"` and no
   requeues; a missing explicit spec returns `io_error`, and surface/parse
   failures return `check_error`. Both CLI and MCP
@@ -777,6 +863,7 @@ Nasca integrates with the external **Vimanam** CLI through runtime capability pr
      Findings are sorted deterministically by `(kind, task_id, pointer, element_kind, detail)` and deduplicated by `(kind, task_id, pointer)` (`dedup_key = "<kind>|<task_id>|<pointer>"`).
    - **Requeue mapping:** One `requeue:<target_key>` task per distinct affected canonical `route:...`/`schema:...` task. Findings for a task are sorted by `(kind, pointer, element_kind, detail)`; the first is representative and its `kind` becomes both `RequeuePayload.reason` and `hygiene_finding`. `canonical_task_id`, `canonical_kind` (`route`/`schema`), `pointer`, `element_kind`, `expected`, and `observed` come from that finding; `http_status`/`response_json` are `None`; canonical task source spans/schema index (and schema `source_kind`) are copied when the task row exists. Existing terminal (`done`/`excluded`) requeue rows reopen to `pending` with lease cleared; pending/claimed rows keep status and lease. `CheckResult` is serialized identically by CLI `--json` and MCP.
    - **Local `type-mismatch` findings (issue #89):** when the surface check is ready, `App::check` also appends `type-mismatch` findings re-derived read-only from stored verified schema fragments versus canonical schema task `property_metadata` (one per mismatching property; same requeue grouping/reopen semantics). Clean degradation stays zero-findings/zero-requeues.
+   - **Local path-template findings (issue #99):** when the surface check is ready, `App::check` also appends `missing-path-parameter`, `undeclared-path-parameter`, `duplicate-path-parameter`, `duplicate-path-template`, and `unsupported-path-template` findings re-derived read-only from stored verified route fragments (same requeue grouping/reopen semantics, canonical raw route task id/target key, pointer at the stored raw operation base). Surface-derived findings for the normalized spec path (`/users/{id}`) are mapped back to the stored raw route identity (`route:GET /users/:id`, `/paths/GET ~1users~1:id`) before requeueing, so `canonical_task_id` names a real task row and its source spans are copied. Assembly derives the same findings, skips the affected operations, and enqueues the requeues in its apply transaction; the emitter independently rejects any invalid path/parameter pair.
    - **Real-binary integration test:** `tests/vimanam_real_binary.rs` runs `App::check` against a real `vimanam` binary selected by the `NASCA_TEST_VIMANAM_BIN` environment variable (never a hardcoded path or expected version). When the variable is unset or blank the test returns early as a skipped pass; when set it asserts ready status, a non-empty dynamically parsed version, a `missing-operation-description` finding for a bare operation, and at least one hygiene requeue. CI runs the test suite without `NASCA_TEST_VIMANAM_BIN` set (so this test is a skipped pass); real-binary verification is run locally with `NASCA_TEST_VIMANAM_BIN=<path-to-vimanam> cargo test --locked`.
 3. **Downstream deliverables (external `vimanam` CLI commands, not Nasca tools):**
    - **Agent skill tree (`#239`):** `vimanam openapi.yaml --output-mode skill -o ./<skill-out>` writes an agent-navigable `SKILL.md` tree into that output directory from Nasca's verified spec (for example `-o ./ha-skill` for the Home Assistant skill). It uses the same configured `vimanam` binary as `nasca check` (explicit `--vimanam` / MCP `vimanam` argument > `NASCA_VIMANAM_BIN` > `PATH`); Nasca does not hardcode its path or version.

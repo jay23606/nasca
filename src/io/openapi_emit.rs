@@ -157,6 +157,7 @@ use crate::core::fragment::{
     Citation, FragmentError, ParameterDraft, ParameterLocation, PropertyDraft, RequestBodyDraft,
     ResponseDraft, RouteFragment, SchemaFragment, SchemaType, SecurityDraft, SourceKind,
 };
+use crate::core::path_template::normalize_path_template;
 use crate::io::citation_reader::VerifiedElement;
 pub use crate::io::pointer::security_scheme_pointer;
 use crate::io::pointer::{
@@ -444,6 +445,40 @@ pub enum EmitError {
         /// Human-readable reason.
         reason: String,
     },
+    /// A route path still uses framework path syntax or a form OpenAPI cannot
+    /// express (wildcard/catch-all, optional segment).
+    UnsupportedPathTemplate {
+        /// Canonical pointer of the operation.
+        pointer: String,
+        /// The unexpressible path.
+        path: String,
+        /// The reported forms with their reasons.
+        forms: Vec<String>,
+    },
+    /// A route path was not normalized before emission (`:id`,
+    /// `{id:\d+}`, ...).
+    UnnormalizedPath {
+        /// Canonical pointer of the operation.
+        pointer: String,
+        /// The path as supplied.
+        path: String,
+        /// The OpenAPI template it normalizes to.
+        normalized: String,
+    },
+    /// A path template variable has no matching `in: path` parameter, or an
+    /// `in: path` parameter is undeclared or duplicated.
+    PathParameterMismatch {
+        /// Canonical pointer of the operation.
+        pointer: String,
+        /// The normalized path template.
+        path: String,
+        /// Template variables with no matching parameter.
+        missing: Vec<String>,
+        /// `in: path` parameter names the template does not declare.
+        undeclared: Vec<String>,
+        /// `in: path` parameter names declared more than once.
+        duplicate: Vec<String>,
+    },
 }
 
 impl fmt::Display for EmitError {
@@ -476,6 +511,42 @@ impl fmt::Display for EmitError {
             }
             Self::InvalidServerUrl { url, reason } => {
                 write!(f, "invalid server URL {url:?}: {reason}")
+            }
+            Self::UnsupportedPathTemplate {
+                pointer,
+                path,
+                forms,
+            } => write!(
+                f,
+                "unsupported path template {path:?} at {pointer}: {}",
+                forms.join(", ")
+            ),
+            Self::UnnormalizedPath {
+                pointer,
+                path,
+                normalized,
+            } => write!(
+                f,
+                "path {path:?} at {pointer} is not normalized; emit {normalized:?}"
+            ),
+            Self::PathParameterMismatch {
+                pointer,
+                path,
+                missing,
+                undeclared,
+                duplicate,
+            } => {
+                write!(f, "path parameter mismatch for {path:?} at {pointer}")?;
+                if !missing.is_empty() {
+                    write!(f, "; missing: {}", missing.join(", "))?;
+                }
+                if !undeclared.is_empty() {
+                    write!(f, "; undeclared: {}", undeclared.join(", "))?;
+                }
+                if !duplicate.is_empty() {
+                    write!(f, "; duplicate: {}", duplicate.join(", "))?;
+                }
+                Ok(())
             }
         }
     }
@@ -1088,6 +1159,64 @@ impl Emitter<'_> {
         Ok(Yaml::Map(entries))
     }
 
+    /// Enforce that a non-fallback operation path is a normalized OpenAPI
+    /// template whose `{name}` variables match exactly one `in: path`
+    /// parameter each, with no undeclared or duplicated path parameters.
+    fn validate_route_path(&self, route: &RouteFragment, pointer: &str) -> Result<(), EmitError> {
+        let template = normalize_path_template(&route.path);
+        if !template.is_expressible() {
+            return Err(EmitError::UnsupportedPathTemplate {
+                pointer: pointer.to_owned(),
+                path: route.path.clone(),
+                forms: template
+                    .unsupported
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            });
+        }
+        if template.path != route.path {
+            return Err(EmitError::UnnormalizedPath {
+                pointer: pointer.to_owned(),
+                path: route.path.clone(),
+                normalized: template.path,
+            });
+        }
+        let mut declared: BTreeMap<&str, usize> = BTreeMap::new();
+        for parameter in &route.parameters {
+            if parameter.location == ParameterLocation::Path {
+                *declared.entry(parameter.name.as_str()).or_default() += 1;
+            }
+        }
+        let missing: Vec<String> = template
+            .parameters
+            .iter()
+            .filter(|name| !declared.contains_key(name.as_str()))
+            .cloned()
+            .collect();
+        let undeclared: Vec<String> = declared
+            .keys()
+            .filter(|name| !template.declares(name))
+            .map(|name| (*name).to_owned())
+            .collect();
+        let duplicate: Vec<String> = declared
+            .iter()
+            .filter(|(_, count)| **count > 1)
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        if missing.is_empty() && undeclared.is_empty() && duplicate.is_empty() {
+            Ok(())
+        } else {
+            Err(EmitError::PathParameterMismatch {
+                pointer: pointer.to_owned(),
+                path: route.path.clone(),
+                missing,
+                undeclared,
+                duplicate,
+            })
+        }
+    }
+
     fn build_route(
         &mut self,
         route: &RouteFragment,
@@ -1095,6 +1224,9 @@ impl Emitter<'_> {
         static_fallback: bool,
     ) -> Result<Yaml, EmitError> {
         let pointer = pointer.to_owned();
+        if !static_fallback {
+            self.validate_route_path(route, &pointer)?;
+        }
         self.record_structural(&pointer, Evidence::Cited, &route.operation_citation)?;
         let summary_pointer = append_token(&pointer, "summary");
         let description_pointer = append_token(&pointer, "description");
@@ -1202,13 +1334,14 @@ impl Emitter<'_> {
         if let Some(description) = &parameter.description {
             entries.push(("description".to_owned(), Yaml::Str(description.clone())));
         }
-        entries.push((
-            "schema".to_owned(),
-            Yaml::Map(vec![(
-                "type".to_owned(),
-                self.type_yaml(pointer, parameter.schema_type),
-            )]),
-        ));
+        let mut schema = vec![(
+            "type".to_owned(),
+            self.type_yaml(pointer, parameter.schema_type),
+        )];
+        if let Some(pattern) = &parameter.pattern {
+            schema.push(("pattern".to_owned(), Yaml::Str(pattern.clone())));
+        }
+        entries.push(("schema".to_owned(), Yaml::Map(schema)));
         self.attach_inline_evidence(
             &mut entries,
             pointer,
@@ -1949,6 +2082,7 @@ mod tests {
                 location: ParameterLocation::Path,
                 required: false,
                 schema_type: SchemaType::String,
+                pattern: None,
                 citation: citation("sim/src/server.rs", 521, 521, "Path(id): Path<String>"),
                 description: Some("Run identifier.".to_owned()),
             }],
@@ -1990,7 +2124,15 @@ mod tests {
             summary: None,
             description: None,
             security: None,
-            parameters: Vec::new(),
+            parameters: vec![ParameterDraft {
+                name: "id".to_owned(),
+                location: ParameterLocation::Path,
+                required: true,
+                schema_type: SchemaType::String,
+                pattern: None,
+                citation: citation("sim/src/server.rs", 556, 556, "Path(id): Path<String>"),
+                description: None,
+            }],
             request_body: None,
             responses,
         }
@@ -2080,6 +2222,12 @@ paths:
                     type: "boolean"
   "/api/runs/{id}/replay/stream":
     get:
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
       responses:
         "200":
           description: "Event stream."
@@ -2239,6 +2387,14 @@ components:
         "file": "sim/src/server.rs",
         "start_line": 336,
         "end_line": 336
+      }
+    },
+    "/paths/GET ~1api~1runs~1{id}~1replay~1stream/parameters/0": {
+      "evidence": "cited",
+      "citation": {
+        "file": "sim/src/server.rs",
+        "start_line": 556,
+        "end_line": 556
       }
     },
     "/paths/GET ~1api~1runs~1{id}~1replay~1stream/responses/200": {
@@ -2603,6 +2759,7 @@ components:
             "/paths/GET ~1api~1runs~1{id}/responses/200/headers/X-Request-Id/description",
             "/paths/GET ~1api~1runs~1{id}/responses/200/properties/ok",
             "/paths/GET ~1api~1runs~1{id}~1replay~1stream",
+            "/paths/GET ~1api~1runs~1{id}~1replay~1stream/parameters/0",
             "/paths/GET ~1api~1runs~1{id}~1replay~1stream/responses/200",
             "/paths/GET ~1api~1runs~1{id}~1replay~1stream/responses/200/description",
             "/paths/POST ~1api~1runs",
@@ -2758,7 +2915,26 @@ components:
             summary: Some("Summary: with \"quotes\"".to_owned()),
             description: Some("Line one\nLine two".to_owned()),
             security: None,
-            parameters: Vec::new(),
+            parameters: vec![
+                ParameterDraft {
+                    name: "a".to_owned(),
+                    location: ParameterLocation::Path,
+                    required: true,
+                    schema_type: SchemaType::String,
+                    pattern: None,
+                    citation: citation("weird file.rs", 7, 7, "Path(a)"),
+                    description: None,
+                },
+                ParameterDraft {
+                    name: "b".to_owned(),
+                    location: ParameterLocation::Path,
+                    required: true,
+                    schema_type: SchemaType::String,
+                    pattern: None,
+                    citation: citation("weird file.rs", 8, 8, "Path(b)"),
+                    description: None,
+                },
+            ],
             request_body: None,
             responses,
         };
@@ -3436,5 +3612,90 @@ components:
         assert!(validate_server_url("https://api.example.com/v1").is_ok());
         assert!(validate_server_url("http://localhost:8080").is_ok());
         assert!(validate_server_url("HTTPS://API.EXAMPLE.COM/V1").is_ok());
+    }
+
+    #[test]
+    fn parameter_pattern_is_emitted_into_the_parameter_schema() {
+        let mut route = inline_route();
+        route.parameters[0].pattern = Some(r"\d+".to_owned());
+        let output = emit(&EmitInput::new(&[], &[route], &[])).expect("emit");
+        assert!(
+            output.yaml.contains("pattern: \"\\\\d+\"\n"),
+            "{}",
+            output.yaml
+        );
+    }
+
+    #[test]
+    fn emitter_rejects_unnormalized_and_unexpressible_paths() {
+        let mut unnormalized = typed_route();
+        unnormalized.path = "/api/runs/:id".to_owned();
+        unnormalized.task_id = "route:POST /api/runs/:id".to_owned();
+        let err = emit(&EmitInput::new(&[], &[unnormalized], &[]))
+            .expect_err("colon placeholder must be normalized first");
+        assert!(
+            matches!(err, EmitError::UnnormalizedPath { ref path, ref normalized, .. }
+                if path == "/api/runs/:id" && normalized == "/api/runs/{id}"),
+            "{err:?}"
+        );
+
+        let mut wildcard = typed_route();
+        wildcard.path = "/files/*rest".to_owned();
+        wildcard.task_id = "route:POST /files/*rest".to_owned();
+        let err =
+            emit(&EmitInput::new(&[], &[wildcard], &[])).expect_err("wildcard cannot be emitted");
+        assert!(
+            matches!(err, EmitError::UnsupportedPathTemplate { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn emitter_rejects_path_parameter_mismatches() {
+        let mut missing = inline_route();
+        missing.path = "/api/runs/{id}/{other}".to_owned();
+        missing.task_id = "route:GET /api/runs/{id}/{other}".to_owned();
+        let err = emit(&EmitInput::new(&[], &[missing], &[])).expect_err("missing other");
+        match err {
+            EmitError::PathParameterMismatch {
+                missing,
+                undeclared,
+                duplicate,
+                ..
+            } => {
+                assert_eq!(missing, ["other"]);
+                assert!(undeclared.is_empty());
+                assert!(duplicate.is_empty());
+            }
+            other => panic!("expected PathParameterMismatch, got {other:?}"),
+        }
+
+        let mut undeclared = typed_route();
+        undeclared.parameters = vec![ParameterDraft {
+            name: "id".to_owned(),
+            location: ParameterLocation::Path,
+            required: true,
+            schema_type: SchemaType::String,
+            pattern: None,
+            citation: citation("sim/src/server.rs", 521, 521, "Path(id): Path<String>"),
+            description: None,
+        }];
+        let err = emit(&EmitInput::new(&[], &[undeclared], &[])).expect_err("undeclared id");
+        match err {
+            EmitError::PathParameterMismatch { undeclared, .. } => {
+                assert_eq!(undeclared, ["id"]);
+            }
+            other => panic!("expected PathParameterMismatch, got {other:?}"),
+        }
+
+        let mut duplicate = inline_route();
+        duplicate.parameters.push(duplicate.parameters[0].clone());
+        let err = emit(&EmitInput::new(&[], &[duplicate], &[])).expect_err("duplicate id");
+        match err {
+            EmitError::PathParameterMismatch { duplicate, .. } => {
+                assert_eq!(duplicate, ["id"]);
+            }
+            other => panic!("expected PathParameterMismatch, got {other:?}"),
+        }
     }
 }

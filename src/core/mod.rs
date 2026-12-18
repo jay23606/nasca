@@ -9,4 +9,5 @@ pub mod evidence;
 pub mod formal_oracle;
 pub mod fragment;
 pub mod merge;
+pub mod path_template;
 pub mod probe;

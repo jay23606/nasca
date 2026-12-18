@@ -190,8 +190,9 @@ Route-specific fields:
   case-insensitively and serializes uppercase.
 - `transport` is `http | sse | websocket | static_fallback`.
 - `parameters` entries have `name`, `in` (alias `location`; one of `query`,
-  `path`, `header`, `cookie`), `required` (defaults to `false`), `schema_type`,
-  `citation`, and optional `description`.
+  `path`, `header`, `cookie`), `required` (defaults to `false`; path parameters
+  always emit `true`), `schema_type`, optional `pattern` (rendered as
+  `schema.pattern`; must not be blank), `citation`, and optional `description`.
 - `request_body` has `content_type`, `citation`, optional `description`, and
   **exactly one** of `schema_ref` (`$ref` to a shared component schema) or
   non-empty inline `properties`. Declaring both is `ConflictingBodySchema`;
@@ -648,6 +649,18 @@ assembly, and probes. Every reference token escapes `~` as `~0` and `/` as
   `x-static-fallback: { method: "GET", path: "/*", transport: "static_fallback",
   responses: { ... } }`; the extension object carries no `x-transport`, and
   `paths`, `AssembleResult.paths`, and `counts.paths` exclude it.
+- **Path parameters (issue #99):** the stored route keeps its raw spelling
+  (`route:GET /users/:id`), but assembly normalizes the path and remaps kept
+  pointers, so evidence lands at `/paths/GET ~1users~1{id}` and
+  `/paths/GET ~1users~1{id}/parameters/0` in the emitted document. Every
+  `{name}` in the emitted template must have exactly one `in: path` parameter
+  with that name, and no `in: path` parameter may be undeclared; `required` is
+  always emitted `true` for a path parameter (a drafted `false` is coerced).
+  A route that violates this is omitted from `openapi.yaml`, its kept
+  elements are requeued as `requeue:<raw target key>`, and the finding code
+  (`missing-path-parameter`, `undeclared-path-parameter`,
+  `duplicate-path-parameter`, `duplicate-path-template`, or
+  `unsupported-path-template`) is carried on the requeue payload.
 
 `pointer_id` is FNV-1a over the canonical spelling. Because a 64-bit hash is
 not collision-free, callers that map pointer strings to `u64` keep a

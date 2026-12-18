@@ -64,7 +64,11 @@
 //! - Static paths are single/double-quoted strings or template literals with
 //!   no `${...}` interpolation. Template literals with interpolation and
 //!   computed path expressions emit `dynamic_url`; regex-literal paths emit
-//!   `unsupported_path`. Invalid paths emit `invalid_url`.
+//!   `unsupported_path`. Invalid paths emit `invalid_url`. Optional segments
+//!   (`:id?`) and wildcards (`*`, `*name`) cannot be expressed as an OpenAPI
+//!   template and emit `unsupported_path_template`; regex parameters
+//!   (`:id(\d+)`) normalize to `{id}` at assembly with the regex recorded in
+//!   the route payload's `path_constraints`.
 //! - Transport is always `http` (the adapter does not classify SSE or
 //!   websocket upgrades; those can be registered or adjusted by the agent).
 //! - Handler citations resolve same-file `function h`, `async function h`,
@@ -113,7 +117,8 @@ use crate::io::js_lex::JsLexTracker;
 
 use super::{
     AdapterDiscovery, AdapterError, AdapterExclusion, AdapterProperty, AdapterRoute, AdapterSchema,
-    DiscoverOptions, FrameworkAdapter, GlobPattern, route_key,
+    DiscoverOptions, FrameworkAdapter, GlobPattern, path_template::normalize_path_template,
+    route_key,
 };
 
 const REASON_DYNAMIC_URL: &str = "dynamic_url";
@@ -122,6 +127,9 @@ const REASON_INVALID_URL: &str = "invalid_url";
 const REASON_MISSING_PATH: &str = "missing_path";
 const REASON_MOUNTED_ROUTER_UNRESOLVED: &str = "mounted_router_unresolved";
 const REASON_OPERATION_SPAN_CAP: &str = "operation_citation_exceeds_span_cap";
+/// Route path uses a framework form OpenAPI cannot express faithfully
+/// (optional segment, wildcard); reported instead of inventing a path.
+const REASON_UNSUPPORTED_PATH_TEMPLATE: &str = "unsupported_path_template";
 
 const DYNAMIC_PATH: &str = "/<dynamic-url>";
 const UNSUPPORTED_PATH: &str = "/<unsupported-path>";
@@ -5805,6 +5813,22 @@ fn discover_repo(
                         continue;
                     }
                 };
+                // Optional segments and wildcards cannot be expressed as an
+                // OpenAPI path template; report them instead of emitting the
+                // raw Express syntax.
+                let template = normalize_path_template(&path);
+                if !template.is_expressible() {
+                    for method in &methods {
+                        push_route_exclusion(
+                            &mut exclusions,
+                            &mut seen_route_exclusions,
+                            *method,
+                            &path,
+                            REASON_UNSUPPORTED_PATH_TEMPLATE,
+                        );
+                    }
+                    continue;
+                }
                 for method in &methods {
                     let Some(operation_citation) =
                         select_operation_citation(file, raw, *method, &path)
@@ -5831,7 +5855,8 @@ fn discover_repo(
                             operation_citation,
                             handler_citation,
                         )
-                        .with_schema_seeds(seeds, seed_unknown),
+                        .with_schema_seeds(seeds, seed_unknown)
+                        .with_path_constraints(template.constraints.clone()),
                     );
                 }
             }

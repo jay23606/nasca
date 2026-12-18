@@ -1787,13 +1787,12 @@ exit 2"#
     assert_eq!(payload["status"]["state"], "ready");
     assert_eq!(payload["version"], "2.7.0");
     assert_eq!(payload["file_sha256"], "cli-stub-sha");
-    assert_eq!(payload["requeues_enqueued"], 2);
-    assert_eq!(payload["findings"].as_array().expect("findings").len(), 2);
-    assert_eq!(
-        payload["findings"][0]["kind"],
-        "missing-operation-description"
-    );
-    assert_eq!(payload["findings"][1]["kind"], "unused-component-schema");
+    // The stub surface's `/api/runs` operation has no stored route task, so
+    // its finding is skipped rather than requeued unanswerably; only the
+    // unused-component-schema finding enqueues a requeue.
+    assert_eq!(payload["requeues_enqueued"], 1);
+    assert_eq!(payload["findings"].as_array().expect("findings").len(), 1);
+    assert_eq!(payload["findings"][0]["kind"], "unused-component-schema");
     assert!(repo.join("openapi.yaml").is_file());
 
     let human = run_args(["check", "--repo", repo_str(repo), "--vimanam", stub_arg]);
@@ -1806,19 +1805,19 @@ exit 2"#
     let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(stdout.contains("vimanam: 2.7.0"), "{stdout}");
     assert!(stdout.contains("status: ready"), "{stdout}");
-    assert!(stdout.contains("findings: 2"), "{stdout}");
+    assert!(stdout.contains("findings: 1"), "{stdout}");
     assert!(
-        stdout.contains("missing-operation-description: 1"),
+        !stdout.contains("missing-operation-description"),
         "{stdout}"
     );
     assert!(stdout.contains("unused-component-schema: 1"), "{stdout}");
-    assert!(stdout.contains("requeues enqueued: 2"), "{stdout}");
+    assert!(stdout.contains("requeues enqueued: 1"), "{stdout}");
 
     let report = run_args(["report", "--repo", repo_str(repo), "--json"]);
     let report_json = parse_stdout_json(&report);
-    assert_eq!(report_json["hygiene"]["requeue_tasks"], 2);
-    assert_eq!(report_json["hygiene"]["pending"], 2);
-    assert_eq!(report_json["hygiene"]["hygiene_findings"], 2);
+    assert_eq!(report_json["hygiene"]["requeue_tasks"], 1);
+    assert_eq!(report_json["hygiene"]["pending"], 1);
+    assert_eq!(report_json["hygiene"]["hygiene_findings"], 1);
 }
 
 #[cfg(unix)]

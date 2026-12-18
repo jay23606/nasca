@@ -76,7 +76,9 @@
 //! Unsupported or unanchorable forms are reported as [`AdapterExclusion`]s
 //! rather than silently dropped: `.route_service(...)` (`route_service`),
 //! method-router expressions or `let`-bound variables that are not inline
-//! method calls (`unresolved_method_router` / `method_router_variable`), and
+//! method calls (`unresolved_method_router` / `method_router_variable`),
+//! wildcard/catch-all paths such as `*rest` or `{*rest}`
+//! (`unsupported_path_template`, issue #99), and
 //! route declarations whose complete `.route(...)` span exceeds the 16-line
 //! citation cap (`operation_citation_exceeds_span_cap`). The last case is
 //! fail-closed because a truncated declaration cannot pass the operation anchor
@@ -106,7 +108,8 @@ use crate::io::citation_reader::{MAX_SPAN_LINE_DIFF, operation_anchor_matches, s
 
 use super::{
     AdapterDiscovery, AdapterError, AdapterExclusion, AdapterProperty, AdapterRoute, AdapterSchema,
-    DiscoverOptions, FrameworkAdapter, GlobPattern, route_key,
+    DiscoverOptions, FrameworkAdapter, GlobPattern, path_template::normalize_path_template,
+    route_key,
 };
 
 /// Canonical catch-all path used for `.fallback(...)` / `.fallback_service(...)`
@@ -118,6 +121,9 @@ const REASON_UNRESOLVED_METHOD_ROUTER: &str = "unresolved_method_router";
 const REASON_METHOD_ROUTER_VARIABLE: &str = "method_router_variable";
 const REASON_OPERATION_SPAN_CAP: &str = "operation_citation_exceeds_span_cap";
 const REASON_OPERATION_ANCHOR_UNAVAILABLE: &str = "operation_anchor_unavailable";
+/// Route path uses a framework form OpenAPI cannot express faithfully
+/// (wildcard/catch-all); reported instead of inventing a path.
+const REASON_UNSUPPORTED_PATH_TEMPLATE: &str = "unsupported_path_template";
 
 /// Bounds for cheap `detect` repository probing.
 const MAX_DETECT_FILES: usize = 256;
@@ -1425,6 +1431,20 @@ fn parse_route_call(
                 Method::Get,
                 path,
                 REASON_UNRESOLVED_METHOD_ROUTER,
+            ));
+        }
+        return result;
+    }
+    // A path form OpenAPI cannot express faithfully (axum catch-all `*rest`
+    // or `{*rest}`) is reported as an exclusion instead of being emitted as a
+    // literal path segment.
+    let template = normalize_path_template(&path);
+    if !template.is_expressible() {
+        for call in method_calls {
+            result.exclusions.push(AdapterExclusion::new(
+                call.method,
+                path.clone(),
+                REASON_UNSUPPORTED_PATH_TEMPLATE,
             ));
         }
         return result;

@@ -705,6 +705,11 @@ pub struct ParameterDraft {
     pub required: bool,
     /// Parameter schema type.
     pub schema_type: SchemaType,
+    /// Optional regex pattern for the parameter schema (for example `\d+`
+    /// recorded from an aiohttp `{id:\d+}` or Express `:id(\d+)` path).
+    /// Rendered as `schema.pattern`; must not be blank when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
     /// Citation for the parameter declaration.
     pub citation: Citation,
     /// Optional inferred description, permitted only under a verified parent.
@@ -716,6 +721,9 @@ impl ParameterDraft {
     /// Validate this parameter at `pointer`.
     pub fn validate_at(&self, pointer: &str) -> Result<(), FragmentError> {
         require_nonempty(&format!("{pointer}.name"), &self.name)?;
+        if let Some(pattern) = &self.pattern {
+            require_nonempty(&format!("{pointer}.pattern"), pattern)?;
+        }
         self.citation.validate_at(&format!("{pointer}.citation"))
     }
 }
@@ -1993,5 +2001,28 @@ mod tests {
         };
         assert!(schema.description.is_some());
         assert!(schema.properties["id"].description.is_none());
+    }
+
+    #[test]
+    fn blank_parameter_pattern_is_rejected() {
+        let mut value = blueprint_route();
+        value["parameters"] = json!([{
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema_type": "string",
+            "pattern": "   ",
+            "citation": {
+                "file": "sim/src/server.rs",
+                "start_line": 480,
+                "end_line": 480,
+                "snippet": "Path(id): Path<String>"
+            }
+        }]);
+        let fragment: DraftFragment = serde_json::from_value(value).expect("parse");
+        assert!(matches!(
+            fragment.validate(),
+            Err(FragmentError::MissingField { ref field }) if field == "parameters[0].pattern"
+        ));
     }
 }

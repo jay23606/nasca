@@ -260,6 +260,48 @@ These rules are mirrored in `formal/NascaProofs/Discovery.lean` and replayed
 through the committed `formal/oracle/Discovery.json` vectors by
 `cargo test --lib formal_oracle`; see [Nasca ❤️ Lean](./nasca-hearts-lean.mdx).
 
+## Path templates (issue #99)
+
+Adapters keep the **raw framework spelling** as route identity (`/users/:id`,
+`/api/raw/{id:\d+}`) so operation anchors still match the declaration in source,
+and run the shared pure normalizer (`src/core/path_template.rs`, re-exported as
+`nasca::adapters::path_template`) over every discovered path:
+
+| Spelling | Example | Normalized | Recorded |
+|---|---|---|---|
+| axum 0.7 / Express colon | `/users/:id` | `/users/{id}` | parameter `id` |
+| axum 0.8 / aiohttp braces | `/users/{id}` | `/users/{id}` | parameter `id` |
+| aiohttp regex | `/api/raw/{id:\d+}` | `/api/raw/{id}` | constraint `id -> \d+` |
+| Express regex | `/users/:id(\d+)` | `/users/{id}` | constraint `id -> \d+` |
+| Flask converter | `/item/<int:item_id>` | `/item/{item_id}` | converter `item_id -> int` |
+| axum wildcard | `/files/*rest`, `/files/{*rest}` | reported | `unsupported_path_template` |
+| Express optional / wildcard | `/users/:id?`, `/files/*` | reported | `unsupported_path_template` |
+
+Unsupported forms become `AdapterExclusion`s carrying the raw path and the
+stable reason `unsupported_path_template`; Nasca never invents a path for them.
+Regex/converter constraints travel on the route claim as `path_constraints`
+(visible in the `nasca next` claim payload), and a matching drafted path
+parameter gets `schema.pattern` filled at assembly when the draft omits it:
+only regex constraints that pass a cheap ECMA-262 plausibility check are used,
+anchored as `^(?:...)$`; converter names (`<int:id>`) are never used as
+patterns.
+
+**Choice for regex parameters:** `:id(\d+)` and `{id:\d+}` are **normalized**
+to `{id}` (with the regex recorded), not excluded. That is faithful - OpenAPI
+can express the template and the constraint as `schema.pattern` - and matches
+the issue's done-when ("normalizes or reports"). Optional segments (`:id?`) and
+wildcards are excluded because OpenAPI has no faithful spelling for them.
+
+The actual OpenAPI path is produced at assembly: the raw operation is
+normalized and its evidence pointers are remapped, and every template variable
+must have exactly one matching `in: path`, `required: true` parameter (and no
+`in: path` parameter may be undeclared). Routes that fail are skipped from
+`openapi.yaml`, reported as `missing-path-parameter`,
+`undeclared-path-parameter`, `duplicate-path-parameter`,
+`duplicate-path-template`, or `unsupported-path-template`, and requeued; see
+[CLI and MCP](./cli-and-mcp.mdx) and
+[Evidence and citations](./evidence-and-citations.mdx).
+
 ## `rust-axum` adapter
 
 `RustAxumAdapter` (`src/adapters/rust_axum.rs`) scans Rust `axum` routers and

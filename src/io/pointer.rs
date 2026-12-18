@@ -1032,6 +1032,7 @@ mod tests {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                pattern: None,
                 citation: citation("sim/src/server.rs", 25),
                 description: Some("Page size.".to_owned()),
             }],

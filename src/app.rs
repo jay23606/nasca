@@ -38,8 +38,11 @@ use crate::core::citation::DropReason;
 use crate::core::discovery::{Candidate, DiscoverySource, Method, Transport, merge_discovered};
 use crate::core::evidence::{ElementKind, Evidence};
 use crate::core::fragment::{
-    Citation, DraftFragment, FragmentError, FragmentKind, PropertyDraft, RouteFragment,
-    SchemaFragment, SourceKind, is_valid_route_path,
+    Citation, DraftFragment, FragmentError, FragmentKind, ParameterLocation, PropertyDraft,
+    RouteFragment, SchemaFragment, SourceKind, is_valid_route_path,
+};
+use crate::core::path_template::{
+    ConstraintKind, PathTemplate, is_plausible_regex, normalize_path_template,
 };
 use crate::io::citation_reader::{
     AnchorRules, AnchorTarget, CitationError, CitationReader, DroppedElement, ElementRequest,
@@ -49,11 +52,9 @@ use crate::io::openapi_emit::{
     EmitError, EmitInput, EvidenceProvenance, PointerEvidence, SecurityScheme, emit,
     validate_server_url,
 };
-#[cfg(test)]
-use crate::io::pointer::route_pointer;
 use crate::io::pointer::{
     FragmentElement, append_token, flatten_fragment, is_static_fallback_route,
-    route_fragment_pointer, schema_pointer, unescape_token,
+    route_fragment_pointer, route_pointer, schema_pointer, unescape_token,
 };
 use crate::io::probe_plan::{
     DEFAULT_PROBE_BASE_URL, DEFAULT_PROBE_PLAN_FILENAME, generate_probe_plan_with_base_url,
@@ -70,6 +71,10 @@ use crate::io::store::{
 };
 pub use crate::io::vimanam::{HygieneFinding, VimanamOptions};
 use crate::io::vimanam::{VimanamError, VimanamRunner, VimanamStatus, derive_hygiene_findings};
+use crate::path_parameters::{
+    FINDING_DUPLICATE_PATH_TEMPLATE, FINDING_UNSUPPORTED_PATH_TEMPLATE, PathParameterIssue,
+    check_path_parameters,
+};
 pub use crate::type_mismatch::{
     FINDING_TYPE_MISMATCH, TypeMismatch, TypeMismatchReport, derive_type_mismatches,
 };
@@ -366,6 +371,9 @@ pub struct RouteTaskInput {
     pub security: Option<SecurityHint>,
     /// Framework operation/view name declared in source, when known.
     pub view_name: Option<String>,
+    /// Regex/converter constraints recorded while normalizing the route path
+    /// (for example `id -> \d+`), keyed by parameter name.
+    pub path_constraints: BTreeMap<String, String>,
 }
 
 impl RouteTaskInput {
@@ -389,6 +397,7 @@ impl RouteTaskInput {
             nearby_schema_spans: BTreeMap::new(),
             security: None,
             view_name: None,
+            path_constraints: BTreeMap::new(),
         }
     }
 
@@ -537,6 +546,11 @@ pub struct RouteTaskPayload {
     /// Framework operation/view name declared in source, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_name: Option<String>,
+    /// Regex/converter constraints recorded while normalizing the route path
+    /// (for example `id -> \d+` for aiohttp `{id:\d+}`), keyed by parameter
+    /// name. Empty for unconstrained paths.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub path_constraints: BTreeMap<String, String>,
 }
 
 /// `payload_json` for a `requeue` task (probe mismatch or hygiene finding).
@@ -797,6 +811,10 @@ pub struct ClaimPayload {
     /// Framework operation/view name carried by route payloads, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_name: Option<String>,
+    /// Regex/converter constraints recorded while normalizing route path
+    /// parameters (for example `id -> \d+`), when known.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub path_constraints: BTreeMap<String, String>,
     /// Requeue evidence (reason, status, response, pointer/element details,
     /// canonical ids, source kind, hygiene finding) carried by `requeue`
     /// payloads, when known.
@@ -969,6 +987,7 @@ pub fn build_route_task(
         schema_index: schema_index.to_vec(),
         security: input.security,
         view_name: input.view_name.clone(),
+        path_constraints: input.path_constraints.clone(),
     });
     let payload_json = payload.to_json()?;
     let mut task = Task::pending(task_id, TaskKind::Route, target_key);
@@ -1135,40 +1154,45 @@ pub fn build_claim_payload_with_schema_index(
             }
         }
     }
-    let (source_spans, stored_index, source_kind, security, view_name, requeue) = match &payload {
-        Some(TaskPayload::Schema(schema)) => (
-            schema.source_spans.clone(),
-            schema.schema_index.clone(),
-            Some(schema.source_kind),
-            None,
-            None,
-            None,
-        ),
-        Some(TaskPayload::Route(route)) => (
-            route.source_spans.clone(),
-            route.schema_index.clone(),
-            None,
-            route.security,
-            route.view_name.clone(),
-            None,
-        ),
-        Some(TaskPayload::Requeue(payload)) => (
-            payload.source_spans.clone(),
-            payload.schema_index.clone(),
-            payload.source_kind,
-            None,
-            None,
-            Some(payload.clone()),
-        ),
-        None => (
-            TaskSourceSpans::default(),
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-        ),
-    };
+    let (source_spans, stored_index, source_kind, security, view_name, path_constraints, requeue) =
+        match &payload {
+            Some(TaskPayload::Schema(schema)) => (
+                schema.source_spans.clone(),
+                schema.schema_index.clone(),
+                Some(schema.source_kind),
+                None,
+                None,
+                BTreeMap::new(),
+                None,
+            ),
+            Some(TaskPayload::Route(route)) => (
+                route.source_spans.clone(),
+                route.schema_index.clone(),
+                None,
+                route.security,
+                route.view_name.clone(),
+                route.path_constraints.clone(),
+                None,
+            ),
+            Some(TaskPayload::Requeue(payload)) => (
+                payload.source_spans.clone(),
+                payload.schema_index.clone(),
+                payload.source_kind,
+                None,
+                None,
+                BTreeMap::new(),
+                Some(payload.clone()),
+            ),
+            None => (
+                TaskSourceSpans::default(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                None,
+            ),
+        };
     let canonical_task_id = requeue
         .as_ref()
         .and_then(|payload| payload.canonical_task_id.clone());
@@ -1194,6 +1218,7 @@ pub fn build_claim_payload_with_schema_index(
             .and_then(|claimed_at| timestamp_plus_secs(claimed_at, task.lease_secs)),
         security,
         view_name,
+        path_constraints,
         requeue,
         canonical_task_id,
         canonical_kind,
@@ -3203,6 +3228,18 @@ impl App {
     /// task source spans/schema index (plus schema `source_kind`). Terminal
     /// `done`/`excluded` requeue rows are reopened to `pending` with the lease
     /// cleared; pending and claimed rows preserve status and lease.
+    ///
+    /// # Normalized surface identity
+    ///
+    /// The assembled spec uses normalized path templates, so `surface`
+    /// findings name `/users/{id}` while the stored task is still
+    /// `route:GET /users/:id`. Findings are mapped back to the stored raw
+    /// route identity (and pointer base) before requeueing; when several raw
+    /// routes normalize to the same operation the lexicographically first
+    /// task id is attributed (collision findings still name every route). A
+    /// route finding that cannot be mapped to a stored route task is skipped
+    /// rather than enqueued as an unanswerable requeue without a canonical row
+    /// or source spans.
     pub fn check(&self, options: &VimanamOptions) -> Result<CheckResult, AppError> {
         let repo_root = self
             .repo_root
@@ -3233,10 +3270,38 @@ impl App {
                 let surface = runner.surface(&spec_path).map_err(AppError::Check)?;
                 let mut findings = derive_hygiene_findings(&surface);
                 let local_findings = self.type_mismatch_findings()?;
-                if !local_findings.is_empty() {
+                let path_findings = self.path_parameter_findings()?;
+                if !local_findings.is_empty() || !path_findings.is_empty() {
                     findings.extend(local_findings);
-                    normalize_hygiene_findings(&mut findings);
+                    findings.extend(path_findings);
                 }
+                // The assembled spec uses normalized path templates; map each
+                // surface finding back to the stored raw route task so its
+                // requeue answers a real task row with source spans.
+                let raw_routes = {
+                    let store = self.require_store()?;
+                    raw_route_identities(&store.list_verified_fragments()?)?
+                };
+                for finding in &mut findings {
+                    remap_hygiene_finding_to_raw_route(finding, &raw_routes);
+                }
+                // A route finding that still has no stored task (for example a
+                // surface checked from an external spec) cannot be answered:
+                // skip it instead of enqueueing a requeue without a canonical
+                // row or source spans.
+                let route_task_ids: BTreeSet<String> = {
+                    let store = self.require_store()?;
+                    store
+                        .list_tasks(Some(TaskKind::Route), None)?
+                        .into_iter()
+                        .map(|task| task.id)
+                        .collect()
+                };
+                findings.retain(|finding| {
+                    !finding.task_id.starts_with("route:")
+                        || route_task_ids.contains(&finding.task_id)
+                });
+                normalize_hygiene_findings(&mut findings);
                 let store_path = self.require_store()?.path().to_path_buf();
                 let requeues_enqueued = enqueue_hygiene_requeues(&store_path, &findings)?;
                 Ok(CheckResult {
@@ -3277,6 +3342,23 @@ impl App {
             .iter()
             .map(type_mismatch_finding)
             .collect();
+        normalize_hygiene_findings(&mut findings);
+        Ok(findings)
+    }
+
+    /// Derive sorted path-template hygiene findings from stored verified route
+    /// fragments (issue #99): unexpressible path forms, missing/undeclared/
+    /// duplicate `in: path` parameters.
+    ///
+    /// Read-only: nothing is requeued. [`App::assemble_into_with_options`]
+    /// derives the same findings, skips the affected operations, and enqueues
+    /// their requeues; [`App::check`] appends these findings to its ready
+    /// vimanam findings so the hygiene loop sees them even when the operations
+    /// were skipped from the assembled spec.
+    pub fn path_parameter_findings(&self) -> Result<Vec<HygieneFinding>, AppError> {
+        let store = self.require_store()?;
+        let rows = store.list_verified_fragments()?;
+        let mut findings: Vec<HygieneFinding> = stored_path_findings(&rows)?;
         normalize_hygiene_findings(&mut findings);
         Ok(findings)
     }
@@ -3584,6 +3666,9 @@ impl App {
             let tx_result = writer.with_transaction(|tx| {
                 let outcome = apply_assembly_plan_tx(tx, &plan, &now)?;
                 if outcome == ApplyAssemblyOutcome::Applied {
+                    if !prepared.path_findings.is_empty() {
+                        enqueue_hygiene_requeues_tx(tx, &prepared.path_findings)?;
+                    }
                     tx.set_meta(&updated_meta)?;
                 }
                 Ok(outcome)
@@ -3706,6 +3791,7 @@ impl App {
             nearby_schema_spans: BTreeMap::new(),
             security: None,
             view_name: None,
+            path_constraints: BTreeMap::new(),
         };
         let task = build_route_task(&route_input, &schema_index)?;
         let status = task.status;
@@ -4589,6 +4675,15 @@ pub struct AssembleResult {
     /// `requeue:<target_key>` task ids written during this assembly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requeue_task_ids: Vec<String>,
+    /// Path-template findings (missing/undeclared/duplicate path parameters,
+    /// colliding normalized templates, or an unexpressible template) whose
+    /// routes were skipped during assembly and requeued. Empty when every
+    /// emitted path/parameter set is valid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_findings: Vec<HygieneFinding>,
+    /// `requeue:<target_key>` ids implied by [`Self::path_findings`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_requeue_task_ids: Vec<String>,
 }
 
 /// One element proposed to the citation gate for a fragment submission.
@@ -5380,6 +5475,17 @@ fn normalize_hygiene_findings(findings: &mut Vec<HygieneFinding>) {
     findings.retain(|finding| seen.insert(finding.dedup_key.clone()));
 }
 
+/// `requeue:<target_key>` ids implied by `findings`, sorted and deduplicated.
+fn requeue_task_ids_for(findings: &[HygieneFinding]) -> Vec<String> {
+    let mut ids: Vec<String> = findings
+        .iter()
+        .map(|finding| format!("requeue:{}", finding.target_key))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// Read-only derivation of schema type mismatches from stored verified schema
 /// fragments and the canonical schema task payload property metadata.
 fn stored_type_mismatches(store: &Store) -> Result<Vec<TypeMismatch>, AppError> {
@@ -5431,6 +5537,155 @@ fn stored_type_mismatches(store: &Store) -> Result<Vec<TypeMismatch>, AppError> 
             .then_with(|| left.property.cmp(&right.property))
     });
     Ok(mismatches)
+}
+
+/// Read-only derivation of path-template findings from stored verified route
+/// fragments: normalize each stored path, prune to its kept parameter pointers,
+/// and report unexpressible forms or path-parameter mismatches. Mirrors the
+/// route normalization `collect_effective_fragments` performs for assembly.
+fn stored_path_findings(rows: &[VerifiedFragment]) -> Result<Vec<HygieneFinding>, AppError> {
+    let mut findings: Vec<HygieneFinding> = Vec::new();
+    let mut candidates: Vec<(RouteFragment, String, String)> = Vec::new();
+    for row in rows {
+        if row.kind != "route" {
+            continue;
+        }
+        let fragment: DraftFragment = serde_json::from_str(&row.fragment_json).map_err(|err| {
+            AppError::InvalidStoredFragment {
+                task_id: row.task_id.clone(),
+                reason: format!("fragment_json: {err}"),
+            }
+        })?;
+        let DraftFragment::Route(route) = fragment else {
+            continue;
+        };
+        let mut stored: FragmentEvidence =
+            serde_json::from_str(&row.evidence_json).map_err(|err| {
+                AppError::InvalidStoredFragment {
+                    task_id: row.task_id.clone(),
+                    reason: format!("evidence_json: {err}"),
+                }
+            })?;
+        let source_constraints = normalize_path_template(&route.path).constraints;
+        let (normalized, mut row_findings) = normalize_stored_route(&route, &mut stored.kept);
+        let Some(normalized) = normalized else {
+            findings.extend(row_findings);
+            continue;
+        };
+        let kept_set: BTreeSet<String> = stored
+            .kept
+            .iter()
+            .map(|kept| kept.pointer.clone())
+            .collect();
+        let parameter_remap = RouteParameterRemap::from_kept(&normalized, &kept_set);
+        parameter_remap.remap_kept_records(&route_fragment_pointer(&normalized), &mut stored.kept);
+        let kept_pointers: BTreeSet<String> = stored
+            .kept
+            .iter()
+            .map(|kept| kept.pointer.clone())
+            .collect();
+        if let Some(DraftFragment::Route(pruned)) = prune_fragment_to_kept(
+            &DraftFragment::Route(Box::new(normalized)),
+            &kept_pointers,
+            &parameter_remap,
+        ) && !is_static_fallback_route(&pruned)
+        {
+            let mut template = normalize_path_template(&pruned.path);
+            template.constraints = source_constraints;
+            let issues = check_path_parameters(&pruned, &template);
+            if issues.is_empty() {
+                candidates.push((*pruned, row.task_id.clone(), row.target_key.clone()));
+            } else {
+                row_findings.extend(path_parameter_findings(
+                    &pruned,
+                    &issues,
+                    &row.task_id,
+                    &row.target_key,
+                ));
+            }
+        }
+        findings.extend(row_findings);
+    }
+    findings.extend(duplicate_path_template_collisions(&candidates).0);
+    Ok(findings)
+}
+
+/// Map every normalized route target key (`METHOD /users/{id}`) back to the
+/// stored raw route identity (`route:GET /users/:id`, `GET /users/:id`).
+///
+/// The assembled spec uses normalized paths, so a `vimanam surface` finding
+/// names the normalized operation. Hygiene requeues must answer the stored
+/// canonical task instead, or the agent has no task row or source spans.
+fn raw_route_identities(
+    rows: &[VerifiedFragment],
+) -> Result<BTreeMap<String, (String, String)>, AppError> {
+    let mut identities: BTreeMap<String, (String, String)> = BTreeMap::new();
+    // Deterministic attribution: when several raw routes normalize to the
+    // same operation (assembly reports `duplicate-path-template` for all of
+    // them), the lexicographically first task id wins. Collision findings
+    // still name every route; this map only decides which one answers a
+    // surface finding.
+    let mut routes: Vec<&VerifiedFragment> =
+        rows.iter().filter(|row| row.kind == "route").collect();
+    routes.sort_by(|left, right| left.task_id.cmp(&right.task_id));
+    for row in routes {
+        let fragment: DraftFragment = serde_json::from_str(&row.fragment_json).map_err(|err| {
+            AppError::InvalidStoredFragment {
+                task_id: row.task_id.clone(),
+                reason: format!("fragment_json: {err}"),
+            }
+        })?;
+        let DraftFragment::Route(route) = fragment else {
+            continue;
+        };
+        let template = normalize_path_template(&route.path);
+        if !template.is_expressible() {
+            continue;
+        }
+        let normalized = format!("{} {}", route.method.as_str(), template.path);
+        identities
+            .entry(normalized)
+            .or_insert_with(|| (row.task_id.clone(), row.target_key.clone()));
+    }
+    Ok(identities)
+}
+
+/// Rewrite one surface-derived finding for a normalized route back to the
+/// stored raw route task, target key, and pointer base.
+///
+/// Findings for other routes (already raw), schemas, or unknown operations are
+/// left untouched.
+fn remap_hygiene_finding_to_raw_route(
+    finding: &mut HygieneFinding,
+    raw_routes: &BTreeMap<String, (String, String)>,
+) {
+    let Some(target) = finding.task_id.strip_prefix("route:") else {
+        return;
+    };
+    let Some((raw_task_id, raw_target_key)) = raw_routes.get(target) else {
+        return;
+    };
+    let Some((method, path)) = target.split_once(' ') else {
+        return;
+    };
+    let Some((raw_method, raw_path)) = raw_target_key.split_once(' ') else {
+        return;
+    };
+    if !raw_method.eq_ignore_ascii_case(method) {
+        return;
+    }
+    let normalized_base = route_pointer(method, path);
+    let raw_base = route_pointer(raw_method, raw_path);
+    if finding.pointer == normalized_base {
+        finding.pointer = raw_base;
+    } else if let Some(suffix) = finding.pointer.strip_prefix(&normalized_base) {
+        finding.pointer = format!("{raw_base}{suffix}");
+    } else {
+        return;
+    }
+    finding.task_id = raw_task_id.clone();
+    finding.target_key = raw_target_key.clone();
+    finding.dedup_key = format!("{}|{}|{}", finding.kind, finding.task_id, finding.pointer);
 }
 
 /// Validate that a stored `verified_fragments` row's metadata agrees with
@@ -6817,10 +7072,13 @@ struct PreparedAssembly {
     observed_resets: Vec<ObservedReset>,
     requeued_tasks: Vec<String>,
     requeue_task_ids: Vec<String>,
+    /// Path-template findings whose routes were skipped (and requeued).
+    path_findings: Vec<HygieneFinding>,
 }
 
 impl PreparedAssembly {
     fn into_result(self) -> AssembleResult {
+        let path_requeue_task_ids = requeue_task_ids_for(&self.path_findings);
         AssembleResult {
             openapi_path: self.openapi_path,
             evidence_path: self.evidence_path,
@@ -6837,6 +7095,8 @@ impl PreparedAssembly {
             observed_resets: self.observed_resets,
             requeued_tasks: self.requeued_tasks,
             requeue_task_ids: self.requeue_task_ids,
+            path_findings: self.path_findings,
+            path_requeue_task_ids,
         }
     }
 }
@@ -6847,6 +7107,225 @@ struct EffectiveFragments {
     schemas: Vec<SchemaFragment>,
     routes: Vec<RouteFragment>,
     evidence: Vec<PointerEvidence>,
+    /// Path-template findings for routes that could not be emitted (they are
+    /// skipped and requeued, never written as an invalid path/parameter pair).
+    path_findings: Vec<HygieneFinding>,
+}
+
+/// Normalize one stored route to its OpenAPI path template and remap its kept
+/// element pointers from the raw base to the normalized base.
+///
+/// Returns `None` (with a finding) when the path uses a framework form OpenAPI
+/// cannot express faithfully. Static-fallback routes are exempt: they emit
+/// under `x-static-fallback`, not `paths`, and keep their canonical `/*`.
+fn normalize_stored_route(
+    route: &RouteFragment,
+    kept: &mut [KeptElementRecord],
+) -> (Option<RouteFragment>, Vec<HygieneFinding>) {
+    if is_static_fallback_route(route) {
+        return (Some(route.clone()), Vec::new());
+    }
+    let template = normalize_path_template(&route.path);
+    if !template.is_expressible() {
+        return (
+            None,
+            vec![unsupported_path_template_finding(
+                route,
+                &template,
+                &route.task_id,
+                &route.target_key(),
+            )],
+        );
+    }
+    let raw_base = route_fragment_pointer(route);
+    let mut normalized = route.clone();
+    normalized.path = template.path.clone();
+    // The emitted fragment answers the normalized operation; validation ties
+    // `task_id` to `METHOD path`, while the canonical task row (and every
+    // requeue finding) keeps the raw spelling.
+    normalized.task_id = normalized.expected_task_id();
+    // OpenAPI requires `required: true` for every `in: path` parameter; a
+    // drafted `required: false` is coerced rather than flagged. A recorded
+    // source constraint fills a missing parameter schema pattern.
+    for parameter in &mut normalized.parameters {
+        if parameter.location == ParameterLocation::Path {
+            parameter.required = true;
+            if parameter.pattern.is_none()
+                && template.constraint_kind(&parameter.name) == Some(ConstraintKind::Regex)
+                && let Some(constraint) = template.constraints.get(&parameter.name)
+                && is_plausible_regex(constraint)
+            {
+                // Anchor the source regex to the whole parameter value; the
+                // converter metadata (`<int:id>`) is never used as a pattern.
+                parameter.pattern = Some(format!("^(?:{constraint})$"));
+            }
+        }
+    }
+    let normalized_base = route_fragment_pointer(&normalized);
+    if normalized_base != raw_base {
+        remap_kept_base(kept, &raw_base, &normalized_base);
+    }
+    (Some(normalized), Vec::new())
+}
+
+/// Remap every kept pointer under `old_base` to the same suffix under
+/// `new_base`.
+fn remap_kept_base(kept: &mut [KeptElementRecord], old_base: &str, new_base: &str) {
+    for record in kept {
+        let Some(suffix) = record.pointer.strip_prefix(old_base) else {
+            continue;
+        };
+        if suffix.is_empty() || suffix.starts_with('/') {
+            record.pointer = format!("{new_base}{suffix}");
+        }
+    }
+}
+
+/// Hygiene finding for an unexpressible path template.
+fn unsupported_path_template_finding(
+    route: &RouteFragment,
+    template: &PathTemplate,
+    task_id: &str,
+    target_key: &str,
+) -> HygieneFinding {
+    let pointer = route_fragment_pointer(route);
+    let observed = template
+        .unsupported
+        .iter()
+        .map(|issue| format!("{} ({})", issue.form, issue.reason))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let kind = FINDING_UNSUPPORTED_PATH_TEMPLATE;
+    HygieneFinding {
+        kind: kind.to_owned(),
+        target_key: target_key.to_owned(),
+        dedup_key: format!("{kind}|{task_id}|{pointer}"),
+        task_id: task_id.to_owned(),
+        pointer,
+        element_kind: ElementKind::Operation.as_str().to_owned(),
+        detail: format!(
+            "route path {:?} uses forms OpenAPI cannot express: {observed}",
+            route.path
+        ),
+        expected: Some("OpenAPI path template".to_owned()),
+        observed: Some(observed),
+    }
+}
+
+/// Hygiene findings for path-template/parameter mismatches, one per issue
+/// kind so a requeue payload names every affected parameter.
+///
+/// The findings keep the canonical (raw-spelling) task id and target key so
+/// their `requeue:<target_key>` task matches the stored route task, and their
+/// pointer is the stored fragment's raw operation base (the element the agent
+/// edits).
+fn path_parameter_findings(
+    route: &RouteFragment,
+    issues: &[PathParameterIssue],
+    task_id: &str,
+    target_key: &str,
+) -> Vec<HygieneFinding> {
+    let pointer = target_key.split_once(' ').map_or_else(
+        || route_fragment_pointer(route),
+        |(method, path)| route_pointer(method, path),
+    );
+    let mut grouped: BTreeMap<&'static str, Vec<&PathParameterIssue>> = BTreeMap::new();
+    for issue in issues {
+        grouped
+            .entry(issue.kind.finding_kind())
+            .or_default()
+            .push(issue);
+    }
+    grouped
+        .into_iter()
+        .map(|(kind, group)| {
+            let names: Vec<&str> = group.iter().map(|issue| issue.parameter.as_str()).collect();
+            let detail = group
+                .iter()
+                .map(|issue| issue.detail())
+                .collect::<Vec<_>>()
+                .join("; ");
+            let observed = format!("{}: {}", group[0].observed(), names.join(", "));
+            HygieneFinding {
+                kind: kind.to_owned(),
+                target_key: target_key.to_owned(),
+                dedup_key: format!("{kind}|{task_id}|{pointer}"),
+                task_id: task_id.to_owned(),
+                pointer: pointer.clone(),
+                element_kind: ElementKind::Param.as_str().to_owned(),
+                detail,
+                expected: Some(
+                    "exactly one matching in: path parameter per template variable".to_owned(),
+                ),
+                observed: Some(observed),
+            }
+        })
+        .collect()
+}
+
+/// Hygiene finding for two or more stored routes that normalize to the same
+/// OpenAPI operation (`METHOD /users/{id}`).
+fn duplicate_path_template_finding(
+    route: &RouteFragment,
+    task_id: &str,
+    target_key: &str,
+    colliding: &[String],
+) -> HygieneFinding {
+    let kind = FINDING_DUPLICATE_PATH_TEMPLATE;
+    let pointer = target_key.split_once(' ').map_or_else(
+        || route_pointer(route.method.as_str(), &route.path),
+        |(method, path)| route_pointer(method, path),
+    );
+    let observed = format!("colliding routes: {}", colliding.join(", "));
+    HygieneFinding {
+        kind: kind.to_owned(),
+        target_key: target_key.to_owned(),
+        dedup_key: format!("{kind}|{task_id}|{pointer}"),
+        task_id: task_id.to_owned(),
+        pointer,
+        element_kind: ElementKind::Operation.as_str().to_owned(),
+        detail: format!(
+            "{} {} normalizes to the same OpenAPI operation as another stored route; \
+             only one can be emitted",
+            route.method.as_str(),
+            route.path
+        ),
+        expected: Some("one operation per METHOD and normalized path".to_owned()),
+        observed: Some(observed),
+    }
+}
+
+/// Detect stored routes that normalize to the same `METHOD path`.
+///
+/// Returns one finding per colliding canonical task plus the indices that must
+/// be skipped: the emitter can only write one operation per method/path, and
+/// silently picking a winner would hide the other task forever.
+fn duplicate_path_template_collisions(
+    candidates: &[(RouteFragment, String, String)],
+) -> (Vec<HygieneFinding>, BTreeSet<usize>) {
+    let mut grouped: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (index, (route, _, _)) in candidates.iter().enumerate() {
+        grouped
+            .entry((route.method.as_str().to_owned(), route.path.clone()))
+            .or_default()
+            .push(index);
+    }
+    let mut findings = Vec::new();
+    let mut duplicate: BTreeSet<usize> = BTreeSet::new();
+    for indices in grouped.values().filter(|indices| indices.len() > 1) {
+        let colliding: Vec<String> = indices
+            .iter()
+            .map(|index| candidates[*index].2.clone())
+            .collect();
+        for index in indices {
+            let (route, task_id, target_key) = &candidates[*index];
+            findings.push(duplicate_path_template_finding(
+                route, task_id, target_key, &colliding,
+            ));
+            duplicate.insert(*index);
+        }
+    }
+    (findings, duplicate)
 }
 
 /// Collect the effective kept-pointer-pruned schemas, routes, and pointer
@@ -6856,22 +7335,44 @@ struct EffectiveFragments {
 /// the same re-verified, pruned fragment data.
 fn collect_effective_fragments(report: &ReverifyReport) -> Result<EffectiveFragments, AppError> {
     let mut schemas: Vec<SchemaFragment> = Vec::new();
-    let mut routes: Vec<RouteFragment> = Vec::new();
+    let mut route_candidates: Vec<(RouteFragment, String, String)> = Vec::new();
     let mut evidence: Vec<PointerEvidence> = Vec::new();
+    let mut path_findings: Vec<HygieneFinding> = Vec::new();
     for outcome in &report.rows {
         let row = &outcome.row;
         let fragment = &outcome.fragment;
         let mut stored = outcome.evidence.clone();
-        let original_kept: BTreeSet<String> = stored
+        let mut findings: Vec<HygieneFinding> = Vec::new();
+        // Constraints recorded in the raw stored spelling (`{id:\d+}`,
+        // `:id(\d+)`) are kept for the normalized template's findings: the
+        // emitted path drops the regex, but the requeue detail should still
+        // name it.
+        let source_constraints = match fragment {
+            DraftFragment::Route(route) => normalize_path_template(&route.path).constraints,
+            DraftFragment::Schema(_) => BTreeMap::new(),
+        };
+        let normalized_fragment = match fragment {
+            DraftFragment::Route(route) => {
+                let (normalized, route_findings) = normalize_stored_route(route, &mut stored.kept);
+                findings.extend(route_findings);
+                normalized.map(|route| DraftFragment::Route(Box::new(route)))
+            }
+            DraftFragment::Schema(_) => Some(fragment.clone()),
+        };
+        let Some(normalized_fragment) = normalized_fragment else {
+            path_findings.extend(findings);
+            continue;
+        };
+        let kept_set: BTreeSet<String> = stored
             .kept
             .iter()
             .map(|kept| kept.pointer.clone())
             .collect();
-        let parameter_remap = match fragment {
-            DraftFragment::Route(route) => RouteParameterRemap::from_kept(route, &original_kept),
+        let parameter_remap = match &normalized_fragment {
+            DraftFragment::Route(route) => RouteParameterRemap::from_kept(route, &kept_set),
             DraftFragment::Schema(_) => RouteParameterRemap::default(),
         };
-        if let DraftFragment::Route(route) = fragment {
+        if let DraftFragment::Route(route) = &normalized_fragment {
             let base = route_fragment_pointer(route);
             parameter_remap.remap_kept_records(&base, &mut stored.kept);
         }
@@ -6892,17 +7393,59 @@ fn collect_effective_fragments(report: &ReverifyReport) -> Result<EffectiveFragm
                 citation: kept.citation.clone(),
             });
         }
-        if let Some(pruned) = prune_fragment_to_kept(fragment, &kept_pointers, &parameter_remap) {
+        if let Some(pruned) =
+            prune_fragment_to_kept(&normalized_fragment, &kept_pointers, &parameter_remap)
+        {
             match pruned {
                 DraftFragment::Schema(schema) => schemas.push(schema),
-                DraftFragment::Route(route) => routes.push(*route),
+                DraftFragment::Route(route) => {
+                    if is_static_fallback_route(&route) {
+                        route_candidates.push((
+                            *route,
+                            row.task_id.clone(),
+                            row.target_key.clone(),
+                        ));
+                        continue;
+                    }
+                    let mut template = normalize_path_template(&route.path);
+                    template.constraints = source_constraints.clone();
+                    let issues = check_path_parameters(&route, &template);
+                    if issues.is_empty() {
+                        route_candidates.push((
+                            *route,
+                            row.task_id.clone(),
+                            row.target_key.clone(),
+                        ));
+                    } else {
+                        findings.extend(path_parameter_findings(
+                            &route,
+                            &issues,
+                            &row.task_id,
+                            &row.target_key,
+                        ));
+                    }
+                }
             }
         }
+        path_findings.extend(findings);
     }
+    // Two stored routes can normalize to the same OpenAPI operation (for
+    // example `/users/:id` and `/users/:id(\d+)` both -> `/users/{id}`). The
+    // emitter cannot write both, so report each colliding canonical task and
+    // skip all of them instead of aborting the whole assembly.
+    let (duplicate_findings, duplicate) = duplicate_path_template_collisions(&route_candidates);
+    path_findings.extend(duplicate_findings);
+    let routes: Vec<RouteFragment> = route_candidates
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !duplicate.contains(index))
+        .map(|(_, (route, _, _))| route)
+        .collect();
     Ok(EffectiveFragments {
         schemas,
         routes,
         evidence,
+        path_findings,
     })
 }
 
@@ -6919,6 +7462,7 @@ fn build_assembly_outputs(
         schemas,
         routes,
         evidence,
+        path_findings,
     } = collect_effective_fragments(report)?;
     let security_schemes: Vec<SecurityScheme> = routes
         .iter()
@@ -6970,6 +7514,7 @@ fn build_assembly_outputs(
         observed_resets: report.verify.observed_resets.clone(),
         requeued_tasks: report.verify.requeued_tasks.clone(),
         requeue_task_ids: report.verify.requeue_task_ids.clone(),
+        path_findings,
     })
 }
 
@@ -7892,6 +8437,7 @@ fn route_inputs_from_discovery(discovery: &RegistryDiscovery) -> Vec<RouteTaskIn
                 nearby_schema_spans: claim.nearby_schema_spans.clone(),
                 security: claim.security,
                 view_name: claim.view_name.clone(),
+                path_constraints: claim.path_constraints.clone(),
             }
         })
         .collect()
@@ -8270,6 +8816,7 @@ class ApiStatusView(HomeAssistantView):
             schema_index: index,
             security: None,
             view_name: None,
+            path_constraints: BTreeMap::new(),
         });
         for payload in [schema_payload, route_payload] {
             let json = payload.to_json().expect("serialize");
@@ -10646,6 +11193,7 @@ class ApiStatusView(HomeAssistantView):
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                pattern: None,
                 citation: cite_t43("src/server.rs", "let limit = 10u64;"),
                 description: Some("Page size.".to_owned()),
             }],
@@ -12522,6 +13070,7 @@ async fn get_runs() -> Json<RunSummary> {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                pattern: None,
                 citation: bad_limit,
                 description: None,
             },
@@ -12530,6 +13079,7 @@ async fn get_runs() -> Json<RunSummary> {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                pattern: None,
                 citation: value_citation.clone(),
                 description: Some("Surviving first parameter.".to_owned()),
             },
@@ -12538,6 +13088,7 @@ async fn get_runs() -> Json<RunSummary> {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Array,
+                pattern: None,
                 citation: tags_citation.clone(),
                 description: Some("Surviving second parameter.".to_owned()),
             },
@@ -13744,6 +14295,7 @@ async fn get_runs() -> Json<RunSummary> {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                pattern: None,
                 citation: Citation {
                     file: "src/server.rs".to_owned(),
                     start_line: 1,
@@ -15757,6 +16309,7 @@ mod probe_tests {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                pattern: None,
                 citation: citation(),
                 description: None,
             },
@@ -15765,6 +16318,7 @@ mod probe_tests {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                pattern: None,
                 citation: citation(),
                 description: Some("Kept parameter.".to_owned()),
             },
@@ -15843,8 +16397,8 @@ mod vimanam_check_tests {
     use super::*;
 
     use crate::io::vimanam::{
-        FINDING_MISSING_OPERATION_DESCRIPTION, FINDING_MISSING_RESPONSE_SCHEMA,
-        FINDING_UNRESOLVED_REF, FINDING_UNUSED_COMPONENT_SCHEMA, VimanamError, VimanamOptions,
+        FINDING_MISSING_OPERATION_DESCRIPTION, FINDING_UNUSED_COMPONENT_SCHEMA, VimanamError,
+        VimanamOptions,
     };
     #[cfg(unix)]
     use std::fs;
@@ -15994,71 +16548,34 @@ exit 2"#
             fs::canonicalize(repo).unwrap().join(OPENAPI_FILENAME)
         );
         assert_eq!(result.file_sha256.as_deref(), Some("stub-sha-256"));
-        assert_eq!(result.requeues_enqueued, 3);
+        // The stub surface's `/api/runs` operation has no stored route task,
+        // so its findings are skipped rather than requeued unanswerably; only
+        // the two schema findings enqueue requeues.
+        assert_eq!(result.requeues_enqueued, 2);
 
-        let route_base = route_pointer("GET", "/api/runs");
         let kinds: Vec<&str> = result.findings.iter().map(|f| f.kind.as_str()).collect();
         assert_eq!(
             kinds,
             vec![
-                FINDING_MISSING_OPERATION_DESCRIPTION,
-                FINDING_MISSING_RESPONSE_SCHEMA,
-                FINDING_UNRESOLVED_REF,
                 FINDING_UNUSED_COMPONENT_SCHEMA,
                 FINDING_UNUSED_COMPONENT_SCHEMA,
             ]
         );
-        assert_eq!(result.findings[0].task_id, "route:GET /api/runs");
-        assert_eq!(result.findings[0].pointer, route_base);
-        assert_eq!(
-            result.findings[1].pointer,
-            append_token(&append_token(&route_base, "responses"), "201")
-        );
-        assert_eq!(
-            result.findings[2].pointer,
-            append_token(&append_token(&route_base, "responses"), "404")
-        );
-        assert_eq!(result.findings[3].task_id, "schema:Unused");
-        assert_eq!(result.findings[4].task_id, "schema:UnusedOther");
+        assert_eq!(result.findings[0].task_id, "schema:Unused");
+        assert_eq!(result.findings[1].task_id, "schema:UnusedOther");
 
         let store = app.store().expect("store");
         let tasks = store
             .list_tasks(Some(TaskKind::Requeue), None)
             .expect("requeues");
-        assert_eq!(tasks.len(), 3);
-        let route_task = store
-            .get_task("requeue:GET /api/runs")
-            .expect("get")
-            .expect("route requeue");
-        assert_eq!(route_task.kind, TaskKind::Requeue);
-        assert_eq!(route_task.target_key, "GET /api/runs");
-        assert_eq!(route_task.status, TaskStatus::Pending);
-        let route_payload =
-            match TaskPayload::from_json(route_task.payload_json.as_deref().unwrap())
-                .expect("parse payload")
-            {
-                TaskPayload::Requeue(payload) => payload,
-                other => panic!("expected requeue payload, got {other:?}"),
-            };
-        assert_eq!(route_payload.task_id, "requeue:GET /api/runs");
-        assert_eq!(route_payload.target_key, "GET /api/runs");
-        assert_eq!(route_payload.reason, FINDING_MISSING_OPERATION_DESCRIPTION);
-        assert_eq!(
-            route_payload.hygiene_finding.as_deref(),
-            Some(FINDING_MISSING_OPERATION_DESCRIPTION)
+        assert_eq!(tasks.len(), 2);
+        // No route requeue was written for the unmapped surface operation.
+        assert!(
+            store
+                .get_task("requeue:GET /api/runs")
+                .expect("get")
+                .is_none()
         );
-        assert_eq!(
-            route_payload.canonical_task_id.as_deref(),
-            Some("route:GET /api/runs")
-        );
-        assert_eq!(route_payload.canonical_kind.as_deref(), Some("route"));
-        assert_eq!(route_payload.pointer.as_deref(), Some(route_base.as_str()));
-        assert_eq!(route_payload.element_kind.as_deref(), Some("operation"));
-        assert!(route_payload.expected.is_some());
-        assert!(route_payload.observed.is_some());
-        assert_eq!(route_payload.http_status, None);
-        assert_eq!(route_payload.response_json, None);
-        assert!(route_payload.source_kind.is_none());
 
         let schema_task = store
             .get_task("requeue:Unused")
@@ -16100,15 +16617,15 @@ exit 2"#
 
         // Report counts reflect the enqueued hygiene requeues.
         let report = app.report().expect("report");
-        assert_eq!(report.hygiene.requeue_tasks, 3);
-        assert_eq!(report.hygiene.pending, 3);
-        assert_eq!(report.hygiene.hygiene_findings, 3);
+        assert_eq!(report.hygiene.requeue_tasks, 2);
+        assert_eq!(report.hygiene.pending, 2);
+        assert_eq!(report.hygiene.hygiene_findings, 2);
         assert_eq!(
             report
                 .hygiene
                 .by_hygiene_finding
                 .get(FINDING_MISSING_OPERATION_DESCRIPTION),
-            Some(&1)
+            None
         );
         assert_eq!(
             report
@@ -16128,50 +16645,61 @@ exit 2"#
         let mut app = App::init(repo).expect("init");
         let options = VimanamOptions::default().with_binary(&stub);
         let first = app.check(&options).expect("first check");
-        assert_eq!(first.requeues_enqueued, 3);
+        // The stub surface's route findings have no stored route task and are
+        // skipped; the two schema findings enqueue requeues.
+        assert_eq!(first.requeues_enqueued, 2);
 
         let batch = app
             .store_mut()
             .expect("store")
-            .claim_batch_at(Some(TaskKind::Requeue), 3, 300, 1_000)
+            .claim_batch_at(Some(TaskKind::Requeue), 2, 300, 1_000)
             .expect("claim all requeues");
-        assert_eq!(batch.tasks.len(), 3);
+        assert_eq!(batch.tasks.len(), 2);
         let claim_id = batch.claim_id.clone();
         let store = app.store_mut().expect("store");
         assert!(
             store
-                .mark_done_for_claim("requeue:GET /api/runs", &claim_id)
-                .expect("mark route done")
+                .mark_done_for_claim("requeue:Unused", &claim_id)
+                .expect("mark Unused done")
         );
         assert!(
             store
-                .mark_excluded_for_claim("requeue:Unused", &claim_id)
-                .expect("mark Unused excluded")
+                .mark_excluded_for_claim("requeue:UnusedOther", &claim_id)
+                .expect("mark UnusedOther excluded")
         );
-        // `requeue:UnusedOther` remains claimed under `claim_id`.
 
         let second = app.check(&options).expect("second check");
-        assert_eq!(second.requeues_enqueued, 3);
+        assert_eq!(second.requeues_enqueued, 2);
         let store = app.store().expect("store");
-        let reopened_done = store
-            .get_task("requeue:GET /api/runs")
+        for task_id in ["requeue:Unused", "requeue:UnusedOther"] {
+            let reopened = store
+                .get_task(task_id)
+                .expect("get")
+                .unwrap_or_else(|| panic!("missing {task_id}"));
+            assert_eq!(reopened.status, TaskStatus::Pending);
+            assert_eq!(reopened.claim_id, None);
+            assert_eq!(reopened.claimed_at, None);
+        }
+
+        // A claimed (non-terminal) requeue keeps its status and lease.
+        let claimed_batch = app
+            .store_mut()
+            .expect("store")
+            .claim_batch_at(Some(TaskKind::Requeue), 1, 300, 2_000)
+            .expect("claim one requeue");
+        assert_eq!(claimed_batch.tasks.len(), 1);
+        let claimed_task_id = claimed_batch.tasks[0].id.clone();
+        let claimed_claim_id = claimed_batch.claim_id.clone();
+        let third = app.check(&options).expect("third check");
+        assert_eq!(third.requeues_enqueued, 2);
+        let claimed = app
+            .store()
+            .expect("store")
+            .get_task(&claimed_task_id)
             .expect("get")
-            .expect("exists");
-        assert_eq!(reopened_done.status, TaskStatus::Pending);
-        assert_eq!(reopened_done.claim_id, None);
-        assert_eq!(reopened_done.claimed_at, None);
-        let reopened_excluded = store
-            .get_task("requeue:Unused")
-            .expect("get")
-            .expect("exists");
-        assert_eq!(reopened_excluded.status, TaskStatus::Pending);
-        assert_eq!(reopened_excluded.claim_id, None);
-        let claimed = store
-            .get_task("requeue:UnusedOther")
-            .expect("get")
-            .expect("exists");
+            .unwrap_or_else(|| panic!("missing {claimed_task_id}"));
         assert_eq!(claimed.status, TaskStatus::Claimed);
-        assert_eq!(claimed.claim_id.as_deref(), Some(claim_id.as_str()));
+        assert_eq!(claimed.claim_id.as_deref(), Some(claimed_claim_id.as_str()));
         assert!(claimed.claimed_at.is_some());
     }
 
@@ -16300,5 +16828,141 @@ exit 2"#,
     fn check_stub_tests_skip_on_non_unix() {
         // Shell-script stubs require Unix; the pure derivation tests in
         // io::vimanam and the missing-binary degradation test above still run.
+    }
+}
+
+#[cfg(test)]
+mod path_template_tests {
+    use super::*;
+    use crate::core::fragment::{ParameterDraft, ResponseDraft, SchemaType};
+
+    fn citation() -> Citation {
+        Citation {
+            file: "src/server.rs".to_owned(),
+            start_line: 1,
+            end_line: 1,
+            snippet: "path".to_owned(),
+        }
+    }
+
+    fn path_parameter(name: &str) -> ParameterDraft {
+        ParameterDraft {
+            name: name.to_owned(),
+            location: ParameterLocation::Path,
+            required: false,
+            schema_type: SchemaType::String,
+            pattern: None,
+            citation: citation(),
+            description: None,
+        }
+    }
+
+    fn route(path: &str, parameters: Vec<ParameterDraft>) -> RouteFragment {
+        RouteFragment {
+            task_id: format!("route:GET {path}"),
+            method: Method::Get,
+            path: path.to_owned(),
+            transport: Transport::Http,
+            operation_citation: citation(),
+            handler_citation: citation(),
+            summary: None,
+            description: None,
+            security: None,
+            parameters,
+            request_body: None,
+            responses: BTreeMap::from([(
+                "200".to_owned(),
+                ResponseDraft {
+                    content_type: Some("application/json".to_owned()),
+                    schema_ref: None,
+                    properties: BTreeMap::new(),
+                    headers: BTreeMap::new(),
+                    citation: citation(),
+                    description: None,
+                },
+            )]),
+        }
+    }
+
+    #[test]
+    fn normalize_stored_route_fills_only_plausible_regex_constraints() {
+        let mut kept = Vec::new();
+        let (converter, findings) = normalize_stored_route(
+            &route("/item/<int:id>", vec![path_parameter("id")]),
+            &mut kept,
+        );
+        assert!(findings.is_empty());
+        let converter = converter.expect("normalized");
+        assert_eq!(converter.path, "/item/{id}");
+        // A converter name is metadata, never a regex pattern.
+        assert_eq!(converter.parameters[0].pattern, None);
+        assert!(converter.parameters[0].required);
+
+        let mut kept = Vec::new();
+        let (regex, _) = normalize_stored_route(
+            &route(r"/api/{id:\d+}", vec![path_parameter("id")]),
+            &mut kept,
+        );
+        assert_eq!(
+            regex.expect("normalized").parameters[0].pattern.as_deref(),
+            Some(r"^(?:\d+)$")
+        );
+
+        let mut kept = Vec::new();
+        let (invalid, _) = normalize_stored_route(
+            &route(r"/api/{id:)}", vec![path_parameter("id")]),
+            &mut kept,
+        );
+        // Obviously invalid ECMA regex is not emitted as a pattern.
+        assert_eq!(invalid.expect("normalized").parameters[0].pattern, None);
+    }
+
+    fn verified_route_row(path: &str) -> VerifiedFragment {
+        let route = route(path, Vec::new());
+        let draft = DraftFragment::Route(Box::new(route.clone()));
+        let base = route_pointer("GET", path);
+        let records = vec![KeptElementRecord {
+            pointer: base,
+            element_kind: ElementKind::Operation.as_str().to_owned(),
+            evidence: Evidence::Cited.as_str(),
+            citation: Some(citation()),
+        }];
+        let evidence = FragmentEvidence {
+            task_id: route.task_id.clone(),
+            kind: "route".to_owned(),
+            target_key: route.target_key(),
+            kept: records.clone(),
+        };
+        verified_fragment_from_draft(
+            &draft,
+            serde_json::to_string(&evidence).expect("evidence json"),
+            records.len(),
+            format_timestamp(1_000),
+        )
+        .expect("verified fragment")
+    }
+
+    #[test]
+    fn raw_route_identity_attribution_is_deterministic() {
+        // Two raw spellings normalize to the same operation. The map must pick
+        // the lexicographically first task id regardless of row order.
+        let rows = vec![
+            verified_route_row("/users/{id}"),
+            verified_route_row("/users/:id"),
+        ];
+        let identities = raw_route_identities(&rows).expect("identities");
+        assert_eq!(
+            identities.get("GET /users/{id}"),
+            Some(&(
+                "route:GET /users/:id".to_owned(),
+                "GET /users/:id".to_owned()
+            ))
+        );
+
+        let reversed = vec![rows[1].clone(), rows[0].clone()];
+        assert_eq!(
+            raw_route_identities(&reversed).expect("identities"),
+            identities
+        );
     }
 }

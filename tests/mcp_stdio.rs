@@ -1288,14 +1288,18 @@ exit 2"#
     assert_eq!(payload["status"]["state"], "ready");
     assert_eq!(payload["version"], "2.7.0");
     assert_eq!(payload["file_sha256"], "mcp-stub-sha");
-    assert_eq!(payload["requeues_enqueued"], 2);
-    assert_eq!(payload["findings"].as_array().expect("findings").len(), 2);
+    // The stub surface's `/api/runs` operation has no stored route task, so
+    // its finding is skipped rather than requeued unanswerably; only the
+    // unused-component-schema finding enqueues a requeue.
+    assert_eq!(payload["requeues_enqueued"], 1);
+    assert_eq!(payload["findings"].as_array().expect("findings").len(), 1);
+    assert_eq!(payload["findings"][0]["kind"], "unused-component-schema");
     assert!(repo.join("openapi.yaml").is_file());
 
     let report = server.call_tool(4, "nasca_report", json!({}));
     let report_payload = assert_success_tool_result(&report);
-    assert_eq!(report_payload["hygiene"]["requeue_tasks"], 2);
-    assert_eq!(report_payload["hygiene"]["pending"], 2);
+    assert_eq!(report_payload["hygiene"]["requeue_tasks"], 1);
+    assert_eq!(report_payload["hygiene"]["pending"], 1);
 
     let missing = server.call_tool(
         5,

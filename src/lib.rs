@@ -15,4 +15,5 @@ pub mod cli;
 pub mod core;
 pub mod io;
 pub mod mcp;
+pub mod path_parameters;
 pub mod type_mismatch;

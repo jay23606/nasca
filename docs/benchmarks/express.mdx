@@ -271,6 +271,27 @@ Verbatim `nasca report --json` for the benchmark copy:
 The assembled paths are `/health`, `/products/`, `/products/:id`, `/orders/`,
 `/orders/:id`, and `/orders/:id/cancel`.
 
+### Independent OpenAPI 3.1 validation (issue #99)
+
+The assembled document was validated against the official OpenAPI 3.1 JSON
+Schema (`spec.openapis.org/oas/3.1/schema/2025-09-15`, vendored under
+`tests/fixtures/openapi/`) using the `jsonschema` crate 0.66.1 (dev-dependency
+only) and `serde_yaml_ng` 0.10.0:
+
+- **`.scratch/express-bench/openapi.yaml`: 0 schema errors** - structurally
+  valid OpenAPI 3.1. The JSON Schema checks document structure, not the prose
+  rule that every `{name}` in a path needs a matching parameter, so it does not
+  flag Express `:id` segments.
+- **Semantic path-template check (issue #99 normalizer): 3 path keys with
+  placeholders, 5 operations with no `in: path` parameter** -
+  `/orders/:id` (GET), `/orders/:id/cancel` (POST), and `/products/:id`
+  (GET, PATCH, DELETE). `:id` is not an OpenAPI template variable; after #99
+  these normalize to `{id}` and the operations are skipped and requeued until
+  path parameters are drafted. Every number above predates that enforcement.
+- No assembled specs for the Kindread or Home Assistant benchmark runs were
+  present under `.scratch` at validation time (only the Express workspace
+  existed), so nothing else is claimed.
+
 ### Evidence mix
 
 | Grade | Elements | Share of total (63) |
@@ -299,11 +320,17 @@ observed    0                                  0.00%
   exported directly or through an exported factory is never emitted at the
   root. Resolution is cycle-safe, depth-bounded, and keeps at most 16 prefixes
   per router.
-- **Path syntax is not canonicalized yet.** Emitted paths keep Express
-  `/:id` syntax; `{id}` conversion and path-parameter declarations are tracked
-  separately in issue #99. Mount resolution happens before that conversion, so
-  #99 will canonicalize `METHOD /<resolved mount>/:id` per operation and must
-  not regress the distinct canonical keys that resolved mounts now provide.
+- **Path syntax normalization (#99).** Adapter discovery keeps the raw Express
+  spelling as task identity (`route:GET /products/:id`) so operation anchors
+  match the source; assembly normalizes the emitted OpenAPI path
+  (`/products/{id}`) and enforces `in: path` parameters. The run above predates
+  that enforcement, so its 5 operations whose paths carry placeholders
+  (`GET /orders/:id`, `POST /orders/:id/cancel`, and `GET`/`PATCH`/`DELETE
+  /products/:id`) - drafted without path parameters - would now be skipped and
+  requeued with `missing-path-parameter` until the drafts declare them; the 4
+  static operations (`GET /health`, `POST /orders/`, `GET`/`POST /products/`)
+  still emit. The resolved mount prefixes remain part of the raw identity, so
+  distinct canonical keys are not regressed.
 - **Minimal route drafts.** Route fragments contain the verified operation
   citation, handler citation (operation fallback for inline handlers), and one
   status-only response. They intentionally omit request bodies, path

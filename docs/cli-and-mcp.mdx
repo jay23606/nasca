@@ -313,7 +313,9 @@ remaining: schema=0 route=1 requeue=0 total=1
   `source_kind` (present on schema tasks: `deterministic_static` or
   `llm_draft`), `claim_id`, `claimed_at`, `lease_ttl_secs`,
   `lease_expires_at`, optional `security`, optional `view_name`, optional
-  `requeue` (full `RequeuePayload` for requeue tasks), `canonical_task_id`,
+  `path_constraints` (map of path parameter name to recorded regex/converter
+  constraint, e.g. `{"id":"\\d+"}` from aiohttp `{id:\d+}`),
+  optional `requeue` (full `RequeuePayload` for requeue tasks), `canonical_task_id`,
   `canonical_kind`, `source_spans`, and `schema_index`.
 - `source_spans`: `route_span`, `handler_span`, `declaration_span`,
   `property_spans` (map keyed by property name), optional `property_metadata`
@@ -573,6 +575,21 @@ schema/operation. A route fragment with `transport = static_fallback` and path
 never under `paths["/*"]`; `paths`, `AssembleResult.paths`, and `counts.paths` exclude the fallback (a
 fallback-only assembly reports `paths: 0`, `routes: 1`).
 
+Routes whose path template uses an unexpressible form (wildcard/optional
+segment), or whose `{name}` variables and `in: path` parameters disagree, are
+skipped rather than emitted as an invalid path/parameter pair: the operation is
+omitted from `paths`, a hygiene finding (`missing-path-parameter`,
+`undeclared-path-parameter`, `duplicate-path-parameter`,
+`duplicate-path-template`, or `unsupported-path-template`) is returned in
+`path_findings`, and the canonical route task is requeued as
+`requeue:<raw target_key>` with the route span in the payload.
+`path_requeue_task_ids` lists those requeue ids. A matching parameter the
+fragment already declares is consumed by name (never synthesized), an
+`in: path` parameter drafted `required: false` is coerced to `required: true`,
+and a recorded source regex fills `schema.pattern` when the draft omits it.
+This behavior is independent of `--strict`, which only governs stale
+citations.
+
 Re-verification behavior is documented in
 [Re-verification and provenance](./evidence-and-citations.mdx#re-verification-and-provenance).
 By default stale citations warn, are dropped from the emitted spec, are
@@ -628,6 +645,8 @@ to the written file), `evidence_json` (full rendered sidecar JSON), effective
 and `counts` with `paths`, `operations`, `schemas`, `evidence_elements`. When
 stale citations or relocations occur, the result also includes `stale`,
 `observed_resets`, `requeued_tasks`, and `requeue_task_ids` (omitted when
+empty). When routes were skipped for path-template or path-parameter findings,
+it also includes `path_findings` and `path_requeue_task_ids` (omitted when
 empty).
 
 ### `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
@@ -985,6 +1004,16 @@ sorted and deduplicated by `(kind, task_id, pointer)` for four kinds:
 and `unused-component-schema`. One `requeue:<target_key>` task is written per
 distinct affected canonical route/schema task; existing terminal requeue rows
 reopen to `pending`, while pending/claimed rows keep status and lease.
+
+Local findings are appended to the same list when the surface check is ready:
+`type-mismatch` (stored schema properties versus adapter metadata) and the
+path-template kinds `missing-path-parameter`, `undeclared-path-parameter`,
+`duplicate-path-parameter`, `duplicate-path-template`, and
+`unsupported-path-template` (stored route fragments, pointer at the stored raw
+operation base, canonical raw route task id/target key). Surface-derived
+findings for a normalized spec path are mapped back to the stored raw route
+identity before requeueing, so the payload names a real task row and copies its
+source spans. They use the same requeue grouping and reopen semantics.
 
 **Human output:**
 
