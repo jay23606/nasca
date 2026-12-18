@@ -29,14 +29,38 @@
 //!   `express.Router()` / `Router()`). `.all(...)` is expanded to the seven
 //!   standard methods in deterministic order.
 //! - Chained `app.route('/x').get(h).post(h)` declarations are supported.
-//! - Same-file mounting via `app.use('/prefix', router)` (including nested
-//!   mounts and `app.use(router)` with no prefix) joins mount prefixes onto
-//!   route paths. A router mounted at multiple prefixes yields one route per
-//!   mount prefix.
-//! - Cross-file mounts (`require('./routes')`, imported router variables) are
-//!   dynamic and never guessed: they emit a `mounted_router_unresolved`
-//!   exclusion. A router exported from a file and never mounted in that file
-//!   is likewise reported as `mounted_router_unresolved` for its local routes.
+//! - Mounting via `app.use('/prefix', router)` (including nested mounts,
+//!   `app.use(router)` with no prefix, and nested mounts composed across
+//!   files) joins mount prefixes onto route paths. A router mounted at
+//!   multiple prefixes yields one route per mount prefix.
+//! - Cross-file mounts are resolved through static import/export bindings:
+//!   `import { productRouter } from './products/product.routes'`,
+//!   `const routes = require('./routes')`, `module.exports = router`,
+//!   `export default router`, and router factories such as
+//!   `export function productRouter(deps) { const router = express.Router();
+//!   ...; return router; }`, `export const productRouter = () => { ... }`, or
+//!   arrow factories returning a router. Relative specifiers resolve against
+//!   the scanned files (a `.js` specifier may name a `.ts` file; directory
+//!   imports try `index.*`). Dependency arguments are ignored: only the
+//!   router the factory returns is mounted. Resolution is cycle-safe and
+//!   depth-bounded.
+//! - Unresolved mounts fail closed. A mount whose target cannot be resolved
+//!   (missing module, dynamic prefix, computed factory, non-static export)
+//!   emits a `mounted_router_unresolved` exclusion for its known prefix (for
+//!   example `/products/<mounted-router-unresolved>`). A router that is
+//!   exported (directly, or returned by an exported factory) with no resolved
+//!   mount prefix is never emitted at the root: its local routes become
+//!   `mounted_router_unresolved` exclusions at their local paths. Resolved
+//!   mounts become part of the route path, so two routers that declare the
+//!   same local path under different mounts stay distinct canonical route
+//!   keys.
+//! - Dropped mount prefixes are reported, never rooted: a composed prefix
+//!   over 256 characters (`mount_prefix_too_long`), global budget exhaustion
+//!   (`mount_prefix_budget_exhausted`), the 16-prefix-per-router cap
+//!   (`mount_prefix_limit_exceeded`), and router cycles
+//!   (`mounted_router_cycle`) each emit an exclusion at the known prefix.
+//!   Expansion is path-aware, so a cycle stops at the repeated node instead
+//!   of manufacturing phantom `/a/b/a/b/...` operations.
 //! - Static paths are single/double-quoted strings or template literals with
 //!   no `${...}` interpolation. Template literals with interpolation and
 //!   computed path expressions emit `dynamic_url`; regex-literal paths emit
@@ -76,7 +100,7 @@
 //! `implicit_ok_markers()` returns `res.json(`, `res.send(`,
 //! `res.status(200)`, `res.end(`, and `res.sendStatus(200)`.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1861,6 +1885,10 @@ fn collect_decls(lex: &Lexed) -> DeclAnalysis {
             if let Some(eq) = find_top_level_assign(masked, name_end) {
                 let init = skip_ws(masked, eq + 1);
                 let kind = classify_initializer(lex, &analysis, init);
+                // First declaration wins. A later `router = otherRouter`
+                // reassignment is not modelled, so the name keeps the kind of
+                // its first binding: a documented over-approximation that can
+                // only union mount prefixes, never drop a router.
                 analysis.decls.entry(name.clone()).or_insert(kind);
                 if exported {
                     analysis.exported_names.insert(name);
@@ -2462,6 +2490,18 @@ fn classify_initializer(lex: &Lexed, analysis: &DeclAnalysis, init: usize) -> De
         }
         return DeclKind::Import;
     }
+    // Function/class/arrow expressions are checked before dotted calls: for
+    // `const pick = function () { ... }` the word `function` is followed by
+    // `(`, which `find_dotted_call` would otherwise read as a call to a
+    // non-router and classify as `Other`.
+    if starts_with_keyword(masked, pos, "function")
+        || starts_with_keyword(masked, pos, "class")
+        || starts_arrow_function(masked, pos).is_some()
+        || starts_with_keyword(masked, pos, "async")
+            && starts_with_keyword(masked, skip_ws(masked, pos + "async".len()), "function")
+    {
+        return DeclKind::Function;
+    }
     if let Some((parts, _call_pos)) = find_dotted_call(masked, pos) {
         if parts.len() == 1 {
             if analysis.express_names.contains(&parts[0]) {
@@ -2484,13 +2524,6 @@ fn classify_initializer(lex: &Lexed, analysis: &DeclAnalysis, init: usize) -> De
             return DeclKind::App;
         }
         return DeclKind::Other;
-    }
-    if starts_with_keyword(masked, pos, "function")
-        || starts_with_keyword(masked, pos, "class")
-        || starts_arrow_function(masked, pos).is_some()
-        || starts_with_keyword(masked, pos, "async") && starts_arrow_function(masked, pos).is_some()
-    {
-        return DeclKind::Function;
     }
     if starts_with_keyword(masked, pos, "require") {
         return DeclKind::Import;
@@ -2576,9 +2609,16 @@ fn find_body_end(masked: &str, arrow_end: usize) -> usize {
     bytes.len()
 }
 
+#[derive(Clone)]
 struct HandlerDecl {
     start: usize,
+    /// First byte of the function body: the `{` for block bodies, or the
+    /// expression start for concise arrow bodies.
+    body_open: usize,
     body_end: usize,
+    /// True when the body is a braced block (returns are scanned inside it);
+    /// false for a concise arrow body whose whole expression is returned.
+    block_body: bool,
     citation: Citation,
 }
 
@@ -2631,7 +2671,9 @@ fn scan_handler_decls(lex: &Lexed, lines: &LineMap, rel: &str) -> HashMap<String
                 lines.citation(rel, lines.line_index(start), lines.line_index(body_open));
             handlers.entry(name).or_insert(HandlerDecl {
                 start,
+                body_open,
                 body_end: body_close + 1,
+                block_body: true,
                 citation,
             });
             i = body_close + 1;
@@ -2673,23 +2715,30 @@ fn scan_handler_decls(lex: &Lexed, lines: &LineMap, rel: &str) -> HashMap<String
                         skip_ws(masked, skip_ws(masked, init) + "async".len()),
                         "function",
                     ) {
-                parse_named_function_expr(masked, init)
+                parse_named_function_expr(masked, init).map(
+                    |(sig_start, body_open, body_end, cite_end)| {
+                        (sig_start, cite_end, body_open, body_end, true)
+                    },
+                )
             } else {
                 starts_arrow_function(masked, init).map(|(arrow_start, arrow_end)| {
+                    let body_open = skip_ws(masked, arrow_end);
+                    let block_body = bytes.get(body_open) == Some(&b'{');
                     let body_end = find_body_end(masked, arrow_end);
-                    (arrow_start, arrow_end, body_end, arrow_end)
+                    (arrow_start, arrow_end, body_open, body_end, block_body)
                 })
             };
-            if let Some((sig_start, sig_end, body_end, cite_end)) = parsed {
+            if let Some((sig_start, cite_end, body_open, body_end, block_body)) = parsed {
                 let citation = lines.citation(
                     rel,
                     lines.line_index(start),
                     lines.line_index(cite_end.saturating_sub(1).max(sig_start)),
                 );
-                let _ = sig_end;
                 handlers.entry(name).or_insert(HandlerDecl {
                     start,
+                    body_open,
                     body_end,
+                    block_body,
                     citation,
                 });
                 i = body_end.max(i);
@@ -2745,6 +2794,564 @@ fn find_body_open(masked: &str, from: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// Module import/export bindings (cross-file router resolution)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImportedName {
+    Default,
+    Named(String),
+    Namespace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportBinding {
+    specifier: String,
+    imported: ImportedName,
+}
+
+/// What an exported name refers to inside its defining module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExportBinding {
+    /// A local declaration (`export default router`, `module.exports = router`).
+    Local(String),
+    /// An object export (`module.exports = { router, api: other }`); the
+    /// values are local names and the object itself is ambiguous as a router.
+    Object(Vec<String>),
+    /// An inline expression (arrow factory, function expression, call).
+    Inline(usize),
+    /// `export { x } from './module'`.
+    ReExport {
+        specifier: String,
+        imported: ImportedName,
+    },
+    /// Recognized but not statically resolvable.
+    Unresolved,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ModuleExports {
+    default: Option<ExportBinding>,
+    named: HashMap<String, ExportBinding>,
+    /// Every local name an export can reach (fail-closed bookkeeping).
+    exported_locals: HashSet<String>,
+}
+
+fn collect_import_bindings(lex: &Lexed) -> HashMap<String, ImportBinding> {
+    let mut bindings = HashMap::new();
+    collect_require_bindings(lex, &mut bindings);
+    collect_esm_import_bindings(lex, &mut bindings);
+    bindings
+}
+
+fn collect_require_bindings(lex: &Lexed, out: &mut HashMap<String, ImportBinding>) {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if &masked[start..i] != "require" || (start > 0 && bytes[start - 1] == b'.') {
+            continue;
+        }
+        let open = skip_ws(&lex.no_comments, i);
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let lit_pos = skip_ws(&lex.no_comments, open + 1);
+        let Some(literal) = lex_string_at(lex, lit_pos) else {
+            continue;
+        };
+        let Some(specifier) = literal.value.clone() else {
+            continue;
+        };
+        if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+            continue;
+        }
+        let Some(close) = find_matching_masked(masked, open, b'(', b')') else {
+            continue;
+        };
+        let mut after = skip_ws(masked, close + 1);
+        let mut prop: Option<String> = None;
+        if bytes.get(after) == Some(&b'.')
+            && let Some((name, end)) = parse_ident_at(masked, skip_ws(masked, after + 1))
+        {
+            prop = Some(name);
+            after = end;
+        }
+        let _ = after;
+        let stmt_start = masked[..start]
+            .rfind([';', '\n', '\r'])
+            .map_or(0, |idx| idx + 1);
+        let prefix = &masked[stmt_start..start];
+        let Some(eq) = prefix.rfind('=') else {
+            continue;
+        };
+        if prefix.as_bytes().get(eq + 1) == Some(&b'=') {
+            continue;
+        }
+        let pattern = strip_decl_keyword(prefix[..eq].trim());
+        if let Some(prop) = prop {
+            if let Some(name) = simple_pattern_name(pattern) {
+                out.entry(name).or_insert(ImportBinding {
+                    specifier,
+                    imported: ImportedName::Named(prop),
+                });
+            }
+            i = close + 1;
+            continue;
+        }
+        if let Some(inside) = object_pattern_inside(pattern) {
+            for entry in inside.split(',') {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                let entry = entry.trim_start_matches("...").trim();
+                let (imported, bound) = match entry.split_once(':') {
+                    Some((key, value)) => (key.trim(), value.trim()),
+                    None => (entry, entry),
+                };
+                let bound = simple_pattern_name(bound).unwrap_or_default();
+                if is_simple_js_ident(imported) && !bound.is_empty() {
+                    out.entry(bound).or_insert(ImportBinding {
+                        specifier: specifier.clone(),
+                        imported: ImportedName::Named(imported.to_owned()),
+                    });
+                }
+            }
+            i = close + 1;
+            continue;
+        }
+        if let Some(name) = simple_pattern_name(pattern) {
+            out.entry(name).or_insert(ImportBinding {
+                specifier,
+                imported: ImportedName::Default,
+            });
+        }
+        i = close + 1;
+    }
+}
+
+fn strip_decl_keyword(pattern: &str) -> &str {
+    let pattern = pattern.trim();
+    for keyword in ["const", "let", "var"] {
+        if let Some(rest) = pattern.strip_prefix(keyword)
+            && rest.starts_with(char::is_whitespace)
+        {
+            return rest.trim();
+        }
+    }
+    pattern
+}
+
+fn simple_pattern_name(pattern: &str) -> Option<String> {
+    let pattern = pattern.trim();
+    let name = pattern
+        .split([':', '?', '='])
+        .next()
+        .unwrap_or(pattern)
+        .trim();
+    is_simple_js_ident(name).then(|| name.to_owned())
+}
+
+fn object_pattern_inside(pattern: &str) -> Option<&str> {
+    let pattern = pattern.trim();
+    if !pattern.starts_with('{') {
+        return None;
+    }
+    let close = pattern.find('}')?;
+    Some(&pattern[1..close])
+}
+
+fn collect_esm_import_bindings(lex: &Lexed, out: &mut HashMap<String, ImportBinding>) {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if &masked[start..i] != "import" || (start > 0 && bytes[start - 1] == b'.') {
+            continue;
+        }
+        let clause_start = skip_ws(masked, i);
+        if matches!(bytes.get(clause_start), Some(b'(' | b'.')) {
+            continue; // dynamic import / import.meta
+        }
+        let mut p = clause_start;
+        let mut from_pos = None;
+        while p < bytes.len() {
+            if matches!(bytes[p], b';' | b'\n') {
+                break;
+            }
+            if is_js_ident_start(bytes[p]) {
+                let word_start = p;
+                p += 1;
+                while p < bytes.len() && is_js_ident_byte(bytes[p]) {
+                    p += 1;
+                }
+                if &masked[word_start..p] == "from" {
+                    from_pos = Some(word_start);
+                    break;
+                }
+                continue;
+            }
+            if matches!(bytes[p], b'\'' | b'"' | b'`')
+                && let Some(string) = lex_string_at(lex, p)
+            {
+                p = string.end;
+                continue;
+            }
+            p += 1;
+        }
+        let Some(from_pos) = from_pos else {
+            continue;
+        };
+        let lit_pos = skip_ws(&lex.no_comments, from_pos + "from".len());
+        let Some(literal) = lex_string_at(lex, lit_pos) else {
+            continue;
+        };
+        let Some(specifier) = literal.value.clone() else {
+            continue;
+        };
+        if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+            continue;
+        }
+        let clause = masked[clause_start..from_pos].trim();
+        parse_esm_import_clause(clause, &specifier, out);
+    }
+}
+
+fn parse_esm_import_clause(
+    clause: &str,
+    specifier: &str,
+    out: &mut HashMap<String, ImportBinding>,
+) {
+    let mut rest = clause.trim();
+    if rest.is_empty() {
+        return;
+    }
+    if !rest.starts_with('{') && !rest.starts_with('*') {
+        let (first, tail) = split_first_import_clause(rest);
+        let name = first.trim();
+        let name = name.strip_prefix("type ").unwrap_or(name).trim();
+        if is_simple_js_ident(name) {
+            out.entry(name.to_owned()).or_insert(ImportBinding {
+                specifier: specifier.to_owned(),
+                imported: ImportedName::Default,
+            });
+        }
+        rest = tail.trim();
+    }
+    if let Some(namespace) = rest.strip_prefix('*') {
+        let alias = namespace.trim().strip_prefix("as").map(str::trim);
+        if let Some(alias) = alias.filter(|name| is_simple_js_ident(name)) {
+            out.entry(alias.to_owned()).or_insert(ImportBinding {
+                specifier: specifier.to_owned(),
+                imported: ImportedName::Namespace,
+            });
+        }
+        return;
+    }
+    if rest.starts_with('{') {
+        let inside = rest.trim_start_matches('{').trim_end_matches('}');
+        for entry in inside.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let entry = entry.strip_prefix("type ").unwrap_or(entry).trim();
+            let mut pieces = entry.split_whitespace();
+            let imported = pieces.next().unwrap_or("");
+            let bound = if pieces.next() == Some("as") {
+                pieces.next().unwrap_or(imported)
+            } else {
+                imported
+            };
+            if is_simple_js_ident(imported) && is_simple_js_ident(bound) {
+                out.entry(bound.to_owned()).or_insert(ImportBinding {
+                    specifier: specifier.to_owned(),
+                    imported: ImportedName::Named(imported.to_owned()),
+                });
+            }
+        }
+    }
+}
+
+fn split_first_import_clause(clause: &str) -> (&str, &str) {
+    let bytes = clause.as_bytes();
+    let mut depth = 0i32;
+    for (idx, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b',' if depth == 0 => return (&clause[..idx], &clause[idx + 1..]),
+            _ => {}
+        }
+    }
+    (clause, "")
+}
+
+fn collect_export_bindings(lex: &Lexed, analysis: &DeclAnalysis) -> ModuleExports {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let mut exports = ModuleExports::default();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if start > 0 && bytes[start - 1] == b'.' {
+            continue;
+        }
+        match &masked[start..i] {
+            "export" => {
+                let after = skip_ws(masked, i);
+                if starts_with_keyword(masked, after, "default") {
+                    let value = skip_ws(masked, after + "default".len());
+                    let binding = classify_export_value(lex, value);
+                    record_export_locals(&binding, &mut exports.exported_locals);
+                    exports.default = Some(binding);
+                } else if bytes.get(after) == Some(&b'{') {
+                    if let Some(close) = find_matching_masked(masked, after, b'{', b'}') {
+                        let reexport = export_clause_source(lex, close + 1);
+                        let inside = &masked[after + 1..close];
+                        for entry in inside.split(',') {
+                            let entry = entry.trim();
+                            if entry.is_empty() {
+                                continue;
+                            }
+                            let entry = entry.strip_prefix("type ").unwrap_or(entry).trim();
+                            let mut pieces = entry.split_whitespace();
+                            let local = pieces.next().unwrap_or("");
+                            let name = if pieces.next() == Some("as") {
+                                pieces.next().unwrap_or(local)
+                            } else {
+                                local
+                            };
+                            if !is_simple_js_ident(name) || !is_simple_js_ident(local) {
+                                continue;
+                            }
+                            let binding = match &reexport {
+                                Some(specifier) => ExportBinding::ReExport {
+                                    specifier: specifier.clone(),
+                                    imported: ImportedName::Named(local.to_owned()),
+                                },
+                                None => {
+                                    exports.exported_locals.insert(local.to_owned());
+                                    ExportBinding::Local(local.to_owned())
+                                }
+                            };
+                            exports.named.insert(name.to_owned(), binding);
+                        }
+                        i = close + 1;
+                    }
+                } else if bytes.get(after) == Some(&b'*') {
+                    // `export * from './m'`: named imports through the star
+                    // are not resolved and fail closed at the import site.
+                } else if bytes.get(after) == Some(&b'=')
+                    && bytes.get(after + 1) != Some(&b'=')
+                    && bytes.get(after + 1) != Some(&b'>')
+                {
+                    let value = skip_ws(masked, after + 1);
+                    let binding = classify_export_value(lex, value);
+                    record_export_locals(&binding, &mut exports.exported_locals);
+                    exports.default = Some(binding);
+                } else if bytes
+                    .get(after)
+                    .is_some_and(|byte| is_js_ident_start(*byte))
+                {
+                    record_keyword_export(masked, bytes, after, &mut exports);
+                }
+            }
+            "module" => {
+                let after = skip_ws(masked, i);
+                if bytes.get(after) == Some(&b'.') {
+                    let prop = skip_ws(masked, after + 1);
+                    if starts_with_keyword(masked, prop, "exports") {
+                        record_module_export(lex, prop + "exports".len(), &mut exports);
+                    }
+                }
+            }
+            "exports" => record_module_export(lex, i, &mut exports),
+            _ => {}
+        }
+    }
+    for name in &analysis.exported_names {
+        exports.exported_locals.insert(name.clone());
+        exports
+            .named
+            .entry(name.clone())
+            .or_insert_with(|| ExportBinding::Local(name.clone()));
+    }
+    exports
+}
+
+fn export_clause_source(lex: &Lexed, from: usize) -> Option<String> {
+    let masked = &lex.masked;
+    let after = skip_ws(masked, from);
+    if !starts_with_keyword(masked, after, "from") {
+        return None;
+    }
+    let lit_pos = skip_ws(&lex.no_comments, after + "from".len());
+    lex_string_at(lex, lit_pos).and_then(|literal| literal.value.clone())
+}
+
+fn record_keyword_export(masked: &str, bytes: &[u8], after: usize, exports: &mut ModuleExports) {
+    let mut p = after;
+    if starts_with_keyword(masked, p, "async") {
+        p = skip_ws(masked, p + "async".len());
+    }
+    let Some((word, word_end)) = parse_ident_at(masked, p) else {
+        return;
+    };
+    if !matches!(
+        word.as_str(),
+        "const" | "let" | "var" | "function" | "class" | "interface" | "type" | "enum"
+    ) {
+        return;
+    }
+    let mut name_pos = skip_ws(masked, word_end);
+    if bytes.get(name_pos) == Some(&b'*') {
+        name_pos = skip_ws(masked, name_pos + 1);
+    }
+    if let Some((name, _)) = parse_ident_at(masked, name_pos) {
+        exports.exported_locals.insert(name.clone());
+        exports
+            .named
+            .insert(name.clone(), ExportBinding::Local(name));
+    }
+}
+
+fn record_module_export(lex: &Lexed, from: usize, exports: &mut ModuleExports) {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let mut pos = skip_ws(masked, from);
+    let mut name: Option<String> = None;
+    if bytes.get(pos) == Some(&b'.') {
+        let Some((prop, end)) = parse_ident_at(masked, skip_ws(masked, pos + 1)) else {
+            return;
+        };
+        name = Some(prop);
+        pos = skip_ws(masked, end);
+    } else if bytes.get(pos) == Some(&b'[') {
+        let Some(close) = find_matching_masked(masked, pos, b'[', b']') else {
+            return;
+        };
+        let lit_pos = skip_ws(&lex.no_comments, pos + 1);
+        name = lex_string_at(lex, lit_pos).and_then(|literal| literal.value.clone());
+        pos = skip_ws(masked, close + 1);
+    }
+    if bytes.get(pos) != Some(&b'=')
+        || bytes.get(pos + 1) == Some(&b'=')
+        || bytes.get(pos + 1) == Some(&b'>')
+    {
+        return;
+    }
+    let value = skip_ws(masked, pos + 1);
+    let binding = classify_export_value(lex, value);
+    record_export_locals(&binding, &mut exports.exported_locals);
+    match name {
+        Some(name) => {
+            exports.named.insert(name, binding);
+        }
+        None => exports.default = Some(binding),
+    }
+}
+
+fn classify_export_value(lex: &Lexed, value: usize) -> ExportBinding {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    if value >= bytes.len() {
+        return ExportBinding::Unresolved;
+    }
+    if bytes[value] == b'{' {
+        let Some(close) = find_matching_masked(masked, value, b'{', b'}') else {
+            return ExportBinding::Unresolved;
+        };
+        let mut locals = Vec::new();
+        for (start, end) in split_top_level_masked(masked, value + 1, close) {
+            let (start, end) = trim_range(masked, start, end);
+            if start >= end {
+                continue;
+            }
+            let entry = trim_whitespace_slice(masked, start, end);
+            let entry = entry.strip_prefix("...").unwrap_or(entry).trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let target = if let Some(colon) = top_level_colon(entry) {
+                entry[colon + 1..].trim()
+            } else {
+                entry
+            };
+            if is_simple_js_ident(target) {
+                locals.push(target.to_owned());
+            }
+        }
+        return ExportBinding::Object(locals);
+    }
+    if let Some((name, end)) = parse_ident_at(masked, value) {
+        let after = skip_ws(masked, end);
+        if after == bytes.len() || matches!(bytes.get(after), Some(b';' | b'\n' | b'\r' | b',')) {
+            return ExportBinding::Local(name);
+        }
+        return ExportBinding::Inline(value);
+    }
+    if starts_with_keyword(masked, value, "function") || starts_with_keyword(masked, value, "async")
+    {
+        let mut p = value;
+        if starts_with_keyword(masked, p, "async") {
+            p = skip_ws(masked, p + "async".len());
+        }
+        p = skip_ws(masked, p + "function".len());
+        if bytes.get(p) == Some(&b'*') {
+            p = skip_ws(masked, p + 1);
+        }
+        if let Some((name, _)) = parse_ident_at(masked, p) {
+            return ExportBinding::Local(name);
+        }
+        return ExportBinding::Inline(value);
+    }
+    if bytes.get(value) == Some(&b'(') {
+        return ExportBinding::Inline(value);
+    }
+    ExportBinding::Unresolved
+}
+
+fn record_export_locals(binding: &ExportBinding, locals: &mut HashSet<String>) {
+    match binding {
+        ExportBinding::Local(name) => {
+            locals.insert(name.clone());
+        }
+        ExportBinding::Object(values) => {
+            locals.extend(values.iter().cloned());
+        }
+        ExportBinding::Inline(_) | ExportBinding::ReExport { .. } | ExportBinding::Unresolved => {}
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3059,22 +3666,40 @@ enum Prefix {
     Unsupported,
 }
 
+/// One `use(...)` mount edge before cross-file resolution.
 #[derive(Debug, Clone)]
-struct RawMount {
+struct MountAttempt {
     parent: String,
-    child: String,
     prefix: Prefix,
+    target: MountTarget,
 }
 
+/// The value expression passed to `use(prefix, target)`.
 #[derive(Debug, Clone)]
-struct UnresolvedMount {
-    prefix: Prefix,
+enum MountTarget {
+    /// A bare identifier (`router`, `productRouter`, `imported`).
+    Ident(String),
+    /// A call whose callee is a bare identifier (`productRouter(deps)`).
+    Call { callee: String },
+    /// `require('./routes')` or `require('./routes').api` / `['api']`.
+    Require {
+        specifier: String,
+        prop: Option<String>,
+    },
+    /// A member expression with a bare-identifier base (`ns.router`).
+    Member { base: String, prop: String },
+    /// Anything else; `router_ish` records whether the expression looks like a
+    /// router by name or embeds a relative module literal.
+    Unknown { router_ish: bool },
 }
 
 struct CallScan {
     routes: Vec<RawRoute>,
-    mounts: Vec<RawMount>,
-    unresolved_mounts: Vec<UnresolvedMount>,
+    mounts: Vec<MountAttempt>,
+    /// Synthetic receivers created for router chains whose receiver is the
+    /// result of an inline `express.Router()` / `Router()` / `express()` call
+    /// (`const r = express.Router().get(...)`, `return express.Router().get(...)`).
+    synthetic_routers: BTreeSet<String>,
 }
 
 fn lex_literal_at(lex: &Lexed, pos: usize) -> Option<&JsString> {
@@ -3185,7 +3810,7 @@ fn scan_calls(file: &ScannedFile, analysis: &DeclAnalysis) -> CallScan {
     let mut scan = CallScan {
         routes: Vec::new(),
         mounts: Vec::new(),
-        unresolved_mounts: Vec::new(),
+        synthetic_routers: BTreeSet::new(),
     };
     let mut i = 0usize;
     while i < bytes.len() {
@@ -3228,17 +3853,54 @@ fn scan_calls(file: &ScannedFile, analysis: &DeclAnalysis) -> CallScan {
             i = close + 1;
             continue;
         }
-        let Some(receiver) = receiver else {
-            i = close + 1;
-            continue;
+        // `express.Router().get(...)`: the dot follows a call, so there is no
+        // bare receiver identifier; take the inline router chain instead.
+        let inline_creation = if receiver.is_none() {
+            call_callee_before(masked, dot).filter(|(_, last, base)| {
+                analysis.router_ctors.contains(last)
+                    || analysis.express_names.contains(last)
+                    || base
+                        .as_deref()
+                        .is_some_and(|base| analysis.express_names.contains(base))
+            })
+        } else {
+            None
         };
-        if !matches!(
-            analysis.decls.get(&receiver),
-            Some(DeclKind::App | DeclKind::Router)
-        ) {
-            i = close + 1;
-            continue;
-        }
+        let receiver = match receiver {
+            Some(receiver)
+                if matches!(
+                    analysis.decls.get(&receiver),
+                    Some(DeclKind::App | DeclKind::Router)
+                ) =>
+            {
+                receiver
+            }
+            Some(receiver)
+                if analysis.router_ctors.contains(&receiver)
+                    || analysis.express_names.contains(&receiver) =>
+            {
+                // `express.Router().get(...)` / `Router().get(...)`: attribute
+                // the chained calls to the variable the chain is assigned to,
+                // to the enclosing factory return, or to a synthetic inline
+                // router.
+                let Some(synthetic) = inline_chain_receiver(masked, dot, &receiver) else {
+                    i = close + 1;
+                    continue;
+                };
+                scan.synthetic_routers.insert(synthetic.clone());
+                synthetic
+            }
+            None if inline_creation.is_some() => {
+                let (chain_start, _, _) = inline_creation.expect("filtered");
+                let synthetic = synthetic_chain_name(masked, chain_start);
+                scan.synthetic_routers.insert(synthetic.clone());
+                synthetic
+            }
+            _ => {
+                i = close + 1;
+                continue;
+            }
+        };
         if is_route {
             let args = split_top_level_masked(masked, open + 1, close);
             let path = match args.first().copied() {
@@ -3305,6 +3967,172 @@ fn scan_calls(file: &ScannedFile, analysis: &DeclAnalysis) -> CallScan {
     scan
 }
 
+/// Name a chained call on an inline router creation.
+///
+/// For `const r = express.Router().get(...)` this returns `r`; for
+/// `return express.Router().get(...)` it returns `@return:<chain start>`; and
+/// for a standalone `express.Router().get(...)` it returns
+/// `@inline:<chain start>`. The synthetic names are registered on the scan so
+/// the resolver can treat them as router nodes.
+fn inline_chain_receiver(masked: &str, dot: usize, receiver: &str) -> Option<String> {
+    let bytes = masked.as_bytes();
+    let mut ident_end = dot;
+    while ident_end > 0 && bytes[ident_end - 1].is_ascii_whitespace() {
+        ident_end -= 1;
+    }
+    let ident_start = ident_end.checked_sub(receiver.len())?;
+    let mut chain_start = ident_start;
+    let mut before = ident_start;
+    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+        before -= 1;
+    }
+    if before > 0 && bytes[before - 1] == b'.' {
+        let mut p = before - 1;
+        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        let end = p;
+        while p > 0 && is_js_ident_byte(bytes[p - 1]) {
+            p -= 1;
+        }
+        if p < end {
+            chain_start = p;
+        }
+    }
+    Some(synthetic_chain_name(masked, chain_start))
+}
+
+/// Name for the router created by an inline `express.Router()` / `Router()` /
+/// `express()` chain starting at `chain_start`: the assigned variable, the
+/// enclosing factory return (`@return:<start>`), or `@inline:<start>`.
+fn synthetic_chain_name(masked: &str, chain_start: usize) -> String {
+    let bytes = masked.as_bytes();
+    let mut q = chain_start;
+    while q > 0 && bytes[q - 1].is_ascii_whitespace() {
+        q -= 1;
+    }
+    if q > 0
+        && bytes[q - 1] == b'='
+        && (q < 2 || !matches!(bytes[q - 2], b'=' | b'!' | b'<' | b'>'))
+        && let Some(name) = assignment_name_before(masked, q - 1)
+    {
+        return name;
+    }
+    let end = q;
+    while q > 0 && is_js_ident_byte(bytes[q - 1]) {
+        q -= 1;
+    }
+    if &masked[q..end] == "return" {
+        format!("@return:{chain_start}")
+    } else {
+        format!("@inline:{chain_start}")
+    }
+}
+
+/// Start of the callee chain of a call ending at `dot` (`.method(...)` on the
+/// result of another call): for `express.Router().get(` it returns the start
+/// of `express` and the last callee segment `Router`.
+fn call_callee_before(masked: &str, dot: usize) -> Option<(usize, String, Option<String>)> {
+    let bytes = masked.as_bytes();
+    let mut j = dot;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    if j == 0 || bytes[j - 1] != b')' {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut k = j - 1;
+    loop {
+        match bytes[k] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if k == 0 {
+            return None;
+        }
+        k -= 1;
+    }
+    let mut seg_end = k;
+    while seg_end > 0 && bytes[seg_end - 1].is_ascii_whitespace() {
+        seg_end -= 1;
+    }
+    let mut p = seg_end;
+    while p > 0 && is_js_ident_byte(bytes[p - 1]) {
+        p -= 1;
+    }
+    if p == seg_end {
+        return None;
+    }
+    let last = masked[p..seg_end].to_owned();
+    let mut chain_start = p;
+    let mut base = None;
+    let mut q = p;
+    loop {
+        let mut r = q;
+        while r > 0 && bytes[r - 1].is_ascii_whitespace() {
+            r -= 1;
+        }
+        if r == 0 || bytes[r - 1] != b'.' {
+            break;
+        }
+        let mut s = r - 1;
+        while s > 0 && bytes[s - 1].is_ascii_whitespace() {
+            s -= 1;
+        }
+        let end = s;
+        while s > 0 && is_js_ident_byte(bytes[s - 1]) {
+            s -= 1;
+        }
+        if s == end {
+            break;
+        }
+        base = Some(masked[s..end].to_owned());
+        chain_start = s;
+        q = s;
+    }
+    Some((chain_start, last, base))
+}
+
+/// The identifier declared by the nearest `const`/`let`/`var` statement that
+/// contains the assignment operator at `eq`.
+fn assignment_name_before(masked: &str, eq: usize) -> Option<String> {
+    let bytes = masked.as_bytes();
+    let stmt_start = masked[..eq]
+        .rfind([';', '\n', '\r', '{', '}'])
+        .map_or(0, |idx| idx + 1);
+    let mut i = stmt_start;
+    while i < eq {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < eq && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if matches!(&masked[start..i], "const" | "let" | "var") {
+            let mut p = skip_ws(masked, i);
+            if p < eq && is_js_ident_start(bytes[p]) {
+                let name_start = p;
+                p += 1;
+                while p < eq && is_js_ident_byte(bytes[p]) {
+                    p += 1;
+                }
+                return Some(masked[name_start..p].to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn parse_use_call(
     file: &ScannedFile,
     analysis: &DeclAnalysis,
@@ -3319,59 +4147,113 @@ fn parse_use_call(
         return;
     }
     let (first_s, first_e) = trim_range(&file.lex.no_comments, args[0].0, args[0].1);
-    let first_is_path =
+    let first_expr = trim_whitespace_slice(masked, first_s, first_e);
+    let first_is_literal =
         lex_literal_any_at(&file.lex, first_s).is_some() || regex_at(&file.lex, first_s).is_some();
-    let (prefix, target_start) = if first_is_path {
+    // `app.use(prefix, router)` with a non-router first argument is a dynamic
+    // mount prefix, not a middleware target.
+    let first_is_dynamic_prefix = !first_is_literal
+        && args.len() > 1
+        && is_simple_js_ident(first_expr)
+        && !routerish_name(first_expr)
+        && !matches!(
+            analysis.decls.get(first_expr),
+            Some(DeclKind::App | DeclKind::Router | DeclKind::Import | DeclKind::Function)
+        );
+    let (prefix, target_start) = if first_is_literal {
         let path_arg = parse_path_arg(&file.lex, masked, first_s, first_e);
         (prefix_from_path_arg(&path_arg), 1)
+    } else if first_is_dynamic_prefix {
+        (Prefix::Dynamic, 1)
     } else {
         (Prefix::Static(String::new()), 0)
     };
-    let mut target: Option<String> = None;
-    let mut unresolved = false;
+    let mut target: Option<MountTarget> = None;
     for &(s, e) in args.iter().skip(target_start) {
         let (s, e) = trim_range(masked, s, e);
         if s >= e {
             continue;
         }
-        let expr = trim_whitespace_slice(masked, s, e);
-        if is_simple_js_ident(expr) {
-            match analysis.decls.get(expr) {
-                Some(DeclKind::App | DeclKind::Router) => {
-                    target = Some(expr.to_owned());
-                }
-                Some(DeclKind::Import) => unresolved = true,
-                Some(DeclKind::Function | DeclKind::Other) => {}
-                None => {
-                    let lower = expr.to_ascii_lowercase();
-                    if lower.contains("router")
-                        || lower.contains("route")
-                        || lower.contains("api")
-                        || lower.contains("controller")
-                    {
-                        unresolved = true;
+        target = Some(classify_mount_target(file, s, e));
+    }
+    if let Some(target) = target {
+        scan.mounts.push(MountAttempt {
+            parent: receiver.to_owned(),
+            prefix,
+            target,
+        });
+    }
+}
+
+fn classify_mount_target(file: &ScannedFile, start: usize, end: usize) -> MountTarget {
+    let masked = &file.lex.masked;
+    let bytes = masked.as_bytes();
+    let expr = trim_whitespace_slice(masked, start, end);
+    if is_simple_js_ident(expr) {
+        return MountTarget::Ident(expr.to_owned());
+    }
+    if starts_with_keyword(masked, start, "require") {
+        let open = skip_ws(masked, start + "require".len());
+        if bytes.get(open) == Some(&b'(')
+            && let lit_pos = skip_ws(&file.lex.no_comments, open + 1)
+            && let Some(literal) = lex_string_at(&file.lex, lit_pos)
+            && let Some(value) = literal.value.as_deref()
+            && (value.starts_with("./") || value.starts_with("../"))
+            && let Some(close) = find_matching_masked(masked, open, b'(', b')')
+        {
+            // `require('./routes').api` / `require('./routes')['api']` mount
+            // that named export; a bare require mounts the default export.
+            let mut after = skip_ws(masked, close + 1);
+            let mut prop: Option<String> = None;
+            if bytes.get(after) == Some(&b'.') {
+                match parse_ident_at(masked, skip_ws(masked, after + 1)) {
+                    Some((name, end)) => {
+                        prop = Some(name);
+                        after = end;
                     }
+                    None => return MountTarget::Unknown { router_ish: true },
+                }
+            } else if bytes.get(after) == Some(&b'[') {
+                let bracket_end = find_matching_masked(masked, after, b'[', b']');
+                let lit_pos = skip_ws(&file.lex.no_comments, after + 1);
+                match bracket_end
+                    .zip(lex_string_at(&file.lex, lit_pos))
+                    .and_then(|(_, literal)| literal.value.clone())
+                {
+                    Some(name) => {
+                        prop = Some(name);
+                        after = bracket_end.unwrap_or(after);
+                    }
+                    None => return MountTarget::Unknown { router_ish: true },
                 }
             }
-            continue;
+            // A trailing `(...)` calls the export (factory); resolution of the
+            // named/default export handles that.
+            let _ = after;
+            return MountTarget::Require {
+                specifier: value.to_owned(),
+                prop,
+            };
         }
-        let lower = expr.to_ascii_lowercase();
-        if relative_module_literal_in_range(&file.lex, s, e)
-            || lower.contains("router")
-            || lower.contains("routes")
+        return MountTarget::Unknown { router_ish: false };
+    }
+    if let Some((callee, callee_end)) = parse_ident_at(masked, start) {
+        let after = skip_ws(masked, callee_end);
+        if bytes.get(after) == Some(&b'(') {
+            return MountTarget::Call { callee };
+        }
+        if bytes.get(after) == Some(&b'.')
+            && let Some((prop, prop_end)) = parse_ident_at(masked, skip_ws(masked, after + 1))
+            && skip_ws(masked, prop_end) == end
         {
-            unresolved = true;
+            return MountTarget::Member { base: callee, prop };
         }
     }
-    if let Some(child) = target {
-        scan.mounts.push(RawMount {
-            parent: receiver.to_owned(),
-            child,
-            prefix,
-        });
-    } else if unresolved {
-        scan.unresolved_mounts.push(UnresolvedMount { prefix });
-    }
+    let lower = expr.to_ascii_lowercase();
+    let router_ish = relative_module_literal_in_range(&file.lex, start, end)
+        || lower.contains("router")
+        || lower.contains("routes");
+    MountTarget::Unknown { router_ish }
 }
 
 fn combine_prefix(parent: &Prefix, edge: &Prefix) -> Option<Prefix> {
@@ -3417,94 +4299,1098 @@ fn join_route_paths(prefix: &str, path: &str) -> String {
     }
 }
 
-fn resolve_prefixes(
-    analysis: &DeclAnalysis,
-    mounts: &[RawMount],
-) -> (HashMap<String, Vec<Prefix>>, HashSet<String>) {
-    let mut nodes: BTreeSet<String> = BTreeSet::new();
-    for (name, kind) in &analysis.decls {
-        if matches!(kind, DeclKind::App | DeclKind::Router) {
-            nodes.insert(name.clone());
+// ---------------------------------------------------------------------------
+// Cross-file router resolution
+// ---------------------------------------------------------------------------
+//
+// A node is one router/app value: `(file, local name)`. Mount edges connect a
+// parent node to a child node with a prefix; edges may cross files through
+// import/export bindings and through router factories (`export function
+// productRouter(deps) { const router = Router(); ...; return router; }`).
+// Prefixes propagate from roots (applications and standalone routers) over the
+// graph, composing nested mounts (`app.use("/api", v1)` + `v1.use("/users",
+// users)` -> `/api/users`).
+//
+// Fail-closed policy: a router that is exported (directly or through an
+// exported factory) and has no resolved mount prefix is never emitted at the
+// root. Its local routes become `mounted_router_unresolved` exclusions, and
+// the unresolved mount itself is recorded with its known prefix (for example
+// `/products/<mounted-router-unresolved>`).
+
+const MAX_RESOLVE_DEPTH: usize = 24;
+const MAX_MOUNT_PREFIXES: usize = 16;
+const MOUNT_PREFIX_BUDGET: usize = 4096;
+/// Module extensions in Node's JavaScript-first resolution order, then the
+/// TypeScript ones. A `.js` specifier therefore prefers a real `.js` file over
+/// a sibling `.ts`, while TypeScript's `./x.js` -> `x.ts` mapping still works
+/// when no `.js` exists.
+const JS_MODULE_EXTENSIONS: &[&str] = &["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"];
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct NodeId {
+    file: usize,
+    name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MountEdge {
+    parent: NodeId,
+    child: NodeId,
+    prefix: Prefix,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FactoryOutcome {
+    nodes: BTreeSet<NodeId>,
+    unresolved: bool,
+}
+
+#[derive(Debug, Clone)]
+enum ResolveOutcome {
+    Nodes(BTreeSet<NodeId>),
+    NotRouter,
+    Unresolved,
+}
+
+fn factory_outcome_to_resolve(outcome: FactoryOutcome) -> ResolveOutcome {
+    // A factory with any unresolved return is ambiguous even when another
+    // return resolved: fail closed rather than emit the resolvable branch at
+    // the root and silently discard the other.
+    if outcome.unresolved {
+        ResolveOutcome::Unresolved
+    } else if !outcome.nodes.is_empty() {
+        ResolveOutcome::Nodes(outcome.nodes)
+    } else {
+        ResolveOutcome::NotRouter
+    }
+}
+
+/// Whether `pos` ends a standalone expression (end of input, statement
+/// terminator, or closing delimiter).
+fn expression_terminator(masked: &str, pos: usize) -> bool {
+    matches!(
+        masked.as_bytes().get(pos),
+        None | Some(b';' | b'\n' | b'\r' | b',' | b')' | b']' | b'}')
+    )
+}
+
+/// JS keywords that can never be a callee or router identifier.
+fn is_js_reserved_word(word: &str) -> bool {
+    matches!(
+        word,
+        "function"
+            | "async"
+            | "class"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "switch"
+            | "try"
+            | "catch"
+            | "finally"
+            | "return"
+            | "new"
+            | "typeof"
+            | "await"
+            | "yield"
+            | "delete"
+            | "void"
+            | "in"
+            | "instanceof"
+            | "throw"
+    )
+}
+
+fn routerish_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("router")
+        || lower.contains("route")
+        || lower.contains("api")
+        || lower.contains("controller")
+}
+
+/// Resolve a relative module specifier against the scanned repo files.
+///
+/// TypeScript ESM commonly imports `./routes.js` for `routes.ts`, so a
+/// specifier with an extension also tries every other JS/TS extension.
+fn resolve_module_path(
+    by_path: &HashMap<String, usize>,
+    importer: &str,
+    specifier: &str,
+) -> Option<usize> {
+    if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+        return None;
+    }
+    let dir = importer.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let joined = if dir.is_empty() {
+        specifier.to_owned()
+    } else {
+        format!("{dir}/{specifier}")
+    };
+    let normalized = normalize_module_path(&joined)?;
+    let mut candidates = Vec::new();
+    candidates.push(normalized.clone());
+    match split_module_ext(&normalized) {
+        Some((stem, ext)) => {
+            for alt in JS_MODULE_EXTENSIONS {
+                if *alt != ext {
+                    candidates.push(format!("{stem}.{alt}"));
+                }
+            }
+        }
+        None => {
+            for ext in JS_MODULE_EXTENSIONS {
+                candidates.push(format!("{normalized}.{ext}"));
+            }
         }
     }
-    for mount in mounts {
-        nodes.insert(mount.parent.clone());
-        nodes.insert(mount.child.clone());
+    for ext in JS_MODULE_EXTENSIONS {
+        candidates.push(format!("{normalized}/index.{ext}"));
     }
-    let mut incoming_count: HashMap<String, usize> = HashMap::new();
-    let mut outgoing: HashMap<String, Vec<(String, Prefix)>> = HashMap::new();
-    for mount in mounts {
-        if mount.parent == mount.child {
-            continue;
+    candidates
+        .iter()
+        .find_map(|candidate| by_path.get(candidate).copied())
+}
+
+fn normalize_module_path(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
         }
-        *incoming_count.entry(mount.child.clone()).or_insert(0) += 1;
-        outgoing
-            .entry(mount.parent.clone())
-            .or_default()
-            .push((mount.child.clone(), mount.prefix.clone()));
     }
-    let mut prefixes: HashMap<String, BTreeSet<Prefix>> = HashMap::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    for node in &nodes {
-        if incoming_count.get(node).copied().unwrap_or(0) == 0
-            && prefixes
-                .entry(node.clone())
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn split_module_ext(path: &str) -> Option<(&str, &str)> {
+    let slash = path.rfind('/').map_or(0, |idx| idx + 1);
+    let dot = path[slash..].rfind('.')? + slash;
+    Some((&path[..dot], &path[dot + 1..]))
+}
+
+struct FileModel {
+    analysis: DeclAnalysis,
+    handlers: HashMap<String, HandlerDecl>,
+    scan: CallScan,
+    imports: HashMap<String, ImportBinding>,
+    exports: ModuleExports,
+}
+
+struct Resolver<'a> {
+    files: &'a [ScannedFile],
+    models: &'a [FileModel],
+    by_path: &'a HashMap<String, usize>,
+    factory_cache: HashMap<(usize, String), FactoryOutcome>,
+    factory_visiting: HashSet<(usize, String)>,
+    import_cache: HashMap<(usize, String), ResolveOutcome>,
+    import_visiting: HashSet<(usize, String)>,
+    /// Counts cycle/depth cut-offs. A resolution computed while this counter
+    /// advanced is context-dependent and is not memoized: caching it would
+    /// poison later resolutions that start outside the cycle.
+    cycle_hits: usize,
+}
+
+impl<'a> Resolver<'a> {
+    fn new(
+        files: &'a [ScannedFile],
+        models: &'a [FileModel],
+        by_path: &'a HashMap<String, usize>,
+    ) -> Self {
+        Self {
+            files,
+            models,
+            by_path,
+            factory_cache: HashMap::new(),
+            factory_visiting: HashSet::new(),
+            import_cache: HashMap::new(),
+            import_visiting: HashSet::new(),
+            cycle_hits: 0,
+        }
+    }
+
+    fn resolve_local(&mut self, file: usize, name: &str, depth: usize) -> ResolveOutcome {
+        if depth > MAX_RESOLVE_DEPTH {
+            self.cycle_hits += 1;
+            return ResolveOutcome::Unresolved;
+        }
+        if self.models[file].scan.synthetic_routers.contains(name) {
+            return ResolveOutcome::Nodes(BTreeSet::from([NodeId {
+                file,
+                name: name.to_owned(),
+            }]));
+        }
+        match self.models[file].analysis.decls.get(name).copied() {
+            Some(DeclKind::App | DeclKind::Router) => {
+                ResolveOutcome::Nodes(BTreeSet::from([NodeId {
+                    file,
+                    name: name.to_owned(),
+                }]))
+            }
+            Some(DeclKind::Function) => self.factory_returns(file, name, depth),
+            Some(DeclKind::Import) => self.resolve_import(file, name, depth),
+            Some(DeclKind::Other) => ResolveOutcome::NotRouter,
+            None => {
+                // `require`/`import` bindings outside express are not recorded
+                // as declarations by `collect_decls`, but the import table has
+                // them.
+                if self.models[file].imports.contains_key(name) {
+                    self.resolve_import(file, name, depth)
+                } else {
+                    ResolveOutcome::NotRouter
+                }
+            }
+        }
+    }
+
+    fn resolve_import(&mut self, file: usize, name: &str, depth: usize) -> ResolveOutcome {
+        if depth > MAX_RESOLVE_DEPTH {
+            self.cycle_hits += 1;
+            return ResolveOutcome::Unresolved;
+        }
+        let key = (file, name.to_owned());
+        if let Some(cached) = self.import_cache.get(&key) {
+            return cached.clone();
+        }
+        if !self.import_visiting.insert(key.clone()) {
+            self.cycle_hits += 1;
+            return ResolveOutcome::Unresolved;
+        }
+        let before = self.cycle_hits;
+        let outcome = self.resolve_import_inner(file, name, depth);
+        self.import_visiting.remove(&key);
+        // Only memoize context-free results: a resolution cut by a cycle or
+        // depth limit depends on the visiting stack that produced it.
+        if self.cycle_hits == before {
+            self.import_cache.insert(key, outcome.clone());
+        }
+        outcome
+    }
+
+    fn resolve_import_inner(&mut self, file: usize, name: &str, depth: usize) -> ResolveOutcome {
+        let Some(binding) = self.models[file].imports.get(name).cloned() else {
+            return ResolveOutcome::NotRouter;
+        };
+        let Some(target) =
+            resolve_module_path(self.by_path, &self.files[file].rel, &binding.specifier)
+        else {
+            return ResolveOutcome::Unresolved;
+        };
+        match binding.imported {
+            ImportedName::Default => self.resolve_export(target, "default", depth + 1),
+            ImportedName::Named(imported) => self.resolve_export(target, &imported, depth + 1),
+            ImportedName::Namespace => ResolveOutcome::Unresolved,
+        }
+    }
+
+    fn resolve_export(&mut self, file: usize, name: &str, depth: usize) -> ResolveOutcome {
+        if depth > MAX_RESOLVE_DEPTH {
+            self.cycle_hits += 1;
+            return ResolveOutcome::Unresolved;
+        }
+        let binding = if name == "default" {
+            self.models[file]
+                .exports
+                .default
+                .clone()
+                .or_else(|| self.models[file].exports.named.get("default").cloned())
+        } else {
+            self.models[file].exports.named.get(name).cloned()
+        };
+        let Some(binding) = binding else {
+            return ResolveOutcome::Unresolved;
+        };
+        match binding {
+            ExportBinding::Local(local) => self.resolve_local(file, &local, depth + 1),
+            ExportBinding::Object(_) => ResolveOutcome::Unresolved,
+            ExportBinding::Inline(start) => self.resolve_inline(file, start, depth + 1),
+            ExportBinding::ReExport {
+                specifier,
+                imported,
+            } => {
+                let Some(target) =
+                    resolve_module_path(self.by_path, &self.files[file].rel, &specifier)
+                else {
+                    return ResolveOutcome::Unresolved;
+                };
+                match imported {
+                    ImportedName::Default => self.resolve_export(target, "default", depth + 1),
+                    ImportedName::Named(name) => self.resolve_export(target, &name, depth + 1),
+                    ImportedName::Namespace => ResolveOutcome::Unresolved,
+                }
+            }
+            ExportBinding::Unresolved => ResolveOutcome::Unresolved,
+        }
+    }
+
+    fn resolve_inline(&mut self, file: usize, start: usize, depth: usize) -> ResolveOutcome {
+        if depth > MAX_RESOLVE_DEPTH {
+            self.cycle_hits += 1;
+            return ResolveOutcome::Unresolved;
+        }
+        let start = {
+            let masked = &self.files[file].lex.masked;
+            skip_ws(masked, start)
+        };
+        enum InlineShape {
+            Synthetic(String),
+            Ident(String),
+            Call(String),
+            FunctionBody(usize, usize, bool),
+            InlineRouter,
+            Other,
+        }
+        let shape = {
+            let masked = &self.files[file].lex.masked;
+            let bytes = masked.as_bytes();
+            let scan = &self.models[file].scan;
+            let return_name = format!("@return:{start}");
+            let inline_name = format!("@inline:{start}");
+            if scan.synthetic_routers.contains(&return_name) {
+                InlineShape::Synthetic(return_name)
+            } else if scan.synthetic_routers.contains(&inline_name) {
+                InlineShape::Synthetic(inline_name)
+            } else if starts_with_keyword(masked, start, "function")
+                || starts_with_keyword(masked, start, "async")
+                    && starts_with_keyword(
+                        masked,
+                        skip_ws(masked, start + "async".len()),
+                        "function",
+                    )
+            {
+                // Function expressions are tested before the bare-identifier
+                // branch: `function` is a keyword, never a callee.
+                match parse_named_function_expr(masked, start) {
+                    Some((_, body_open, body_end, _)) => {
+                        InlineShape::FunctionBody(body_open, body_end, true)
+                    }
+                    None => InlineShape::Other,
+                }
+            } else if let Some((_, arrow_end)) = starts_arrow_function(masked, start) {
+                let body_open = skip_ws(masked, arrow_end);
+                let block = bytes.get(body_open) == Some(&b'{');
+                let body_end = find_body_end(masked, arrow_end);
+                InlineShape::FunctionBody(body_open, body_end, block)
+            } else if let Some((name, end)) = parse_ident_at(masked, start) {
+                if is_js_reserved_word(&name) {
+                    InlineShape::Other
+                } else {
+                    let after = skip_ws(masked, end);
+                    if bytes.get(after) == Some(&b'(') {
+                        InlineShape::Call(name)
+                    } else if bytes.get(after) == Some(&b'.') {
+                        InlineShape::InlineRouter
+                    } else if expression_terminator(masked, after) {
+                        InlineShape::Ident(name)
+                    } else {
+                        // Computed or mixed expression (`flag ? a : b`,
+                        // `a || b`, `a && b`): which router is exported is not
+                        // static, so fail closed instead of guessing one.
+                        InlineShape::Other
+                    }
+                }
+            } else {
+                InlineShape::Other
+            }
+        };
+        match shape {
+            InlineShape::Synthetic(name) => {
+                ResolveOutcome::Nodes(BTreeSet::from([NodeId { file, name }]))
+            }
+            InlineShape::Ident(name) => self.resolve_local(file, &name, depth + 1),
+            InlineShape::Call(callee) => self.resolve_local(file, &callee, depth + 1),
+            InlineShape::FunctionBody(body_open, body_end, block) => {
+                let outcome = if block {
+                    self.factory_block_returns(file, body_open, body_end, depth + 1)
+                } else {
+                    self.factory_expr_return(file, body_open, body_end, depth + 1)
+                };
+                factory_outcome_to_resolve(outcome)
+            }
+            InlineShape::InlineRouter => ResolveOutcome::NotRouter,
+            InlineShape::Other => ResolveOutcome::Unresolved,
+        }
+    }
+
+    fn factory_returns(&mut self, file: usize, name: &str, depth: usize) -> ResolveOutcome {
+        if depth > MAX_RESOLVE_DEPTH {
+            self.cycle_hits += 1;
+            return ResolveOutcome::Unresolved;
+        }
+        let key = (file, name.to_owned());
+        if let Some(cached) = self.factory_cache.get(&key) {
+            return factory_outcome_to_resolve(cached.clone());
+        }
+        if !self.factory_visiting.insert(key.clone()) {
+            self.cycle_hits += 1;
+            return ResolveOutcome::Unresolved;
+        }
+        let before = self.cycle_hits;
+        let outcome = match self.models[file].handlers.get(name).cloned() {
+            Some(decl) => {
+                if decl.block_body {
+                    self.factory_block_returns(file, decl.body_open, decl.body_end, depth + 1)
+                } else {
+                    self.factory_expr_return(file, decl.body_open, decl.body_end, depth + 1)
+                }
+            }
+            None => {
+                // A function whose body could not be parsed is only treated as
+                // an unresolvable router when its name looks router-ish;
+                // ordinary middleware/handlers are not mount targets.
+                if routerish_name(name) {
+                    FactoryOutcome {
+                        nodes: BTreeSet::new(),
+                        unresolved: true,
+                    }
+                } else {
+                    FactoryOutcome::default()
+                }
+            }
+        };
+        self.factory_visiting.remove(&key);
+        // Only memoize context-free results (see `cycle_hits`).
+        if self.cycle_hits == before {
+            self.factory_cache.insert(key, outcome.clone());
+        }
+        factory_outcome_to_resolve(outcome)
+    }
+
+    fn factory_block_returns(
+        &mut self,
+        file: usize,
+        open: usize,
+        end: usize,
+        depth: usize,
+    ) -> FactoryOutcome {
+        let mut outcome = FactoryOutcome::default();
+        let returns = {
+            let masked = &self.files[file].lex.masked;
+            let bytes = masked.as_bytes();
+            let mut returns = Vec::new();
+            let mut stack: Vec<bool> = vec![false];
+            let mut pending_fn = false;
+            let mut i = open.saturating_add(1);
+            while i < end && i < bytes.len() {
+                if is_js_ident_start(bytes[i]) {
+                    let start = i;
+                    i += 1;
+                    while i < end && is_js_ident_byte(bytes[i]) {
+                        i += 1;
+                    }
+                    let word = &masked[start..i];
+                    if matches!(word, "function" | "class") {
+                        // Skip a nested function/class body entirely: its
+                        // returns belong to that declaration, not the factory.
+                        if let Some(body_open) = find_body_open(masked, i)
+                            && let Some(body_close) =
+                                find_matching_masked(masked, body_open, b'{', b'}')
+                        {
+                            i = body_close + 1;
+                        }
+                        continue;
+                    }
+                    if word == "return" && !stack.iter().any(|is_fn| *is_fn) {
+                        let (expr_start, expr_end, next) = return_expr_range(masked, i, end);
+                        returns.push((expr_start, expr_end));
+                        i = next;
+                    }
+                    continue;
+                }
+                match bytes[i] {
+                    b'=' if bytes.get(i + 1) == Some(&b'>') => {
+                        pending_fn = true;
+                        i += 2;
+                    }
+                    b';' => {
+                        // A concise arrow body without a brace ends here.
+                        pending_fn = false;
+                        i += 1;
+                    }
+                    b'{' => {
+                        stack.push(pending_fn);
+                        pending_fn = false;
+                        i += 1;
+                    }
+                    b'}' => {
+                        stack.pop();
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            returns
+        };
+        for (start, end) in returns {
+            self.resolve_return_expr(file, start, end, depth, &mut outcome);
+        }
+        outcome
+    }
+
+    fn factory_expr_return(
+        &mut self,
+        file: usize,
+        start: usize,
+        end: usize,
+        depth: usize,
+    ) -> FactoryOutcome {
+        let mut outcome = FactoryOutcome::default();
+        self.resolve_return_expr(file, start, end, depth, &mut outcome);
+        outcome
+    }
+
+    fn resolve_return_expr(
+        &mut self,
+        file: usize,
+        start: usize,
+        end: usize,
+        depth: usize,
+        outcome: &mut FactoryOutcome,
+    ) {
+        let (start, end) = {
+            let masked = &self.files[file].lex.masked;
+            trim_range(masked, start, end)
+        };
+        if start >= end {
+            return;
+        }
+        enum ReturnShape {
+            Synthetic(String),
+            Ident(String),
+            Call(String),
+            Text(String),
+        }
+        let shape = {
+            let masked = &self.files[file].lex.masked;
+            let bytes = masked.as_bytes();
+            let scan = &self.models[file].scan;
+            let return_name = format!("@return:{start}");
+            let inline_name = format!("@inline:{start}");
+            if scan.synthetic_routers.contains(&return_name) {
+                ReturnShape::Synthetic(return_name)
+            } else if scan.synthetic_routers.contains(&inline_name) {
+                ReturnShape::Synthetic(inline_name)
+            } else if let Some((name, ident_end)) = parse_ident_at(masked, start) {
+                let after = skip_ws(masked, ident_end);
+                if after >= end || matches!(bytes.get(after), Some(b';' | b'\n' | b'\r' | b',')) {
+                    ReturnShape::Ident(name)
+                } else if bytes.get(after) == Some(&b'(') {
+                    ReturnShape::Call(name)
+                } else {
+                    ReturnShape::Text(trim_whitespace_slice(masked, start, end).to_owned())
+                }
+            } else {
+                ReturnShape::Text(trim_whitespace_slice(masked, start, end).to_owned())
+            }
+        };
+        match shape {
+            ReturnShape::Synthetic(name) => {
+                outcome.nodes.insert(NodeId { file, name });
+            }
+            ReturnShape::Ident(name) => match self.resolve_local(file, &name, depth + 1) {
+                ResolveOutcome::Nodes(nodes) => outcome.nodes.extend(nodes),
+                ResolveOutcome::Unresolved => outcome.unresolved = true,
+                ResolveOutcome::NotRouter => {}
+            },
+            ReturnShape::Call(callee) => match self.resolve_local(file, &callee, depth + 1) {
+                ResolveOutcome::Nodes(nodes) => outcome.nodes.extend(nodes),
+                ResolveOutcome::Unresolved => outcome.unresolved = true,
+                ResolveOutcome::NotRouter => {
+                    if routerish_name(&callee) {
+                        outcome.unresolved = true;
+                    }
+                }
+            },
+            ReturnShape::Text(text) => {
+                let lower = text.to_ascii_lowercase();
+                // Inline-created routers/apps are represented by the synthetic
+                // node `@return:<start>`; chained route calls were attributed
+                // to the same node by `scan_calls`.
+                let inline_router = text.starts_with("express") || text.starts_with("Router");
+                if inline_router {
+                    outcome.nodes.insert(NodeId {
+                        file,
+                        name: format!("@return:{start}"),
+                    });
+                    return;
+                }
+                // A return we cannot reduce to one static value (router-named
+                // text, a conditional, or a logical combination) is ambiguous.
+                let ambiguous = lower.contains("router")
+                    || lower.contains("routes")
+                    || text.contains('?')
+                    || text.contains("||")
+                    || text.contains("&&");
+                if ambiguous {
+                    outcome.unresolved = true;
+                }
+            }
+        }
+    }
+
+    fn resolve_mount_target(
+        &mut self,
+        file: usize,
+        target: &MountTarget,
+        depth: usize,
+    ) -> ResolveOutcome {
+        match target {
+            MountTarget::Ident(name) => {
+                let outcome = self.resolve_local(file, name, depth);
+                match outcome {
+                    ResolveOutcome::NotRouter
+                        if !self.models[file].analysis.decls.contains_key(name)
+                            && routerish_name(name) =>
+                    {
+                        ResolveOutcome::Unresolved
+                    }
+                    other => other,
+                }
+            }
+            MountTarget::Call { callee } => {
+                let outcome = self.resolve_local(file, callee, depth);
+                match outcome {
+                    ResolveOutcome::NotRouter if routerish_name(callee) => {
+                        ResolveOutcome::Unresolved
+                    }
+                    other => other,
+                }
+            }
+            MountTarget::Require { specifier, prop } => {
+                let Some(target) =
+                    resolve_module_path(self.by_path, &self.files[file].rel, specifier)
+                else {
+                    return ResolveOutcome::Unresolved;
+                };
+                self.resolve_export(target, prop.as_deref().unwrap_or("default"), depth + 1)
+            }
+            MountTarget::Member { base, prop } => {
+                if let Some(binding) = self.models[file].imports.get(base).cloned() {
+                    match binding.imported {
+                        ImportedName::Namespace => {
+                            let Some(target) = resolve_module_path(
+                                self.by_path,
+                                &self.files[file].rel,
+                                &binding.specifier,
+                            ) else {
+                                return ResolveOutcome::Unresolved;
+                            };
+                            return self.resolve_export(target, prop, depth + 1);
+                        }
+                        _ => {
+                            return match self.resolve_import(file, base, depth) {
+                                ResolveOutcome::NotRouter => ResolveOutcome::Unresolved,
+                                other => other,
+                            };
+                        }
+                    }
+                }
+                match self.resolve_local(file, base, depth) {
+                    ResolveOutcome::Unresolved => ResolveOutcome::Unresolved,
+                    _ => ResolveOutcome::NotRouter,
+                }
+            }
+            MountTarget::Unknown { router_ish } => {
+                if *router_ish {
+                    ResolveOutcome::Unresolved
+                } else {
+                    ResolveOutcome::NotRouter
+                }
+            }
+        }
+    }
+
+    fn resolve_mounts(&mut self) -> (Vec<MountEdge>, Vec<AdapterExclusion>) {
+        let mut edges: BTreeSet<MountEdge> = BTreeSet::new();
+        let mut unresolved = Vec::new();
+        for file in 0..self.files.len() {
+            let mounts = self.models[file].scan.mounts.clone();
+            for mount in mounts {
+                let parents = match self.resolve_local(file, &mount.parent, 0) {
+                    ResolveOutcome::Nodes(nodes) => nodes,
+                    ResolveOutcome::NotRouter | ResolveOutcome::Unresolved => continue,
+                };
+                match self.resolve_mount_target(file, &mount.target, 0) {
+                    ResolveOutcome::Nodes(children) => {
+                        for parent in &parents {
+                            for child in &children {
+                                edges.insert(MountEdge {
+                                    parent: parent.clone(),
+                                    child: child.clone(),
+                                    prefix: mount.prefix.clone(),
+                                });
+                            }
+                        }
+                    }
+                    ResolveOutcome::Unresolved => {
+                        let (method, path, reason) = exclusion_for_mount(&mount.prefix);
+                        unresolved.push(AdapterExclusion::new(method, path, reason));
+                    }
+                    ResolveOutcome::NotRouter => {}
+                }
+            }
+        }
+        (edges.into_iter().collect(), unresolved)
+    }
+
+    fn is_app_node(&self, node: &NodeId) -> bool {
+        matches!(
+            self.models[node.file].analysis.decls.get(&node.name),
+            Some(DeclKind::App)
+        )
+    }
+
+    /// Local names that are exported directly or reachable from an exported
+    /// factory (per file).
+    fn compute_exported_nodes(&mut self) -> Vec<HashSet<String>> {
+        let mut out: Vec<HashSet<String>> = self
+            .models
+            .iter()
+            .map(|model| model.exports.exported_locals.clone())
+            .collect();
+        let mut unresolved_factory_export = vec![false; self.files.len()];
+        for (file, unresolved_flag) in unresolved_factory_export.iter_mut().enumerate() {
+            let mut export_names: Vec<String> =
+                self.models[file].exports.named.keys().cloned().collect();
+            export_names.sort();
+            if self.models[file].exports.default.is_some()
+                && !export_names.iter().any(|name| name == "default")
+            {
+                export_names.push("default".to_owned());
+            }
+            for name in export_names {
+                let binding = if name == "default" {
+                    self.models[file]
+                        .exports
+                        .default
+                        .clone()
+                        .or_else(|| self.models[file].exports.named.get("default").cloned())
+                } else {
+                    self.models[file].exports.named.get(&name).cloned()
+                };
+                match self.resolve_export(file, &name, 0) {
+                    ResolveOutcome::Nodes(nodes) => {
+                        for node in nodes {
+                            out[node.file].insert(node.name);
+                        }
+                    }
+                    ResolveOutcome::Unresolved
+                        if matches!(
+                            binding,
+                            Some(
+                                ExportBinding::Local(_)
+                                    | ExportBinding::Inline(_)
+                                    | ExportBinding::ReExport { .. }
+                            )
+                        ) =>
+                    {
+                        // An exported value we cannot resolve might be any
+                        // local router: fail every router in the file closed
+                        // rather than emit unprefixed paths.
+                        *unresolved_flag = true;
+                    }
+                    ResolveOutcome::Unresolved | ResolveOutcome::NotRouter => {}
+                }
+            }
+        }
+        for (file, unresolved) in unresolved_factory_export.into_iter().enumerate() {
+            if !unresolved {
+                continue;
+            }
+            for (name, kind) in &self.models[file].analysis.decls {
+                if *kind == DeclKind::Router {
+                    out[file].insert(name.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn propagate_prefixes(
+        &self,
+        edges: &[MountEdge],
+        exported_nodes: &[HashSet<String>],
+    ) -> MountPropagation {
+        let mut nodes: BTreeSet<NodeId> = BTreeSet::new();
+        let mut incoming_count: HashMap<NodeId, usize> = HashMap::new();
+        let mut outgoing: BTreeMap<NodeId, Vec<(NodeId, Prefix)>> = BTreeMap::new();
+        for edge in edges {
+            nodes.insert(edge.parent.clone());
+            nodes.insert(edge.child.clone());
+            if edge.parent == edge.child {
+                continue;
+            }
+            *incoming_count.entry(edge.child.clone()).or_insert(0) += 1;
+            outgoing
+                .entry(edge.parent.clone())
                 .or_default()
-                .insert(Prefix::Static(String::new()))
+                .push((edge.child.clone(), edge.prefix.clone()));
+        }
+        let mut roots = Vec::new();
+        for node in &nodes {
+            if incoming_count.get(node).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            let exported = exported_nodes
+                .get(node.file)
+                .is_some_and(|names| names.contains(&node.name));
+            if self.is_app_node(node) || !exported {
+                roots.push(node.clone());
+            }
+        }
+        let mut propagation =
+            propagate_mount_prefixes(&outgoing, &roots, MOUNT_PREFIX_BUDGET, MAX_MOUNT_PREFIXES);
+        propagation.incoming = nodes
+            .into_iter()
+            .filter(|node| incoming_count.get(node).copied().unwrap_or(0) > 0)
+            .collect();
+        propagation
+    }
+
+    fn fail_closed_nodes(
+        &self,
+        edges: &[MountEdge],
+        propagation: &MountPropagation,
+        exported_nodes: &[HashSet<String>],
+    ) -> HashSet<NodeId> {
+        let mut nodes: BTreeSet<NodeId> = BTreeSet::new();
+        for (file, model) in self.models.iter().enumerate() {
+            for (name, kind) in &model.analysis.decls {
+                if matches!(kind, DeclKind::App | DeclKind::Router | DeclKind::Function) {
+                    nodes.insert(NodeId {
+                        file,
+                        name: name.clone(),
+                    });
+                }
+            }
+            for name in &model.scan.synthetic_routers {
+                nodes.insert(NodeId {
+                    file,
+                    name: name.clone(),
+                });
+            }
+        }
+        for edge in edges {
+            nodes.insert(edge.parent.clone());
+            nodes.insert(edge.child.clone());
+        }
+        let has_prefix = |node: &NodeId| {
+            propagation
+                .prefixes
+                .get(node)
+                .is_some_and(|set| !set.is_empty())
+        };
+        let mut fail_closed: HashSet<NodeId> = HashSet::new();
+        for node in &nodes {
+            // An application is an entry point even when it is returned from
+            // an exported factory (`export function createApp() { ... }`).
+            if !self.is_app_node(node)
+                && !has_prefix(node)
+                && exported_nodes
+                    .get(node.file)
+                    .is_some_and(|names| names.contains(&node.name))
+            {
+                fail_closed.insert(node.clone());
+            }
+        }
+        loop {
+            let mut changed = false;
+            for edge in edges {
+                if fail_closed.contains(&edge.parent)
+                    && !has_prefix(&edge.child)
+                    && fail_closed.insert(edge.child.clone())
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        fail_closed
+    }
+}
+
+/// Return-expression range for a `return` at `from`: `(start, end, next)`.
+fn return_expr_range(masked: &str, from: usize, end: usize) -> (usize, usize, usize) {
+    let bytes = masked.as_bytes();
+    let mut i = skip_ws(masked, from);
+    let start = i;
+    let mut depth = 0i32;
+    while i < end {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            b';' if depth == 0 => break,
+            b'\n' | b'\r' if depth == 0 => {
+                let next = skip_ws(masked, i + 1);
+                let continues = bytes.get(next).is_some_and(|byte| {
+                    matches!(
+                        *byte,
+                        b'.' | b'?'
+                            | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'/'
+                            | b'|'
+                            | b'&'
+                            | b','
+                            | b')'
+                            | b']'
+                            | b'}'
+                    )
+                });
+                if !continues {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (
+        start,
+        i,
+        if bytes.get(i) == Some(&b';') {
+            i + 1
+        } else {
+            i
+        },
+    )
+}
+
+/// Why a mount prefix was not recorded for a router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MountIssue {
+    PrefixTooLong,
+    PrefixBudgetExhausted,
+    PrefixLimitExceeded,
+    CyclicMount,
+}
+
+#[derive(Debug, Default)]
+struct MountPropagation {
+    prefixes: HashMap<NodeId, BTreeSet<Prefix>>,
+    /// Nodes that are the child of at least one mount edge: they must never
+    /// fall back to the root when prefix propagation produced nothing.
+    incoming: HashSet<NodeId>,
+    /// Every dropped mount prefix with its reason, so nothing is silent.
+    issues: BTreeSet<(NodeId, MountIssue, Prefix)>,
+}
+
+/// Propagate mount prefixes from `roots` through `outgoing`.
+///
+/// Expansion is path-aware: a child already on the current mount chain is a
+/// cycle and is not expanded again (otherwise a router cycle reachable from an
+/// app would manufacture `/x/b/a/b/a/...` phantom operations). Prefixes are
+/// capped per node and a global budget bounds total work; every dropped prefix
+/// is recorded in [`MountPropagation::issues`] instead of being silent.
+fn propagate_mount_prefixes(
+    outgoing: &BTreeMap<NodeId, Vec<(NodeId, Prefix)>>,
+    roots: &[NodeId],
+    budget: usize,
+    max_prefixes: usize,
+) -> MountPropagation {
+    let mut propagation = MountPropagation::default();
+    let mut queue: VecDeque<(NodeId, Vec<NodeId>)> = VecDeque::new();
+    for root in roots {
+        if propagation
+            .prefixes
+            .entry(root.clone())
+            .or_default()
+            .insert(Prefix::Static(String::new()))
         {
-            queue.push_back(node.clone());
+            queue.push_back((root.clone(), vec![root.clone()]));
         }
     }
-    let mut budget = 4096usize;
-    while let Some(node) = queue.pop_front() {
-        if budget == 0 {
-            break;
-        }
-        let Some(parent_prefixes) = prefixes.get(&node).cloned() else {
+    let mut budget = budget;
+    while let Some((node, path)) = queue.pop_front() {
+        let Some(parent_prefixes) = propagation.prefixes.get(&node).cloned() else {
             continue;
         };
         let edges = outgoing.get(&node).cloned().unwrap_or_default();
         for (child, edge_prefix) in edges {
             for parent_prefix in &parent_prefixes {
-                if budget == 0 {
-                    break;
+                let attempted = combine_prefix(parent_prefix, &edge_prefix);
+                if let Some(combined) = &attempted
+                    && propagation
+                        .prefixes
+                        .get(&child)
+                        .is_some_and(|set| set.contains(combined))
+                {
+                    continue; // already discovered through another path
                 }
-                let Some(combined) = combine_prefix(parent_prefix, &edge_prefix) else {
+                if path.contains(&child) {
+                    propagation.issues.insert((
+                        child.clone(),
+                        MountIssue::CyclicMount,
+                        attempted.unwrap_or_else(|| parent_prefix.clone()),
+                    ));
+                    continue;
+                }
+                if budget == 0 {
+                    propagation.issues.insert((
+                        child.clone(),
+                        MountIssue::PrefixBudgetExhausted,
+                        attempted.unwrap_or_else(|| parent_prefix.clone()),
+                    ));
+                    continue;
+                }
+                let Some(combined) = attempted else {
+                    propagation.issues.insert((
+                        child.clone(),
+                        MountIssue::PrefixTooLong,
+                        parent_prefix.clone(),
+                    ));
                     continue;
                 };
-                let set = prefixes.entry(child.clone()).or_default();
-                if set.len() >= 16 {
+                let set = propagation.prefixes.entry(child.clone()).or_default();
+                if set.len() >= max_prefixes && !set.contains(&combined) {
+                    propagation.issues.insert((
+                        child.clone(),
+                        MountIssue::PrefixLimitExceeded,
+                        combined,
+                    ));
                     continue;
                 }
-                if set.insert(combined) {
+                if set.insert(combined.clone()) {
                     budget = budget.saturating_sub(1);
-                    queue.push_back(child.clone());
+                    let mut child_path = path.clone();
+                    child_path.push(child.clone());
+                    queue.push_back((child.clone(), child_path));
                 }
             }
         }
     }
-    // Exported routers with no in-file mount are impossible to resolve
-    // cross-file; mark them so their local routes fail closed.
-    let mut exported_unmounted = HashSet::new();
-    for (name, kind) in &analysis.decls {
-        if *kind == DeclKind::Router
-            && analysis.exported_names.contains(name)
-            && incoming_count.get(name).copied().unwrap_or(0) == 0
-        {
-            exported_unmounted.insert(name.clone());
-        }
+    propagation
+}
+
+fn mount_issue_reason(issue: MountIssue) -> &'static str {
+    match issue {
+        MountIssue::PrefixTooLong => "mount_prefix_too_long",
+        MountIssue::PrefixBudgetExhausted => "mount_prefix_budget_exhausted",
+        MountIssue::PrefixLimitExceeded => "mount_prefix_limit_exceeded",
+        MountIssue::CyclicMount => "mounted_router_cycle",
     }
-    let resolved = nodes
-        .into_iter()
-        .map(|node| {
-            let mut set = prefixes.remove(&node).unwrap_or_default();
-            if set.is_empty() {
-                set.insert(Prefix::Static(String::new()));
-            }
-            (node, set.into_iter().collect())
-        })
-        .collect();
-    (resolved, exported_unmounted)
+}
+
+/// Exclusion for a mount prefix that was dropped, keeping the known prefix in
+/// the reported path (`/api/<mounted-router-unresolved>`).
+fn mount_issue_exclusion(issue: MountIssue, prefix: &Prefix) -> AdapterExclusion {
+    let (method, path, _) = exclusion_for_mount(prefix);
+    AdapterExclusion::new(method, path, mount_issue_reason(issue))
 }
 
 struct ScannedFile {
@@ -3672,37 +5558,145 @@ fn discover_repo(
         .collect();
     schemas.sort_by(|left, right| left.name.cmp(&right.name));
 
-    let mut routes = Vec::new();
-    let mut seen_routes = HashSet::new();
-    let mut seen_route_exclusions = HashSet::new();
+    let mut models = Vec::with_capacity(scanned.len());
     for file in &scanned {
         let analysis = collect_decls(&file.lex);
         let handlers = scan_handler_decls(&file.lex, &file.lines, &file.rel);
         let scan = scan_calls(file, &analysis);
-        let (prefixes, exported_unmounted) = resolve_prefixes(&analysis, &scan.mounts);
+        let imports = collect_import_bindings(&file.lex);
+        let exports = collect_export_bindings(&file.lex, &analysis);
+        models.push(FileModel {
+            analysis,
+            handlers,
+            scan,
+            imports,
+            exports,
+        });
+    }
+    let by_path: HashMap<String, usize> = scanned
+        .iter()
+        .enumerate()
+        .map(|(index, file)| (file.rel.clone(), index))
+        .collect();
 
-        for unresolved in &scan.unresolved_mounts {
-            let (method, path, reason) = exclusion_for_mount(&unresolved.prefix);
-            push_route_exclusion(
-                &mut exclusions,
-                &mut seen_route_exclusions,
-                method,
-                &path,
-                reason,
-            );
+    let mut routes = Vec::new();
+    let mut seen_routes = HashSet::new();
+    let mut seen_route_exclusions = HashSet::new();
+    let (unresolved_exclusions, propagation, fail_closed) = {
+        let mut resolver = Resolver::new(&scanned, &models, &by_path);
+        let (edges, unresolved) = resolver.resolve_mounts();
+        let exported_nodes = resolver.compute_exported_nodes();
+        let propagation = resolver.propagate_prefixes(&edges, &exported_nodes);
+        let fail_closed = resolver.fail_closed_nodes(&edges, &propagation, &exported_nodes);
+        (unresolved, propagation, fail_closed)
+    };
+    for exclusion in unresolved_exclusions {
+        if seen_route_exclusions.insert(route_key(exclusion.method, &exclusion.path)) {
+            exclusions.push(exclusion);
         }
+    }
+    // Dropped mount prefixes (too long, global budget, per-node cap, or a
+    // mount cycle) are reported instead of silently rooting the child.
+    for (_, issue, prefix) in &propagation.issues {
+        let exclusion = mount_issue_exclusion(*issue, prefix);
+        if seen_route_exclusions.insert(route_key(exclusion.method, &exclusion.path)) {
+            exclusions.push(exclusion);
+        }
+    }
 
-        for raw in &scan.routes {
+    for (file_index, file) in scanned.iter().enumerate() {
+        let handlers = &models[file_index].handlers;
+        for raw in &models[file_index].scan.routes {
             let methods = expand_methods(raw.method);
-            let receiver_prefixes = prefixes
-                .get(&raw.receiver)
-                .cloned()
-                .unwrap_or_else(|| vec![Prefix::Static(String::new())]);
-            let exported_unmounted_router = exported_unmounted.contains(&raw.receiver);
+            let node = NodeId {
+                file: file_index,
+                name: raw.receiver.clone(),
+            };
             let local_static = match &raw.path {
                 PathArg::Static { value, .. } if is_valid_route_path(value) => Some(value.clone()),
                 _ => None,
             };
+            let mut receiver_prefixes: Vec<Prefix> = propagation
+                .prefixes
+                .get(&node)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            if receiver_prefixes.is_empty() {
+                if fail_closed.contains(&node) || propagation.incoming.contains(&node) {
+                    // Fail closed: an exported router with no resolved mount
+                    // is never emitted at the root. Report the same reason a
+                    // prefixed route would report for its path shape.
+                    match &raw.path {
+                        PathArg::Dynamic { .. } => {
+                            for method in &methods {
+                                push_route_exclusion(
+                                    &mut exclusions,
+                                    &mut seen_route_exclusions,
+                                    *method,
+                                    DYNAMIC_PATH,
+                                    REASON_DYNAMIC_URL,
+                                );
+                            }
+                        }
+                        PathArg::RegexUnsupported { .. } => {
+                            for method in &methods {
+                                push_route_exclusion(
+                                    &mut exclusions,
+                                    &mut seen_route_exclusions,
+                                    *method,
+                                    UNSUPPORTED_PATH,
+                                    REASON_UNSUPPORTED_PATH,
+                                );
+                            }
+                        }
+                        PathArg::Missing { .. } => {
+                            for method in &methods {
+                                push_route_exclusion(
+                                    &mut exclusions,
+                                    &mut seen_route_exclusions,
+                                    *method,
+                                    INVALID_PATH,
+                                    REASON_MISSING_PATH,
+                                );
+                            }
+                        }
+                        PathArg::Static { .. } if local_static.is_none() => {
+                            for method in &methods {
+                                push_route_exclusion(
+                                    &mut exclusions,
+                                    &mut seen_route_exclusions,
+                                    *method,
+                                    INVALID_PATH,
+                                    REASON_INVALID_URL,
+                                );
+                            }
+                        }
+                        PathArg::Static { .. } => {
+                            let path = local_static.as_deref().unwrap_or(INVALID_PATH);
+                            let reason = propagation
+                                .issues
+                                .iter()
+                                .find(|(issue_node, _, _)| issue_node == &node)
+                                .map_or(REASON_MOUNTED_ROUTER_UNRESOLVED, |(_, issue, _)| {
+                                    mount_issue_reason(*issue)
+                                });
+                            for method in &methods {
+                                push_route_exclusion(
+                                    &mut exclusions,
+                                    &mut seen_route_exclusions,
+                                    *method,
+                                    path,
+                                    reason,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                receiver_prefixes.push(Prefix::Static(String::new()));
+            }
             for prefix in &receiver_prefixes {
                 match &raw.path {
                     PathArg::Dynamic { .. } => {
@@ -3754,19 +5748,6 @@ fn discover_repo(
                         continue;
                     }
                     PathArg::Static { .. } => {}
-                }
-                if exported_unmounted_router {
-                    let path = local_static.as_deref().unwrap_or(INVALID_PATH);
-                    for method in &methods {
-                        push_route_exclusion(
-                            &mut exclusions,
-                            &mut seen_route_exclusions,
-                            *method,
-                            path,
-                            REASON_MOUNTED_ROUTER_UNRESOLVED,
-                        );
-                    }
-                    continue;
                 }
                 let path = match prefix {
                     Prefix::Static(prefix) => {
@@ -3841,7 +5822,7 @@ fn discover_repo(
                         continue;
                     }
                     let (handler_citation, seeds, seed_unknown) =
-                        resolve_handler(file, raw, &handlers, &known_schemas, &operation_citation);
+                        resolve_handler(file, raw, handlers, &known_schemas, &operation_citation);
                     routes.push(
                         AdapterRoute::new(
                             *method,
@@ -4918,5 +6899,650 @@ app.get('/missing', importedHandler);
         assert!(discovery.routes.is_empty());
         let excluded = find_exclusion(&discovery, Method::Get, "/late");
         assert_eq!(excluded.reason, "operation_citation_exceeds_span_cap");
+    }
+
+    #[test]
+    fn resolves_cross_file_router_factories_and_keeps_distinct_mounted_paths() {
+        let app = r#"import express from 'express';
+import { productRouter } from './products/product.routes.js';
+import { orderRouter } from './orders/order.routes.js';
+const app = express();
+app.get('/health', (req, res) => res.json({ ok: true }));
+app.use('/products', productRouter(deps.products));
+app.use('/orders', orderRouter(deps.orders));
+"#;
+        let products = r#"import { Router } from 'express';
+export function productRouter(products: ProductRepository): Router {
+  const router = Router();
+  router.get('/', (req, res) => res.json([]));
+  router.post('/', (req, res) => res.status(201).json({}));
+  router.get('/:id', (req, res) => res.json({}));
+  return router;
+}
+"#;
+        let orders = r#"import { Router } from 'express';
+export function orderRouter(orders: OrderService): Router {
+  const router = Router();
+  router.post('/', (req, res) => res.status(201).json({}));
+  router.get('/:id', (req, res) => res.json({}));
+  return router;
+}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/app.ts", app),
+            ("src/products/product.routes.ts", products),
+            ("src/orders/order.routes.ts", orders),
+        ]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.routes.len(), 6, "{:?}", discovery.routes);
+        for (method, path) in [
+            (Method::Get, "/health"),
+            (Method::Get, "/products/"),
+            (Method::Post, "/products/"),
+            (Method::Get, "/products/:id"),
+            (Method::Post, "/orders/"),
+            (Method::Get, "/orders/:id"),
+        ] {
+            find_route(&discovery, method, path);
+        }
+        // Both routers declare `POST /` and `GET /:id`; the resolved mount
+        // prefixes keep them as distinct canonical route keys.
+        for local in ["/", "/:id"] {
+            assert!(
+                discovery.routes.iter().all(|route| route.path != local),
+                "unprefixed local path {local} leaked: {:?}",
+                discovery.routes
+            );
+        }
+        assert!(
+            discovery.exclusions.is_empty(),
+            "{:?}",
+            discovery.exclusions
+        );
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn composes_nested_cross_file_mounts() {
+        let app = r#"const express = require('express');
+const app = express();
+const v1 = require('./v1');
+app.use('/api', v1);
+"#;
+        let v1 = r#"const express = require('express');
+const { usersRouter } = require('./users');
+const router = express.Router();
+router.use('/users', usersRouter());
+module.exports = router;
+"#;
+        let users = r#"const express = require('express');
+function listUsers(req, res) { res.json([]); }
+exports.usersRouter = () => {
+  const router = express.Router();
+  router.get('/list', listUsers);
+  return router;
+};
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/app.js", app),
+            ("src/v1.js", v1),
+            ("src/users.js", users),
+        ]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.routes.len(), 1, "{:?}", discovery.routes);
+        find_route(&discovery, Method::Get, "/api/users/list");
+        assert!(
+            discovery.exclusions.is_empty(),
+            "{:?}",
+            discovery.exclusions
+        );
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn commonjs_router_export_mounts_at_every_prefix() {
+        let app = r#"const express = require('express');
+const app = express();
+const routes = require('./routes');
+app.use('/one', routes);
+app.use('/two', routes);
+"#;
+        let routes = r#"const express = require('express');
+const router = express.Router();
+function show(req, res) { res.json({}); }
+router.get('/item', show);
+module.exports = router;
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", app), ("src/routes.js", routes)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.routes.len(), 2, "{:?}", discovery.routes);
+        find_route(&discovery, Method::Get, "/one/item");
+        find_route(&discovery, Method::Get, "/two/item");
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn resolves_default_export_arrow_factory() {
+        let app = r#"const express = require('express');
+const app = express();
+const makeRouter = require('./routes').default;
+app.use('/r', makeRouter());
+"#;
+        let routes = r#"const express = require('express');
+function h(req, res) { res.json({}); }
+export default () => {
+  const router = express.Router();
+  router.get('/arrow', h);
+  return router;
+};
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", app), ("src/routes.js", routes)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.routes.len(), 1, "{:?}", discovery.routes);
+        find_route(&discovery, Method::Get, "/r/arrow");
+        assert!(
+            discovery.exclusions.is_empty(),
+            "{:?}",
+            discovery.exclusions
+        );
+    }
+
+    #[test]
+    fn cyclic_cross_file_routers_terminate_and_fail_closed() {
+        let a = r#"const express = require('express');
+const router = express.Router();
+function ha(req, res) { res.json({}); }
+router.get('/a', ha);
+router.use('/b', require('./b'));
+module.exports = router;
+"#;
+        let b = r#"const express = require('express');
+const router = express.Router();
+function hb(req, res) { res.json({}); }
+router.get('/b', hb);
+router.use('/a', require('./a'));
+module.exports = router;
+"#;
+        let (_dir, repo) = write_repo(&[("src/a.js", a), ("src/b.js", b)]);
+        let discovery = discover(&repo, &[]);
+        assert!(
+            discovery.routes.is_empty(),
+            "cyclic routers must fail closed: {:?}",
+            discovery.routes
+        );
+        for path in ["/a", "/b"] {
+            let exclusion = find_exclusion(&discovery, Method::Get, path);
+            assert_eq!(exclusion.reason, "mounted_router_unresolved");
+        }
+    }
+
+    #[test]
+    fn cyclic_factories_terminate_and_fail_closed() {
+        let app = r#"const express = require('express');
+const app = express();
+const { aRouter } = require('./a');
+app.use('/x', aRouter());
+"#;
+        let a = r#"const express = require('express');
+const { bRouter } = require('./b');
+exports.aRouter = () => bRouter();
+"#;
+        let b = r#"const express = require('express');
+const { aRouter } = require('./a');
+exports.bRouter = () => aRouter();
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", app), ("src/a.js", a), ("src/b.js", b)]);
+        let discovery = discover(&repo, &[]);
+        assert!(
+            discovery.routes.is_empty(),
+            "cyclic factories must fail closed: {:?}",
+            discovery.routes
+        );
+        let mount = find_exclusion(&discovery, Method::Get, "/x/<mounted-router-unresolved>");
+        assert_eq!(mount.reason, "mounted_router_unresolved");
+    }
+
+    #[test]
+    fn unresolvable_router_factory_fails_closed_without_root_paths() {
+        let app = r#"const express = require('express');
+const app = express();
+const { productRouter } = require('./products');
+app.use('/products', productRouter());
+"#;
+        let products = r#"const express = require('express');
+const router = express.Router();
+function show(req, res) { res.json({}); }
+router.get('/:id', show);
+function buildRouter() { return computeRouter(); }
+exports.productRouter = () => buildRouter();
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", app), ("src/products.js", products)]);
+        let discovery = discover(&repo, &[]);
+        assert!(
+            discovery.routes.is_empty(),
+            "unresolved factory must not emit root paths: {:?}",
+            discovery.routes
+        );
+        let mount = find_exclusion(
+            &discovery,
+            Method::Get,
+            "/products/<mounted-router-unresolved>",
+        );
+        assert_eq!(mount.reason, "mounted_router_unresolved");
+        let local = find_exclusion(&discovery, Method::Get, "/:id");
+        assert_eq!(local.reason, "mounted_router_unresolved");
+        assert!(
+            discovery.routes.iter().all(|route| route.path != "/:id"),
+            "unprefixed router path leaked: {:?}",
+            discovery.routes
+        );
+    }
+
+    #[test]
+    fn exported_app_factory_remains_a_root() {
+        let source = r#"const express = require('express');
+export function createApp() {
+  const app = express();
+  function health(req, res) { res.json({ ok: true }); }
+  app.get('/root', health);
+  return app;
+}
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.routes.len(), 1, "{:?}", discovery.routes);
+        find_route(&discovery, Method::Get, "/root");
+        assert!(
+            discovery.exclusions.is_empty(),
+            "{:?}",
+            discovery.exclusions
+        );
+    }
+
+    #[test]
+    fn dynamic_mount_prefix_excludes_router_routes_without_root_duplicates() {
+        let app = r#"const express = require('express');
+const app = express();
+const prefix = process.env.PREFIX;
+const routes = require('./routes');
+app.use(prefix, routes);
+"#;
+        let routes = r#"const express = require('express');
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/inner', h);
+module.exports = router;
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", app), ("src/routes.js", routes)]);
+        let discovery = discover(&repo, &[]);
+        assert!(
+            discovery.routes.is_empty(),
+            "dynamic mount prefix must not emit root paths: {:?}",
+            discovery.routes
+        );
+        let dynamic = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(dynamic.reason, "dynamic_url");
+    }
+
+    #[test]
+    fn function_expression_and_async_arrow_factories_fail_closed() {
+        let function_export = r#"const express = require('express');
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/fn', h);
+module.exports = function () { return router; };
+"#;
+        let async_arrow_export = r#"const express = require('express');
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/async', h);
+module.exports = async () => { return router; };
+"#;
+        let named_function = r#"const express = require('express');
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/pick', h);
+const pick = function () { return router; };
+module.exports = pick;
+"#;
+        let async_function = r#"const express = require('express');
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/async-fn', h);
+const pick = async function () { return router; };
+module.exports = pick;
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/function.js", function_export),
+            ("src/async-arrow.js", async_arrow_export),
+            ("src/named.js", named_function),
+            ("src/async-function.js", async_function),
+        ]);
+        let discovery = discover(&repo, &[]);
+        assert!(
+            discovery.routes.is_empty(),
+            "exported factory routers must not leak at the root: {:?}",
+            discovery.routes
+        );
+        for path in ["/fn", "/async", "/pick", "/async-fn"] {
+            let exclusion = find_exclusion(&discovery, Method::Get, path);
+            assert_eq!(exclusion.reason, "mounted_router_unresolved", "path {path}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_export_and_mixed_factory_returns_fail_closed() {
+        let ternary = r#"const express = require('express');
+const a = express.Router();
+const b = express.Router();
+function h(req, res) { res.json({}); }
+a.get('/a', h);
+b.get('/b', h);
+module.exports = flag ? a : b;
+"#;
+        let mixed = r#"const express = require('express');
+const app = express();
+const routed = express.Router();
+function h(req, res) { res.json({}); }
+routed.get('/routed', h);
+function pick() {
+  if (flag) return routed;
+  return unknownRouter();
+}
+app.use('/pick', pick);
+module.exports = pick;
+"#;
+        let (_dir, repo) = write_repo(&[("src/ternary.js", ternary), ("src/mixed.js", mixed)]);
+        let discovery = discover(&repo, &[]);
+        assert!(
+            discovery.routes.is_empty(),
+            "ambiguous router exports must fail closed: {:?}",
+            discovery.routes
+        );
+        for path in ["/a", "/b", "/routed"] {
+            let exclusion = find_exclusion(&discovery, Method::Get, path);
+            assert_eq!(exclusion.reason, "mounted_router_unresolved", "path {path}");
+        }
+        let mount = find_exclusion(&discovery, Method::Get, "/pick/<mounted-router-unresolved>");
+        assert_eq!(mount.reason, "mounted_router_unresolved");
+    }
+
+    #[test]
+    fn over_long_mount_prefix_excludes_routes_without_root_fallback() {
+        let long_prefix = format!("/{}", "a".repeat(300));
+        let source = format!(
+            r#"const express = require('express');
+const app = express();
+const router = express.Router();
+function h(req, res) {{ res.json({{}}); }}
+router.get('/r', h);
+app.use('{long_prefix}', router);
+"#
+        );
+        let (_dir, repo) = write_repo(&[("src/app.js", &source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(
+            discovery.routes.is_empty(),
+            "over-long mount prefix must not root the router: {:?}",
+            discovery.routes
+        );
+        let route = find_exclusion(&discovery, Method::Get, "/r");
+        assert_eq!(route.reason, "mount_prefix_too_long");
+        let mount = find_exclusion(&discovery, Method::Get, "/<mounted-router-unresolved>");
+        assert_eq!(mount.reason, "mount_prefix_too_long");
+    }
+
+    #[test]
+    fn mount_prefix_budget_exhaustion_is_reported() {
+        let app = |name: &str, file: usize| NodeId {
+            file,
+            name: name.to_owned(),
+        };
+        let root = app("root", 0);
+        let a = app("a", 0);
+        let b = app("b", 0);
+        let c = app("c", 0);
+        let outgoing = BTreeMap::from([(
+            root.clone(),
+            vec![
+                (a.clone(), Prefix::Static("/a".to_owned())),
+                (b.clone(), Prefix::Static("/b".to_owned())),
+                (c.clone(), Prefix::Static("/c".to_owned())),
+            ],
+        )]);
+        let propagation = propagate_mount_prefixes(&outgoing, std::slice::from_ref(&root), 2, 16);
+        assert_eq!(
+            propagation.prefixes[&a],
+            BTreeSet::from([Prefix::Static("/a".to_owned())])
+        );
+        assert_eq!(
+            propagation.prefixes[&b],
+            BTreeSet::from([Prefix::Static("/b".to_owned())])
+        );
+        assert!(
+            propagation.prefixes.get(&c).is_none_or(BTreeSet::is_empty),
+            "budget-exhausted child must get no prefix"
+        );
+        assert!(propagation.issues.contains(&(
+            c,
+            MountIssue::PrefixBudgetExhausted,
+            Prefix::Static("/c".to_owned())
+        )));
+    }
+
+    #[test]
+    fn mount_prefix_limit_is_reported() {
+        let mut source = String::from(
+            "const express = require('express');\nconst app = express();\nconst shared = express.Router();\nfunction h(req, res) { res.json({}); }\nshared.get('/s', h);\n",
+        );
+        for index in 1..=17 {
+            source.push_str(&format!("app.use('/p{index}', shared);\n"));
+        }
+        let (_dir, repo) = write_repo(&[("src/app.js", &source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(
+            discovery.routes.len(),
+            16,
+            "at most 16 mount prefixes per router: {:?}",
+            discovery.routes
+        );
+        let dropped: Vec<&AdapterExclusion> = discovery
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.reason == "mount_prefix_limit_exceeded")
+            .collect();
+        assert_eq!(dropped.len(), 1, "{:?}", discovery.exclusions);
+        assert!(
+            dropped[0].path.starts_with("/p")
+                && dropped[0].path.ends_with("/<mounted-router-unresolved>"),
+            "{:?}",
+            dropped[0]
+        );
+    }
+
+    #[test]
+    fn mount_cycles_do_not_create_phantom_operations() {
+        let source = r#"const express = require('express');
+const app = express();
+const a = express.Router();
+const b = express.Router();
+function h(req, res) { res.json({}); }
+a.get('/a', h);
+a.use('/x', b);
+b.get('/b', h);
+b.use('/y', a);
+app.use('/root', a);
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", source)]);
+        let discovery = discover(&repo, &[]);
+        let paths: Vec<&str> = discovery
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/root/a", "/root/x/b"], "{:?}", discovery.routes);
+        assert!(
+            discovery
+                .routes
+                .iter()
+                .all(|route| !route.path.contains("/y/")),
+            "cyclic mount expanded into phantom operations: {:?}",
+            discovery.routes
+        );
+        let exclusion = find_exclusion(
+            &discovery,
+            Method::Get,
+            "/root/x/y/<mounted-router-unresolved>",
+        );
+        assert_eq!(exclusion.reason, "mounted_router_cycle");
+    }
+
+    #[test]
+    fn require_property_mount_resolves_named_export() {
+        let app = r#"const express = require('express');
+const app = express();
+app.use('/api', require('./routes').api);
+app.use('/bracket', require('./routes')['api']);
+"#;
+        let routes = r#"const express = require('express');
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/inner', h);
+exports.api = router;
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", app), ("src/routes.js", routes)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.routes.len(), 2, "{:?}", discovery.routes);
+        find_route(&discovery, Method::Get, "/api/inner");
+        find_route(&discovery, Method::Get, "/bracket/inner");
+        assert!(
+            discovery.exclusions.is_empty(),
+            "{:?}",
+            discovery.exclusions
+        );
+    }
+
+    #[test]
+    fn factory_returning_inline_router_is_discovered() {
+        let app = r#"const express = require('express');
+const app = express();
+const make = require('./routes');
+app.use('/inline', make());
+"#;
+        let routes = r#"const express = require('express');
+function h(req, res) { res.json({}); }
+module.exports = () => {
+  return express.Router().get('/inline', h);
+};
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", app), ("src/routes.js", routes)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.routes.len(), 1, "{:?}", discovery.routes);
+        find_route(&discovery, Method::Get, "/inline/inline");
+    }
+
+    #[test]
+    fn router_reassignment_is_over_approximated() {
+        // Documented limitation: the first declaration fixes a name's kind, so
+        // a later reassignment is not modelled. This over-approximates routers
+        // (both calls are treated as router calls) rather than dropping one.
+        let source = r#"const express = require('express');
+const app = express();
+let router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/before', h);
+router = h;
+router.get('/after', h);
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.js", source)]);
+        let discovery = discover(&repo, &[]);
+        find_route(&discovery, Method::Get, "/before");
+        find_route(&discovery, Method::Get, "/after");
+    }
+
+    #[test]
+    fn cycle_truncated_resolutions_are_not_memoized() {
+        // m0..m14 re-export the next module, m15 is the router. Resolving m0
+        // first exhausts MAX_RESOLVE_DEPTH around m12; the truncated results
+        // for m10+ must not be memoized, because mounting m10 directly starts
+        // shallow and resolves all the way to m15.
+        let mut files: Vec<(String, String)> = Vec::new();
+        for index in 0..15 {
+            files.push((
+                format!("src/m{index}.js"),
+                format!(
+                    "const next = require('./m{}');\nmodule.exports = next;\n",
+                    index + 1
+                ),
+            ));
+        }
+        files.push((
+            "src/m15.js".to_owned(),
+            r#"const express = require('express');
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/deep', h);
+module.exports = router;
+"#
+            .to_owned(),
+        ));
+        files.push((
+            "src/app.js".to_owned(),
+            r#"const express = require('express');
+const app = express();
+app.use('/head', require('./m0'));
+app.use('/mid', require('./m10'));
+"#
+            .to_owned(),
+        ));
+        let owned: Vec<(String, String)> = files;
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(path, content)| (path.as_str(), content.as_str()))
+            .collect();
+        let (_dir, repo) = write_repo(&refs);
+        let discovery = discover(&repo, &[]);
+        find_route(&discovery, Method::Get, "/mid/deep");
+        assert!(
+            discovery.routes.iter().all(|route| route.path != "/deep"),
+            "depth-truncated router leaked at the root: {:?}",
+            discovery.routes
+        );
+    }
+
+    #[test]
+    fn module_extension_resolution_prefers_javascript() {
+        // Node order: an extensionless require prefers `.js` over `.ts`.
+        let app = r#"const express = require('express');
+const app = express();
+app.use('/m', require('./routes'));
+"#;
+        let js = r#"const express = require('express');
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/from-js', h);
+module.exports = router;
+"#;
+        let ts = r#"import express from 'express';
+const router = express.Router();
+function h(req, res) { res.json({}); }
+router.get('/from-ts', h);
+export default router;
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/app.js", app),
+            ("src/routes.js", js),
+            ("src/routes.ts", ts),
+        ]);
+        let discovery = discover(&repo, &[]);
+        find_route(&discovery, Method::Get, "/m/from-js");
+        assert!(
+            discovery
+                .routes
+                .iter()
+                .all(|route| route.path != "/from-ts"),
+            "the .ts sibling must not win: {:?}",
+            discovery.routes
+        );
     }
 }

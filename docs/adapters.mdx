@@ -625,19 +625,47 @@ Included files are scanned in sorted repo-relative path order:
   `Router()` (or `require('express')()` / `require('express').Router()`).
   Chained `app.route('/x').get(h).post(h)` is supported, and `.all(...)`
   expands to the seven standard methods in deterministic order.
-- **Same-file mounts:** `app.use('/prefix', router)`, `router.use('/prefix',
-  sub)`, nested mounts, and `app.use(router)` without a prefix join prefixes
-  onto route paths. A router mounted at multiple prefixes yields one route per
-  mount prefix. Same-file router declarations may appear before or after the
-  mount calls.
-- **Cross-file mounts fail closed:** mounting `require('./routes')`, an
-  imported router/middleware variable, a router-factory call, or an exported
-  router that is never mounted in its own file emits a
-  `mounted_router_unresolved` exclusion instead of guessing a prefix (for a
-  static prefix `/api`, the exclusion path is
-  `/api/<mounted-router-unresolved>`). Routes on an exported router with no
-  in-file mount are reported as `mounted_router_unresolved` rather than
-  emitted with an assumed root prefix.
+- **Mounts:** `app.use('/prefix', router)`, `router.use('/prefix', sub)`,
+  nested mounts, and `app.use(router)` without a prefix join prefixes onto
+  route paths. A router mounted at multiple prefixes yields one route per
+  mount prefix. Router declarations may appear before or after the mount
+  calls.
+- **Cross-file mounts resolve through static bindings:**
+  `import { productRouter } from './products/product.routes'`,
+  `const routes = require('./routes')`, `module.exports = router`,
+  `export default router`, and router factories
+  (`export function productRouter(deps) { const router = Router(); ...;
+  return router; }`, `export const productRouter = () => { ... }`, arrow
+  factories returning a router, or a factory returning a router created
+  inline, including chained creation such as
+  `return express.Router().get('/x', h)`). Relative specifiers resolve against
+  the scanned files in Node's JavaScript-first extension order (`.js`,
+  `.jsx`, `.mjs`, `.cjs`, then `.ts`, `.tsx`, `.mts`, `.cts`), so a `.js`
+  specifier may name a `.ts` file when no `.js` exists, and directory imports
+  try `index.*`. Nested mounts compose across files (`app.use('/api', v1)`
+  plus `v1.use('/users', users)` gives `/api/users/...`). Dependency arguments
+  are ignored; only the returned router is mounted. Resolution is cycle-safe
+  and depth-bounded, and cycle- or depth-truncated results are not memoized.
+- **Unresolved mounts fail closed:** when a mount target cannot be resolved
+  (missing module, dynamic prefix, computed factory, ambiguous object
+  export), the adapter emits a `mounted_router_unresolved` exclusion for the
+  known prefix (for a static prefix `/api`, the exclusion path is
+  `/api/<mounted-router-unresolved>`). A router that is exported directly or
+  returned by an exported factory but has no resolved mount prefix is never
+  scanned as a root router: its local routes are reported as
+  `mounted_router_unresolved` exclusions instead of unprefixed confirmed
+  paths. Because resolved mounts are part of the emitted path, identical
+  local paths in two routers under different mounts remain distinct canonical
+  route keys.
+- **Dropped mount prefixes are reported, never rooted:** a mount whose
+  composed prefix exceeds 256 characters, whose expansion exhausts the global
+  prefix budget, or which exceeds the 16-prefix-per-router cap is recorded as
+  `mount_prefix_too_long`, `mount_prefix_budget_exhausted`, or
+  `mount_prefix_limit_exceeded` at its known prefix. Mount expansion is
+  path-aware, so a router cycle stops at the repeated node and reports
+  `mounted_router_cycle` instead of manufacturing phantom
+  `/a/b/a/b/...` operations. A node reached by any mount edge never falls back
+  to the root prefix.
 - **Path literals:** single/double-quoted static strings and template literals
   without `${...}` interpolation are used as-is; template literals with
   interpolation, string concatenation, and computed expressions emit

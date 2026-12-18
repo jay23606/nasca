@@ -1,6 +1,6 @@
 ---
 title: "Express Benchmark"
-description: "Measured Nasca Express-adapter discovery, schema and route drafting, citation-gate, and assembly results against the public Express TypeScript API demo-shop-api."
+description: "Measured Nasca Express-adapter discovery, schema and route drafting, citation-gate, and assembly results against the public Express TypeScript API demo-shop-api, before and after cross-file router-mount resolution."
 ---
 
 Measured end-to-end run of Nasca's third built-in adapter (`express`) against a
@@ -11,26 +11,50 @@ nothing is estimated. This run covers discovery, drafting, citation-gate
 accounting, assembly, and verification; it does **not** run live probing,
 `vimanam check`, or a multi-commit drift diff.
 
+The after run resolves imported router factories through static import/export
+bindings (issue #98), so the two mounted routers are discovered under their real
+`/products` and `/orders` prefixes instead of as unprefixed local paths.
+
+## Before / after
+
+Both columns are measured runs against the same repository commit and the same
+drafting rules; only the Express adapter's mount resolution changed.
+
+| Metric | Before (issue #94, 2026-12-17) | After (issue #98, 2026-12-18) |
+|---|---|---|
+| Route tasks enqueued | 7 | **9** |
+| Route exclusions | 2 (`mounted_router_unresolved`) | **0** |
+| Assembled operations | 7 | **9** |
+| Assembled paths | 4 | **6** |
+| Schema tasks | 9 | 9 |
+| Citation-gate elements | 59 proposed / 59 kept / 0 dropped | **63 proposed / 63 kept / 0 dropped** |
+| Evidence mix | 45 static, 14 cited | 45 static, **18 cited** |
+| `nasca verify` | 59 checked / 59 valid | **63 checked / 63 valid** |
+| `openapi.yaml` | 3,570 bytes (181 lines) | **3,770 bytes (191 lines)** |
+| `evidence.json` | 12,172 bytes (482 lines) | **13,092 bytes (514 lines)** |
+
 ## TL;DR scorecard
 
 | Metric | Result |
 |---|---|
 | Target | `janikdotzel/demo-shop-api` at commit `657d83ba73e735e0abe7e417da1580fc66fd2e8f` (isolated clone at `.scratch/express-bench`) |
 | Adapter | `adapters_used: ["express"]` |
-| Route tasks | `routes_enqueued: 7`, `exclusions: 2` (`mounted_router_unresolved: 2`), `exclusions_by_reason.test_code: 4`; report `route_coverage`: 7 done / 9 total (2 excluded), 0 pending, 0 claimed |
-| Schema tasks | 9 TypeScript interfaces discovered (`schemas_discovered: 9`, `schemas_enqueued: 9`, `schemas_parked: 0`); `schema_fallback_all: true` with 7 unknown-seed routes |
-| Citation-gate drops | proposed 59; kept 59; dropped 0 (0 basis points); 16 submission attempts, 0 retries required |
-| Evidence mix | 45 `static`, 14 `cited`, 0 `inferred`, 0 `observed` (59 report elements) |
-| Assembly | `paths: 4`, `operations: 7`, `schemas: 9`, `evidence_elements: 59`; `openapi.yaml` 3,570 bytes (181 lines), `evidence.json` 12,172 bytes (482 lines) |
-| Verification | `nasca verify --json`: 59 checked, 59 valid, 0 stale, 0 observed resets, 0 requeued |
-| Honest caveats | Cross-file router factories (`productRouter(deps.products)` / `orderRouter(deps.orders)`) emit `mounted_router_unresolved`; their local router paths are discovered without the `/products` / `/orders` mount prefixes, so two duplicate local declarations collapse by canonical route key and the spec paths are local (`/`, `/:id`, `/:id/cancel`). Route fragments are minimal (operation, handler fallback, status-only response; no request bodies, parameters, or `$ref`s), and inline JS handlers have no `Request`/`Response` generics so `schema_seed_unknown` triggers reachable-mode fail-open. |
+| Route tasks | `routes_enqueued: 9`, `exclusions: 0`, `exclusions_by_reason.test_code: 4`; report `route_coverage`: 9 done / 9 total, 0 excluded, 0 pending, 0 claimed |
+| Schema tasks | 9 TypeScript interfaces discovered (`schemas_discovered: 9`, `schemas_enqueued: 9`, `schemas_parked: 0`); `schema_fallback_all: true` with 9 unknown-seed routes |
+| Citation-gate drops | proposed 63; kept 63; dropped 0 (0 basis points); 18 submission attempts, 0 retries required |
+| Evidence mix | 45 `static`, 18 `cited`, 0 `inferred`, 0 `observed` (63 report elements) |
+| Assembly | `paths: 6`, `operations: 9`, `schemas: 9`, `evidence_elements: 63`; `openapi.yaml` 3,770 bytes (191 lines), `evidence.json` 13,092 bytes (514 lines) |
+| Verification | `nasca verify --json`: 63 checked, 63 valid, 0 stale, 0 observed resets, 0 requeued |
+| Honest caveats | Paths still use Express `/:id` syntax (`{id}` conversion and path-parameter declarations are issue #99). Route fragments are minimal (operation, handler fallback, status-only response; no request bodies, parameters, or `$ref`s), and inline JS handlers have no `Request`/`Response` generics so `schema_seed_unknown` triggers reachable-mode fail-open. Mount resolution is static and bounded; dynamic prefixes, computed factories, and package imports stay fail-closed. |
 
 ## Method
 
-- **Date:** 2026-12-17 (generated evidence provenance timestamp
-  `2026-12-17T21:44:54Z`).
-- **Nasca binary:** `nasca 0.1.0` built from the issue #94 working tree with
-  `cargo build --locked` (`./target/debug/nasca`).
+- **Date:** 2026-12-18 (generated evidence provenance timestamp
+  `2026-12-18T04:43:38Z`).
+- **Nasca binary:** `nasca 0.1.0` built from the issue #98 working tree with
+  `cargo build --locked` (`./target/debug/nasca`). The working tree is based on
+  commit `cf51d49eacc61d1c457cc81b7e244d31706b32ed` (`cf51d49`); the adapter
+  changes for #98 were measured uncommitted (this task does not commit or push).
 - **Source under test:** `janikdotzel/demo-shop-api` at
   `657d83ba73e735e0abe7e417da1580fc66fd2e8f` (shallow clone under
   `.scratch/express-bench`; the real GitHub repository was never modified).
@@ -42,9 +66,10 @@ accounting, assembly, and verification; it does **not** run live probing,
   `source_spans.declaration_span`, `property_spans`, and `property_metadata`
   (`source_kind: deterministic_static`). Route fragments were drafted from
   `route_span`/`handler_span` plus the first `res.status(NNN)` /
-  `res.json(` / `res.end(` response line in the handler body (emitting a single
-  status-only response). Every submission used the same claim id, with a
-  bounded retry-on-drop loop; no element was dropped, so no retry was needed.
+  `res.json(` / `res.send(` / `res.end(` / `res.sendStatus(NNN)` response line in
+  the inline handler body (emitting a single status-only response). Every
+  submission used the same claim id, with a bounded retry-on-drop loop; no
+  element was dropped, so no retry was needed.
 - **Install/dependencies:** the benchmark did not run `npm install` or execute
   the Express app; Nasca is a static scanner and needs no Node runtime.
 
@@ -64,18 +89,19 @@ Verbatim `nasca discover --json`:
   "schema_selection": "reachable",
   "schema_fallback_all": true,
   "unknown_seed_routes": [
-    "route:DELETE /:id",
-    "route:GET /",
-    "route:GET /:id",
+    "route:DELETE /products/:id",
     "route:GET /health",
-    "route:PATCH /:id",
-    "route:POST /",
-    "route:POST /:id/cancel"
+    "route:GET /orders/:id",
+    "route:GET /products/",
+    "route:GET /products/:id",
+    "route:PATCH /products/:id",
+    "route:POST /orders/",
+    "route:POST /orders/:id/cancel",
+    "route:POST /products/"
   ],
-  "routes_enqueued": 7,
-  "exclusions": 2,
+  "routes_enqueued": 9,
+  "exclusions": 0,
   "exclusions_by_reason": {
-    "mounted_router_unresolved": 2,
     "test_code": 4
   },
   "tasks_total": 18
@@ -84,41 +110,40 @@ Verbatim `nasca discover --json`:
 
 ### Route coverage
 
-The repository declares nine local router/app route calls across three files.
-The adapter discovers **7 canonical route tasks** after same-file discovery and
-canonical `(Method, Path)` deduplication:
+The repository declares nine local router/app route calls across three files
+(`src/app.ts`, `src/products/product.routes.ts`, `src/orders/order.routes.ts`).
+The adapter follows `app.use("/products", productRouter(deps.products))` and
+`app.use("/orders", orderRouter(deps.orders))` into the imported factories and
+takes the `Router` each one returns, so all **9 declarations become 9 canonical
+route tasks** with their mount prefixes:
 
 | Method + path | Route declaration citation | Status | Response citation |
 |---|---|---|---|
 | `GET /health` | `src/app.ts:23` | covered (`200`) | `src/app.ts:24` (`res.json(`) |
-| `GET /` | `src/products/product.routes.ts:9` | covered (`200`) | `src/products/product.routes.ts:11` (`res.json(`) |
-| `POST /` | `src/orders/order.routes.ts:8` | covered (`201`) | `src/orders/order.routes.ts:10` (`res.status(201)`) |
-| `GET /:id` | `src/orders/order.routes.ts:13` | covered (`200`) | `src/orders/order.routes.ts:14` (`res.json(`) |
-| `PATCH /:id` | `src/products/product.routes.ts:23` | covered (`200`) | `src/products/product.routes.ts:24` (`res.json(`) |
-| `DELETE /:id` | `src/products/product.routes.ts:27` | covered (`204`) | `src/products/product.routes.ts:29` (`res.status(204)`) |
-| `POST /:id/cancel` | `src/orders/order.routes.ts:17` | covered (`200`) | `src/orders/order.routes.ts:18` (`res.json(`) |
+| `GET /products/` | `src/products/product.routes.ts:9` | covered (`200`) | `src/products/product.routes.ts:11` (`res.json(`) |
+| `GET /products/:id` | `src/products/product.routes.ts:14` | covered (`200`) | `src/products/product.routes.ts:15` (`res.json(`) |
+| `POST /products/` | `src/products/product.routes.ts:18` | covered (`201`) | `src/products/product.routes.ts:20` (`res.status(201)`) |
+| `PATCH /products/:id` | `src/products/product.routes.ts:23` | covered (`200`) | `src/products/product.routes.ts:24` (`res.json(`) |
+| `DELETE /products/:id` | `src/products/product.routes.ts:27` | covered (`204`) | `src/products/product.routes.ts:29` (`res.status(204)`) |
+| `POST /orders/` | `src/orders/order.routes.ts:8` | covered (`201`) | `src/orders/order.routes.ts:10` (`res.status(201)`) |
+| `GET /orders/:id` | `src/orders/order.routes.ts:13` | covered (`200`) | `src/orders/order.routes.ts:14` (`res.json(`) |
+| `POST /orders/:id/cancel` | `src/orders/order.routes.ts:17` | covered (`200`) | `src/orders/order.routes.ts:18` (`res.json(`) |
 
-All 7 routes have transport `http`; all 7 operation and 7 status citations
-verified through the citation gate and `nasca verify` (14 cited elements).
+All 9 routes have transport `http`; all 9 operation and 9 response citations
+verified through the citation gate and `nasca verify` (18 cited elements).
 
-**Why 7 and not 9?** The product router declares five `router.*` calls and the
-order router three, plus `app.get("/health")` = 9 declarations. Because the
-adapter does not resolve cross-file mounts (see limits), both routers' local
-paths are `/`, `/:id`, etc. The duplicate declarations are `POST /` (product
-and order routers) and `GET /:id` (product and order routers), both retained
-from `src/orders/order.routes.ts` as the first sorted file; `GET /` exists
-only in `src/products/product.routes.ts`. So 9 local declarations collapse to
-7 unique `(Method, Path)` route tasks.
+Router root declarations (`router.get("/")`) mount under a prefix as
+`/products/` and `/orders/` (Express matches the trailing-slash form with strict
+routing off). The earlier run's `POST /` and `GET /:id` collisions between the
+two routers no longer collapse: the resolved mount is part of the canonical
+route key.
 
 ### Exclusions
 
-Route exclusions (stored as `exclude:` requeue rows with status `excluded`,
-counted under route coverage, never claimed):
-
-| Exclusion | Reason | Source |
-|---|---|---|
-| `GET /products/<mounted-router-unresolved>` | `mounted_router_unresolved` | `app.use("/products", productRouter(deps.products))` (`src/app.ts:26`) |
-| `GET /orders/<mounted-router-unresolved>` | `mounted_router_unresolved` | `app.use("/orders", orderRouter(deps.orders))` (`src/app.ts:27`) |
+There are no route exclusions in this run
+(`route_coverage.excluded_reasons: {}`). The two `mounted_router_unresolved`
+exclusions from the previous run (`/products/<mounted-router-unresolved>` and
+`/orders/<mounted-router-unresolved>`) are gone because both factories resolve.
 
 Skipped test code (reported in `exclusions_by_reason.test_code`, creating no
 task rows): `test/helpers.ts`, `test/orders.test.ts`, `test/pricing.test.ts`,
@@ -143,25 +168,25 @@ All 9 TypeScript interfaces in the repository were discovered as
 
 The 9 schema declarations plus 36 property elements yield **45 static
 elements**. Handler bodies use inline arrow functions without TypeScript
-`Request<...>`/`Response<...>` annotations, so all 7 routes set
+`Request<...>`/`Response<...>` annotations, so all 9 routes set
 `schema_seed_unknown: true`; reachable-only discovery fails open and keeps all
 9 schemas (`schema_fallback_all: true`). No schema is referenced by a route
 `$ref` in this minimal draft.
 
 ## Drafting and citation-gate drops
 
-Across 16 submissions (9 schemas, 7 routes), the gate proposed **59** elements,
-kept **59**, and dropped **0** — drop rate **0 / 59 = 0 basis points**. There
+Across 18 submissions (9 schemas, 9 routes), the gate proposed **63** elements,
+kept **63**, and dropped **0** — drop rate **0 / 63 = 0 basis points**. There
 were no `anchorMismatch`, `fileMissing`, `rangeInvalid`, `spanTooWide`, or
 `snippetMismatch` drops. Every schema declaration and property citation and
-every route operation and status citation matched source verbatim within the
+every route operation and response citation matched source verbatim within the
 16-line cap.
 
 | Task group | Tasks | Proposed | Kept | Dropped |
 |---|---:|---:|---:|---:|
 | Schemas | 9 | 45 | 45 | 0 |
-| Routes | 7 | 14 | 14 | 0 |
-| Total | 16 | 59 | 59 | 0 |
+| Routes | 9 | 18 | 18 | 0 |
+| Total | 18 | 63 | 63 | 0 |
 
 ### Verbatim report
 
@@ -181,30 +206,28 @@ Verbatim `nasca report --json` for the benchmark copy:
   },
   "route_coverage": {
     "total": 9,
-    "done": 7,
+    "done": 9,
     "pending": 0,
     "claimed": 0,
-    "excluded": 2,
-    "excluded_reasons": {
-      "mounted_router_unresolved": 2
-    }
+    "excluded": 0,
+    "excluded_reasons": {}
   },
   "drop_rate": {
     "dropped": 0,
-    "kept": 59,
-    "proposed": 59,
+    "kept": 63,
+    "proposed": 63,
     "rate": {
       "numerator": 0,
-      "denominator": 59,
+      "denominator": 63,
       "basis_points": 0
     },
     "by_element_kind": {},
     "by_drop_reason": {}
   },
   "evidence_mix": {
-    "total": 59,
+    "total": 63,
     "static": 45,
-    "cited": 14,
+    "cited": 18,
     "inferred": 0,
     "observed": 0
   },
@@ -237,55 +260,60 @@ Verbatim `nasca report --json` for the benchmark copy:
 
 `nasca assemble --json --title "Demo Shop API"` succeeded:
 
-- `paths: 4`, `operations: 7`, `schemas: 9`,
-  `evidence_elements: 59`.
-- `openapi.yaml`: **3,570 bytes** (181 lines); OpenAPI `"3.1.0"`.
-- `evidence.json`: **12,172 bytes** (482 lines), 59 map elements.
+- `paths: 6`, `operations: 9`, `schemas: 9`, `evidence_elements: 63`.
+- `openapi.yaml`: **3,770 bytes** (191 lines); OpenAPI `"3.1.0"`.
+- `evidence.json`: **13,092 bytes** (514 lines), 63 map elements.
 - `evidence.json` provenance: commit
   `657d83ba73e735e0abe7e417da1580fc66fd2e8f`, `nasca_version: "0.1.0"`,
-  `generated_at: "2026-12-17T21:44:54Z"`.
-- `nasca verify --json`: `{"checked_elements":59,"valid_elements":59,"stale":[],"observed_resets":[],"requeued_tasks":[],"requeue_task_ids":[]}`.
+  `generated_at: "2026-12-18T04:43:38Z"`.
+- `nasca verify --json`: `{"checked_elements":63,"valid_elements":63,"stale":[],"observed_resets":[],"requeued_tasks":[],"requeue_task_ids":[]}`.
+
+The assembled paths are `/health`, `/products/`, `/products/:id`, `/orders/`,
+`/orders/:id`, and `/orders/:id/cancel`.
 
 ### Evidence mix
 
-| Grade | Elements | Share of total (59) |
+| Grade | Elements | Share of total (63) |
 |---|---:|---:|
-| `static` | 45 | 76.27% |
-| `cited` | 14 | 23.73% |
+| `static` | 45 | 71.43% |
+| `cited` | 18 | 28.57% |
 | `inferred` | 0 | 0.00% |
 | `observed` | 0 | 0.00% |
 
 ```text
-static     45 ████████████████████████████████████ 76.27%
-cited      14 ███████████                      23.73%
-inferred    0                                 0.00%
-observed    0                                 0.00%
+static     45 █████████████████████████████   71.43%
+cited      18 ████████████                    28.57%
+inferred    0                                  0.00%
+observed    0                                  0.00%
 ```
 
 ## Honest limits and caveats
 
-- **Cross-file mounts are deliberately not guessed.** The Express adapter
-  resolves same-file `express()` / `express.Router()` mounts, but
-  `app.use("/products", productRouter(deps.products))` and
-  `app.use("/orders", orderRouter(deps.orders))` are imported dynamic router
-  factories. They emit `mounted_router_unresolved` exclusions. The adapter
-  still scans the two router source files independently, discovering their
-  declared local paths (`/`, `/:id`, `/:id/cancel`); it does not prepend the
-  `/products` or `/orders` prefixes. This is the main reason the assembled spec
-  has 4 paths for 7 operations and why two local declarations collapse under
-  canonical deduplication. Fully resolving cross-file router imports is future
-  work; the fallback `nasca register-route` can register the prefixed operations
-  with citations when an agent wants them.
+- **Static mount resolution only.** The adapter resolves relative
+  import/require bindings, default/named/CommonJS exports, and router factories
+  that statically return a router (including nested mounts across files). It
+  does not follow package imports, dynamic `require()` expressions, dynamic
+  mount prefixes, or factories whose return value cannot be determined. Those
+  stay fail-closed: an unresolved mount emits a
+  `mounted_router_unresolved` exclusion with its known prefix, and a router
+  exported directly or through an exported factory is never emitted at the
+  root. Resolution is cycle-safe, depth-bounded, and keeps at most 16 prefixes
+  per router.
+- **Path syntax is not canonicalized yet.** Emitted paths keep Express
+  `/:id` syntax; `{id}` conversion and path-parameter declarations are tracked
+  separately in issue #99. Mount resolution happens before that conversion, so
+  #99 will canonicalize `METHOD /<resolved mount>/:id` per operation and must
+  not regress the distinct canonical keys that resolved mounts now provide.
 - **Minimal route drafts.** Route fragments contain the verified operation
   citation, handler citation (operation fallback for inline handlers), and one
   status-only response. They intentionally omit request bodies, path
   parameters, security, and response `$ref`s (the repository has no
   `Request<...>`/`Response<...>` handler annotations). Consequently the 9
   discovered schemas are present in `components/schemas` but not referenced by
-  routes, and `unknown_seed_routes` lists all 7 routes.
+  routes, and `unknown_seed_routes` lists all 9 routes.
 - **No runtime or live checks.** This benchmark did not start the Express app,
   run live probes, run `nasca check`/Vimanam hygiene, or compare commits with
-  `vimanam diff`. It measures the new adapter's discovery, citation gate,
+  `vimanam diff`. It measures the adapter's discovery, citation gate,
   assembly, and verification path only.
 - **Type completeness.** TypeScript `interface`/`type` discovery, optional
   fields/unions, arrays, and `extends` inheritance are covered by the adapter's
@@ -305,7 +333,7 @@ git -C .scratch/express-bench checkout -q FETCH_HEAD
 cd .scratch/express-bench
 git rev-parse HEAD   # 657d83ba73e735e0abe7e417da1580fc66fd2e8f
 
-# build the issue #94 working tree binary and run discovery
+# build the issue #98 working tree binary and run discovery
 cargo build --locked --manifest-path /path/to/nasca/Cargo.toml
 NASCA=/path/to/nasca/target/debug/nasca
 $NASCA --repo . init --json
@@ -319,5 +347,13 @@ $NASCA --repo . verify --json
 $NASCA --repo . report --json
 ```
 
-`proposed = kept + dropped` holds in every run (59 = 59 + 0), and the full
+The drafting loop is a scratch script (`.scratch/express-bench/bench.py`, not
+part of the repository) that builds each fragment strictly from the claim's
+`source_spans`: schema fragments from `declaration_span`,
+`property_spans`, and `property_metadata`; route fragments from
+`route_span`/`handler_span` plus the first response marker in the inline
+handler body. It submits each fragment with `submit - --claim-id ...` and
+retries under the same claim id if the gate drops an element.
+
+`proposed = kept + dropped` holds in every run (63 = 63 + 0), and the full
 report above is quoted verbatim from the command output.
