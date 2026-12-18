@@ -1063,6 +1063,8 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
+    use crate::app::CompletenessStatus;
+
     const AXUM_CARGO: &str = r#"[package]
 name = "fixture"
 
@@ -1422,6 +1424,14 @@ pub fn register() {
         assert_eq!(report.drop_rate.dropped, 0);
         assert_eq!(report.drop_rate.proposed, 1);
         assert_eq!(report.evidence_mix.static_count, 1);
+        assert_eq!(
+            report.completeness.by_status.values().sum::<usize>(),
+            report.completeness.rows.len()
+        );
+        assert!(report.completeness.by_capability.contains_key("operation"));
+        assert!(report.completeness.rows.iter().any(|row| {
+            row.capability == "operation" && row.status == CompletenessStatus::Unknown
+        }));
     }
 
     #[test]

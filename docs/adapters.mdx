@@ -78,8 +78,10 @@ pub struct AdapterDiscovery {
   optional `security` (`SecurityHint` with `requires_auth`), optional
   `view_name`, `schema_seeds` (named types referenced by the handler
   signature/body, issue #90), and `schema_seed_unknown` (handler seeds could
-  not be determined; reachable selection fails open). Its canonical `task_id`
-  is `route:<METHOD> <path>`.
+  not be determined; reachable selection fails open). Both seed fields are
+  carried into the stored route task payload so `nasca report` can classify
+  handler-schema completeness without re-running discovery (issue #102). Its
+  canonical `task_id` is `route:<METHOD> <path>`.
 - `AdapterSchema` carries `name`, `source_kind` (`deterministic_static` for
   adapter-derived schemas), `discovery_source`, `declaration_span`,
   `property_spans` keyed by property name, and `property_metadata`

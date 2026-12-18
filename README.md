@@ -227,7 +227,7 @@ nasca next --kind schema --batch 1   # prints a claim_id and self-contained sour
 # draft a typed DraftFragment (schema or route, never raw OpenAPI YAML)
 nasca submit - --claim-id "$CLAIM_ID" < fragment.json
 nasca assemble                  # writes openapi.yaml + evidence.json
-nasca report                    # coverage, drop rate, evidence mix, hygiene, probes
+nasca report                    # coverage, drop rate, evidence mix, hygiene, completeness, probes
 ```
 
 If `submit` reports drops, the task stays claimed under the same `claim_id`:

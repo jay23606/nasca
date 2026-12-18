@@ -115,7 +115,7 @@ pub enum Command {
     Check(CheckArgs),
     /// Register a citation-gated fallback route missed by deterministic adapters.
     RegisterRoute(RegisterRouteArgs),
-    /// Print route coverage, drop rate, evidence mix, hygiene, and probe stats.
+    /// Print route coverage, drop rate, evidence mix, hygiene, completeness, and probe stats.
     Report(ReportArgs),
     /// Diagnose repository, workspace, and integration readiness.
     Doctor(DoctorArgs),
@@ -1569,6 +1569,42 @@ fn print_report_human(report: &Report) -> Result<(), CliError> {
         "  by task: {}\n",
         format_breakdown(&semantic.by_task)
     ));
+    let completeness = &report.completeness;
+    out.push_str(&format!(
+        "completeness: rows={} known={} absent={} unknown={} not_applicable={} documented={}/{} ({} bp)\n",
+        completeness.rows.len(),
+        completeness.totals.known,
+        completeness.totals.absent,
+        completeness.totals.unknown,
+        completeness.totals.not_applicable,
+        completeness.totals.known,
+        completeness.totals.denominator,
+        completeness.totals.documented_basis_points,
+    ));
+    out.push_str(&format!(
+        "  by status: {}\n",
+        format_breakdown(&completeness.by_status)
+    ));
+    out.push_str(&format!(
+        "  by grade: {}\n",
+        format_breakdown(&completeness.totals.by_grade)
+    ));
+    out.push_str(&format!(
+        "  by reason: {}\n",
+        format_breakdown(&completeness.totals.by_reason)
+    ));
+    out.push_str("  by capability:\n");
+    for (capability, tally) in &completeness.by_capability {
+        out.push_str(&format!(
+            "    {capability}: known={} absent={} unknown={} n/a={} ({} bp) grades: {}\n",
+            tally.known,
+            tally.absent,
+            tally.unknown,
+            tally.not_applicable,
+            tally.documented_basis_points,
+            format_breakdown(&tally.by_grade),
+        ));
+    }
     out.push_str(&format!(
         "probes: runs={} finished={} unfinished={}\n",
         probes.runs, probes.finished, probes.unfinished,

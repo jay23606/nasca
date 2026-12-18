@@ -54,6 +54,11 @@ cargo test --locked --test accuracy accuracy_full_report -- --ignored --nocaptur
 - **Vacuous metrics:** a metric with nothing expected and nothing emitted is
   rendered `n/a` and skipped by Mean F1 rather than counted as a perfect
   `1.0`.
+- **Completeness:** after assembly the harness calls `App::report()` on the
+  same workspace and records `completeness.totals` (known / absent / unknown /
+  not applicable, denominator, basis points). It is reported separately from
+  the accuracy score because it measures how much of the contract is
+  documented, not whether the documented parts are right.
 - **Pinned inputs:** the fixtures and the drafter are in the repository at the
   commit that recorded these numbers; there is no model in the loop, so the
   run is deterministic.
@@ -80,6 +85,25 @@ Counts behind the table:
 | home-assistant-runs | 2 / 4 | 21 | 21 | 0 | 0.0% | 0 / 0 | 2 / 3 | 7 / 7 | 17 / 17 |
 | express-dynamic-and-tests | 1 / 1 | 2 | 2 | 0 | 0.0% | 0 / 0 | 0 / 0 | 0 / 0 | 2 / 2 |
 | **aggregate** | **11 / 16** | **96** | **96** | **0** | **0.0%** | **3 / 3** | **9 / 14** | **29 / 30** | **77 / 79** |
+
+Contract completeness from `App::report().completeness.totals` after the same
+pipeline (`cargo test --locked --test accuracy accuracy_fixtures_meet_floor
+-- --nocapture`, re-measured 2026-12-19). These are the **in-repo accuracy
+fixtures**; the Kindread and Express benchmark pages carry their own measured
+completeness from fresh copies at the same commits. `known` counts
+capabilities with evidence, `unknown` counts ones that are missing or cannot
+be determined, `absent` counts positively established non-elements, and
+`not applicable` counts capabilities that cannot apply (for example a `GET`
+request body). The denominator is `known + unknown`; `absent` and
+`not applicable` are excluded.
+
+| Case | Known | Absent | Unknown | Not applicable | Denominator | Documented |
+|---|---|---|---|---|---|---|
+| axum-run-service | 24 | 4 | 9 | 4 | 33 | 72.73% |
+| express-shop-api | 39 | 0 | 16 | 10 | 55 | 70.91% |
+| home-assistant-runs | 21 | 0 | 10 | 4 | 31 | 67.74% |
+| express-dynamic-and-tests | 2 | 0 | 5 | 2 | 7 | 28.57% |
+| **aggregate (simple sum)** | **86** | **4** | **40** | **20** | **126** | **68.25%** |
 
 Operation recall is 16 of 16: every statically knowable route in the four
 fixtures is discovered and assembled, and operation precision is 1.000 (no

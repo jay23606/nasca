@@ -32,6 +32,17 @@ use nasca::io::store::TaskKind;
 use serde_json::Value;
 use tempfile::tempdir;
 
+/// Completeness counts from `App::report` for one fixture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompletenessSummary {
+    known: usize,
+    absent: usize,
+    unknown: usize,
+    not_applicable: usize,
+    denominator: usize,
+    documented_basis_points: u32,
+}
+
 /// One fixture case after a full pipeline run.
 struct CaseRun {
     name: &'static str,
@@ -42,6 +53,7 @@ struct CaseRun {
     assembled_paths: usize,
     assembled_operations: usize,
     exclusion_reasons: std::collections::BTreeMap<String, usize>,
+    completeness: CompletenessSummary,
 }
 
 /// Pinned exact counts for one fixture: the documented baseline.
@@ -53,6 +65,20 @@ struct Baseline {
     request_bodies: usize,
     security: usize,
     evidence: usize,
+}
+
+/// Pinned completeness counts for one fixture.
+///
+/// These are the in-repo accuracy fixtures (small synthetic repos), not the
+/// Kindread/Express benchmark workspaces documented in `docs/benchmarks/`.
+struct CompletenessBaseline {
+    name: &'static str,
+    known: usize,
+    absent: usize,
+    unknown: usize,
+    not_applicable: usize,
+    denominator: usize,
+    documented_basis_points: u32,
 }
 
 /// Measured floors for the default suite. Set slightly below the measured
@@ -128,6 +154,16 @@ fn run_case(name: &'static str) -> CaseRun {
     let evidence: Value =
         serde_json::from_str(&assembled.evidence_json).expect("evidence sidecar parses");
     let score = score(&actual, &expected, Some(&evidence));
+    let report = app.report().expect("report");
+    let totals = &report.completeness.totals;
+    let completeness = CompletenessSummary {
+        known: totals.known,
+        absent: totals.absent,
+        unknown: totals.unknown,
+        not_applicable: totals.not_applicable,
+        denominator: totals.denominator,
+        documented_basis_points: totals.documented_basis_points,
+    };
 
     CaseRun {
         name,
@@ -138,6 +174,7 @@ fn run_case(name: &'static str) -> CaseRun {
         assembled_paths: assembled.paths,
         assembled_operations: assembled.routes,
         exclusion_reasons: discovery.exclusions_by_reason,
+        completeness,
     }
 }
 
@@ -177,6 +214,16 @@ fn print_report(runs: &[CaseRun]) {
             run.kept,
             run.dropped,
             percent(drop_rate),
+        );
+        let completeness = run.completeness;
+        println!(
+            "  completeness: known={} absent={} unknown={} not_applicable={} denominator={} ({} bp)",
+            completeness.known,
+            completeness.absent,
+            completeness.unknown,
+            completeness.not_applicable,
+            completeness.denominator,
+            completeness.documented_basis_points,
         );
     }
 }
@@ -284,6 +331,81 @@ fn accuracy_fixtures_meet_floor() {
         .expect("edge case ran");
     assert_eq!(edge.exclusion_reasons.get("dynamic_url"), Some(&1));
     assert_eq!(edge.exclusion_reasons.get("test_code"), Some(&1));
+
+    // Contract completeness after the same pipeline, from `App::report`.
+    // Re-measured 2026-12-19; the denominator excludes absent and
+    // not-applicable rows.
+    let completeness_baselines = [
+        CompletenessBaseline {
+            name: "axum-run-service",
+            known: 24,
+            absent: 4,
+            unknown: 9,
+            not_applicable: 4,
+            denominator: 33,
+            documented_basis_points: 7273,
+        },
+        CompletenessBaseline {
+            name: "express-shop-api",
+            known: 39,
+            absent: 0,
+            unknown: 16,
+            not_applicable: 10,
+            denominator: 55,
+            documented_basis_points: 7091,
+        },
+        CompletenessBaseline {
+            name: "home-assistant-runs",
+            known: 21,
+            absent: 0,
+            unknown: 10,
+            not_applicable: 4,
+            denominator: 31,
+            documented_basis_points: 6774,
+        },
+        CompletenessBaseline {
+            name: "express-dynamic-and-tests",
+            known: 2,
+            absent: 0,
+            unknown: 5,
+            not_applicable: 2,
+            denominator: 7,
+            documented_basis_points: 2857,
+        },
+    ];
+    for (run, baseline) in runs.iter().zip(completeness_baselines) {
+        let name = baseline.name;
+        assert_eq!(run.name, name);
+        let measured = run.completeness;
+        assert_eq!(measured.known, baseline.known, "{name}: known changed");
+        assert_eq!(measured.absent, baseline.absent, "{name}: absent changed");
+        assert_eq!(
+            measured.unknown, baseline.unknown,
+            "{name}: unknown changed"
+        );
+        assert_eq!(
+            measured.not_applicable, baseline.not_applicable,
+            "{name}: not_applicable changed"
+        );
+        assert_eq!(
+            measured.denominator, baseline.denominator,
+            "{name}: denominator changed"
+        );
+        assert_eq!(
+            measured.documented_basis_points, baseline.documented_basis_points,
+            "{name}: documented rate changed"
+        );
+        assert_eq!(
+            measured.denominator,
+            measured.known + measured.unknown,
+            "{name}: denominator must exclude absent/not-applicable"
+        );
+        assert_eq!(
+            measured.documented_basis_points,
+            nasca::app::Rate::from_counts(measured.known, measured.denominator).basis_points,
+            "{name}: basis points must follow the shared rounding"
+        );
+    }
 }
 
 /// Full per-metric dump for recording numbers in the docs. Run with

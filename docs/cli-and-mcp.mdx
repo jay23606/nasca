@@ -735,14 +735,14 @@ the store only and has no subcommand-specific flags beyond the global
 **Human output:**
 
 ```text
-schemas: total=1 done=0 pending=1 claimed=0 excluded=0 reachable=1 parked=0
+schemas: total=1 done=1 pending=0 claimed=0 excluded=0 reachable=1 parked=0
   excluded reasons: (none)
-route coverage: total=2 done=0 pending=1 claimed=0 excluded=1
+route coverage: total=2 done=1 pending=0 claimed=0 excluded=1
   excluded reasons: route_service=1
-drop rate: dropped=0 kept=4 proposed=4 (0 bp)
+drop rate: dropped=0 kept=5 proposed=5 (0 bp)
   by element kind: (none)
   by drop reason: (none)
-evidence mix: total=4 static=3 cited=0 inferred=1 observed=0
+evidence mix: total=5 static=2 cited=2 inferred=1 observed=0
 hygiene: requeue=0 pending=0 claimed=0 done=0 excluded=0 findings=0
   by reason: (none)
   by hygiene finding: (none)
@@ -752,6 +752,22 @@ type mismatches: total=0
 semantic findings: total=0
   by kind: (none)
   by task: (none)
+completeness: rows=12 known=7 absent=0 unknown=2 not_applicable=3 documented=7/9 (7778 bp)
+  by status: absent=0, known=7, not_applicable=3, unknown=2
+  by grade: cited=2, static=2, unspecified=3
+  by reason: no probe run=1, no security hint or requirement=1
+  by capability:
+    adapter: known=1 absent=0 unknown=0 n/a=0 (10000 bp) grades: unspecified=1
+    fields: known=1 absent=0 unknown=0 n/a=0 (10000 bp) grades: static=1
+    handler_schema: known=1 absent=0 unknown=0 n/a=0 (10000 bp) grades: unspecified=1
+    live_verification: known=0 absent=0 unknown=1 n/a=0 (0 bp) grades: (none)
+    operation: known=1 absent=0 unknown=0 n/a=1 (10000 bp) grades: cited=1
+    path_parameters: known=0 absent=0 unknown=0 n/a=1 (0 bp) grades: (none)
+    referenced_by_routes: known=1 absent=0 unknown=0 n/a=0 (10000 bp) grades: unspecified=1
+    request_body: known=0 absent=0 unknown=0 n/a=1 (0 bp) grades: (none)
+    response_schema: known=1 absent=0 unknown=0 n/a=0 (10000 bp) grades: cited=1
+    schema: known=1 absent=0 unknown=0 n/a=0 (10000 bp) grades: static=1
+    security: known=0 absent=0 unknown=1 n/a=0 (0 bp) grades: (none)
 probes: runs=0 finished=0 unfinished=0
 ```
 
@@ -761,8 +777,8 @@ probes: runs=0 finished=0 unfinished=0
 {
   "schema_coverage": {
     "total": 1,
-    "done": 0,
-    "pending": 1,
+    "done": 1,
+    "pending": 0,
     "claimed": 0,
     "excluded": 0,
     "reachable": 1,
@@ -771,24 +787,30 @@ probes: runs=0 finished=0 unfinished=0
   },
   "route_coverage": {
     "total": 2,
-    "done": 0,
-    "pending": 1,
+    "done": 1,
+    "pending": 0,
     "claimed": 0,
     "excluded": 1,
-    "excluded_reasons": { "route_service": 1 }
+    "excluded_reasons": {
+      "route_service": 1
+    }
   },
   "drop_rate": {
     "dropped": 0,
-    "kept": 4,
-    "proposed": 4,
-    "rate": { "numerator": 0, "denominator": 4, "basis_points": 0 },
+    "kept": 5,
+    "proposed": 5,
+    "rate": {
+      "numerator": 0,
+      "denominator": 5,
+      "basis_points": 0
+    },
     "by_element_kind": {},
     "by_drop_reason": {}
   },
   "evidence_mix": {
-    "total": 4,
-    "static": 3,
-    "cited": 0,
+    "total": 5,
+    "static": 2,
+    "cited": 2,
     "inferred": 1,
     "observed": 0
   },
@@ -813,6 +835,242 @@ probes: runs=0 finished=0 unfinished=0
     "by_kind": {},
     "by_task": {},
     "examples": []
+  },
+  "completeness": {
+    "rows": [
+      {
+        "subject": "exclude:GET /operator",
+        "capability": "operation",
+        "status": "not_applicable",
+        "reason": "non-API route (route_service)",
+        "pointer": "/paths/GET ~1operator"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "handler_schema",
+        "status": "known",
+        "reason": "handler schema seeds recorded: 1",
+        "pointer": "/paths/GET ~1api~1runs"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "live_verification",
+        "status": "unknown",
+        "reason": "no probe run",
+        "pointer": "/paths/GET ~1api~1runs"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "operation",
+        "status": "known",
+        "pointer": "/paths/GET ~1api~1runs"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "path_parameters",
+        "status": "not_applicable",
+        "reason": "no path parameters",
+        "pointer": "/paths/GET ~1api~1runs/parameters"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "request_body",
+        "status": "not_applicable",
+        "reason": "GET has no request body",
+        "pointer": "/paths/GET ~1api~1runs/requestBody"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "response_schema",
+        "status": "known",
+        "pointer": "/paths/GET ~1api~1runs/responses"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no security hint or requirement",
+        "pointer": "/paths/GET ~1api~1runs/security"
+      },
+      {
+        "subject": "schema:RunSummary",
+        "capability": "fields",
+        "status": "known",
+        "pointer": "/components/schemas/RunSummary/properties"
+      },
+      {
+        "subject": "schema:RunSummary",
+        "capability": "referenced_by_routes",
+        "status": "known",
+        "reason": "referenced by a route",
+        "pointer": "/components/schemas/RunSummary"
+      },
+      {
+        "subject": "schema:RunSummary",
+        "capability": "schema",
+        "status": "known",
+        "pointer": "/components/schemas/RunSummary"
+      },
+      {
+        "subject": "workspace",
+        "capability": "adapter",
+        "status": "known",
+        "reason": "adapters: rust-axum"
+      }
+    ],
+    "by_status": {
+      "absent": 0,
+      "known": 7,
+      "not_applicable": 3,
+      "unknown": 2
+    },
+    "by_capability": {
+      "adapter": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "unspecified": 1
+        },
+        "by_reason": {}
+      },
+      "fields": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "static": 1
+        },
+        "by_reason": {}
+      },
+      "handler_schema": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "unspecified": 1
+        },
+        "by_reason": {}
+      },
+      "live_verification": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 1,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {
+          "no probe run": 1
+        }
+      },
+      "operation": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 1,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "cited": 1
+        },
+        "by_reason": {}
+      },
+      "path_parameters": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 1,
+        "denominator": 0,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {}
+      },
+      "referenced_by_routes": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "unspecified": 1
+        },
+        "by_reason": {}
+      },
+      "request_body": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 1,
+        "denominator": 0,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {}
+      },
+      "response_schema": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "cited": 1
+        },
+        "by_reason": {}
+      },
+      "schema": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "static": 1
+        },
+        "by_reason": {}
+      },
+      "security": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 1,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {
+          "no security hint or requirement": 1
+        }
+      }
+    },
+    "totals": {
+      "known": 7,
+      "absent": 0,
+      "unknown": 2,
+      "not_applicable": 3,
+      "denominator": 9,
+      "documented_basis_points": 7778,
+      "by_grade": {
+        "cited": 2,
+        "static": 2,
+        "unspecified": 3
+      },
+      "by_reason": {
+        "no probe run": 1,
+        "no security hint or requirement": 1
+      }
+    }
   },
   "probes": {
     "runs": 0,
@@ -860,6 +1118,32 @@ probes: runs=0 finished=0 unfinished=0
   `examples` (each with `kind`, `confidence`, `task_id`, `target_key`,
   `pointer`, `element_kind`, `detail`, and optional `expected`/`observed`).
   Always serialized; older reports deserialize it as all zeros.
+- `completeness`: read-only contract completeness (issue #102), separate from
+  task completion and derived only from stored state. `rows[]` carry a
+  `subject` (task id or `workspace`), a `capability`, a `status`
+  (`known`, `absent`, `unknown`, or `not_applicable`), and optional
+  `reason`/`pointer`. Route capabilities are `operation`, `security`,
+  `request_body`, `path_parameters`, `response_schema`, `handler_schema`, and
+  `live_verification`; schema capabilities are `schema`, `fields`, and
+  `referenced_by_routes`; `adapter` applies to the workspace. `known` means
+  evidence exists, `absent` means it was positively established not to exist
+  (a parked unreachable schema, or an unreferenced schema once every route is
+  terminal and no route exclusion is unresolved), `unknown` means stored state
+  cannot determine it (pending/claimed work, an unresolved exclusion, a
+  dropped element or inline child, unrecorded handler seeds, no probe run or a
+  failed probe step, missing metadata), and `not_applicable` means the
+  capability cannot apply (a `GET`/`HEAD` request body, `204`/`304`/`1xx`
+  response content, a non-HTTP probe transport, a `route_service` file
+  service, or no matching adapter). An explicit `requires_auth=false` hint is
+  `known` no-auth metadata, never `absent`. Every route task contributes to
+  every route capability (missing work is `unknown`, not omitted), and
+  exclusions are deduplicated against route tasks by `(METHOD, path)`.
+  `by_status` counts every row (all four statuses are always present);
+  `by_capability` and `totals` hold per-status counts with
+  `denominator = known + unknown` (`absent` and `not_applicable` excluded), a
+  rounded basis-point documented rate, a `by_grade` evidence mix (weakest
+  grade for a multi-element capability), and a `by_reason` breakdown. Older
+  reports deserialize the missing field as empty.
 - `probes`: `runs` split into `finished` and `unfinished`, plus `entries` in
   store-id order with optional `id`, `base_url`, `started_at`, optional
   `finished_at`, and optional parsed `summary` (malformed stored JSON is

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Contract completeness in `nasca report` (issue #102): a `completeness`
+  section (CLI human/JSON and MCP) classifying route, schema, and adapter
+  capabilities as `known`, `absent`, `unknown`, or `not_applicable` from
+  stored state only, with per-capability/total tallies whose denominator
+  excludes `absent` and `not_applicable`, an evidence-grade mix, and reason
+  breakdowns. Route payloads now record handler `schema_seeds` and
+  `schema_seed_unknown` so unrecorded seed analysis is reported as unknown.
+
 ### Fixed
 
 - Release builds: define the `dist` cargo profile (`inherits = "release"`,

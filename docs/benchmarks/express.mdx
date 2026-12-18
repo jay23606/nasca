@@ -13,6 +13,12 @@ checkout. This run covers discovery, drafting, citation-gate
 accounting, assembly, and verification; it does **not** run live probing,
 `vimanam check`, or a multi-commit drift diff.
 
+> **Completeness (#102)** is measured separately in
+> [Contract completeness](#contract-completeness-issue-102) below, from a
+> fresh clone of the same public commit. The original benchmark workspace was
+> not retained, so its own completeness numbers cannot be re-derived; nothing
+> is estimated.
+
 The after run resolves imported router factories through static import/export
 bindings (issue #98), so the two mounted routers are discovered under their real
 `/products` and `/orders` prefixes instead of as unprefixed local paths. What
@@ -313,6 +319,70 @@ cited      18 ████████████                    28.57%
 inferred    0                                  0.00%
 observed    0                                  0.00%
 ```
+
+## Contract completeness (issue #102)
+
+Measured 2026-12-19 on a fresh clone of `janikdotzel/demo-shop-api` at commit
+`657d83ba73e735e0abe7e417da1580fc66fd2e8f`, separate from the discovery and
+drafting numbers above. The run drives the in-repo scripted drafter
+(`tests/support/accuracy_draft.rs`) through the env-gated harness
+`tests/bench_completeness.rs`:
+
+```sh
+git clone https://github.com/janikdotzel/demo-shop-api.git .scratch/express-completeness
+git -C .scratch/express-completeness checkout 657d83ba73e735e0abe7e417da1580fc66fd2e8f
+NASCA_BENCH_REPO=.scratch/express-completeness \
+  cargo test --locked --test bench_completeness -- --ignored --nocapture
+```
+
+Discovery used the default reachable-only selection: `express`, 9 route tasks,
+9 schema tasks, 0 route exclusions (plus 4 `test_code` exclusions). All 9
+routes reported unknown handler seeds, so reachable selection failed open
+(`schema_fallback_all: true`). All 18 schema/route tasks were claimed and
+submitted cleanly with no drops and no failures. `assemble` then emitted 6
+paths / 9 operations / 9 schemas / 70 evidence elements.
+
+Totals from `App::report().completeness` after `App::assemble` (91 rows):
+
+| Known | Absent | Unknown | Not applicable | Denominator | Documented (bp) |
+|---|---|---|---|---|---|
+| 33 | 9 | 40 | 9 | 73 | 4521 |
+
+Per capability:
+
+| Capability | Known | Absent | Unknown | Not applicable | Denominator | Documented (bp) |
+|---|---|---|---|---|---|---|
+| `adapter` | 1 | 0 | 0 | 0 | 1 | 10000 |
+| `fields` | 9 | 0 | 0 | 0 | 9 | 10000 |
+| `handler_schema` | 0 | 0 | 9 | 0 | 9 | 0 |
+| `live_verification` | 0 | 0 | 9 | 0 | 9 | 0 |
+| `operation` | 9 | 0 | 0 | 0 | 9 | 10000 |
+| `path_parameters` | 5 | 0 | 0 | 4 | 5 | 10000 |
+| `referenced_by_routes` | 0 | 9 | 0 | 0 | 0 | 0 |
+| `request_body` | 0 | 0 | 5 | 4 | 5 | 0 |
+| `response_schema` | 0 | 0 | 8 | 1 | 8 | 0 |
+| `schema` | 9 | 0 | 0 | 0 | 9 | 10000 |
+| `security` | 0 | 0 | 9 | 0 | 9 | 0 |
+
+The denominator is `known + unknown`; `absent` and `not applicable` are
+excluded. Grades of known rows: 18 `static`, 14 `cited`, 1 read from metadata
+with no fragment grade.
+
+Honest caveats:
+
+- **Scripted drafter, not a model.** Route fragments from this drafter are
+  minimal: status-only responses (no body schemas), no security, and no
+  request bodies unless the handler signature names a verified schema. All 9
+  inline JS handlers have unknown seeds, and no probe run was made, so
+  `handler_schema`, `live_verification`, and `security` are unknown for every
+  route while `response_schema` is unknown for 8.
+- **`referenced_by_routes` is `absent` for every schema** because the 9
+  assembled operations reference no component schema; 9 schemas were
+  discovered but unreferenced by these minimal drafts.
+- **Same commit, new workspace.** The Express workspace used for the numbers
+  above the completeness section was not retained; this is a fresh public
+  clone at the same commit, so completeness is not comparable to the earlier
+  drafting counts.
 
 ## Honest limits and caveats
 

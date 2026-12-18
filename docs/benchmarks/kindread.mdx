@@ -14,6 +14,12 @@ live-probing measurements, the structural-hygiene check, and the
 breaking-change drift demo. What these measurements do and do not guarantee is
 stated in the [trust model](../trust-model.mdx).
 
+> **Completeness (#102)** is measured separately in
+> [Contract completeness](#contract-completeness-issue-102) below, from a
+> fresh copy of the same commit. The original benchmark workspace was not
+> retained, so its own completeness numbers cannot be re-derived; nothing is
+> estimated.
+
 > **Annotation — issue #86 policy change (2026-12-17).** All measured numbers
 > on this page come from the baseline run built from `noemaforge/nasca`
 > commit `ae98d2c`, **before** test-code exclusion by default and before
@@ -1104,6 +1110,76 @@ and no `/chat/completions` entry; the `--include-tests` list contains
 `x-static-fallback` with `/x-static-fallback` evidence is machine-checked by
 `cargo test --locked --lib` (`io::openapi_emit`, `io::pointer`, and `app`
 static-fallback tests) rather than by a full 24-route Kindread re-draft.
+
+## Contract completeness (issue #102)
+
+Measured 2026-12-19 on a fresh copy of Kindread at commit
+`b2895739f575935fedf0779d819f536673036874`, separate from the
+discovery/drafting scorecard above (which is the pre-#86 baseline). The run
+drives the in-repo scripted drafter (`tests/support/accuracy_draft.rs`)
+through the env-gated harness `tests/bench_completeness.rs`:
+
+```sh
+rsync -a --exclude='.git' --exclude='target' --exclude='node_modules' \
+  --exclude='.nasca' /home/nryn/work/ai-ville/ .scratch/kindread-completeness/
+NASCA_BENCH_REPO=.scratch/kindread-completeness \
+  cargo test --locked --test bench_completeness -- --ignored --nocapture
+```
+
+Discovery used the default reachable-only selection: `rust-axum`, 24 route
+tasks, 107 reachable schema tasks (49 parked), 2 `route_service` exclusions,
+and 52 `test_code` exclusions. Of the 131 schema/route tasks claimed, 127 were
+submitted cleanly; 4 route tasks (`GET /*`, `GET /ws/runs/{id}`,
+`POST /mcp/{turn_token}`, `POST /mcp`) produced no valid fragment because the
+scripted drafter found no response for them. The citation gate dropped 6
+elements across the run (5 retry submissions), and no task exhausted its three
+attempts.
+
+Totals from `App::report().completeness` after `App::assemble` (639 rows):
+
+| Known | Absent | Unknown | Not applicable | Denominator | Documented (bp) |
+|---|---|---|---|---|---|
+| 289 | 147 | 177 | 26 | 466 | 6202 |
+
+Per capability:
+
+| Capability | Known | Absent | Unknown | Not applicable | Denominator | Documented (bp) |
+|---|---|---|---|---|---|---|
+| `adapter` | 1 | 0 | 0 | 0 | 1 | 10000 |
+| `fields` | 106 | 49 | 1 | 0 | 107 | 9907 |
+| `handler_schema` | 24 | 0 | 0 | 0 | 24 | 10000 |
+| `live_verification` | 0 | 0 | 22 | 2 | 22 | 0 |
+| `operation` | 24 | 0 | 0 | 2 | 24 | 10000 |
+| `path_parameters` | 12 | 0 | 2 | 10 | 14 | 8571 |
+| `referenced_by_routes` | 10 | 49 | 97 | 0 | 107 | 935 |
+| `request_body` | 4 | 0 | 8 | 12 | 12 | 3333 |
+| `response_schema` | 1 | 0 | 23 | 0 | 24 | 417 |
+| `schema` | 107 | 49 | 0 | 0 | 107 | 10000 |
+| `security` | 0 | 0 | 24 | 0 | 24 | 0 |
+
+The denominator is `known + unknown`; `absent` and `not applicable` are
+excluded. Grades of known rows: 213 `static`, 41 `cited`, 35 read from
+metadata with no fragment grade.
+
+Honest caveats:
+
+- **Scripted drafter, not a model.** The drafter is deterministic and reads
+  only claim source spans, typed metadata, the schema index, and cited source.
+  Its limits drive most unknown rows: 4 failed route drafts keep their tasks
+  claimed, which alone blocks 97 `referenced_by_routes` conclusions
+  (`route tasks still pending`); 23 response sets have status-only responses
+  with no body schema; 8 operations have no documented request body; 24 routes
+  carry no security hint; and there was no probe run, so live verification is
+  unknown for 22 operations.
+- **49 schemas are parked unreachable** under reachable-only selection and
+  count `absent`; that is a discovery decision, not a drafting gap.
+- **Assembly ran first.** `assemble` reported 19 paths / 20 operations / 107
+  schemas / 1,454 evidence elements, with 1 stale citation and 1 requeued task;
+  the report describes the workspace after that assembly.
+- **Not the original benchmark workspace.** The workspace used for the
+  baseline tables above was not retained; this is a fresh copy of the same
+  commit, so the completeness numbers are not comparable to the pre-#86
+  baseline counts.
 
 ## Honest limits and caveats
 

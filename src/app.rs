@@ -34,6 +34,10 @@ use crate::adapters::{
     GlobPattern, REASON_UNREACHABLE_SCHEMA, RegistryDiscovery, SecurityHint, route_key,
 };
 pub use crate::adapters::{DiscoverOptions, SchemaSelection};
+use crate::completeness::derive_completeness;
+pub use crate::completeness::{
+    CompletenessReport, CompletenessRow, CompletenessStatus, CompletenessTally,
+};
 use crate::core::citation::DropReason;
 use crate::core::discovery::{Candidate, DiscoverySource, Method, Transport, merge_discovered};
 use crate::core::evidence::{ElementKind, Evidence};
@@ -383,6 +387,13 @@ pub struct RouteTaskInput {
     /// Regex/converter constraints recorded while normalizing the route path
     /// (for example `id -> \d+`), keyed by parameter name.
     pub path_constraints: BTreeMap<String, String>,
+    /// Sorted, deduplicated schema seeds derived from the handler signature
+    /// and body when the adapter analyzed it (issue #102 completeness).
+    pub schema_seeds: Vec<String>,
+    /// Whether handler seed analysis was incomplete. `None` means the
+    /// analysis result was not recorded, so completeness reports it as
+    /// unknown rather than claiming the seeds are complete.
+    pub schema_seed_unknown: Option<bool>,
 }
 
 impl RouteTaskInput {
@@ -407,6 +418,8 @@ impl RouteTaskInput {
             security: None,
             view_name: None,
             path_constraints: BTreeMap::new(),
+            schema_seeds: Vec::new(),
+            schema_seed_unknown: None,
         }
     }
 
@@ -560,6 +573,14 @@ pub struct RouteTaskPayload {
     /// name. Empty for unconstrained paths.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub path_constraints: BTreeMap<String, String>,
+    /// Sorted, deduplicated schema seeds derived from the handler signature
+    /// and body, when the adapter analyzed it (issue #102 completeness).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_seeds: Vec<String>,
+    /// Whether handler seed analysis was incomplete. Omitted when it was not
+    /// recorded (legacy payloads), which completeness treats as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_seed_unknown: Option<bool>,
 }
 
 /// `payload_json` for a `requeue` task (probe mismatch or hygiene finding).
@@ -997,6 +1018,8 @@ pub fn build_route_task(
         security: input.security,
         view_name: input.view_name.clone(),
         path_constraints: input.path_constraints.clone(),
+        schema_seeds: input.schema_seeds.clone(),
+        schema_seed_unknown: input.schema_seed_unknown,
     });
     let payload_json = payload.to_json()?;
     let mut task = Task::pending(task_id, TaskKind::Route, target_key);
@@ -2012,7 +2035,9 @@ pub struct SchemaCoverage {
     pub excluded_reasons: BTreeMap<String, usize>,
 }
 
-/// Serializable scorecard returned by [`App::report`] and `nasca report`.
+/// Serializable scorecard returned by [`App::report`] and `nasca report`:
+/// task coverage, drop rate, evidence mix, hygiene, type/semantic findings,
+/// contract completeness, and probe runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     /// Schema coverage by status and parking reason.
@@ -2034,6 +2059,11 @@ pub struct Report {
     /// stored verified schema and route fragments.
     #[serde(default)]
     pub semantic_findings: SemanticFindingReport,
+    /// Contract completeness (issue #102): per-element/capability rows
+    /// classified known / absent / unknown / not_applicable, derived from
+    /// stored state only.
+    #[serde(default)]
+    pub completeness: CompletenessReport,
     /// Probe-run statistics and summaries.
     pub probes: ProbeStats,
 }
@@ -3921,6 +3951,8 @@ impl App {
             security: None,
             view_name: None,
             path_constraints: BTreeMap::new(),
+            schema_seeds: Vec::new(),
+            schema_seed_unknown: None,
         };
         let task = build_route_task(&route_input, &schema_index)?;
         let status = task.status;
@@ -4434,6 +4466,8 @@ impl App {
         let type_mismatches = TypeMismatchReport::from_mismatches(stored_type_mismatches(store)?);
         let semantic_findings =
             SemanticFindingReport::from_findings(self.stored_semantic_findings()?);
+        let meta = store.get_meta()?;
+        let completeness = derive_completeness(&tasks, &fragments, &probe_runs, meta.as_ref());
 
         Ok(Report {
             schema_coverage,
@@ -4443,6 +4477,7 @@ impl App {
             hygiene,
             type_mismatches,
             semantic_findings,
+            completeness,
             probes,
         })
     }
@@ -8665,6 +8700,8 @@ fn route_inputs_from_discovery(discovery: &RegistryDiscovery) -> Vec<RouteTaskIn
                 security: claim.security,
                 view_name: claim.view_name.clone(),
                 path_constraints: claim.path_constraints.clone(),
+                schema_seeds: claim.schema_seeds.clone(),
+                schema_seed_unknown: Some(claim.schema_seed_unknown),
             }
         })
         .collect()
@@ -9044,12 +9081,30 @@ class ApiStatusView(HomeAssistantView):
             security: None,
             view_name: None,
             path_constraints: BTreeMap::new(),
+            schema_seeds: vec!["RunSummary".to_owned()],
+            schema_seed_unknown: Some(false),
         });
-        for payload in [schema_payload, route_payload] {
+        for payload in [&schema_payload, &route_payload] {
             let json = payload.to_json().expect("serialize");
             let parsed = TaskPayload::from_json(&json).expect("deserialize");
-            assert_eq!(parsed, payload);
+            assert_eq!(&parsed, payload);
         }
+
+        // Route payloads written before issue #102 carry no handler seed
+        // fields; they still parse, and completeness treats the missing
+        // analysis as unknown rather than claiming the seeds are complete.
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(&route_payload.to_json().expect("route json"))
+                .expect("route payload value");
+        let object = legacy.as_object_mut().expect("route payload object");
+        assert!(object.remove("schema_seeds").is_some());
+        assert!(object.remove("schema_seed_unknown").is_some());
+        let parsed = TaskPayload::from_json(&legacy.to_string()).expect("legacy route payload");
+        let TaskPayload::Route(route) = parsed else {
+            panic!("expected route payload");
+        };
+        assert!(route.schema_seeds.is_empty());
+        assert_eq!(route.schema_seed_unknown, None);
     }
 
     #[test]
@@ -14409,6 +14464,9 @@ fn require_write_gate() -> bool {
         assert_eq!(report.probes.finished, 0);
         assert_eq!(report.probes.unfinished, 0);
         assert!(report.probes.entries.is_empty());
+        assert!(report.completeness.rows.is_empty());
+        assert_eq!(report.completeness.totals, CompletenessTally::default());
+        assert_eq!(report.completeness.by_status.values().sum::<usize>(), 0);
 
         let first = serde_json::to_string(&report).expect("serialize report");
         let second =
@@ -14681,11 +14739,65 @@ async fn get_runs() -> Json<RunSummary> {
             Some(serde_json::json!({"confirmed": 2}))
         );
 
+        let completeness = &report.completeness;
+        assert_eq!(
+            completeness.by_status.values().sum::<usize>(),
+            completeness.rows.len()
+        );
+        assert_eq!(
+            completeness.totals.denominator,
+            completeness.totals.known + completeness.totals.unknown
+        );
+        let row = |subject: &str, capability: &str| {
+            completeness
+                .rows
+                .iter()
+                .find(|row| row.subject == subject && row.capability == capability)
+                .unwrap_or_else(|| panic!("missing {subject} / {capability}"))
+        };
+        // A `.route_service` exclusion is a served file, not an API
+        // operation, so it is not-applicable rather than missing.
+        assert_eq!(
+            row("exclude:GET /operator", "operation").status,
+            CompletenessStatus::NotApplicable
+        );
+        assert_eq!(
+            row("exclude:GET /operator", "operation").reason.as_deref(),
+            Some("non-API route (route_service)")
+        );
+        assert_eq!(
+            row("route:GET /api/runs", "request_body").status,
+            CompletenessStatus::NotApplicable
+        );
+        assert_eq!(
+            row("route:GET /api/runs", "operation").status,
+            CompletenessStatus::Known
+        );
+        assert_eq!(
+            row("route:GET /api/runs", "live_verification").status,
+            CompletenessStatus::Known
+        );
+        assert_eq!(
+            row("route:GET /api/runs", "live_verification")
+                .reason
+                .as_deref(),
+            Some("observed:2")
+        );
+
         let json = serde_json::to_string(&report).expect("serialize final report");
         assert_eq!(
             json,
             serde_json::to_string(&app.report().expect("report again")).expect("serialize")
         );
+        // Older report JSON without the completeness section still
+        // deserializes (serde default).
+        let mut legacy: serde_json::Value = serde_json::from_str(&json).expect("report value");
+        legacy
+            .as_object_mut()
+            .expect("report object")
+            .remove("completeness");
+        let legacy: Report = serde_json::from_value(legacy).expect("legacy report");
+        assert_eq!(legacy.completeness, CompletenessReport::default());
         // BTreeMap breakdown keys serialize deterministically sorted.
         let split = json
             .split("\"by_drop_reason\":{")

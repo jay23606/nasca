@@ -1406,6 +1406,14 @@ fn register_route_json_human_and_rejection() {
     assert_eq!(report_json["route_coverage"]["done"], 0);
     assert_eq!(report_json["drop_rate"]["dropped"], 0);
     assert_eq!(report_json["evidence_mix"]["total"], 0);
+    assert_eq!(report_json["completeness"]["totals"]["known"], 0);
+    assert!(
+        report_json["completeness"]["totals"]["unknown"]
+            .as_u64()
+            .is_some_and(|unknown| unknown >= 2),
+        "{}",
+        report_json["completeness"]
+    );
 
     let report_human = run_args(["report", "--repo", repo_arg]);
     assert_exit_code(&report_human, 0);
@@ -1417,6 +1425,8 @@ fn register_route_json_human_and_rejection() {
     assert!(stdout.contains("drop rate:"), "{stdout}");
     assert!(stdout.contains("evidence mix:"), "{stdout}");
     assert!(stdout.contains("hygiene:"), "{stdout}");
+    assert!(stdout.contains("completeness:"), "{stdout}");
+    assert!(stdout.contains("by capability:"), "{stdout}");
     assert!(stdout.contains("probes:"), "{stdout}");
 }
 
@@ -1436,12 +1446,16 @@ fn report_json_and_human_on_empty_and_after_discover() {
     assert_eq!(report["evidence_mix"]["static"], 0);
     assert_eq!(report["hygiene"]["requeue_tasks"], 0);
     assert_eq!(report["probes"]["runs"], 0);
+    assert_eq!(report["completeness"]["rows"], serde_json::json!([]));
+    assert_eq!(report["completeness"]["totals"]["known"], 0);
+    assert_eq!(report["completeness"]["totals"]["denominator"], 0);
 
     let empty_human = run_args(["report", "--repo", repo_str(&empty_repo)]);
     assert_exit_code(&empty_human, 0);
     let stdout = String::from_utf8_lossy(&empty_human.stdout);
     assert!(stdout.contains("route coverage:"), "{stdout}");
     assert!(stdout.contains("drop rate:"), "{stdout}");
+    assert!(stdout.contains("completeness:"), "{stdout}");
 
     let (_axum_dir, axum_repo) = axum_repo();
     init_and_discover(&axum_repo);
@@ -1455,6 +1469,13 @@ fn report_json_and_human_on_empty_and_after_discover() {
         1
     );
     assert_eq!(after["hygiene"]["requeue_tasks"], 0);
+    assert!(
+        after["completeness"]["totals"]["unknown"]
+            .as_u64()
+            .is_some_and(|unknown| unknown >= 1),
+        "{}",
+        after["completeness"]
+    );
 
     let after_human = run_args(["report", "--repo", repo_str(&axum_repo)]);
     assert_exit_code(&after_human, 0);
