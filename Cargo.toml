@@ -60,3 +60,8 @@ url = "2.5.9"
 jsonschema = { version = "0.66.1", default-features = false }
 serde_yaml_ng = "0.10.0"
 tempfile = "3.27.0"
+
+# Release profile used by cargo-dist when building release artifacts.
+[profile.dist]
+inherits = "release"
+lto = "thin"

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Release builds: define the `dist` cargo profile (`inherits = "release"`,
+  `lto = "thin"`) that cargo-dist uses, so tagged releases produce
+  macOS/Linux/Windows artifacts instead of failing with
+  `profile dist is not defined`.
+
 ## [0.1.1] - 2026-12-18
 
 ### Added
