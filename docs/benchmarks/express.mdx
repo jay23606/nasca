@@ -13,7 +13,9 @@ accounting, assembly, and verification; it does **not** run live probing,
 
 The after run resolves imported router factories through static import/export
 bindings (issue #98), so the two mounted routers are discovered under their real
-`/products` and `/orders` prefixes instead of as unprefixed local paths.
+`/products` and `/orders` prefixes instead of as unprefixed local paths. What
+these numbers do and do not guarantee is stated in the
+[trust model](../trust-model.mdx).
 
 ## Before / after
 

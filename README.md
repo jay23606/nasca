@@ -288,6 +288,7 @@ The documentation pages below are published at **[vimanam.dev/nasca](https://vim
 - **[Quickstart](https://vimanam.dev/nasca/quickstart/)** — install `nasca` and take a small axum fixture from `init` to `assemble` and `report`.
 - **[CLI and MCP reference](https://vimanam.dev/nasca/cli-and-mcp/)** — every subcommand, global flag, JSON payload shape, exit code, MCP tool and prompt, and workspace lifecycle rule.
 - **[Evidence and citations](https://vimanam.dev/nasca/evidence-and-citations/)** — evidence grades, the `DraftFragment` contract, citation gate rules 1-5, drop accounting, and the `evidence.json` sidecar.
+- **[Trust model and guarantees](https://vimanam.dev/nasca/trust-model/)** — what each layer (citations, semantic checks, probing, re-verification, Lean models) guarantees and does not, with every guarantee linked to a test or proof, plus the known limitations.
 - **[Framework adapters](https://vimanam.dev/nasca/adapters/)** — the adapter contract, `rust-axum`, `python-ha`, and `express`, includes and exclusions, and the `register-route` fallback.
 - **[Live probing](https://vimanam.dev/nasca/probing/)** — probe plan TOML, the localhost lock, reconciliation, sanitization, and persistence.
 - **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — method and repo commits, plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)**, **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)**, and **[Express](https://vimanam.dev/nasca/benchmarks/express/)** reports.
@@ -418,6 +419,10 @@ Full report: [Express benchmark](https://vimanam.dev/nasca/benchmarks/express/)
   only successfully confirmed elements upgrade to `observed`.
 - **Hygiene needs a compatible Vimanam.** Without a binary providing
   `surface`, `nasca check` reports a degraded warning rather than findings.
+- **A verified citation is not a verified claim.** The span, snippet, and
+  anchor are checked; the drafted meaning is not. The
+  [trust model](https://vimanam.dev/nasca/trust-model/) lists exactly what each
+  layer guarantees and what it does not.
 
 ## Relation to Vimanam
 
