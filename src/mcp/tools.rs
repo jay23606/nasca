@@ -45,6 +45,7 @@ use crate::app::{
 use crate::cli::commands::InitResult;
 use crate::core::discovery::Transport;
 use crate::core::fragment::Citation;
+use crate::explain::{ExplainQuery, Explanation};
 use crate::io::probe_runner::{BaseUrlPolicy, RunOptions};
 use crate::io::store::{DEFAULT_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS, TaskKind};
 use crate::io::vimanam::{DEFAULT_VIMANAM_BIN, VimanamOptions};
@@ -69,10 +70,13 @@ pub const TOOL_CHECK: &str = "nasca_check";
 pub const TOOL_PROBE: &str = "nasca_probe";
 /// Stable MCP tool names exposed by the Nasca server.
 pub const TOOL_REPORT: &str = "nasca_report";
+/// Stable MCP tool names exposed by the Nasca server.
+pub const TOOL_EXPLAIN: &str = "nasca_explain";
 
 /// All tools advertised by the server, in the order documented in the
-/// blueprint (§7) and issue #58, plus `nasca_renew` (issue #87).
-pub const TOOL_NAMES: [&str; 10] = [
+/// blueprint (§7) and issue #58, plus `nasca_renew` (issue #87) and
+/// `nasca_explain` (issue #109).
+pub const TOOL_NAMES: [&str; 11] = [
     TOOL_INIT,
     TOOL_DISCOVER,
     TOOL_NEXT,
@@ -83,6 +87,7 @@ pub const TOOL_NAMES: [&str; 10] = [
     TOOL_CHECK,
     TOOL_PROBE,
     TOOL_REPORT,
+    TOOL_EXPLAIN,
 ];
 
 /// Structured tool error returned as an MCP tool result with `isError: true`.
@@ -458,6 +463,24 @@ fn string_or_vec_schema(_generator: &mut schemars::generate::SchemaGenerator) ->
 /// Arguments for `nasca_report`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ReportArgs {}
+
+/// Arguments for `nasca_explain`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct ExplainArgs {
+    /// Target to explain: a canonical JSON Pointer, a `METHOD /path` route
+    /// key, a schema name or property (`User`, `User.email`, `schema User`),
+    /// or a task id (`route:...`, `schema:...`, `requeue:...`).
+    pub target: String,
+    /// Optional element-kind filter for evidence, drops, and semantic
+    /// findings (`operation`, `param`, `requestField`, `responseField`,
+    /// `statusCode`, `header`, `security`, `description`; kebab-case accepted).
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// When false, return the human-readable labelled lines as text content
+    /// instead of the structured Explanation payload. Defaults to true.
+    #[serde(default)]
+    pub json: Option<bool>,
+}
 
 /// Arguments for `nasca_check`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -1051,6 +1074,18 @@ pub fn run_probe(
 pub fn run_report(configured_root: &Path, _args: &ReportArgs) -> Result<Report, ToolError> {
     let app = open_existing_workspace(configured_root)?;
     app.report().map_err(ToolError::from)
+}
+
+/// `nasca_explain`: explain stored provenance for one target.
+pub fn run_explain(configured_root: &Path, args: &ExplainArgs) -> Result<Explanation, ToolError> {
+    let mut query = ExplainQuery::new(args.target.clone());
+    if let Some(kind) = args.kind.as_deref() {
+        let kind = crate::cli::commands::parse_element_kind(kind)
+            .map_err(|message| ToolError::new("invalid_arguments", message))?;
+        query = query.with_element_kind(kind);
+    }
+    let app = open_existing_workspace(configured_root)?;
+    app.explain(&query).map_err(ToolError::from)
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ pub mod cli;
 pub mod completeness;
 pub mod core;
 pub mod doctor;
+pub mod explain;
 pub mod io;
 pub mod mcp;
 pub mod path_parameters;

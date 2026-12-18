@@ -1149,6 +1149,147 @@ probes: runs=0 finished=0 unfinished=0
   `finished_at`, and optional parsed `summary` (malformed stored JSON is
   preserved as a string).
 
+### `nasca explain <TARGET> [--kind KIND]`
+
+Explain stored provenance for one target: why an element has its evidence
+grade, why it was dropped, and why a task is in its state. It reads
+`.nasca/state.db` only and never re-reads source files: citation snippets are
+quoted from the stored citations. It is read-only (no claims, submissions, or
+writes) and an unmatched target is not an error: the payload has
+`resolved: false` plus up to three nearest stored names.
+
+`TARGET` accepts (quote it when it contains spaces):
+
+- a canonical JSON Pointer, `/paths/GET ~1api~1runs/responses/200` or
+  `/components/schemas/User/properties/email` (a prefix matches the element
+  and everything beneath it; `/paths/GET /api/runs` is accepted once the route
+  key is known);
+- a route key, `GET /api/runs`;
+- a schema name or property, `User`, `User.email`, or `schema User`;
+- a task id, `route:GET /api/runs`, `schema:User`, or `requeue:GET /api/runs`.
+
+`--kind` narrows evidence, drops, and semantic findings to one element kind:
+`operation`, `param`, `requestField`, `responseField` (alias
+`response-field`), `statusCode` (`status-code`), `header`, `security`, or
+`description`.
+
+**Human output** (real run; route targets render the same sections scoped to
+the route pointer):
+
+```text
+$ nasca explain schema:RunSummary
+target: schema:RunSummary
+resolved: yes
+
+task: schema:RunSummary (schema) RunSummary
+  status: done
+  discovery adapter_static, source kind deterministic_static
+  verified: 2026-12-18T23:48:27Z by nasca 0.1.1 at commit 2d0396a1375e09f36fd51d9d1d461ca16abdde2b (fresh)
+  kept elements: 3
+
+evidence:
+  /components/schemas/RunSummary [requestField] static (adapter)
+    citation: src/server.rs:5-5
+    | pub struct RunSummary {
+    verification: fresh
+  /components/schemas/RunSummary/properties/id [requestField] static (adapter)
+    citation: src/server.rs:6-6
+    |     pub id: String,
+    verification: fresh
+  /components/schemas/RunSummary/properties/seed [requestField] static (adapter)
+    citation: src/server.rs:7-7
+    |     pub seed: u64,
+    verification: fresh
+
+findings:
+  [type-mismatch] type-mismatch /components/schemas/RunSummary/properties/seed (task schema:RunSummary)
+    type-mismatch requeue for RunSummary; expected integer; observed string
+    expected: integer observed: string
+
+completeness:
+  schema:RunSummary fields known
+    pointer: /components/schemas/RunSummary/properties
+
+requeue:
+  requeue:RunSummary status=pending reason=type-mismatch
+    canonical task: schema:RunSummary
+    pointer: /components/schemas/RunSummary/properties/seed expected: integer observed: string
+    hygiene finding: type-mismatch
+    chain: requeue:RunSummary -> schema:RunSummary
+
+notes:
+  - 3 completeness rows match; showing schema:RunSummary fields
+  - requeue requeue:RunSummary reopens schema:RunSummary: claim it with `nasca next --kind requeue`
+```
+
+**`--json` payload (`Explanation`):**
+
+```json
+{
+  "target": "/components/schemas/RunSummary/properties/id",
+  "resolved": true,
+  "task": {
+    "task_id": "schema:RunSummary",
+    "kind": "schema",
+    "target_key": "RunSummary",
+    "status": "done",
+    "lease_ttl_secs": 300,
+    "discovery_source": "adapter_static",
+    "payload_kind": "schema",
+    "source_kind": "deterministic_static",
+    "verified_at": "2026-12-18T23:48:27Z",
+    "verified_commit": "2d0396a1375e09f36fd51d9d1d461ca16abdde2b",
+    "nasca_version": "0.1.1",
+    "verification": "fresh",
+    "kept_elements": 3
+  },
+  "evidence": [
+    {
+      "task_id": "schema:RunSummary",
+      "pointer": "/components/schemas/RunSummary/properties/id",
+      "element_kind": "requestField",
+      "grade": "static",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 6,
+        "end_line": 6,
+        "snippet": "    pub id: String,"
+      },
+      "source_stage": "adapter",
+      "observed_runs": [],
+      "verification": "fresh"
+    }
+  ],
+  "drops": [],
+  "findings": [],
+  "completeness": {
+    "subject": "schema:RunSummary",
+    "capability": "fields",
+    "status": "known",
+    "pointer": "/components/schemas/RunSummary/properties"
+  },
+  "notes": []
+}
+```
+
+Fields: `target` (as queried, trimmed), `resolved`, optional `task`,
+`evidence[]` (`task_id`, `pointer`, `element_kind`, `grade`, `citation`,
+`source_stage` = `adapter`/`draft`/`probe`/`inferred`/`unknown`, `observed_runs[]`
+with run id/base URL/timestamps/matching step names, `verification` =
+`fresh`/`stale`/`unknown` against the workspace git pin), `drops[]` (`task_id`,
+`drop_id`, `pointer`, `element_kind`, exact `drop_reason`, rejected `citation`,
+`created_at`), `findings[]` (hygiene, semantic, and type-mismatch findings
+persisted in requeue payloads, with pointer, task, detail, expected/observed;
+never re-derived from source), optional `completeness` row, optional
+`requeue` provenance (`task_id`, `status`, `reason`, `canonical_task_id`,
+`pointer`, `element_kind`, `expected`, `observed`, `http_status`,
+`hygiene_finding`, `chain[]`), and `notes[]`.
+
+Probe runs are attributed to an element by matching a run step's method and
+normalized path template to the owning route (for a schema, to every stored
+route fragment that `$ref`s it); an `observed` grade with no attributable run is
+reported honestly in `notes` instead of guessing.
+
 ### `nasca doctor [--vimanam PATH]`
 
 Read-only readiness report for the repository, the workspace, and the local
@@ -1558,7 +1699,8 @@ the guided workflow. Every tool exposes an object `inputSchema`.
   workspace that other tools do not target.
 - **Other tools open an existing workspace only.** `nasca_discover`,
   `nasca_next`, `nasca_register_route`, `nasca_submit`, `nasca_renew`,
-  `nasca_assemble`, `nasca_check`, `nasca_probe`, and `nasca_report` call
+  `nasca_assemble`, `nasca_check`, `nasca_probe`, `nasca_report`, and
+  `nasca_explain` call
   `App::open` against the existing `.nasca/state.db`. When the workspace is
   missing, they return a structured `workspace_not_initialized` tool error
   telling the caller to run `nasca_init`; they do not auto-initialize.
@@ -1604,13 +1746,14 @@ errors.
 
 ### Tools
 
-All ten tools are wired to the real application service layer, including
+All eleven tools are wired to the real application service layer, including
 `nasca_check` (which runs the real `vimanam surface` hygiene check and
 degrades cleanly for a missing or incompatible binary), `nasca_probe`
 (which executes the configured probe plan or generates one with
-`plan_from_spec: true`), and `nasca_renew` (which refreshes
-active claim leases). Each tool's success payload is the same payload as the
-corresponding CLI `--json` result.
+`plan_from_spec: true`), `nasca_renew` (which refreshes
+active claim leases), and `nasca_explain` (which reads stored provenance for
+one target without re-reading source). Each tool's success payload is the same
+payload as the corresponding CLI `--json` result.
 
 | Tool | Arguments (all optional unless marked) | Success payload | Notes |
 |---|---|---|---|
@@ -1624,6 +1767,7 @@ corresponding CLI `--json` result.
 | `nasca_check` | `spec` string, `vimanam` string, `timeout_secs` integer at least `1` | `CheckResult` | Runs the real external `vimanam surface` check; empty `spec`/`vimanam` or zero `timeout_secs` returns `invalid_arguments`. `spec` must be a relative path inside the configured repository root: absolute paths and `..` return `invalid_arguments` (the CLI `--spec` still accepts absolute paths). `vimanam` may be omitted, exactly `vimanam`, or exactly the server-configured binary (`nasca mcp --vimanam-bin PATH` or `NASCA_VIMANAM_BIN`); any other value, including other program names and any path, returns `invalid_arguments` (the CLI `--vimanam` still accepts any path or name). Bare names (the default `vimanam`, or a bare configured value) are looked up only in absolute `PATH` directories, never in empty or relative entries. Missing/incompatible binary returns a successful `degraded` result with zero requeues. |
 | `nasca_probe` | `config` string default `nasca.probe.toml`, `allow_remote` boolean, `confirm_remote` boolean, `check_unauthenticated` boolean, `timeout_secs` integer at least `1`; or `plan_from_spec` boolean, `out` string (relative, confined to the configured root), `force` boolean | `ProbeAppResult`, or `ProbePlanResult` with `plan_from_spec: true` | Default config resolves against the configured repository root; empty `config` or zero `timeout_secs` returns `invalid_arguments`. `allow_remote` and `confirm_remote` only take effect when the server was started with `nasca mcp --allow-remote-probes`; without it, a call that sets either returns `remote_not_permitted` before any network activity. With it, both are still required to permit a remote base URL. A remote plan without both arguments is refused with `probe_error`; missing auth env is `probe_run_error`. `plan_from_spec: true` generates `nasca.probe.toml` (or confined `out`) from the assembled spec, never overwrites without `force` (`output_exists`), and cannot be combined with non-default `config`, `allow_remote`, `confirm_remote`, `check_unauthenticated`, or `timeout_secs`; `out`/`force` are only valid with `plan_from_spec` (`invalid_arguments`). |
 | `nasca_report` | none | `Report` | Reads the deterministic scorecard from the workspace store. |
+| `nasca_explain` | Required: `target` string. Optional: `kind` element-kind string, `json` boolean default `true` | `Explanation` | Explains one operation, schema, property, task, or drop from stored state: evidence grades with stored citations and source stages, attributed probe runs, drops with exact reasons, persisted hygiene/semantic/type findings, the matching completeness row, requeue chain, and notes. `target` accepts a canonical JSON Pointer, route key, schema name/property, or task id. An invalid `kind` returns `invalid_arguments`; an unmatched target returns `resolved: false` with suggestions (not an error). `json: false` returns the human-readable labelled lines as text content. |
 
 ### Prompt `nasca_spec_repo`
 

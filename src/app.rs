@@ -48,6 +48,7 @@ use crate::core::fragment::{
 use crate::core::path_template::{
     ConstraintKind, PathTemplate, is_plausible_regex, normalize_path_template,
 };
+use crate::explain::{ExplainInputs, ExplainQuery, Explanation};
 use crate::io::citation_reader::{
     AnchorRules, AnchorTarget, CitationError, CitationReader, DroppedElement, ElementRequest,
     ElementResult, VerifiedElement, citation_to_json_string,
@@ -4287,6 +4288,39 @@ impl App {
             auth_configured: generated.auth_configured,
             overwritten,
         })
+    }
+
+    /// Explain stored provenance for one target (issue #109).
+    ///
+    /// Reads `state.db` only and answers why an element has its evidence
+    /// grade, why it was dropped, or why a task is in its state. The target
+    /// may be a canonical JSON Pointer, a route key, a schema name/property,
+    /// a task id, or an element-kind-filtered query; see [`ExplainQuery`] and
+    /// [`crate::explain`] for resolution rules. Citation snippets are quoted
+    /// from stored citations and findings come from stored requeue payloads;
+    /// source files are never read. Malformed stored fragments are reported in
+    /// `notes` instead of failing the explanation. An unmatched target is not
+    /// an error: the result has `resolved = false` plus nearest-name
+    /// suggestions.
+    pub fn explain(&self, query: &ExplainQuery) -> Result<Explanation, AppError> {
+        let store = self.require_store()?;
+        let tasks = store.list_tasks(None, None)?;
+        let drops = store.list_drops()?;
+        let fragments = store.list_verified_fragments()?;
+        let probe_runs = store.list_probe_runs()?;
+        let meta = store.get_meta()?;
+        let completeness = derive_completeness(&tasks, &fragments, &probe_runs, meta.as_ref());
+        Ok(crate::explain::explain(
+            query,
+            &ExplainInputs {
+                tasks: &tasks,
+                drops: &drops,
+                fragments: &fragments,
+                probe_runs: &probe_runs,
+                completeness: &completeness,
+                meta: meta.as_ref(),
+            },
+        ))
     }
 
     /// Compute the workspace scorecard from `state.db`.

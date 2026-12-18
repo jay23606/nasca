@@ -17,6 +17,7 @@
 //! - `nasca check [--spec PATH] [--vimanam PATH]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
 //! - `nasca report`
+//! - `nasca explain <TARGET> [--kind KIND]`
 //! - `nasca doctor [--vimanam PATH]`
 //! - `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`
 //! - `nasca probe --plan-from-spec [--out PATH] [--force]`
@@ -64,8 +65,10 @@ use crate::app::{
     Report, VerifyResult,
 };
 use crate::core::discovery::Transport;
+use crate::core::evidence::ElementKind;
 use crate::core::fragment::Citation;
 use crate::doctor::{DoctorOptions, DoctorReport};
+use crate::explain::{ExplainQuery, Explanation};
 use crate::io::probe_runner::{BaseUrlPolicy, RunOptions};
 use crate::io::store::{
     DEFAULT_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS, StoreError, TaskKind,
@@ -117,6 +120,8 @@ pub enum Command {
     RegisterRoute(RegisterRouteArgs),
     /// Print route coverage, drop rate, evidence mix, hygiene, completeness, and probe stats.
     Report(ReportArgs),
+    /// Explain stored provenance for one operation, schema, property, task, or drop.
+    Explain(ExplainArgs),
     /// Diagnose repository, workspace, and integration readiness.
     Doctor(DoctorArgs),
     /// Execute a live probe plan, upgrade cited→observed, and enqueue mismatches.
@@ -419,6 +424,42 @@ pub struct RegisterRouteArgs {
 /// Arguments for `nasca report`.
 #[derive(Debug, Args)]
 pub struct ReportArgs {}
+
+/// Arguments for `nasca explain <TARGET> [--kind KIND]`.
+#[derive(Debug, Args)]
+pub struct ExplainArgs {
+    /// Target to explain: a canonical JSON Pointer, a `METHOD /path` route
+    /// key, a schema name or property (`User`, `User.email`, `schema User`),
+    /// or a task id (`route:...`, `schema:...`, `requeue:...`).
+    #[arg(value_name = "TARGET", num_args = 1.., required = true)]
+    pub target: Vec<String>,
+
+    /// Restrict evidence, drops, and semantic findings to one element kind
+    /// (`operation`, `param`, `requestField`, `responseField`, `statusCode`,
+    /// `header`, `security`, `description`; kebab-case accepted).
+    #[arg(long = "kind", value_name = "KIND", value_parser = parse_element_kind)]
+    pub kind: Option<ElementKind>,
+}
+
+/// Parse an element-kind filter spelling (canonical camelCase or kebab-case).
+///
+/// Shared by the CLI `--kind` flag and the MCP `nasca_explain.kind` argument.
+pub fn parse_element_kind(value: &str) -> Result<ElementKind, String> {
+    let canonical = match value {
+        "request-field" => Some(ElementKind::RequestField),
+        "response-field" => Some(ElementKind::ResponseField),
+        "status-code" => Some(ElementKind::StatusCode),
+        _ => None,
+    };
+    canonical
+        .or_else(|| ElementKind::parse(value))
+        .ok_or_else(|| {
+            format!(
+                "invalid element kind {value:?}: expected one of operation, param, \
+             requestField, responseField, statusCode, header, security, description"
+            )
+        })
+}
 
 /// Arguments for `nasca doctor`.
 #[derive(Debug, Args)]
@@ -770,6 +811,19 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 print_report_human(&report)?;
             }
         }
+        Command::Explain(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let mut query = ExplainQuery::new(args.target.join(" "));
+            if let Some(kind) = args.kind {
+                query = query.with_element_kind(kind);
+            }
+            let explanation = run_explain(&repo, &query)?;
+            if json {
+                print_json(&explanation)?;
+            } else {
+                write_stdout(&crate::explain::render_human(&explanation))?;
+            }
+        }
         Command::Doctor(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
             let options = DoctorOptions {
@@ -981,6 +1035,11 @@ fn run_register_route(
 fn run_report(repo: &Path) -> Result<Report, CliError> {
     let app = App::open(repo)?;
     Ok(app.report()?)
+}
+
+fn run_explain(repo: &Path, query: &ExplainQuery) -> Result<Explanation, CliError> {
+    let app = App::open(repo)?;
+    Ok(app.explain(query)?)
 }
 
 fn run_probe(

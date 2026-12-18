@@ -191,6 +191,14 @@ workspace store instead:
 - `nasca report` exposes those entries as probe counts and per-run
   `base_url` and summary in the human report, plus `started_at`/`finished_at`
   in `--json`;
+- `nasca explain` follows one element back to its task, grade, stored
+  citation, source stage, and the probe runs that exercised its route
+  (matched by step method and normalized path template; for a schema, routes
+  that `$ref` it), and lists drops, findings, completeness, and requeue
+  provenance. Findings come from what was persisted in requeue payloads, not a
+  fresh source scan, and it quotes stored citations instead of re-reading
+  source; an `observed` grade with no attributable run is reported as
+  unattributed in `notes` rather than guessed;
 - `nasca.probe.toml` holds the plan's `base_url`, and summaries are sanitized
   (no auth values, response bodies, or saved variable values).
 

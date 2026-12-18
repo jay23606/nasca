@@ -277,7 +277,7 @@ Serve the same operations over newline-delimited JSON-RPC 2.0 on stdio
 This generic shape maps into `nexus claude`, `nexus codex`, and
 `nexus opencode`. Tools: `nasca_init`, `nasca_discover`, `nasca_next`,
 `nasca_register_route`, `nasca_submit`, `nasca_renew`, `nasca_assemble`,
-`nasca_check`, `nasca_probe`, `nasca_report`. Built-in prompt: `nasca_spec_repo`
+`nasca_check`, `nasca_probe`, `nasca_report`, `nasca_explain`. Built-in prompt: `nasca_spec_repo`
 (optional arguments `include` globs and `max_tasks`). The thin skill wrapper
 lives at
 [`skills/nasca/SKILL.md`](skills/nasca/SKILL.md).

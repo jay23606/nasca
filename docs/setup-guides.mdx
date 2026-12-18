@@ -50,10 +50,11 @@ restarting the agent session) after changing them.
 ### What this page was tested with
 
 The configuration shapes below were checked on **2026-12-18** against the
-versions listed here. The Nasca side was verified separately: `nasca 0.1.1`
-completed a direct JSON-RPC handshake (`initialize`, `prompts/list` returning
-`nasca_spec_repo`, `tools/list` returning all ten tools, then `nasca_init`,
-`nasca_discover`, and `nasca_next` on a fixture repository).
+versions listed here. The Nasca side was re-verified on **2026-12-19** against
+the local build of this checkout: `nasca 0.1.1` completed a direct JSON-RPC
+handshake (`initialize`, `prompts/list` returning `nasca_spec_repo`,
+`tools/list` returning all eleven tools, then `nasca_init`, `nasca_discover`,
+and `nasca_next` on a fixture repository).
 
 | Agent | Version on test machine | Verified | Not verified here |
 |---|---|---|---|
@@ -69,7 +70,7 @@ stdio fields), the section says so and points at that agent's documentation.
 Follow the agent's own docs for UI steps that change between releases.
 </Aside>
 
-### The ten tools your agent will call
+### The eleven tools your agent will call
 
 | Tool | Use |
 |---|---|
@@ -83,6 +84,7 @@ Follow the agent's own docs for UI steps that change between releases.
 | `nasca_check` | Run `vimanam surface` hygiene and requeue findings. |
 | `nasca_probe` | Run a probe plan, or generate one with `plan_from_spec`. |
 | `nasca_report` | Print coverage, drop rate, evidence mix, hygiene, completeness, and probe stats. |
+| `nasca_explain` | Explain one operation, schema, property, task, or drop from stored provenance. |
 
 The full argument and payload reference is in
 [CLI and MCP Reference](./cli-and-mcp.mdx). The built-in `nasca_spec_repo`

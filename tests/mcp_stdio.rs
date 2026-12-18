@@ -526,6 +526,7 @@ fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
         "nasca_assemble",
         "nasca_check",
         "nasca_discover",
+        "nasca_explain",
         "nasca_init",
         "nasca_next",
         "nasca_probe",

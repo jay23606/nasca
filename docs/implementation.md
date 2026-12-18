@@ -654,6 +654,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Hygiene check | `nasca check [--spec PATH] [--vimanam PATH]` | `nasca_check` | Run `vimanam surface`, ingest Contract v2 JSON, append local `type-mismatch` and path-template findings, enqueue `requeue` tasks |
 | Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`; `nasca probe --plan-from-spec [--out PATH] [--force]` | `nasca_probe` (`config`, `allow_remote`, `confirm_remote`, `check_unauthenticated`, `timeout_secs`; or `plan_from_spec`, `out`, `force`) | Execute probe plan, persist `probe_runs`, upgrade kept `cited`/`static` → `observed(n)`, enqueue mismatches; `--plan-from-spec`/`plan_from_spec: true` instead generates a `nasca.probe.toml` skeleton from the assembled spec (mutually exclusive with plan execution; existing output fails with `output_exists` unless forced) |
 | Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene, completeness & probe stats |
+| Explain provenance | `nasca explain <TARGET> [--kind KIND]` | `nasca_explain` (`target`, `kind`, `json`) | Explain one operation, schema, property, task, or drop from stored state: evidence grade + stored citation, source stage, probe runs, drops, findings, completeness, requeue chain |
 | Diagnose readiness | `nasca doctor [--vimanam PATH]` | — | Read-only checklist of git state, workspace schema/meta/pin/tasks, detected and unsupported adapters, Vimanam availability, probe plan + auth env names, assembled-output hashes, and the MCP config snippet; exits `1` only on hard failures |
 | MCP server | `nasca mcp [--repo PATH] [--allow-remote-probes] [--vimanam-bin PATH]` | *(server entrypoint)* | Serve tools and the `nasca_spec_repo` MCP prompt over `rmcp` stdio |
 | Shell completions | `nasca completions <SHELL>` | — | Print a clap-generated completion script for `bash`, `zsh`, `fish`, `powershell`, or `elvish` to stdout |
@@ -721,7 +722,8 @@ scripts.
   full discovered count. CLI human output prints a `schemas: discovered=...
   reachable=... parked=... (mode ...)` line plus any unknown-seed warning.
 - **Wired tools:** All nine tools from issue #58 are advertised, plus
-  `nasca_renew` (issue #87), for ten advertised tools including `nasca_next`
+  `nasca_renew` (issue #87) and `nasca_explain` (issue #109), for eleven
+  advertised tools including `nasca_next`
   (`kind`, `batch`, `lease_secs`), `nasca_submit` (refreshes `claimed_at` and
   returns `lease_expires_at`), and `nasca_renew` (`claim_id`, optional
   `lease_secs`; returns `RenewResult` or `claim_not_active`). `nasca_probe` is
@@ -765,8 +767,12 @@ scripts.
   `{id:\d+}`). A missing or incompatible `vimanam` returns a
   successful structured result with `status.state = "degraded"` and no
   requeues; a missing explicit spec returns `io_error`, and surface/parse
-  failures return `check_error`. Both CLI and MCP
-  return `probe_error` for plan load/validation failures (including a remote
+  failures return `check_error`. `nasca_explain` is wired to `App::explain`
+  and returns the same `Explanation` as `nasca explain --json`; its required
+  `target` accepts a pointer, route key, schema name/property, or task id,
+  optional `kind` filters element kinds (`invalid_arguments` when unknown),
+  and `json: false` returns the human-readable lines as text content. Both
+  CLI and MCP return `probe_error` for plan load/validation failures (including a remote
   host refused without both `--allow-remote` and `--confirm-remote`) and
   `probe_run_error` for preflight failures such as a missing `[auth]`
   environment variable. `probe --plan-from-spec` / `nasca_probe` with
@@ -860,6 +866,49 @@ scripts.
   - `completeness`: read-only contract completeness (issue #102), separate from task completion, derived only from stored state (`tasks` statuses/payloads, `verified_fragments` drafts plus kept-element evidence, `probe_runs` summaries, and `meta.adapters_json`). `rows[]` classifies a bounded capability set per route (`operation`, `security`, `request_body`, `path_parameters`, `response_schema`, `handler_schema`, `live_verification`), per schema (`schema`, `fields`, `referenced_by_routes`), and per workspace (`adapter`), each as `known` (evidence exists), `absent` (positively established not to exist: a parked unreachable schema, or an unreferenced schema once every route is terminal and no route exclusion is unresolved), `unknown` (cannot determine: pending/claimed task, unresolved route exclusion such as `dynamic_url`/`mounted_router_unresolved`/span caps, dropped element or inline child, unrecorded handler seeds, no probe run or a failed probe step, missing field metadata, malformed stored payload) or `not_applicable` (e.g. `GET`/`HEAD` request body, `204`/`304`/`1xx` response content, non-HTTP probe transport, no matching adapter, `route_service` file/asset exclusions). An explicit adapter `requires_auth=false` hint is `known` no-auth metadata (the fragment has no no-auth element to cite); it is never `absent`. Adapter exclusions are classified by reason and deduplicated against route tasks by `(METHOD, path)`; `route_service` and test code are non-blocking for schema reachability while every unresolved reason blocks it. Every route task contributes a row to every route capability (a task with no verified fragment reports `unknown` rather than being silently omitted), and inline request/response children must be kept for the parent capability to be `known`. `by_status` counts every row (all four statuses are always present), `by_capability` and `totals` carry per-status counts, `denominator = known + unknown` (absent and not-applicable are excluded, so a correct `204` is never missing), a rounded basis-point documented rate, a `by_grade` evidence mix (`static`/`cited`/`inferred`/`observed`/`unspecified`, with a multi-element capability tallied under its weakest grade in merge order) and a `by_reason` breakdown. Older reports omit the field and deserialize it as empty.
   - `probes`: `probe_runs` count split into `finished`/`unfinished` plus per-run entries
     with optional parsed `summary_json`. Empty workspaces report all zeros.
+
+### `explain` semantics (issue #109)
+
+`App::explain` / `nasca explain` / `nasca_explain` answer "why does this element
+have this evidence grade", "why was it dropped", and "why is this task in this
+state" from stored state only (`tasks` rows and payloads, `verified_fragments`
+drafts and kept-element evidence, the append-only `drops` log, `probe_runs`
+summaries, and the derived completeness report). Source files are
+never re-read: a citation's snippet is quoted from the stored citation.
+
+- **Targets:** a canonical RFC 6901 pointer (`/paths/GET ~1api~1runs/responses/200`,
+  `/components/schemas/User/properties/email`; a prefix matches the element and
+  everything beneath it), a route key (`GET /api/runs`), a schema name or
+  property (`User`, `User.email`, `schema User`), a task id (`route:...`,
+  `schema:...`, `requeue:...`), optionally narrowed by `--kind`/`kind` to one
+  element kind (`operation`, `param`, `requestField`, `responseField`,
+  `statusCode`, `header`, `security`, `description`). Every interpretation is
+  tried against stored rows and matches are unioned; an unresolved target is
+  not an error (`resolved: false`) and lists up to three nearest stored names.
+- **Payload:** a deterministic `Explanation`:
+  `{ target, resolved, task?, evidence[], drops[], findings[], completeness?,
+  requeue?, notes[] }`. `task` carries the owning task's kind/target/status,
+  claim id, `claimed_at`, lease TTL and derived `lease_expires_at`, discovery
+  source/transport, typed payload details (schema `source_kind`, exclusion
+  reason), stored fragment verification provenance (`verified_at`,
+  `verified_commit`, `nasca_version`, `fresh`/`stale`/`unknown` against the
+  workspace git pin), and kept-element count. Each `evidence[]` entry carries
+  the pointer, element kind, grade, stored citation, source stage (`adapter`
+  for `static`, `draft` for `cited`, `probe` for `observed:n`, `inferred` for
+  descriptions), and the probe runs that observed it: probe runs are attributed
+  by matching a run step's method and normalized path template to the owning
+  route (for a schema, to every stored route fragment that `$ref`s it), listing
+  run id, base URL, timestamps, and matching step names. `drops[]` carries the
+  exact `DropReason`, rejected citation, task, and timestamp; `findings[]`
+  projects the hygiene/semantic/type findings persisted in requeue payloads
+  (never re-derived from source); `completeness` is the first
+  matching completeness row; `requeue` carries the requeue reason, hygiene
+  finding, canonical task, pointer/expected/observed/status, and the requeue
+  chain (requeue -> canonical -> sibling requeues).
+- **Interfaces:** the CLI prints concise labelled lines by default and the
+  `Explanation` as pretty JSON with the global `--json`; the MCP tool returns
+  the same structured payload (or the human text with `json: false`). Explain is
+  read-only: it never claims, submits, verifies, or writes.
 
 ### Why Stdio Is Default (and How HTTP Remains Additive)
 

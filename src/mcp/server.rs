@@ -13,9 +13,10 @@
 //! # Tools
 //!
 //! All nine tools listed in blueprint §7 / issue #58 are advertised, plus
-//! `nasca_renew` (issue #87): `nasca_init`, `nasca_discover`, `nasca_next`,
-//! `nasca_register_route`, `nasca_submit`, `nasca_renew`, `nasca_assemble`,
-//! `nasca_check`, `nasca_probe`, and `nasca_report`. `nasca_probe` executes a
+//! `nasca_renew` (issue #87) and `nasca_explain` (issue #109): `nasca_init`,
+//! `nasca_discover`, `nasca_next`, `nasca_register_route`, `nasca_submit`,
+//! `nasca_renew`, `nasca_assemble`, `nasca_check`, `nasca_probe`,
+//! `nasca_report`, and `nasca_explain`. `nasca_probe` executes a
 //! probe plan through `App::probe` (or generates a plan skeleton with
 //! `plan_from_spec: true` through `App::probe_plan_from_spec`); `nasca_check` runs `vimanam surface`
 //! through `App::check`, enqueueing requeue tasks for actionable hygiene
@@ -46,7 +47,7 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, GetPromptRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
     GetPromptResponse, GetPromptResult, Implementation, JsonObject, ListPromptsResult,
     PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, Role, ServerCapabilities,
     ServerConfig,
@@ -56,11 +57,12 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, tool, tool_handler,
 use serde::de::DeserializeOwned;
 
 use crate::mcp::tools::{
-    AssembleArgs, CheckArgs, DiscoverArgs, InitArgs, NextArgs, ProbeArgs, RegisterRouteArgs,
-    RenewArgs, ReportArgs, ServerPolicy, SubmitArgs, TOOL_ASSEMBLE, TOOL_CHECK, TOOL_DISCOVER,
-    TOOL_INIT, TOOL_NEXT, TOOL_PROBE, TOOL_REGISTER_ROUTE, TOOL_RENEW, TOOL_REPORT, TOOL_SUBMIT,
-    ToolError, run_assemble, run_check, run_discover, run_init, run_next, run_probe,
-    run_register_route, run_renew, run_report, run_submit, success_result,
+    AssembleArgs, CheckArgs, DiscoverArgs, ExplainArgs, InitArgs, NextArgs, ProbeArgs,
+    RegisterRouteArgs, RenewArgs, ReportArgs, ServerPolicy, SubmitArgs, TOOL_ASSEMBLE, TOOL_CHECK,
+    TOOL_DISCOVER, TOOL_EXPLAIN, TOOL_INIT, TOOL_NEXT, TOOL_PROBE, TOOL_REGISTER_ROUTE, TOOL_RENEW,
+    TOOL_REPORT, TOOL_SUBMIT, ToolError, run_assemble, run_check, run_discover, run_explain,
+    run_init, run_next, run_probe, run_register_route, run_renew, run_report, run_submit,
+    success_result,
 };
 
 /// Errors returned while serving the stdio MCP transport.
@@ -287,6 +289,25 @@ impl NascaServer {
         let result = run_report(&self.repo_root, &params.0)?;
         success_result(&result)
     }
+
+    /// Explain stored provenance for one operation, schema, property, task, or drop.
+    #[tool(
+        name = "nasca_explain",
+        description = "Explain stored provenance for one target from the workspace store: why an element has its evidence grade, why it was dropped, and why a task is in its state. target accepts a canonical JSON Pointer (/paths/GET ~1api~1runs/responses/200), a route key (GET /api/runs), a schema name or property (User, User.email, schema User), a task id (route:..., schema:..., requeue:...), or a pointer plus an optional kind filter (operation, param, requestField, responseField, statusCode, header, security, description). Returns a structured Explanation with the owning task's status/claim/lease, kept evidence (grade, stored citation, source stage, probe runs that observed it), drops with reasons and citations, semantic/type findings, the matching completeness row, requeue chain, and notes; unresolved targets return resolved=false with nearest-name suggestions. Citations are quoted from stored state, never re-read from source. Set json=false for human-readable text instead of the structured payload."
+    )]
+    async fn nasca_explain(
+        &self,
+        params: Parameters<ExplainArgs>,
+    ) -> Result<CallToolResult, ToolError> {
+        let explanation = run_explain(&self.repo_root, &params.0)?;
+        if params.0.json == Some(false) {
+            Ok(CallToolResult::success(vec![ContentBlock::text(
+                crate::explain::render_human(&explanation),
+            )]))
+        } else {
+            success_result(&explanation)
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -362,6 +383,7 @@ impl ServerHandler for NascaServer {
             TOOL_CHECK => dispatch!(CheckArgs, nasca_check),
             TOOL_PROBE => dispatch!(ProbeArgs, nasca_probe),
             TOOL_REPORT => dispatch!(ReportArgs, nasca_report),
+            TOOL_EXPLAIN => dispatch!(ExplainArgs, nasca_explain),
             _ => Err(ErrorData::invalid_params(
                 format!("tool not found: {name}"),
                 None,
@@ -529,7 +551,7 @@ Workflow:
 5. Submit and handle drops. Call nasca_submit with {"claim_id":"<claim_id from nasca_next>","fragment":<DraftFragment object>}. Every submit refreshes claimed_at with the task's lease TTL; the result reports proposed/kept/dropped counts, task_status ("done" or "claimed"), lease_expires_at, kept_elements, and drops[] with pointer, element_kind, drop_reason (fileMissing, rangeInvalid, spanTooWide, snippetMismatch, anchorMismatch), and citation. If dropped > 0, task_status is "claimed": the task stays claimed under the same claim_id, the partial verified fragment and drops are stored, and you must inspect every drop reason, fix the citation against the real source, and resubmit the corrected fragment with the SAME claim_id (no nasca_next re-claim; only if the lease expired and a resubmit fails with task_not_claimed, claim the task again with nasca_next). For long drafting you can heartbeat with nasca_renew {"claim_id":"..."} and optional lease_secs. Never fabricate citations or smuggle symbols to make a drop pass; omit an element only when the code truly does not support it. When dropped == 0, task_status is "done" and the task is complete.
 6. Missing or dynamic routes. If adapters missed a route or the framework is unsupported, call nasca_register_route with {"method":"...","path":"/...","file":"...","start_line":N,"end_line":N,"snippet":"..."} plus optional handler_file/handler_start_line/handler_end_line/handler_snippet and transport (http, sse, websocket, static_fallback). Its operation citation goes through the same citation gate, and it refuses duplicates or routes already found deterministically. Then claim the new route task with nasca_next and draft it normally.
 7. Repeat the claim -> read spans -> draft -> submit cycle until no pending schema, route, or requeue tasks remain (respecting max_tasks if supplied).
-8. Assemble and report. Call nasca_assemble with {} to write openapi.yaml plus the evidence.json sidecar (under the repository root), or with {"inline_evidence":true} to attach x-evidence extensions inside openapi.yaml. Optional arguments: out (relative directory confined to the repository root, created if missing), title, api_version, server (single URL string or array, persisted in workspace meta and reused on later assemblies), and force (overwrite existing foreign openapi.yaml/evidence.json; without it foreign files fail with foreign_output). Then call nasca_report for route coverage, drop rate, evidence mix, hygiene, contract completeness, and probe stats. Optionally call nasca_check with {} to run vimanam surface on openapi.yaml (assembled on demand if missing) and enqueue requeue tasks for hygiene findings; the binary is resolved from the server's --vimanam-bin, NASCA_VIMANAM_BIN, or PATH (an explicit vimanam argument may only be exactly `vimanam` or exactly the server-configured binary) and capability is probed at runtime, so when vimanam is missing, lacks a functional surface subcommand, or surface is unavailable it returns a successful degraded status with a warning and zero requeues. Optionally call nasca_probe with {"plan_from_spec":true} (optional out relative path, default nasca.probe.toml; force overwrites an existing plan) to generate a probe-plan skeleton from the assembled spec: ready GET steps with save hints and path-parameter chains, auth env-template block when a security scheme was verified, and commented state-changing steps with generated JSON bodies; without force an existing plan fails with output_exists. Then call nasca_probe with {"config":"nasca.probe.toml"} (or your plan path) to run a live probe plan; it returns the same structured summary as `nasca probe --json`, upgrades confirmed elements to observed(n), and enqueues requeue tasks for mismatches (remote hosts require both allow_remote and confirm_remote, and only when the server was started with --allow-remote-probes; otherwise the call fails with remote_not_permitted).
+8. Assemble and report. Call nasca_assemble with {} to write openapi.yaml plus the evidence.json sidecar (under the repository root), or with {"inline_evidence":true} to attach x-evidence extensions inside openapi.yaml. Optional arguments: out (relative directory confined to the repository root, created if missing), title, api_version, server (single URL string or array, persisted in workspace meta and reused on later assemblies), and force (overwrite existing foreign openapi.yaml/evidence.json; without it foreign files fail with foreign_output). Then call nasca_report for route coverage, drop rate, evidence mix, hygiene, contract completeness, and probe stats. To investigate one element, call nasca_explain with {"target":"<pointer, route key, schema name/property, or task id>"} (optional "kind" element-kind filter and "json":false for human text): it returns the owning task status/claim/lease, kept evidence grades with their stored citations and source stages, probe runs that observed the element, drops with exact reasons, semantic/type findings, the matching completeness row, any requeue chain, and notes; an unresolved target returns resolved=false with suggestions. Optionally call nasca_check with {} to run vimanam surface on openapi.yaml (assembled on demand if missing) and enqueue requeue tasks for hygiene findings; the binary is resolved from the server's --vimanam-bin, NASCA_VIMANAM_BIN, or PATH (an explicit vimanam argument may only be exactly `vimanam` or exactly the server-configured binary) and capability is probed at runtime, so when vimanam is missing, lacks a functional surface subcommand, or surface is unavailable it returns a successful degraded status with a warning and zero requeues. Optionally call nasca_probe with {"plan_from_spec":true} (optional out relative path, default nasca.probe.toml; force overwrites an existing plan) to generate a probe-plan skeleton from the assembled spec: ready GET steps with save hints and path-parameter chains, auth env-template block when a security scheme was verified, and commented state-changing steps with generated JSON bodies; without force an existing plan fails with output_exists. Then call nasca_probe with {"config":"nasca.probe.toml"} (or your plan path) to run a live probe plan; it returns the same structured summary as `nasca probe --json`, upgrades confirmed elements to observed(n), and enqueues requeue tasks for mismatches (remote hosts require both allow_remote and confirm_remote, and only when the server was started with --allow-remote-probes; otherwise the call fails with remote_not_permitted).
 9. Downstream deliverables (optional). These are external vimanam CLI commands, not nasca MCP tools, run directly with the same configured vimanam binary (the server's --vimanam-bin, NASCA_VIMANAM_BIN, or vimanam on PATH). From the repository root: `vimanam openapi.yaml --output-mode skill -o ./<skill-out>` generates an agent-navigable SKILL.md tree in that output directory from the verified spec; `vimanam diff <old> <new>` compares two spec revisions and reports breaking, non-breaking, and needing-review changes (in vimanam 2.7.x, `vimanam diff --from-ref <old-ref> --to-ref <new-ref> --spec <path>` compares Git refs, and `--fail-on-breaking` exits 3 on breaking changes; `vimanam history --from-ref <old-ref> --to-ref <new-ref> --spec <path>` emits a dated JSON timeline of contract changes across refs, with `--refs commits` to walk commits touching the spec instead of the default `--refs tags`).
 
 Evidence grades: static (adapter-derived schema verified with source_kind deterministic_static), cited (verified citation-bearing element), inferred (summary/description kept only under a verified parent), observed(N) (upgraded only by a live probe)."#;
@@ -625,6 +647,7 @@ mod tests {
             "nasca_register_route",
             "nasca_assemble",
             "nasca_report",
+            "nasca_explain",
             "citation",
             "16 lines",
             "verbatim",

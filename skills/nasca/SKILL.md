@@ -6,9 +6,10 @@ description: Generate a citation-backed OpenAPI 3.1.0 specification from a repos
 # Nasca
 
 Thin skill wrapper over the Nasca MCP server. The server exposes the
-`nasca_spec_repo` MCP prompt and ten tools (`nasca_init`, `nasca_discover`,
+`nasca_spec_repo` MCP prompt and eleven tools (`nasca_init`, `nasca_discover`,
 `nasca_next`, `nasca_register_route`, `nasca_submit`, `nasca_renew`,
-`nasca_assemble`, `nasca_check`, `nasca_probe`, `nasca_report`). Read the prompt
+`nasca_assemble`, `nasca_check`, `nasca_probe`, `nasca_report`,
+`nasca_explain`). Read the prompt
 or follow the workflow below. Never hand-write OpenAPI YAML yourself: Nasca
 emits `openapi.yaml` and `evidence.json` only from verified `DraftFragment`
 submissions.
@@ -74,7 +75,13 @@ order:
 6. Repeat until no pending schema, route, or requeue tasks remain.
 7. `nasca_assemble` (optionally `{"inline_evidence": true}`) emits
    `openapi.yaml` + `evidence.json`; `nasca_report` prints coverage, drop
-   rate, evidence mix, hygiene, and probe stats.
+   rate, evidence mix, hygiene, and probe stats. To investigate one
+   operation, schema property, task, or drop, call `nasca_explain` with
+   `{"target": "<pointer | route key | schema name/property | task id>"}`
+   (optional `kind` element-kind filter, `json: false` for human text): it
+   returns the task's status/claim/lease, evidence grades with stored
+   citations and source stages, attributed probe runs, drops with exact
+   reasons, findings, completeness, and any requeue chain.
 8. Optional: `nasca_probe` with `{"plan_from_spec": true}` (optional
    `out` relative path, default `nasca.probe.toml`, and `force` to overwrite;
    an existing plan otherwise fails with `output_exists`) generates a
