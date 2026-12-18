@@ -2568,10 +2568,7 @@ fn initializer_is_resolved(
     }
     // Serializer calls with postfix methods (`.unwrap()`, `.expect(...)`): look
     // for the leading serializer path inside the initializer.
-    if scan_serialization_call(ctx, file_idx, trimmed, locals, seeds) == Some(true) {
-        return true;
-    }
-    false
+    scan_serialization_call(ctx, file_idx, trimmed, locals, seeds) == Some(true)
 }
 
 fn is_json_macro(text: &str) -> bool {
