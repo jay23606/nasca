@@ -397,3 +397,931 @@ header.header {
   border-color: var(--nasca-border);
   background: var(--nasca-surface);
 }
+
+/* ==========================================================================
+   Source-to-contract demo (landing page, issue #122)
+   Data comes from src/data/demo.json, generated from the recorded `nasca demo`
+   snapshot. Without JavaScript every panel and stage stays readable; the
+   script only adds cross-highlighting and the recorded source-edit state.
+   ========================================================================== */
+.nasca-s2c {
+  --s2c-static: #94a3b8;  --s2c-cited: #34d399;
+  --s2c-observed: #38bdf8;
+  --s2c-inferred: #fbbf24;
+  --s2c-rejected: #f87171;
+  --s2c-kept: #34d399;
+  --s2c-active: rgba(16, 185, 129, 0.16);
+  --s2c-related: rgba(16, 185, 129, 0.07);
+  margin: 2rem 0 2.5rem;
+  scroll-margin-top: 5rem;
+}
+
+:root[data-theme='light'] .nasca-s2c {
+  --s2c-static: #475569;
+  --s2c-cited: #047857;
+  --s2c-observed: #0369a1;
+  --s2c-inferred: #a16207;
+  --s2c-rejected: #b91c1c;
+  --s2c-kept: #047857;
+  --s2c-active: rgba(4, 120, 87, 0.1);
+  --s2c-related: rgba(4, 120, 87, 0.045);
+}
+
+.nasca-s2c .s2c-header {
+  margin-bottom: 1rem;
+}
+
+.nasca-s2c button:disabled {
+  cursor: default;
+}
+.nasca-s2c .s2c-kicker {
+  margin: 0 0 0.35rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--sl-color-accent-high);
+}
+
+.nasca-s2c h2 {
+  margin: 0 0 0.5rem;
+  padding: 0;
+  border: 0;
+  font-size: clamp(1.35rem, 2.4vw, 1.7rem);
+  letter-spacing: -0.02em;
+}
+
+.nasca-s2c .s2c-intro {
+  max-width: 46rem;
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--sl-color-gray-2);
+}
+
+.nasca-s2c .s2c-noscript {
+  margin: 0.6rem 0 0;
+  padding: 0.55rem 0.75rem;
+  border: 1px dashed var(--nasca-border-strong);
+  border-radius: 0.4rem;
+  font-size: 0.8rem;
+  color: var(--sl-color-gray-3);
+}
+
+/* Panels ------------------------------------------------------------------ */
+.s2c-panels {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 0.7rem;
+  align-items: stretch;
+}
+
+.s2c-panel--evidence {
+  grid-column: 1 / -1;
+}
+
+@media (min-width: 78rem) {
+  .s2c-panels {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1.05fr);
+  }
+
+  .s2c-panel--evidence {
+    grid-column: auto;
+  }
+}
+
+@media (max-width: 46rem) {
+  .s2c-panels {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.s2c-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--nasca-border);
+  border-radius: 0.55rem;
+  background: var(--nasca-surface);
+  box-shadow: var(--nasca-shadow-sm);
+}
+
+.s2c-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.5rem 0.75rem;
+  background: var(--nasca-table-head);
+  border-bottom: 1px solid var(--nasca-border);
+}
+
+.nasca-s2c .s2c-panel-title {
+  margin: 0;
+  font-family: var(--sl-font-mono);
+  font-size: 0.74rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--sl-color-gray-1);
+}
+
+.s2c-panel-meta {
+  margin-left: auto;
+  font-family: var(--sl-font-mono);
+  font-size: 0.66rem;
+  color: var(--sl-color-gray-3);
+  white-space: nowrap;
+}
+
+/* Source file switcher ---------------------------------------------------- */
+.s2c-filetabs {
+  display: none;
+  gap: 0.25rem;
+}
+
+[data-enhanced] .s2c-filetabs {
+  display: inline-flex;
+}
+
+.s2c-filetab {
+  padding: 0.16rem 0.42rem;
+  border: 1px solid transparent;
+  border-radius: 0.3rem;
+  background: transparent;
+  color: var(--sl-color-gray-3);
+  font-family: var(--sl-font-mono);
+  font-size: 0.66rem;
+  cursor: pointer;
+}
+
+.s2c-filetab[aria-pressed='true'] {
+  border-color: color-mix(in srgb, var(--sl-color-accent) 32%, transparent);
+  background: var(--sl-color-accent-low);
+  color: var(--sl-color-accent-high);
+}
+
+.s2c-file-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.35rem 0.75rem;
+  border-bottom: 1px solid var(--sl-color-hairline-light);
+  font-family: var(--sl-font-mono);
+  font-size: 0.66rem;
+  color: var(--sl-color-gray-3);
+}
+
+.s2c-file-head code {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: inherit;
+  color: var(--sl-color-gray-2);
+}
+
+[data-enhanced] .s2c-file-head {
+  display: none;
+}
+
+[data-enhanced] .s2c-file:not(.is-active) {
+  display: none;
+}
+
+/* Code columns ------------------------------------------------------------ */
+.s2c-code {
+  margin: 0;
+  padding: 0.4rem 0;
+  overflow: auto;
+  max-height: 26rem;
+  list-style: none;
+  font-family: var(--sl-font-mono);
+  font-size: 0.7rem;
+  line-height: 1.6;
+  scrollbar-width: thin;
+}
+
+.s2c-line,
+.s2c-yaml-line {
+  display: flex;
+  align-items: baseline;
+  min-height: 1.6em;
+}
+
+.s2c-ln {
+  flex: none;
+  width: 2.7em;
+  padding-right: 0.7em;
+  text-align: right;
+  color: var(--sl-color-gray-4);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.nasca-s2c .s2c-code code {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--sl-color-gray-1);
+  font: inherit;
+  white-space: pre;
+}
+
+.s2c-line-btn,
+.s2c-yaml-btn {
+  display: flex;
+  flex: 1;
+  align-items: baseline;
+  min-width: 0;
+  padding: 0 0.6rem 0 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.s2c-line-btn:not(:disabled):hover,
+.s2c-yaml-btn:not(:disabled):hover {
+  background: var(--nasca-table-hover);
+}
+.s2c-line-static {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  padding-right: 0.6rem;
+}
+
+.s2c-line.is-backed .s2c-ln {
+  color: var(--sl-color-accent-high);
+  font-weight: 600;
+}
+
+.s2c-line.is-active {
+  background: var(--s2c-active);
+  box-shadow: inset 2px 0 0 var(--sl-color-accent);
+}
+
+.s2c-line.is-active .s2c-ln {
+  color: var(--sl-color-accent-high);
+}
+
+.s2c-yaml-line.is-active {
+  background: var(--s2c-active);
+  box-shadow: inset 2px 0 0 var(--sl-color-accent);
+}
+
+.s2c-yaml-line.is-related {
+  background: var(--s2c-related);
+}
+
+/* Source edit state ------------------------------------------------------ */
+.s2c-original {
+  display: inline;
+}
+
+.s2c-edited-text {
+  display: none;
+}
+
+.nasca-s2c[data-edited] .s2c-line[data-edit-line] .s2c-original {
+  display: none;
+}
+
+.nasca-s2c[data-edited] .s2c-line[data-edit-line] .s2c-edited-text {
+  display: inline;
+}
+
+.nasca-s2c[data-edited] .s2c-line[data-edit-line] .s2c-code-text {
+  color: var(--s2c-rejected);
+  text-decoration: line-through wavy;
+  text-decoration-thickness: 1px;
+}
+
+.s2c-edit-banner {
+  display: none;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.38rem 0.7rem;
+  border-bottom: 1px solid var(--nasca-border);
+  background: color-mix(in srgb, var(--s2c-rejected) 8%, transparent);
+  font-size: 0.68rem;
+  color: var(--sl-color-gray-2);
+}
+
+.nasca-s2c[data-edited] .s2c-edit-banner {
+  display: flex;
+}
+
+.s2c-badge {
+  display: inline-block;
+  padding: 0.04rem 0.3rem;
+  border: 1px solid var(--nasca-border-strong);
+  border-radius: 0.25rem;
+  color: var(--sl-color-gray-2);
+  font-family: var(--sl-font-mono);
+  font-size: 0.62rem;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.s2c-badge--stale {
+  border-color: color-mix(in srgb, var(--s2c-rejected) 45%, transparent);
+  background: color-mix(in srgb, var(--s2c-rejected) 12%, transparent);
+  color: var(--s2c-rejected);
+}
+
+/* Evidence table --------------------------------------------------------- */
+.s2c-table-wrap {
+  overflow: auto;
+  max-height: 26rem;
+  scrollbar-width: thin;
+}
+
+.nasca-s2c table.s2c-ev-table {
+  display: table;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  background: transparent;
+  font-size: 0.68rem;
+  line-height: 1.45;
+}
+
+.nasca-s2c .s2c-ev-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--nasca-table-head);
+}
+
+.nasca-s2c .s2c-ev-table th {
+  padding: 0.4rem 0.55rem;
+  border: 0;
+  border-bottom: 1px solid var(--nasca-border);
+  font-size: 0.62rem;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--sl-color-gray-3);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.nasca-s2c .s2c-ev-table td {
+  padding: 0.34rem 0.55rem;
+  border: 0;
+  border-bottom: 1px solid var(--sl-color-hairline-light);
+  vertical-align: top;
+}
+
+.nasca-s2c .s2c-ev-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.nasca-s2c .s2c-ev-table tbody tr {
+  cursor: pointer;
+  transition: background-color 110ms ease-out;
+}
+
+.nasca-s2c .s2c-ev-table tbody tr:hover td {
+  background: var(--nasca-table-hover);
+}
+
+.nasca-s2c .s2c-ev-table tbody tr.is-active td {
+  background: var(--s2c-active);
+}
+
+.s2c-ev-pointer {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--sl-color-gray-2);
+  font-family: var(--sl-font-mono);
+  font-size: 0.66rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.s2c-ev-pointer:not(:disabled):hover {
+  color: var(--sl-color-accent-high);
+  text-decoration: underline;
+}
+
+.nasca-s2c tr.is-active .s2c-ev-pointer {
+  color: var(--sl-color-accent-high);
+  font-weight: 600;
+}
+
+.nasca-s2c .s2c-cite {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--sl-color-gray-3);
+  font-family: var(--sl-font-mono);
+  font-size: 0.64rem;
+  white-space: nowrap;
+}
+
+.nasca-s2c[data-edited] .s2c-ev-table tr[data-stale] td {
+  background: color-mix(in srgb, var(--s2c-rejected) 10%, transparent);
+}
+
+.nasca-s2c[data-edited] .s2c-ev-table tr[data-stale] .s2c-grade {
+  border-color: color-mix(in srgb, var(--s2c-rejected) 55%, transparent);
+  color: var(--s2c-rejected);
+  text-decoration: line-through;
+}
+
+.nasca-s2c[data-edited] .s2c-ev-table tr[data-stale] .s2c-cite {
+  color: var(--s2c-rejected);
+}
+
+/* Grade badges ----------------------------------------------------------- */
+.s2c-grade {
+  display: inline-block;
+  padding: 0.04rem 0.28rem;
+  border: 1px solid;
+  border-radius: 0.25rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.62rem;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.s2c-grade--static {
+  border-color: color-mix(in srgb, var(--s2c-static) 45%, transparent);
+  background: color-mix(in srgb, var(--s2c-static) 12%, transparent);
+  color: var(--s2c-static);
+}
+
+.s2c-grade--cited {
+  border-color: color-mix(in srgb, var(--s2c-cited) 45%, transparent);
+  background: color-mix(in srgb, var(--s2c-cited) 12%, transparent);
+  color: var(--s2c-cited);
+}
+
+.s2c-grade--observed {
+  border-color: color-mix(in srgb, var(--s2c-observed) 45%, transparent);
+  background: color-mix(in srgb, var(--s2c-observed) 12%, transparent);
+  color: var(--s2c-observed);
+}
+
+.s2c-grade--inferred {
+  border-color: color-mix(in srgb, var(--s2c-inferred) 45%, transparent);
+  background: color-mix(in srgb, var(--s2c-inferred) 12%, transparent);
+  color: var(--s2c-inferred);
+}
+
+/* Selection status ------------------------------------------------------- */
+.s2c-selection {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 1.7rem;
+  margin: 0.55rem 0 1rem;
+  font-size: 0.72rem;
+  color: var(--sl-color-gray-3);
+}
+
+.s2c-clear {
+  display: none;
+  margin-left: auto;
+  padding: 0.12rem 0.4rem;
+  border: 1px solid var(--nasca-border-strong);
+  border-radius: 0.3rem;
+  background: none;
+  color: var(--sl-color-gray-3);
+  font-size: 0.64rem;
+  cursor: pointer;
+}
+
+[data-enhanced] .s2c-clear {
+  display: inline-flex;
+}
+
+.s2c-clear:hover {
+  color: var(--sl-color-accent-high);
+  border-color: var(--sl-color-accent);
+}
+
+/* Stage stepper ---------------------------------------------------------- */
+.s2c-stepnav {
+  display: none;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-bottom: 0.6rem;
+  padding: 0.3rem;
+  border: 1px solid var(--nasca-border);
+  border-radius: 0.5rem;
+  background: var(--nasca-surface);
+}
+
+[data-enhanced] .s2c-stepnav {
+  display: flex;
+}
+
+.s2c-stepbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem 0.55rem;
+  border: 1px solid transparent;
+  border-radius: 0.35rem;
+  background: none;
+  color: var(--sl-color-gray-2);
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+
+.s2c-stepbtn:hover {
+  background: var(--nasca-table-hover);
+}
+
+.s2c-stepbtn[aria-selected='true'] {
+  border-color: color-mix(in srgb, var(--sl-color-accent) 30%, transparent);
+  background: var(--sl-color-accent-low);
+  color: var(--sl-color-accent-high);
+  font-weight: 600;
+}
+
+.s2c-stepnum {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.15rem;
+  height: 1.15rem;
+  padding: 0 0.2rem;
+  border-radius: 999px;
+  background: var(--nasca-table-head);
+  border: 1px solid var(--nasca-border);
+  color: var(--sl-color-gray-3);
+  font-family: var(--sl-font-mono);
+  font-size: 0.6rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.s2c-stepbtn[aria-selected='true'] .s2c-stepnum {
+  border-color: color-mix(in srgb, var(--sl-color-accent) 35%, transparent);
+  color: var(--sl-color-accent-high);
+}
+
+.s2c-stepbody {
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--nasca-border);
+  border-radius: 0.55rem;
+  background: var(--nasca-surface);
+  box-shadow: var(--nasca-shadow-sm);
+}
+
+.nasca-s2c .s2c-step h3 {
+  margin: 0 0 0.35rem;
+  font-size: 1rem;
+  letter-spacing: -0.01em;
+}
+
+.s2c-note {
+  margin: 0.35rem 0 0.6rem;
+  font-size: 0.8rem;
+  line-height: 1.6;
+  color: var(--sl-color-gray-2);
+}
+
+.s2c-note--warn {
+  color: var(--s2c-rejected);
+}
+
+.s2c-runlog {
+  display: grid;
+  gap: 0.18rem;
+  margin: 0.5rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.s2c-runlog li {
+  font-size: 0.76rem;
+}
+
+.nasca-s2c .s2c-runlog code {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--sl-color-gray-2);
+  font-size: 0.72rem;
+  overflow-wrap: anywhere;
+}
+
+/* Route attempt cards ---------------------------------------------------- */
+.s2c-attempts {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0.6rem 0;
+}
+
+.s2c-attempt {
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--nasca-border);
+  border-left: 3px solid var(--sl-color-gray-4);
+  border-radius: 0.4rem;
+  background: var(--nasca-table-head);
+}
+
+.s2c-attempt.is-rejected {
+  border-left-color: var(--s2c-rejected);
+}
+
+.s2c-attempt.is-kept {
+  border-left-color: var(--s2c-kept);
+}
+
+.s2c-attempt-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.nasca-s2c .s2c-attempt-head code {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.74rem;
+  color: var(--sl-color-gray-1);
+}
+
+.s2c-attempt.is-rejected .s2c-badge {
+  border-color: color-mix(in srgb, var(--s2c-rejected) 45%, transparent);
+  color: var(--s2c-rejected);
+}
+
+.s2c-attempt.is-kept .s2c-badge {
+  border-color: color-mix(in srgb, var(--s2c-kept) 45%, transparent);
+  color: var(--s2c-kept);
+}
+
+.s2c-drop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.45rem;
+  margin: 0.4rem 0;
+  font-size: 0.74rem;
+}
+
+.nasca-s2c .s2c-drop code {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.7rem;
+  color: var(--sl-color-gray-2);
+  overflow-wrap: anywhere;
+}
+
+.s2c-reason {
+  display: inline-block;
+  padding: 0.04rem 0.3rem;
+  border: 1px solid color-mix(in srgb, var(--s2c-rejected) 45%, transparent);
+  border-radius: 0.25rem;
+  background: color-mix(in srgb, var(--s2c-rejected) 10%, transparent);
+  color: var(--s2c-rejected);
+  font-family: var(--sl-font-mono);
+  font-size: 0.64rem;
+}
+
+.s2c-trace {
+  display: none;
+  margin-top: 0.35rem;
+  padding: 0.18rem 0.5rem;
+  border: 1px solid var(--nasca-border-strong);
+  border-radius: 0.3rem;
+  background: var(--nasca-surface);
+  color: var(--sl-color-accent-high);
+  font-size: 0.68rem;
+  cursor: pointer;
+}
+
+[data-enhanced] .s2c-trace {
+  display: inline-flex;
+}
+
+.s2c-trace:hover {
+  border-color: var(--sl-color-accent);
+}
+
+/* Evidence step ---------------------------------------------------------- */
+.s2c-legend {
+  display: grid;
+  gap: 0.3rem;
+  margin: 0.5rem 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.78rem;
+  color: var(--sl-color-gray-2);
+}
+
+.s2c-legend li {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.s2c-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0.7rem 0;
+}
+
+.s2c-stats div {
+  display: flex;
+  flex-direction: column;
+  padding: 0.3rem 0.55rem;
+  border: 1px solid var(--nasca-border);
+  border-radius: 0.35rem;
+  background: var(--nasca-table-head);
+}
+
+.s2c-stats strong {
+  color: var(--sl-color-white);
+  font-family: var(--sl-font-mono);
+  font-size: 0.95rem;
+  line-height: 1.2;
+}
+
+.s2c-stats span {
+  color: var(--sl-color-gray-3);
+  font-size: 0.6rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+/* Source edit step ------------------------------------------------------- */
+.s2c-edit-toggle {
+  display: none;
+  margin: 0.2rem 0 0.5rem;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid color-mix(in srgb, var(--sl-color-accent) 35%, transparent);
+  border-radius: 0.35rem;
+  background: var(--sl-color-accent-low);
+  color: var(--sl-color-accent-high);
+  font-size: 0.72rem;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+[data-enhanced] .s2c-edit-toggle {
+  display: inline-flex;
+}
+
+.s2c-edit-toggle:hover {
+  border-color: var(--sl-color-accent);
+}
+
+.s2c-edit-results {
+  margin-top: 0.6rem;
+  padding-top: 0.6rem;
+  border-top: 1px dashed var(--nasca-border);
+}
+
+.s2c-verify {
+  margin: 0 0 0.5rem;
+  font-size: 0.78rem;
+  color: var(--sl-color-gray-2);
+}
+
+.s2c-verify strong {
+  color: var(--sl-color-white);
+  font-family: var(--sl-font-mono);
+}
+
+.s2c-stale-list {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.4rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.s2c-stale-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.4rem;
+}
+
+.s2c-stale-list button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--sl-color-gray-2);
+  font-family: var(--sl-font-mono);
+  font-size: 0.7rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.s2c-stale-list button:not(:disabled):hover {
+  color: var(--sl-color-accent-high);
+  text-decoration: underline;
+}
+
+.s2c-requeue {
+  margin: 0.5rem 0;
+  font-size: 0.76rem;
+  color: var(--sl-color-gray-2);
+}
+
+.s2c-chip {
+  display: inline-block;
+  margin-left: 0.3rem;
+  padding: 0.05rem 0.3rem;
+  border: 1px solid color-mix(in srgb, var(--sl-color-accent) 30%, transparent);
+  border-radius: 0.25rem;
+  background: var(--sl-color-accent-low);
+  color: var(--sl-color-accent-high);
+  font-size: 0.68rem;
+}
+
+/* Explain step ----------------------------------------------------------- */
+.s2c-explain {
+  display: grid;
+  gap: 0.3rem;
+  margin: 0.4rem 0 0.6rem;
+  font-size: 0.78rem;
+}
+
+.s2c-explain div {
+  display: flex;
+  gap: 0.6rem;
+}
+
+.s2c-explain dt {
+  flex: none;
+  width: 3.5rem;
+  color: var(--sl-color-gray-3);
+  font-family: var(--sl-font-mono);
+  font-size: 0.66rem;
+  text-transform: uppercase;
+}
+
+.s2c-explain dd {
+  margin: 0;
+  min-width: 0;
+}
+
+.s2c-explain-list {
+  display: grid;
+  gap: 0.3rem;
+  margin: 0.4rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.s2c-explain-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem;
+  font-size: 0.72rem;
+}
+
+.s2c-explain-list button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--sl-color-gray-2);
+  font-family: var(--sl-font-mono);
+  font-size: 0.68rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.s2c-explain-list button:not(:disabled):hover {
+  color: var(--sl-color-accent-high);
+  text-decoration: underline;
+}
+
+.s2c-links {
+  margin: 0.6rem 0 0;
+  font-size: 0.76rem;
+}
+
+@media (max-width: 30rem) {
+  .s2c-stepbody {
+    padding: 0.8rem 0.75rem;
+  }
+
+  .s2c-code {
+    font-size: 0.66rem;
+  }
+}

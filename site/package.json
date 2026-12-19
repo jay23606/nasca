@@ -6,13 +6,14 @@
   "description": "Documentation site for Nasca, a citation-backed OpenAPI 3.1.0 generator for coding agents.",
   "scripts": {
     "sync-docs": "node scripts/sync-docs.mjs",
-    "dev": "npm run sync-docs && astro dev",
+    "sync-demo-data": "node scripts/sync-demo-data.mjs",
+    "dev": "npm run sync-docs && npm run sync-demo-data && astro dev",
     "start": "astro dev",
-    "build": "npm run sync-docs && astro build && node cloudflare/package.mjs",
+    "build": "npm run sync-docs && node scripts/sync-demo-data.mjs --check && astro build && node cloudflare/package.mjs",
     "package": "node cloudflare/package.mjs",
     "deploy": "npm run build && wrangler deploy",
     "preview": "astro preview",
-    "check": "astro check",
+    "check": "npm run sync-docs && node scripts/sync-demo-data.mjs --check && astro check",
     "astro": "astro"
   },
   "dependencies": {

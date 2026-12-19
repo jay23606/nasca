@@ -233,6 +233,11 @@ needs no network access and no API key, finishes in well under five seconds,
 and removes its workspace unless you pass `--keep` (which prints the path so
 you can run `nasca explain GET /users/{id}` yourself).
 
+The documentation site has an [interactive source-to-contract walkthrough](https://vimanam.dev/nasca/#source-to-contract)
+of the same recorded run: the fixture source, the assembled OpenAPI and evidence
+side by side, both rejected drafts with their drop reasons, and the source edit
+that makes two citations stale.
+
 From the root of the repository you want to spec:
 
 ```bash

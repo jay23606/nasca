@@ -19,6 +19,7 @@ hero:
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 import InstallSwitcher from '../../components/InstallSwitcher.astro';
 import Mermaid from '../../components/Mermaid.astro';
+import SourceToContractDemo from '../../components/SourceToContractDemo.astro';
 
 Give your coding agent a repository. Nasca turns its understanding into an
 OpenAPI 3.1 contract, verifies source citations, and records what has been
@@ -40,6 +41,8 @@ probe, assemble, report, re-verification, and explain - with prerecorded typed
 drafts and no model calls. It is offline, finishes in under five seconds, and
 shows the citation gate rejecting two deliberately invalid drafts with their
 exact `DropReason`s.
+
+<SourceToContractDemo />
 
 <div class="nasca-meta not-content">
   <span class="nasca-pill">v0.1.1</span>

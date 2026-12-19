@@ -1,0 +1,832 @@
+---
+// Interactive source-to-contract demo for the landing page (issue #122).
+//
+// Every panel and every state comes from src/data/demo.json, which
+// site/scripts/sync-demo-data.mjs parses out of the recorded `nasca demo`
+// output in tests/fixtures/demo/expected.txt. The client script only
+// cross-highlights elements and toggles the already-recorded edited state; it
+// never computes a grade, drop reason, or stale citation itself.
+import demo from '../data/demo.json';
+
+const stage = (id: string) => demo.stages.find((entry) => entry.id === id);
+
+const citationKey = (element: (typeof demo.evidence)[number]) =>
+  element.citation ? `${element.citation.file}:${element.citation.line}` : '';
+
+const evidenceAt = (file: string, line: number) =>
+  demo.evidence.filter(
+    (element) => element.citation?.file === file && element.citation?.line === line,
+  );
+
+const stalePointers = new Set(demo.edit.stale.map((entry) => entry.pointer));
+const observedStale = demo.evidence.find(
+  (element) => stalePointers.has(element.pointer) && element.grade.startsWith('observed'),
+);
+const observedStaleReason = observedStale
+  ? demo.edit.stale.find((entry) => entry.pointer === observedStale.pointer)?.reason
+  : undefined;
+const yamlEvidencePointers = new Set(
+  demo.evidence
+    .map((element) => element.yamlPtr)
+    .filter((pointer): pointer is string => Boolean(pointer)),
+);
+const gradeClass = (grade: string) => (grade.startsWith('observed') ? 'observed' : grade);
+
+const steps = [
+  { id: 'discover', label: 'Discover' },
+  { id: 'schemas', label: 'Schema drafts' },
+  { id: 'routes', label: 'Route drafts' },
+  { id: 'probe', label: 'Probe' },
+  { id: 'assemble', label: 'Assemble' },
+  { id: 'evidence', label: 'Evidence' },
+  { id: 'source-edit', label: 'Source edit' },
+  { id: 'explain', label: 'Explain' },
+];
+
+const evidenceMix = demo.report.evidenceMix;
+const dropRate = demo.report.dropRate;
+---
+
+<section class="nasca-s2c not-content" id="source-to-contract" data-s2c data-edit-file={demo.edit.file} aria-labelledby="s2c-title">
+  <header class="s2c-header">
+    <p class="s2c-kicker">Recorded from a real run</p>
+    <h2 id="s2c-title">From source to contract, line by line</h2>
+    <p class="s2c-intro">
+      <code>nasca demo</code> drives a bundled axum users API through discovery, drafting, the
+      citation gate, a loopback probe and assembly. The three panels below are the run's materials and actual output:
+      select a source line, an evidence element or an OpenAPI line to trace what backs what.
+      Run output is parsed from the recorded demo snapshot in
+      <code>tests/fixtures/demo/expected.txt</code>; the source panels are the embedded fixture
+      files under <code>src/demo/fixture/repo/</code>. The page script adds no behaviour of its own.
+    </p>
+    <noscript>
+      <p class="s2c-noscript">
+        JavaScript is off, so cross-highlighting and the source-edit toggle are unavailable. The
+        stage walkthrough, the assembled <code>openapi.yaml</code>, and the evidence table are
+        still shown below as a static report.
+      </p>
+    </noscript>
+  </header>
+
+  <div class="s2c-panels" data-s2c-panels>
+    <section class="s2c-panel s2c-panel--source" aria-labelledby="s2c-source-title">
+      <header class="s2c-panel-head">
+        <h3 id="s2c-source-title" class="s2c-panel-title">source</h3>
+        <div class="s2c-filetabs" role="group" aria-label="Fixture source files">
+          {demo.source.files.map((file, index) => (
+            <button
+              type="button"
+              class="s2c-filetab"
+              data-file-tab={file.path}
+              aria-pressed={index === 0 ? 'true' : 'false'}
+            >
+              {file.path}
+            </button>
+          ))}
+        </div>
+        <span class="s2c-panel-meta">{demo.source.files.reduce((total, file) => total + file.lines.length, 0)} lines</span>
+      </header>
+      {demo.source.files.map((file) => (
+        <section class="s2c-file" data-file-panel={file.path}>
+          <div class="s2c-file-head">
+            <code>{file.path}</code>
+            <span>{file.lines.length} lines</span>
+          </div>
+          <ol class="s2c-code">
+            {file.lines.map((text, index) => {
+              const lineNumber = index + 1;
+              const key = `${file.path}:${lineNumber}`;
+              const backed = evidenceAt(file.path, lineNumber);
+              const edited = file.path === demo.edit.file && demo.edit.lines.includes(lineNumber);
+              return (
+                <li
+                  class:list={['s2c-line', backed.length > 0 && 'is-backed']}
+                  data-source-line={key}
+                  data-edit-line={edited ? 'true' : undefined}
+                >
+                  {backed.length > 0 ? (
+                    <button
+                      type="button"
+                      class="s2c-line-btn"
+                      data-select-source={key}
+                      disabled
+                    >
+                      <span class="s2c-ln" aria-hidden="true">{lineNumber}</span>
+                      <code class="s2c-code-text">
+                        {edited ? (
+                          <>
+                            <span class="s2c-original">{text}</span>
+                            <span class="s2c-edited-text">{text.replace(demo.edit.from, demo.edit.to)}</span>
+                          </>
+                        ) : (
+                          text
+                        )}
+                      </code>
+                      <span class="sr-only">
+                        {' '}backs {backed.length} assembled element{backed.length === 1 ? '' : 's'}
+                      </span>
+                    </button>
+                  ) : (
+                    <span class="s2c-line-static">
+                      <span class="s2c-ln" aria-hidden="true">{lineNumber}</span>
+                      <code class="s2c-code-text">
+                        {edited ? (
+                          <>
+                            <span class="s2c-original">{text}</span>
+                            <span class="s2c-edited-text">{text.replace(demo.edit.from, demo.edit.to)}</span>
+                          </>
+                        ) : (
+                          text
+                        )}
+                      </code>
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        </section>
+      ))}
+    </section>
+
+    <section class="s2c-panel s2c-panel--openapi" aria-labelledby="s2c-openapi-title">
+      <header class="s2c-panel-head">
+        <h3 id="s2c-openapi-title" class="s2c-panel-title">openapi.yaml</h3>
+        <span class="s2c-panel-meta">{demo.assembled.operations} operations</span>
+      </header>
+      <ol class="s2c-code s2c-yaml">
+        {demo.openapi.lines.map((line, index) => {
+          const interactive = Boolean(line.ptr && yamlEvidencePointers.has(line.ptr));
+          return (
+            <li class="s2c-yaml-line" data-yaml-ptr={line.ptr ?? undefined}>
+              <span class="s2c-ln" aria-hidden="true">{index + 1}</span>
+              {interactive ? (
+                <button
+                  type="button"
+                  class="s2c-yaml-btn"
+                  data-select-yaml={line.ptr}
+                  disabled
+                >
+                  <code>{line.text}</code>
+                  <span class="sr-only"> trace {line.ptr}</span>
+                </button>
+              ) : (
+                <code>{line.text || ' '}</code>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+
+    <section class="s2c-panel s2c-panel--evidence" aria-labelledby="s2c-evidence-title">
+      <header class="s2c-panel-head">
+        <h3 id="s2c-evidence-title" class="s2c-panel-title">evidence.json</h3>
+        <span class="s2c-panel-meta">{demo.evidence.length} elements</span>
+      </header>
+      <div class="s2c-edit-banner" data-edit-banner>
+        <span class="s2c-badge s2c-badge--stale">source edited</span>
+        <span>stale citations are flagged; the task would be requeued</span>
+      </div>
+      <div class="s2c-table-wrap">
+        <table class="s2c-ev-table">
+          <thead>
+            <tr>
+              <th scope="col">Pointer</th>
+              <th scope="col">Grade</th>
+              <th scope="col">Citation</th>
+            </tr>
+          </thead>
+          <tbody>
+            {demo.evidence.map((element) => (
+              <tr
+                data-evidence
+                data-pointer={element.pointer}
+                data-source={citationKey(element)}
+                data-yaml={element.yamlPtr ?? ''}
+                data-grade={element.grade}
+                data-stale={stalePointers.has(element.pointer) ? 'true' : undefined}
+              >
+                <td>
+                  <button
+                    type="button"
+                    class="s2c-ev-pointer"
+                    data-select-evidence={element.pointer}
+                    disabled
+                  >
+                    {element.pointer}
+                  </button>
+                </td>
+                <td>
+                  <span class:list={['s2c-grade', `s2c-grade--${gradeClass(element.grade)}`]}>
+                    {element.grade}
+                  </span>
+                </td>
+                <td>
+                  <code class="s2c-cite">
+                    {element.citation ? `${element.citation.file}:${element.citation.line}` : 'uncited'}
+                  </code>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <p class="s2c-selection">
+    <span data-s2c-selection aria-live="polite">
+      Select a source line, evidence element or OpenAPI line to trace it.
+    </span>
+    <button type="button" class="s2c-clear" data-clear-selection>Clear</button>
+  </p>
+
+  <div class="s2c-steps">
+    <div class="s2c-stepnav" data-stepnav aria-label="Recorded demo stages">
+      {steps.map((step, index) => (
+        <button
+          type="button"
+          class="s2c-stepbtn"
+          data-step={step.id}
+          id={`s2c-tab-${step.id}`}
+          aria-controls={`s2c-step-${step.id}`}
+          aria-selected={index === 0 ? 'true' : 'false'}
+          tabindex={index === 0 ? 0 : -1}
+        >
+          <span class="s2c-stepnum">{index + 1}</span>
+          <span>{step.label}</span>
+        </button>
+      ))}
+    </div>
+
+    <div class="s2c-stepbody">
+      <section
+        class="s2c-step"
+        id="s2c-step-discover"
+        data-step-panel="discover"
+        aria-labelledby="s2c-tab-discover"
+      >
+        <h3>Discover</h3>
+        <p class="s2c-note">
+          The axum adapter finds the fixture's routes and shared wire types, and enqueues one task
+          per schema and route.
+        </p>
+        <ul class="s2c-runlog">
+          {stage('discover')?.lines.map((line) => (
+            <li>
+              <code>{line}</code>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section
+        class="s2c-step"
+        id="s2c-step-schemas"
+        data-step-panel="schemas"
+        aria-labelledby="s2c-tab-schemas"
+      >
+        <h3>Schema drafts</h3>
+        <p class="s2c-note">
+          Shared components are adapter-derived static facts: their declarations and properties
+          are discovered, not guessed.
+        </p>
+        <ul class="s2c-runlog">
+          {stage('schemas')?.lines.map((line) => (
+            <li>
+              <code>{line}</code>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section
+        class="s2c-step"
+        id="s2c-step-routes"
+        data-step-panel="routes"
+        aria-labelledby="s2c-tab-routes"
+      >
+        <h3>Route drafts: rejected, then corrected</h3>
+        <p class="s2c-note">
+          Each claimed route first got a deliberately invalid draft, which the citation gate
+          rejected with the exact reason below; the task stayed claimed and the corrected draft was
+          accepted under the same claim.
+        </p>
+        <div class="s2c-attempts">
+          {demo.routes.map((attempt, index) => (
+            <article
+              class:list={[
+                's2c-attempt',
+                attempt.status === 'rejected' ? 'is-rejected' : 'is-kept',
+              ]}
+            >
+              <header class="s2c-attempt-head">
+                <span class="s2c-stepnum">{index + 1}</span>
+                <code>{attempt.target}</code>
+                <span class="s2c-badge">
+                  {attempt.status === 'rejected' ? 'rejected' : 'kept'}
+                </span>
+              </header>
+              {attempt.status === 'rejected' ? (
+                <>
+                  {attempt.drops.map((drop) => (
+                    <div class="s2c-drop">
+                      <code>
+                        {drop.kind} {drop.pointer}
+                      </code>
+                      <span class="s2c-reason">{drop.reason}</span>
+                    </div>
+                  ))}
+                  <p class="s2c-note">{attempt.notes.join(' ')}</p>
+                  {attempt.drops[0] && (
+                    <button
+                      type="button"
+                      class="s2c-trace"
+                      data-trace={attempt.drops[0].pointer}
+                    >
+                      Trace the rejection in the panels
+                    </button>
+                  )}
+                </>
+              ) : (
+                <p class="s2c-note">
+                  kept {attempt.kept} · dropped {attempt.dropped} · task {attempt.taskStatus}
+                </p>
+              )}
+            </article>
+          ))}
+        </div>
+        <p class="s2c-links">
+          <a href="/nasca/evidence-and-citations/#drop-accounting-and-retry-loop">
+            How drops are accounted for and retried
+          </a>
+        </p>
+      </section>
+
+      <section
+        class="s2c-step"
+        id="s2c-step-probe"
+        data-step-panel="probe"
+        aria-labelledby="s2c-tab-probe"
+      >
+        <h3>Probe</h3>
+        <p class="s2c-note">
+          One loopback request to <code>GET /users/{'{'}id{'}'}</code> confirms
+          {' '}{demo.report.evidenceMix?.observed ?? 0} elements. A mismatch would have requeued the
+          task instead of upgrading the grade.
+        </p>
+        <ul class="s2c-runlog">
+          {stage('probe')?.lines.map((line) => (
+            <li>
+              <code>{line}</code>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section
+        class="s2c-step"
+        id="s2c-step-assemble"
+        data-step-panel="assemble"
+        aria-labelledby="s2c-tab-assemble"
+      >
+        <h3>Assemble</h3>
+        <p class="s2c-note">
+          The emitter is the only writer of both files. The panels above are its assembled
+          <code>openapi.yaml</code> and <code>evidence.json</code>.
+        </p>
+        <ul class="s2c-runlog">
+          {stage('assemble')?.lines.slice(0, 2).map((line) => (
+            <li>
+              <code>{line}</code>
+            </li>
+          ))}
+        </ul>
+        <p class="s2c-links">
+          <a href="/nasca/evidence-and-citations/#evidencejson-sidecar">The evidence.json sidecar</a>
+        </p>
+      </section>
+
+      <section
+        class="s2c-step"
+        id="s2c-step-evidence"
+        data-step-panel="evidence"
+        aria-labelledby="s2c-tab-evidence"
+      >
+        <h3>Evidence</h3>
+        <p class="s2c-note">
+          Every element carries a grade and, except for inferred annotations, a citation. Select a
+          row in the evidence panel to jump back to its source line.
+        </p>
+        <ul class="s2c-legend">
+          <li><span class="s2c-grade s2c-grade--static">static</span> adapter-derived fact</li>
+          <li><span class="s2c-grade s2c-grade--cited">cited</span> verified draft citation</li>
+          <li>
+            <span class="s2c-grade s2c-grade--observed">observed:1</span> confirmed by the loopback probe
+          </li>
+          <li>
+            <span class="s2c-grade s2c-grade--inferred">inferred</span> uncited annotation
+            {(demo.report.evidenceMix?.inferred ?? 0) === 0
+              ? ' (none in this run)'
+              : ` (${demo.report.evidenceMix?.inferred} in this run)`}
+          </li>
+        </ul>
+        <div class="s2c-stats">
+          <div><strong>{evidenceMix?.total ?? 0}</strong><span>elements</span></div>
+          <div><strong>{evidenceMix?.static ?? 0}</strong><span>static</span></div>
+          <div><strong>{evidenceMix?.cited ?? 0}</strong><span>cited</span></div>
+          <div><strong>{evidenceMix?.observed ?? 0}</strong><span>observed</span></div>
+          <div><strong>{dropRate?.dropped ?? 0}</strong><span>dropped</span></div>
+          <div><strong>{dropRate?.kept ?? 0}</strong><span>kept</span></div>
+        </div>
+        <ul class="s2c-runlog">
+          {stage('report')?.lines.map((line) => (
+            <li>
+              <code>{line}</code>
+            </li>
+          ))}
+        </ul>
+        <p class="s2c-links">
+          <a href="/nasca/evidence-and-citations/#evidence-grades">Evidence grades and merge semantics</a>
+        </p>
+      </section>
+
+      <section
+        class="s2c-step"
+        id="s2c-step-source-edit"
+        data-step-panel="source-edit"
+        aria-labelledby="s2c-tab-source-edit"
+      >
+        <h3>Source edit: one field changes type</h3>
+        <p class="s2c-note">
+          The demo edits <code>{demo.edit.file}</code> at line{demo.edit.lines.length === 1 ? '' : 's'}
+          {' '}{demo.edit.lines.join(', ')}: <code>{demo.edit.from}</code> becomes
+          {' '}<code>{demo.edit.to}</code>, then runs <code>nasca verify</code>. The counts, stale
+          citations and requeues below are the recorded result of that run - the page does not
+          simulate them.
+        </p>
+        <button
+          type="button"
+          class="s2c-edit-toggle"
+          data-edit-toggle
+          aria-pressed="false"
+        >
+          Apply the recorded source edit
+        </button>
+        <div class="s2c-edit-results">
+          <p class="s2c-verify">
+            <strong>{demo.edit.checked}</strong> checked ·
+            <strong>{demo.edit.valid}</strong> still valid ·
+            <strong>{demo.edit.staleCount}</strong> stale ·
+            <strong>{demo.edit.observedResets}</strong> observed resets
+          </p>
+          <ul class="s2c-stale-list">
+            {demo.edit.stale.map((entry) => (
+              <li>
+                <button type="button" data-select-evidence={entry.pointer} disabled>
+                  <code>{entry.pointer}</code>
+                </button>
+                <span class="s2c-reason">{entry.reason}</span>
+                <span class="s2c-cite">{entry.task} · {entry.kind}</span>
+              </li>
+            ))}
+          </ul>
+          <p class="s2c-requeue">
+            Would requeue:
+            {demo.edit.requeuedTasks.map((task) => (
+              <code class="s2c-chip">{task}</code>
+            ))}
+          </p>
+          {observedStale && (
+            <p class="s2c-note">
+              The stale <code>{observedStale.pointer}</code> element carries the recorded grade
+              <code>{observedStale.grade}</code>. Verification reports
+              <code>{observedStaleReason}</code> for it and records {demo.edit.observedResets} observed
+              resets.
+            </p>
+          )}
+          {demo.edit.restored ? (
+            <p class="s2c-note">
+              Source restored after verification: the assembled openapi.yaml and evidence.json
+              still match the working tree.
+            </p>
+          ) : (
+            <p class="s2c-note s2c-note--warn">
+              The recorded run did not report restoring the fixture source; the edited state may
+              have been left behind.
+            </p>
+          )}
+        </div>
+        <p class="s2c-links">
+          <a href="/nasca/evidence-and-citations/#re-verification-and-provenance">
+            Re-verification and provenance
+          </a>
+        </p>
+      </section>
+
+      <section
+        class="s2c-step"
+        id="s2c-step-explain"
+        data-step-panel="explain"
+        aria-labelledby="s2c-tab-explain"
+      >
+        <h3>Explain one route</h3>
+        <p class="s2c-note">
+          <code>nasca explain</code> resolves a route to its task, stored evidence and drops.
+        </p>
+        <dl class="s2c-explain">
+          <div>
+            <dt>target</dt>
+            <dd><code>{demo.explain.target}</code> (resolved: {demo.explain.resolved ? 'yes' : 'no'})</dd>
+          </div>
+          <div>
+            <dt>task</dt>
+            <dd><code>{demo.explain.task}</code></dd>
+          </div>
+        </dl>
+        <ul class="s2c-explain-list">
+          {demo.explain.evidence.map((element) => (
+            <li>
+              <button type="button" data-select-evidence={element.pointer} disabled>
+                <code>{element.pointer}</code>
+              </button>
+              <span class="s2c-badge">{element.kind}</span>
+              <span class:list={['s2c-grade', `s2c-grade--${gradeClass(element.grade)}`]}>
+                {element.grade}
+              </span>
+              <span class="s2c-cite">
+                {element.sourceStage} · {element.citation?.file}:{element.citation?.line}
+              </span>
+            </li>
+          ))}
+        </ul>
+        {demo.explain.drops.map((drop) => (
+          <p class="s2c-drop">
+            <code>{drop.pointer}</code>
+            <span class="s2c-reason">{drop.reason}</span>
+          </p>
+        ))}
+        <p class="s2c-links">
+          <a href="/nasca/cli-and-mcp/">CLI reference: nasca explain</a>
+        </p>
+      </section>
+    </div>
+  </div>
+</section>
+
+<script>
+  const roots = document.querySelectorAll<HTMLElement>('[data-s2c]');
+
+  for (const root of roots) {
+    if (root.dataset.enhanced === 'true') continue;
+    root.dataset.enhanced = 'true';
+
+    const all = <T extends Element>(selector: string) => [
+      ...root.querySelectorAll<T>(selector),
+    ];
+
+    const stepTabs = all<HTMLButtonElement>('[data-step]');
+    const stepPanels = all<HTMLElement>('[data-step-panel]');
+    const stepNav = root.querySelector<HTMLElement>('[data-stepnav]');
+    const fileTabs = all<HTMLButtonElement>('[data-file-tab]');
+    const filePanels = all<HTMLElement>('[data-file-panel]');
+    const evidenceRows = all<HTMLElement>('[data-evidence]');
+    const yamlLines = all<HTMLElement>('[data-yaml-ptr]');
+    const sourceLines = all<HTMLElement>('[data-source-line]');
+    const status = root.querySelector<HTMLElement>('[data-s2c-selection]');
+    const rowsByPointer = new Map(evidenceRows.map((row) => [row.dataset.pointer ?? '', row]));
+
+    const announce = (message: string) => {
+      if (status) status.textContent = message;
+    };
+
+    // ---- source file tabs ----------------------------------------------
+    const activateFile = (path: string) => {
+      for (const tab of fileTabs) {
+        tab.setAttribute('aria-pressed', String(tab.dataset.fileTab === path));
+      }
+      for (const panel of filePanels) {
+        panel.classList.toggle('is-active', panel.dataset.filePanel === path);
+      }
+    };
+    for (const tab of fileTabs) {
+      tab.addEventListener('click', () => activateFile(tab.dataset.fileTab ?? ''));
+    }
+    if (fileTabs[0]) activateFile(fileTabs[0].dataset.fileTab ?? '');
+
+    // ---- stage tabs -----------------------------------------------------
+    let edited = false;
+    const setEdited = (on: boolean) => {
+      edited = on;
+      root.toggleAttribute('data-edited', on);
+      if (on && root.dataset.editFile) activateFile(root.dataset.editFile);
+      const toggle = root.querySelector<HTMLButtonElement>('[data-edit-toggle]');
+      if (toggle) {
+        toggle.setAttribute('aria-pressed', String(on));
+        toggle.textContent = on ? 'Show the original source' : 'Apply the recorded source edit';
+      }
+    };
+
+    const activateStep = (id: string, focus = false) => {
+      for (const tab of stepTabs) {
+        const active = tab.dataset.step === id;
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active ? 0 : -1;
+        if (active && focus) tab.focus();
+      }
+      for (const panel of stepPanels) {
+        panel.hidden = panel.dataset.stepPanel !== id;
+      }
+      setEdited(id === 'source-edit');
+    };
+
+    if (stepNav) stepNav.setAttribute('role', 'tablist');
+    for (const tab of stepTabs) {
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-controls', `s2c-step-${tab.dataset.step}`);
+      tab.addEventListener('click', () => activateStep(tab.dataset.step ?? ''));
+    }
+    for (const panel of stepPanels) {
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', `s2c-tab-${panel.dataset.stepPanel}`);
+      panel.tabIndex = 0;
+    }
+    if (stepTabs[0]) activateStep(stepTabs[0].dataset.step ?? '');
+
+    stepNav?.addEventListener('keydown', (event) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const current = stepTabs.indexOf(document.activeElement as HTMLButtonElement);
+      const start = current < 0 ? 0 : current;
+      let next = start;
+      if (event.key === 'ArrowLeft') next = (start - 1 + stepTabs.length) % stepTabs.length;
+      if (event.key === 'ArrowRight') next = (start + 1) % stepTabs.length;
+      if (event.key === 'Home') next = 0;
+      if (event.key === 'End') next = stepTabs.length - 1;
+      activateStep(stepTabs[next].dataset.step ?? '', true);
+    });
+
+    root
+      .querySelector<HTMLButtonElement>('[data-edit-toggle]')
+      ?.addEventListener('click', () => setEdited(!edited));
+
+    // ---- cross-highlighting --------------------------------------------
+    // The server renders the trace controls disabled so they are skipped by
+    // keyboard navigation when JavaScript is unavailable; enabling them here
+    // is the progressive enhancement.
+    for (const button of all<HTMLButtonElement>(
+      'button[data-select-source], button[data-select-evidence], button[data-select-yaml]',
+    )) {
+      button.disabled = false;
+    }
+
+    const applySelection = (next: {
+      pointers: Set<string>;
+      sources: Set<string>;
+      yaml: string | null;
+    }) => {
+      for (const row of evidenceRows) {
+        row.classList.toggle('is-active', next.pointers.has(row.dataset.pointer ?? ''));
+      }
+      for (const line of sourceLines) {
+        line.classList.toggle('is-active', next.sources.has(line.dataset.sourceLine ?? ''));
+      }
+
+      const activeYaml = new Set<string>();
+      for (const pointer of next.pointers) {
+        const yaml = rowsByPointer.get(pointer)?.dataset.yaml;
+        if (yaml) activeYaml.add(yaml);
+      }
+      for (const line of yamlLines) {
+        const pointer = line.dataset.yamlPtr ?? '';
+        const active =
+          (next.yaml !== null && pointer === next.yaml) || activeYaml.has(pointer);
+        const related =
+          next.yaml !== null
+            ? pointer.startsWith(`${next.yaml}/`)
+            : [...activeYaml].some((yaml) => pointer.startsWith(`${yaml}/`));
+        line.classList.toggle('is-active', active);
+        line.classList.toggle('is-related', related && !active);
+      }
+
+      revealSelection();
+    };
+
+    /** Keep a highlighted line visible inside its own scroll container. */
+    const reveal = (element: Element | null, container: HTMLElement | null) => {
+      if (!element || !container) return;
+      const box = container.getBoundingClientRect();
+      const line = element.getBoundingClientRect();
+      if (line.top < box.top) container.scrollTop += line.top - box.top;
+      else if (line.bottom > box.bottom) container.scrollTop += line.bottom - box.bottom;
+    };
+
+    const revealSelection = () => {
+      const yaml = root.querySelector<HTMLElement>('.s2c-yaml');
+      reveal(yaml?.querySelector('.is-active') ?? null, yaml);
+      const table = root.querySelector<HTMLElement>('.s2c-table-wrap');
+      reveal(table?.querySelector('tr.is-active') ?? null, table);
+      const source = root.querySelector<HTMLElement>('.s2c-file.is-active .s2c-line.is-active');
+      reveal(source, source?.closest<HTMLElement>('.s2c-code') ?? null);
+    };
+
+    const activateFileFor = (key: string | undefined) => {
+      if (!key) return;
+      activateFile(key.slice(0, key.lastIndexOf(':')));
+    };
+
+    const clearSelection = () => {
+      applySelection({ pointers: new Set(), sources: new Set(), yaml: null });
+      announce('Selection cleared.');
+    };
+
+    const selectSource = (key: string) => {
+      const rows = evidenceRows.filter((row) => row.dataset.source === key);
+      activateFileFor(key);
+      applySelection({
+        pointers: new Set(rows.map((row) => row.dataset.pointer ?? '')),
+        sources: new Set([key]),
+        yaml: null,
+      });
+      const split = key.lastIndexOf(':');
+      const file = key.slice(0, split);
+      const line = key.slice(split + 1);
+      announce(
+        rows.length
+          ? `${file} line ${line} backs ${rows.length} assembled element${rows.length === 1 ? '' : 's'}: ${rows.map((row) => row.dataset.pointer).join(', ')}.`
+          : `${file} line ${line} backs no assembled element in this run.`,
+      );
+    };
+
+    const selectEvidence = (pointer: string) => {
+      const row = rowsByPointer.get(pointer);
+      if (!row) return;
+      const source = row.dataset.source;
+      activateFileFor(source);
+      applySelection({
+        pointers: new Set([pointer]),
+        sources: new Set(source ? [source] : []),
+        yaml: null,
+      });
+      announce(
+        `${pointer}: ${row.dataset.grade ?? 'unknown grade'}${source ? `, citing ${source}` : ''}.`,
+      );
+    };
+
+    const selectYaml = (pointer: string) => {
+      const rows = evidenceRows.filter((row) => {
+        const yaml = row.dataset.yaml;
+        return yaml && (yaml === pointer || yaml.startsWith(`${pointer}/`));
+      });
+      activateFileFor(rows[0]?.dataset.source);
+      applySelection({
+        pointers: new Set(rows.map((row) => row.dataset.pointer ?? '')),
+        sources: new Set(
+          rows.map((row) => row.dataset.source).filter((value): value is string => Boolean(value)),
+        ),
+        yaml: pointer,
+      });
+      announce(
+        rows.length
+          ? `OpenAPI ${pointer} is backed by ${rows.length} element${rows.length === 1 ? '' : 's'}: ${rows.map((row) => row.dataset.pointer).join(', ')}.`
+          : `OpenAPI ${pointer} has no assembled evidence below it.`,
+      );
+    };
+
+    root.addEventListener('click', (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const source = target.closest<HTMLElement>('[data-select-source]');
+      if (source?.dataset.selectSource) {
+        selectSource(source.dataset.selectSource);
+        return;
+      }
+      const evidence = target.closest<HTMLElement>('[data-select-evidence]');
+      if (evidence?.dataset.selectEvidence) {
+        selectEvidence(evidence.dataset.selectEvidence);
+        return;
+      }
+      const yaml = target.closest<HTMLElement>('[data-select-yaml]');
+      if (yaml?.dataset.selectYaml) {
+        selectYaml(yaml.dataset.selectYaml);
+        return;
+      }
+      const trace = target.closest<HTMLElement>('[data-trace]');
+      if (trace?.dataset.trace) {
+        selectEvidence(trace.dataset.trace);
+        root.querySelector('[data-s2c-panels]')?.scrollIntoView({
+          behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+          block: 'start',
+        });
+        return;
+      }
+      if (target.closest('[data-clear-selection]')) {
+        clearSelection();
+        return;
+      }
+      const row = target.closest<HTMLElement>('[data-evidence]');
+      if (row?.dataset.pointer) selectEvidence(row.dataset.pointer);
+    });
+  }
+</script>

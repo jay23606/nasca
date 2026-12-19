@@ -13,8 +13,8 @@ at `https://vimanam.dev/nasca/`.
 
 ```bash
 npm ci          # or npm install
-npm run dev     # sync docs, then start the Astro dev server
-npm run build   # sync docs, build dist/nasca/, and package the Cloudflare artifact
+npm run dev     # sync docs and demo data, then start the Astro dev server
+npm run build   # sync docs, check demo data, build dist/nasca/, and package the Cloudflare artifact
 npm run package # copy cloudflare/worker.mjs to dist/_worker.js (run after astro build)
 npm run deploy  # npm run build, then wrangler deploy
 npm run preview # preview the production build
@@ -38,6 +38,25 @@ at build time that maps relative `.mdx` links between synced pages to their
 Starlight routes (keeping the `/nasca` base) and links to repository files
 outside `docs/` (README, implementation plan, task index, formal README, skill
 wrapper) to their GitHub source pages.
+
+## Interactive demo data
+
+The landing page's source-to-contract widget
+(`src/components/SourceToContractDemo.astro`) renders `src/data/demo.json`,
+which `scripts/sync-demo-data.mjs` generates from the recorded `nasca demo`
+snapshot at `../tests/fixtures/demo/expected.txt` and the fixture sources under
+`../src/demo/fixture/repo/`. `tests/demo.rs` asserts that the snapshot equals a
+real demo run, so the widget can only show states, grades, drop reasons and
+stale citations a real run produced; its page script only cross-highlights
+them.
+
+`npm run build` and `npm run check` run the generator with `--check` and fail
+if the committed JSON is stale. After an intended demo change:
+
+```bash
+cargo run -- demo > tests/fixtures/demo/expected.txt  # only if the narration changed
+npm run sync-demo-data                               # regenerate src/data/demo.json
+```
 
 ## Base path and output
 

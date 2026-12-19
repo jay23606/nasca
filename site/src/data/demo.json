@@ -1,0 +1,849 @@
+{
+  "meta": {
+    "source": "tests/fixtures/demo/expected.txt",
+    "fixture": "demo-users-api",
+    "command": "nasca demo"
+  },
+  "source": {
+    "files": [
+      {
+        "path": "src/main.rs",
+        "lines": [
+          "//! A tiny axum users API used by `nasca demo`.",
+          "",
+          "use axum::{",
+          "    Json, Router,",
+          "    extract::Path,",
+          "    http::StatusCode,",
+          "    routing::{get, post},",
+          "};",
+          "",
+          "mod models;",
+          "",
+          "use models::{CreateUser, User};",
+          "",
+          "/// Build the demo router.",
+          "pub fn build() -> Router {",
+          "    Router::new()",
+          "        .route(\"/users\", post(create_user))",
+          "        .route(\"/users/{id}\", get(get_user))",
+          "}",
+          "",
+          "/// Create a user and return it.",
+          "async fn create_user(Json(body): Json<CreateUser>) -> (StatusCode, Json<User>) {",
+          "    let user = User {",
+          "        id: 1,",
+          "        name: body.name,",
+          "        email: body.email,",
+          "    };",
+          "    (StatusCode::CREATED, Json::<User>(user))",
+          "}",
+          "",
+          "/// Fetch one user by id.",
+          "async fn get_user(Path(id): Path<u64>) -> Result<Json<User>, StatusCode> {",
+          "    if id == 0 {",
+          "        return Err(StatusCode::NOT_FOUND);",
+          "    }",
+          "    Ok(Json(User {",
+          "        id,",
+          "        name: \"ada\".to_owned(),",
+          "        email: \"ada@example.com\".to_owned(),",
+          "    }))",
+          "}"
+        ]
+      },
+      {
+        "path": "src/models.rs",
+        "lines": [
+          "//! Wire types for the demo users API.",
+          "",
+          "use serde::{Deserialize, Serialize};",
+          "",
+          "/// One user as returned by the API.",
+          "#[derive(Debug, Clone, Serialize)]",
+          "pub struct User {",
+          "    pub id: u64,",
+          "    pub name: String,",
+          "    pub email: String,",
+          "}",
+          "",
+          "/// Request body for creating a user.",
+          "#[derive(Debug, Deserialize)]",
+          "pub struct CreateUser {",
+          "    pub name: String,",
+          "    pub email: String,",
+          "}"
+        ]
+      }
+    ]
+  },
+  "openapi": {
+    "text": "openapi: \"3.1.0\"\ninfo:\n  title: \"Demo Users API\"\n  version: \"0.1.0\"\npaths:\n  \"/users\":\n    post:\n      requestBody:\n        content:\n          \"application/json\":\n            schema:\n              $ref: \"#/components/schemas/CreateUser\"\n      responses:\n        \"201\":\n          description: \"Created\"\n          content:\n            \"application/json\":\n              schema:\n                $ref: \"#/components/schemas/User\"\n  \"/users/{id}\":\n    get:\n      parameters:\n        - name: \"id\"\n          in: \"path\"\n          required: true\n          schema:\n            type: \"integer\"\n      responses:\n        \"200\":\n          description: \"OK\"\n          content:\n            \"application/json\":\n              schema:\n                $ref: \"#/components/schemas/User\"\n        \"404\":\n          description: \"Not Found\"\ncomponents:\n  schemas:\n    CreateUser:\n      type: \"object\"\n      required:\n        - \"email\"\n        - \"name\"\n      properties:\n        email:\n          type: \"string\"\n        name:\n          type: \"string\"\n    User:\n      type: \"object\"\n      required:\n        - \"email\"\n        - \"id\"\n        - \"name\"\n      properties:\n        email:\n          type: \"string\"\n        id:\n          type: \"integer\"\n        name:\n          type: \"string\"",
+    "lines": [
+      {
+        "text": "openapi: \"3.1.0\"",
+        "ptr": "openapi"
+      },
+      {
+        "text": "info:",
+        "ptr": "info"
+      },
+      {
+        "text": "  title: \"Demo Users API\"",
+        "ptr": "info/title"
+      },
+      {
+        "text": "  version: \"0.1.0\"",
+        "ptr": "info/version"
+      },
+      {
+        "text": "paths:",
+        "ptr": "paths"
+      },
+      {
+        "text": "  \"/users\":",
+        "ptr": "paths/~1users"
+      },
+      {
+        "text": "    post:",
+        "ptr": "paths/~1users/post"
+      },
+      {
+        "text": "      requestBody:",
+        "ptr": "paths/~1users/post/requestBody"
+      },
+      {
+        "text": "        content:",
+        "ptr": "paths/~1users/post/requestBody/content"
+      },
+      {
+        "text": "          \"application/json\":",
+        "ptr": "paths/~1users/post/requestBody/content/application~1json"
+      },
+      {
+        "text": "            schema:",
+        "ptr": "paths/~1users/post/requestBody/content/application~1json/schema"
+      },
+      {
+        "text": "              $ref: \"#/components/schemas/CreateUser\"",
+        "ptr": "paths/~1users/post/requestBody/content/application~1json/schema/$ref"
+      },
+      {
+        "text": "      responses:",
+        "ptr": "paths/~1users/post/responses"
+      },
+      {
+        "text": "        \"201\":",
+        "ptr": "paths/~1users/post/responses/201"
+      },
+      {
+        "text": "          description: \"Created\"",
+        "ptr": "paths/~1users/post/responses/201/description"
+      },
+      {
+        "text": "          content:",
+        "ptr": "paths/~1users/post/responses/201/content"
+      },
+      {
+        "text": "            \"application/json\":",
+        "ptr": "paths/~1users/post/responses/201/content/application~1json"
+      },
+      {
+        "text": "              schema:",
+        "ptr": "paths/~1users/post/responses/201/content/application~1json/schema"
+      },
+      {
+        "text": "                $ref: \"#/components/schemas/User\"",
+        "ptr": "paths/~1users/post/responses/201/content/application~1json/schema/$ref"
+      },
+      {
+        "text": "  \"/users/{id}\":",
+        "ptr": "paths/~1users~1{id}"
+      },
+      {
+        "text": "    get:",
+        "ptr": "paths/~1users~1{id}/get"
+      },
+      {
+        "text": "      parameters:",
+        "ptr": "paths/~1users~1{id}/get/parameters"
+      },
+      {
+        "text": "        - name: \"id\"",
+        "ptr": "paths/~1users~1{id}/get/parameters/0"
+      },
+      {
+        "text": "          in: \"path\"",
+        "ptr": "paths/~1users~1{id}/get/parameters/0/in"
+      },
+      {
+        "text": "          required: true",
+        "ptr": "paths/~1users~1{id}/get/parameters/0/required"
+      },
+      {
+        "text": "          schema:",
+        "ptr": "paths/~1users~1{id}/get/parameters/0/schema"
+      },
+      {
+        "text": "            type: \"integer\"",
+        "ptr": "paths/~1users~1{id}/get/parameters/0/schema/type"
+      },
+      {
+        "text": "      responses:",
+        "ptr": "paths/~1users~1{id}/get/responses"
+      },
+      {
+        "text": "        \"200\":",
+        "ptr": "paths/~1users~1{id}/get/responses/200"
+      },
+      {
+        "text": "          description: \"OK\"",
+        "ptr": "paths/~1users~1{id}/get/responses/200/description"
+      },
+      {
+        "text": "          content:",
+        "ptr": "paths/~1users~1{id}/get/responses/200/content"
+      },
+      {
+        "text": "            \"application/json\":",
+        "ptr": "paths/~1users~1{id}/get/responses/200/content/application~1json"
+      },
+      {
+        "text": "              schema:",
+        "ptr": "paths/~1users~1{id}/get/responses/200/content/application~1json/schema"
+      },
+      {
+        "text": "                $ref: \"#/components/schemas/User\"",
+        "ptr": "paths/~1users~1{id}/get/responses/200/content/application~1json/schema/$ref"
+      },
+      {
+        "text": "        \"404\":",
+        "ptr": "paths/~1users~1{id}/get/responses/404"
+      },
+      {
+        "text": "          description: \"Not Found\"",
+        "ptr": "paths/~1users~1{id}/get/responses/404/description"
+      },
+      {
+        "text": "components:",
+        "ptr": "components"
+      },
+      {
+        "text": "  schemas:",
+        "ptr": "components/schemas"
+      },
+      {
+        "text": "    CreateUser:",
+        "ptr": "components/schemas/CreateUser"
+      },
+      {
+        "text": "      type: \"object\"",
+        "ptr": "components/schemas/CreateUser/type"
+      },
+      {
+        "text": "      required:",
+        "ptr": "components/schemas/CreateUser/required"
+      },
+      {
+        "text": "        - \"email\"",
+        "ptr": "components/schemas/CreateUser/required/0"
+      },
+      {
+        "text": "        - \"name\"",
+        "ptr": "components/schemas/CreateUser/required/1"
+      },
+      {
+        "text": "      properties:",
+        "ptr": "components/schemas/CreateUser/properties"
+      },
+      {
+        "text": "        email:",
+        "ptr": "components/schemas/CreateUser/properties/email"
+      },
+      {
+        "text": "          type: \"string\"",
+        "ptr": "components/schemas/CreateUser/properties/email/type"
+      },
+      {
+        "text": "        name:",
+        "ptr": "components/schemas/CreateUser/properties/name"
+      },
+      {
+        "text": "          type: \"string\"",
+        "ptr": "components/schemas/CreateUser/properties/name/type"
+      },
+      {
+        "text": "    User:",
+        "ptr": "components/schemas/User"
+      },
+      {
+        "text": "      type: \"object\"",
+        "ptr": "components/schemas/User/type"
+      },
+      {
+        "text": "      required:",
+        "ptr": "components/schemas/User/required"
+      },
+      {
+        "text": "        - \"email\"",
+        "ptr": "components/schemas/User/required/0"
+      },
+      {
+        "text": "        - \"id\"",
+        "ptr": "components/schemas/User/required/1"
+      },
+      {
+        "text": "        - \"name\"",
+        "ptr": "components/schemas/User/required/2"
+      },
+      {
+        "text": "      properties:",
+        "ptr": "components/schemas/User/properties"
+      },
+      {
+        "text": "        email:",
+        "ptr": "components/schemas/User/properties/email"
+      },
+      {
+        "text": "          type: \"string\"",
+        "ptr": "components/schemas/User/properties/email/type"
+      },
+      {
+        "text": "        id:",
+        "ptr": "components/schemas/User/properties/id"
+      },
+      {
+        "text": "          type: \"integer\"",
+        "ptr": "components/schemas/User/properties/id/type"
+      },
+      {
+        "text": "        name:",
+        "ptr": "components/schemas/User/properties/name"
+      },
+      {
+        "text": "          type: \"string\"",
+        "ptr": "components/schemas/User/properties/name/type"
+      }
+    ]
+  },
+  "evidence": [
+    {
+      "pointer": "/components/schemas/CreateUser",
+      "grade": "static",
+      "citation": {
+        "file": "src/models.rs",
+        "line": 14
+      },
+      "yamlPtr": "components/schemas/CreateUser"
+    },
+    {
+      "pointer": "/components/schemas/CreateUser/properties/email",
+      "grade": "static",
+      "citation": {
+        "file": "src/models.rs",
+        "line": 17
+      },
+      "yamlPtr": "components/schemas/CreateUser/properties/email"
+    },
+    {
+      "pointer": "/components/schemas/CreateUser/properties/name",
+      "grade": "static",
+      "citation": {
+        "file": "src/models.rs",
+        "line": 16
+      },
+      "yamlPtr": "components/schemas/CreateUser/properties/name"
+    },
+    {
+      "pointer": "/components/schemas/User",
+      "grade": "static",
+      "citation": {
+        "file": "src/models.rs",
+        "line": 6
+      },
+      "yamlPtr": "components/schemas/User"
+    },
+    {
+      "pointer": "/components/schemas/User/properties/email",
+      "grade": "observed:1",
+      "citation": {
+        "file": "src/models.rs",
+        "line": 10
+      },
+      "yamlPtr": "components/schemas/User/properties/email"
+    },
+    {
+      "pointer": "/components/schemas/User/properties/id",
+      "grade": "observed:1",
+      "citation": {
+        "file": "src/models.rs",
+        "line": 8
+      },
+      "yamlPtr": "components/schemas/User/properties/id"
+    },
+    {
+      "pointer": "/components/schemas/User/properties/name",
+      "grade": "observed:1",
+      "citation": {
+        "file": "src/models.rs",
+        "line": 9
+      },
+      "yamlPtr": "components/schemas/User/properties/name"
+    },
+    {
+      "pointer": "/paths/GET ~1users~1{id}",
+      "grade": "cited",
+      "citation": {
+        "file": "src/main.rs",
+        "line": 18
+      },
+      "yamlPtr": "paths/~1users~1{id}/get"
+    },
+    {
+      "pointer": "/paths/GET ~1users~1{id}/parameters/0",
+      "grade": "cited",
+      "citation": {
+        "file": "src/main.rs",
+        "line": 32
+      },
+      "yamlPtr": "paths/~1users~1{id}/get/parameters/0"
+    },
+    {
+      "pointer": "/paths/GET ~1users~1{id}/responses/200",
+      "grade": "observed:1",
+      "citation": {
+        "file": "src/main.rs",
+        "line": 36
+      },
+      "yamlPtr": "paths/~1users~1{id}/get/responses/200"
+    },
+    {
+      "pointer": "/paths/GET ~1users~1{id}/responses/404",
+      "grade": "cited",
+      "citation": {
+        "file": "src/main.rs",
+        "line": 34
+      },
+      "yamlPtr": "paths/~1users~1{id}/get/responses/404"
+    },
+    {
+      "pointer": "/paths/POST ~1users",
+      "grade": "cited",
+      "citation": {
+        "file": "src/main.rs",
+        "line": 17
+      },
+      "yamlPtr": "paths/~1users/post"
+    },
+    {
+      "pointer": "/paths/POST ~1users/requestBody",
+      "grade": "cited",
+      "citation": {
+        "file": "src/main.rs",
+        "line": 22
+      },
+      "yamlPtr": "paths/~1users/post/requestBody"
+    },
+    {
+      "pointer": "/paths/POST ~1users/responses/201",
+      "grade": "cited",
+      "citation": {
+        "file": "src/main.rs",
+        "line": 28
+      },
+      "yamlPtr": "paths/~1users/post/responses/201"
+    }
+  ],
+  "routes": [
+    {
+      "target": "GET /users/{id}",
+      "status": "rejected",
+      "drops": [
+        {
+          "kind": "operation",
+          "pointer": "/paths/GET ~1users~1{id}",
+          "reason": "snippetMismatch"
+        }
+      ],
+      "notes": [
+        "the task stays claimed under the same claim id; resubmitting the corrected draft"
+      ]
+    },
+    {
+      "target": "GET /users/{id}",
+      "status": "kept",
+      "kept": 4,
+      "dropped": 0,
+      "taskStatus": "done",
+      "drops": [],
+      "notes": []
+    },
+    {
+      "target": "POST /users",
+      "status": "rejected",
+      "drops": [
+        {
+          "kind": "statusCode",
+          "pointer": "/paths/POST ~1users/responses/201",
+          "reason": "anchorMismatch"
+        }
+      ],
+      "notes": [
+        "the task stays claimed under the same claim id; resubmitting the corrected draft"
+      ]
+    },
+    {
+      "target": "POST /users",
+      "status": "kept",
+      "kept": 3,
+      "dropped": 0,
+      "taskStatus": "done",
+      "drops": [],
+      "notes": []
+    }
+  ],
+  "edit": {
+    "stale": [
+      {
+        "task": "schema:CreateUser",
+        "kind": "requestField",
+        "pointer": "/components/schemas/CreateUser/properties/email",
+        "reason": "snippetMismatch"
+      },
+      {
+        "task": "schema:User",
+        "kind": "requestField",
+        "pointer": "/components/schemas/User/properties/email",
+        "reason": "snippetMismatch"
+      }
+    ],
+    "lines": [
+      10,
+      17
+    ],
+    "restored": true,
+    "file": "src/models.rs",
+    "from": "pub email: String,",
+    "to": "pub email: u32,",
+    "checked": 14,
+    "valid": 12,
+    "staleCount": 2,
+    "observedResets": 0,
+    "requeuedTasks": [
+      "schema:CreateUser",
+      "schema:User"
+    ],
+    "requeueTaskIds": [
+      "requeue:CreateUser",
+      "requeue:User"
+    ]
+  },
+  "explain": {
+    "target": "GET /users/{id}",
+    "resolved": true,
+    "task": "route:GET /users/{id} (route) GET /users/{id} - status done",
+    "evidence": [
+      {
+        "pointer": "/paths/GET ~1users~1{id}",
+        "kind": "operation",
+        "grade": "cited",
+        "sourceStage": "draft",
+        "citation": {
+          "file": "src/main.rs",
+          "line": 18
+        }
+      },
+      {
+        "pointer": "/paths/GET ~1users~1{id}/parameters/0",
+        "kind": "param",
+        "grade": "cited",
+        "sourceStage": "draft",
+        "citation": {
+          "file": "src/main.rs",
+          "line": 32
+        }
+      },
+      {
+        "pointer": "/paths/GET ~1users~1{id}/responses/200",
+        "kind": "statusCode",
+        "grade": "observed:1",
+        "sourceStage": "probe",
+        "citation": {
+          "file": "src/main.rs",
+          "line": 36
+        }
+      },
+      {
+        "pointer": "/paths/GET ~1users~1{id}/responses/404",
+        "kind": "statusCode",
+        "grade": "cited",
+        "sourceStage": "draft",
+        "citation": {
+          "file": "src/main.rs",
+          "line": 34
+        }
+      }
+    ],
+    "drops": [
+      {
+        "pointer": "/paths/GET ~1users~1{id}",
+        "kind": "operation",
+        "reason": "snippetMismatch"
+      }
+    ]
+  },
+  "report": {
+    "lines": [
+      "route coverage: total=2 done=2 pending=0 claimed=0 excluded=0",
+      "schema coverage: total=2 done=2 pending=0 claimed=0 excluded=0 parked=0",
+      "drop rate: dropped=2 kept=14 proposed=16 (1250 bp)",
+      "  by drop reason: anchorMismatch=1, snippetMismatch=1",
+      "evidence mix: total=14 static=4 cited=6 inferred=0 observed=4",
+      "hygiene: requeue tasks=0 pending=0 findings=0",
+      "completeness: known=15 absent=0 unknown=4 n/a=2 documented=15/19 (7895 bp)",
+      "probes: runs=1 finished=1"
+    ],
+    "routeCoverage": {
+      "total": 2,
+      "done": 2,
+      "pending": 0,
+      "claimed": 0,
+      "excluded": 0
+    },
+    "dropRate": {
+      "dropped": 2,
+      "kept": 14,
+      "proposed": 16,
+      "basisPoints": 1250
+    },
+    "byDropReason": {
+      "anchorMismatch": 1,
+      "snippetMismatch": 1
+    },
+    "evidenceMix": {
+      "total": 14,
+      "static": 4,
+      "cited": 6,
+      "inferred": 0,
+      "observed": 4
+    }
+  },
+  "assembled": {
+    "paths": 2,
+    "operations": 2,
+    "schemas": 2,
+    "evidenceElements": 14
+  },
+  "stages": [
+    {
+      "index": 1,
+      "total": 10,
+      "heading": "init",
+      "id": "init",
+      "lines": [
+        "fixture: demo-users-api - a small axum router over two serde wire types",
+        "adapters detected: rust-axum",
+        "workspace: .nasca/state.db in a temporary fixture copy"
+      ]
+    },
+    {
+      "index": 2,
+      "total": 10,
+      "heading": "discover",
+      "id": "discover",
+      "lines": [
+        "adapters used: rust-axum",
+        "schemas enqueued: 2 (discovered 2, parked 0)",
+        "routes enqueued: 2",
+        "tasks total: 4"
+      ]
+    },
+    {
+      "index": 3,
+      "total": 10,
+      "heading": "schemas (shared components)",
+      "id": "schemas",
+      "lines": [
+        "prerecorded draft: schema CreateUser -> kept 3 dropped 0 (task done)",
+        "prerecorded draft: schema User -> kept 4 dropped 0 (task done)"
+      ]
+    },
+    {
+      "index": 4,
+      "total": 10,
+      "heading": "routes (operations)",
+      "id": "routes",
+      "lines": [
+        "prerecorded draft (deliberately invalid): route GET /users/{id}",
+        "  gate rejected: operation /paths/GET ~1users~1{id} -> snippetMismatch",
+        "  the task stays claimed under the same claim id; resubmitting the corrected draft",
+        "prerecorded draft: route GET /users/{id} -> kept 4 dropped 0 (task done)",
+        "prerecorded draft (deliberately invalid): route POST /users",
+        "  gate rejected: statusCode /paths/POST ~1users/responses/201 -> anchorMismatch",
+        "  the task stays claimed under the same claim id; resubmitting the corrected draft",
+        "prerecorded draft: route POST /users -> kept 3 dropped 0 (task done)"
+      ]
+    },
+    {
+      "index": 5,
+      "total": 10,
+      "heading": "probe (loopback fixture server)",
+      "id": "probe",
+      "lines": [
+        "a local fixture server answers GET /users/{id} with a live User body",
+        "probe steps: 1 confirmed: 4 mismatched: 0 skipped: 0",
+        "evidence updates applied: 4 skipped: 0 requeues: 0",
+        "elements now at observed:N: 4"
+      ]
+    },
+    {
+      "index": 6,
+      "total": 10,
+      "heading": "assemble",
+      "id": "assemble",
+      "lines": [
+        "wrote openapi.yaml: 2 paths, 2 operations, 2 component schemas",
+        "wrote evidence.json: 14 elements",
+        "",
+        "--- openapi.yaml ---",
+        "openapi: \"3.1.0\"",
+        "info:",
+        "  title: \"Demo Users API\"",
+        "  version: \"0.1.0\"",
+        "paths:",
+        "  \"/users\":",
+        "    post:",
+        "      requestBody:",
+        "        content:",
+        "          \"application/json\":",
+        "            schema:",
+        "              $ref: \"#/components/schemas/CreateUser\"",
+        "      responses:",
+        "        \"201\":",
+        "          description: \"Created\"",
+        "          content:",
+        "            \"application/json\":",
+        "              schema:",
+        "                $ref: \"#/components/schemas/User\"",
+        "  \"/users/{id}\":",
+        "    get:",
+        "      parameters:",
+        "        - name: \"id\"",
+        "          in: \"path\"",
+        "          required: true",
+        "          schema:",
+        "            type: \"integer\"",
+        "      responses:",
+        "        \"200\":",
+        "          description: \"OK\"",
+        "          content:",
+        "            \"application/json\":",
+        "              schema:",
+        "                $ref: \"#/components/schemas/User\"",
+        "        \"404\":",
+        "          description: \"Not Found\"",
+        "components:",
+        "  schemas:",
+        "    CreateUser:",
+        "      type: \"object\"",
+        "      required:",
+        "        - \"email\"",
+        "        - \"name\"",
+        "      properties:",
+        "        email:",
+        "          type: \"string\"",
+        "        name:",
+        "          type: \"string\"",
+        "    User:",
+        "      type: \"object\"",
+        "      required:",
+        "        - \"email\"",
+        "        - \"id\"",
+        "        - \"name\"",
+        "      properties:",
+        "        email:",
+        "          type: \"string\"",
+        "        id:",
+        "          type: \"integer\"",
+        "        name:",
+        "          type: \"string\"",
+        "",
+        "--- evidence.json (elements) ---",
+        "/components/schemas/CreateUser [static] src/models.rs:14",
+        "/components/schemas/CreateUser/properties/email [static] src/models.rs:17",
+        "/components/schemas/CreateUser/properties/name [static] src/models.rs:16",
+        "/components/schemas/User [static] src/models.rs:6",
+        "/components/schemas/User/properties/email [observed:1] src/models.rs:10",
+        "/components/schemas/User/properties/id [observed:1] src/models.rs:8",
+        "/components/schemas/User/properties/name [observed:1] src/models.rs:9",
+        "/paths/GET ~1users~1{id} [cited] src/main.rs:18",
+        "/paths/GET ~1users~1{id}/parameters/0 [cited] src/main.rs:32",
+        "/paths/GET ~1users~1{id}/responses/200 [observed:1] src/main.rs:36",
+        "/paths/GET ~1users~1{id}/responses/404 [cited] src/main.rs:34",
+        "/paths/POST ~1users [cited] src/main.rs:17",
+        "/paths/POST ~1users/requestBody [cited] src/main.rs:22",
+        "/paths/POST ~1users/responses/201 [cited] src/main.rs:28"
+      ]
+    },
+    {
+      "index": 7,
+      "total": 10,
+      "heading": "report",
+      "id": "report",
+      "lines": [
+        "route coverage: total=2 done=2 pending=0 claimed=0 excluded=0",
+        "schema coverage: total=2 done=2 pending=0 claimed=0 excluded=0 parked=0",
+        "drop rate: dropped=2 kept=14 proposed=16 (1250 bp)",
+        "  by drop reason: anchorMismatch=1, snippetMismatch=1",
+        "evidence mix: total=14 static=4 cited=6 inferred=0 observed=4",
+        "hygiene: requeue tasks=0 pending=0 findings=0",
+        "completeness: known=15 absent=0 unknown=4 n/a=2 documented=15/19 (7895 bp)",
+        "probes: runs=1 finished=1"
+      ]
+    },
+    {
+      "index": 8,
+      "total": 10,
+      "heading": "source drift (re-verification)",
+      "id": "source-drift",
+      "lines": [
+        "edited the fixture copy: src/models.rs `pub email: String,` -> `pub email: u32,`",
+        "verify: checked 14 elements, 12 still valid, 2 stale, 0 observed resets",
+        "  stale: schema:CreateUser requestField /components/schemas/CreateUser/properties/email: snippetMismatch",
+        "  stale: schema:User requestField /components/schemas/User/properties/email: snippetMismatch",
+        "  would requeue: schema:CreateUser, schema:User (requeue:CreateUser, requeue:User)",
+        "source restored: the assembled openapi.yaml/evidence.json still match the working tree"
+      ]
+    },
+    {
+      "index": 9,
+      "total": 10,
+      "heading": "explain GET /users/{id}",
+      "id": "explain",
+      "lines": [
+        "target: GET /users/{id} (resolved: yes)",
+        "task: route:GET /users/{id} (route) GET /users/{id} - status done",
+        "evidence: 4 elements",
+        "  /paths/GET ~1users~1{id} [operation] cited (draft) src/main.rs:18",
+        "  /paths/GET ~1users~1{id}/parameters/0 [param] cited (draft) src/main.rs:32",
+        "  /paths/GET ~1users~1{id}/responses/200 [statusCode] observed:1 (probe) src/main.rs:36",
+        "  /paths/GET ~1users~1{id}/responses/404 [statusCode] cited (draft) src/main.rs:34",
+        "drops: 1",
+        "  /paths/GET ~1users~1{id} operation snippetMismatch"
+      ]
+    },
+    {
+      "index": 10,
+      "total": 10,
+      "heading": "next steps",
+      "id": "next-steps",
+      "lines": [
+        "nasca demo --keep              keep the workspace and print its path",
+        "nasca explain GET /users/{id}  stored provenance for the demo route",
+        "                               (run it inside the kept workspace)",
+        "output files (inside the demo workspace): openapi.yaml, evidence.json",
+        "workspace removed (pass --keep to inspect it)"
+      ]
+    }
+  ]
+}
