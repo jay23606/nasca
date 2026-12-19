@@ -136,8 +136,8 @@ jobs:
           nasca: target/debug/nasca
           repo: ${{ steps.fixture.outputs.repo }}
           command: verify
-          spec: openapi.yaml
-          evidence: evidence.json
+          spec: ${{ steps.fixture.outputs.repo }}/openapi.yaml
+          evidence: ${{ steps.fixture.outputs.repo }}/evidence.json
           strict: true
 
       - name: "Policy gate passes (uses: ./)"
@@ -155,7 +155,7 @@ jobs:
           nasca: target/debug/nasca
           repo: ${{ steps.fixture.outputs.repo }}
           command: policy
-          policy: nasca-strict.toml
+          policy: ${{ steps.fixture.outputs.repo }}/nasca-strict.toml
 
       - name: Assert the policy gate failed the step
         if: steps.policy-failure.outcome != 'failure'
