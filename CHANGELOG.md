@@ -47,6 +47,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Output is a Markdown PR comment by default and a deterministic
   `ChangeReport` JSON with `--json`.
 
+- Official GitHub Action (issue #108): `action.yml` is a composite action that
+  installs a pinned Nasca release (checksum-verified cargo-dist archive, or
+  `cargo install` when the runner has no archive), runs one command
+  (`verify`, `assemble`, `check`, `policy`, `probe`, `changes`, `explain`,
+  `report`, `refresh`, `doctor`), writes a job summary table with
+  `::error::`/`::warning::` annotations, exposes report/policy/findings/paths
+  as outputs, and can post a `changes` markdown report as a PR comment. It
+  never calls a model. Documented in the README with copy-paste workflows
+  under `examples/action/`, and exercised in this repository's CI against a
+  demo fixture.
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

@@ -1,0 +1,30 @@
+# Verify an assembled openapi.yaml + evidence.json pair against the checkout.
+# No Nasca workspace is needed: useful for consumers who only receive the spec
+# and its evidence sidecar.
+# Copy into the consuming repo at .github/workflows/nasca-verify.yml.
+name: Verify assembled contract
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: noemaforge/nasca@v0.3.0
+        with:
+          version: v0.3.0
+          command: verify
+          spec: openapi.yaml
+          evidence: evidence.json
+          # Fail when a citation is stale, missing or orphaned.
+          strict: true

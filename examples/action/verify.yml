@@ -1,0 +1,30 @@
+# Verify a Nasca workspace and gate the pull request on the policy.
+# Copy into the consuming repo at .github/workflows/nasca.yml.
+name: Nasca
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Installs the pinned Nasca release, runs `nasca verify --policy`
+      # (nasca.toml is picked up automatically when present), writes the job
+      # summary table, and fails the step on policy violations.
+      # Add `baseline: .github/nasca-baseline.json` to fail only on regressions
+      # against a committed baseline.
+      - uses: noemaforge/nasca@v0.3.0
+        with:
+          version: v0.3.0
+          command: verify
+          policy: nasca.toml

@@ -97,6 +97,72 @@ jobs:
           cd pkg
           cargo test --locked
 
+  action:
+    name: GitHub Action self-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
+        with:
+          toolchain: stable
+
+      - name: Cache Rust dependencies and build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build nasca
+        run: cargo build --locked --bin nasca
+
+      - name: Action shell harness (success and failure paths)
+        run: bash ./scripts/action/test.sh
+
+      - name: Create demo fixture workspace
+        id: fixture
+        run: |
+          target/debug/nasca demo --keep --json > "$RUNNER_TEMP/demo.json"
+          repo="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["workspace"] + "/repo")' "$RUNNER_TEMP/demo.json")"
+          printf '[policy]\nmax_drop_rate_bps = 10000\n' > "$repo/nasca.toml"
+          printf '[policy]\nmax_drop_rate_bps = 0\n' > "$repo/nasca-strict.toml"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+
+      - name: "Portable verify against the fixture (uses: ./)"
+        uses: ./
+        with:
+          nasca: target/debug/nasca
+          repo: ${{ steps.fixture.outputs.repo }}
+          command: verify
+          spec: openapi.yaml
+          evidence: evidence.json
+          strict: true
+
+      - name: "Policy gate passes (uses: ./)"
+        uses: ./
+        with:
+          nasca: target/debug/nasca
+          repo: ${{ steps.fixture.outputs.repo }}
+          command: policy
+
+      - name: "Policy gate fails (uses: ./)"
+        id: policy-failure
+        continue-on-error: true
+        uses: ./
+        with:
+          nasca: target/debug/nasca
+          repo: ${{ steps.fixture.outputs.repo }}
+          command: policy
+          policy: nasca-strict.toml
+
+      - name: Assert the policy gate failed the step
+        if: steps.policy-failure.outcome != 'failure'
+        run: |
+          echo "::error::the Nasca action did not fail on a policy violation"
+          exit 1
+
   msrv:
     name: Build and test (MSRV 1.96)
     runs-on: ubuntu-latest

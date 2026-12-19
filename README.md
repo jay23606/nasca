@@ -292,6 +292,125 @@ server-configured binary. Capability is probed at runtime
 If no compatible binary is found, `check` exits successfully with a degraded
 warning and zero requeues.
 
+## GitHub Action
+
+[`action.yml`](action.yml) is a composite action: it installs a pinned Nasca
+release (prebuilt cargo-dist archive with checksum verification, or
+`cargo install` when there is no archive for the runner), runs one Nasca
+command, writes a job summary table, emits annotations, and fails the step
+when the command fails. It never calls a model.
+
+The action lives in this repository, so it is available from any release tag
+that includes `action.yml` (v0.3.0+). Pin `uses:` to a release tag or commit
+SHA, and set `version` to the matching release when the ref is a SHA (a `v*`
+tag ref is used as the default version automatically).
+
+```yaml
+name: Nasca
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: noemaforge/nasca@v0.3.0
+        with:
+          command: verify
+          policy: nasca.toml
+```
+
+`verify` is the default command. In a workspace (`.nasca/state.db` present)
+it runs `nasca verify [--policy ...]` and picks up `nasca.toml` automatically
+when you do not pass `policy`; with `spec` set it runs the portable
+`nasca verify --spec openapi.yaml --evidence evidence.json` instead, no
+workspace needed. Other commands: `assemble`, `check`, `policy`, `probe`,
+`changes`, `explain`, `report`, `refresh`, `doctor`.
+
+All relative path inputs (`repo`, `spec`, `evidence`, `policy`, `baseline`,
+`config`, `output-dir`) resolve against the workflow's working directory
+before `working-directory` is applied, so running from a subdirectory cannot
+silently change which workspace or policy file is used. Captured report paths
+in the outputs are absolute. The installer prefers the checksum-verified
+cargo-dist archive for the runner platform; with `install-method: auto` a
+failed download falls back to `cargo install nasca --locked` (a Rust
+toolchain is then required).
+
+For a contract diff on a pull request (posts the markdown report as a PR
+comment and fails on breaking changes):
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+steps:
+  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    with:
+      fetch-depth: 0
+  - uses: noemaforge/nasca@v0.3.0
+    with:
+      command: changes
+      from: origin/${{ github.base_ref }}
+      fail-on-breaking: true
+      comment: true
+```
+
+`fail-on-breaking` is enforced even when `comment: true` or `json: false`
+(the action reads the markdown summary in that case), and even when the
+summary step cannot run.
+
+Complete workflows live in [`examples/action/`](examples/action/) and the
+action's own CI job runs it against a demo fixture.
+
+### Inputs
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `command` | `verify` | `verify`, `assemble`, `check`, `policy`, `probe`, `changes`, `explain`, `report`, `refresh`, `doctor` |
+| `repo` | `.` | Repository root passed as `--repo` |
+| `working-directory` | repo | Directory to run in; relative inputs are resolved before changing into it |
+| `spec` | — | Spec path: portable `verify`, `check`, or committed spec for `changes` |
+| `evidence` | next to spec | Evidence sidecar for portable `verify` |
+| `config` | `nasca.probe.toml` | Probe plan for `probe` |
+| `policy` | `nasca.toml` when present | Policy file for `verify`/`policy` |
+| `baseline` | policy's baseline | Baseline JSON override |
+| `target` | — | Target for `explain` |
+| `from` / `to` | `to` = HEAD | Revisions for `changes`; `from` is also `refresh --since` |
+| `vimanam` | `PATH` lookup | Vimanam binary for `check`/`changes`/`doctor` |
+| `allow-remote`, `confirm-remote` | `false` | Must be set together to probe a non-localhost host |
+| `json` | `true` | Pass `--json` and expose parsed outputs |
+| `strict` | `false` | `--strict` for portable `verify` or `assemble` |
+| `fail-on-breaking` | `false` | Fail when `changes` reports breaking changes |
+| `comment` | `false` | Post the `changes` markdown as a PR comment |
+| `pr-number` | event PR | PR number for `comment` |
+| `dry-run` | `false` | `refresh --dry-run` |
+| `args` | — | Extra raw CLI args, split on whitespace |
+| `version` | action `v*` ref, else latest | Nasca release tag to install, or `latest` |
+| `install-method` | `auto` | `auto`, `prebuilt`, or `cargo` |
+| `nasca` | — | Existing binary path; skips installation |
+| `output-dir` | `$RUNNER_TEMP/nasca-action` | Where reports are captured |
+| `token` | `github.token` | Release downloads and PR comments |
+
+### Outputs
+
+| Output | Description |
+| --- | --- |
+| `exit-code` | Command exit code (1 when `fail-on-breaking` trips) |
+| `command` | Resolved command |
+| `report` | Captured JSON report path |
+| `markdown` | `changes` markdown posted as a comment |
+| `policy-passed` | `true`/`false` when a policy report ran |
+| `violations` | Policy violation count |
+| `findings` | Per-command finding count (stale citations, hygiene findings, contract changes, ...) |
+| `spec`, `evidence` | Assembled or verified spec/evidence paths |
+| `nasca-version` | `nasca --version` output |
+
+Failures keep the CLI's exit code, so policy violations, strict stale
+citations, and breaking changes fail the step. Each run also writes a
+`$GITHUB_STEP_SUMMARY` table and `::error::`/`::warning::` annotations. SARIF
+upload is tracked in [#111](https://github.com/noemaforge/nasca/issues/111).
+
 ## Downloadable example outputs
 
 Real output from three runs, captured with `nasca 0.1.1`, is committed under

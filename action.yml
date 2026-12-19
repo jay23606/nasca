@@ -1,0 +1,192 @@
+name: "Nasca"
+description: "Verify OpenAPI contracts with citation-backed evidence: installs a Nasca release and runs verify, policy, changes, check, probe, explain, report, refresh or doctor in CI. Never calls a model."
+author: "NoemaForge"
+branding:
+  icon: "check-circle"
+  color: "purple"
+
+inputs:
+  command:
+    description: "Nasca subcommand to run: verify | assemble | check | policy | probe | changes | explain | report | refresh | doctor"
+    required: false
+    default: "verify"
+  repo:
+    description: "Repository root passed as --repo (default: the workflow workspace)"
+    required: false
+    default: "."
+  working-directory:
+    description: "Directory to run the command in. Relative path inputs are resolved before changing into it (default: the repo path)"
+    required: false
+    default: ""
+  spec:
+    description: "Spec path: verify uses it for portable mode; check checks it; changes compares it across revisions"
+    required: false
+    default: ""
+  evidence:
+    description: "Evidence sidecar for portable verify (default: evidence.json next to the spec)"
+    required: false
+    default: ""
+  config:
+    description: "Probe plan TOML for `probe` (default: nasca.probe.toml)"
+    required: false
+    default: ""
+  policy:
+    description: "Policy file for verify/policy. Workspace verify defaults to nasca.toml when it exists."
+    required: false
+    default: ""
+  baseline:
+    description: "Baseline JSON override for the policy (requires a policy for verify)"
+    required: false
+    default: ""
+  target:
+    description: "Target for `explain` (pointer, METHOD /path, schema, property or task id)"
+    required: false
+    default: ""
+  from:
+    description: "Older git revision for `changes`, or the `--since` ref for `refresh`"
+    required: false
+    default: ""
+  to:
+    description: "Newer git revision for `changes` (default: HEAD)"
+    required: false
+    default: ""
+  vimanam:
+    description: "Path to the vimanam binary for check/changes/doctor"
+    required: false
+    default: ""
+  allow-remote:
+    description: "Permit a non-localhost probe base_url (must be paired with confirm-remote)"
+    required: false
+    default: "false"
+  confirm-remote:
+    description: "Explicitly confirm remote probing (must be paired with allow-remote)"
+    required: false
+    default: "false"
+  json:
+    description: "Pass --json and expose the parsed report as outputs"
+    required: false
+    default: "true"
+  strict:
+    description: "Pass --strict to verify (portable) or assemble"
+    required: false
+    default: "false"
+  fail-on-breaking:
+    description: "Fail the step when `changes` reports breaking contract changes"
+    required: false
+    default: "false"
+  comment:
+    description: "Post the `changes` markdown report as a PR comment (requires command: changes)"
+    required: false
+    default: "false"
+  pr-number:
+    description: "PR number for the comment (default: the event's pull request)"
+    required: false
+    default: ${{ github.event.pull_request.number }}
+  dry-run:
+    description: "Pass --dry-run to `refresh`"
+    required: false
+    default: "false"
+  args:
+    description: 'Extra raw CLI args appended verbatim (split on whitespace, e.g. "--force --schemas all")'
+    required: false
+    default: ""
+  version:
+    description: "Nasca release tag to install (v0.2.0) or `latest`. Default: the action ref when it is a v* tag, else latest."
+    required: false
+    default: ""
+  install-method:
+    description: "How to install Nasca: auto | prebuilt | cargo"
+    required: false
+    default: "auto"
+  nasca:
+    description: "Path to an existing nasca binary; skips installation"
+    required: false
+    default: ""
+  output-dir:
+    description: "Directory for captured reports (default: $RUNNER_TEMP/nasca-action)"
+    required: false
+    default: ""
+  token:
+    description: "GitHub token for release downloads and PR comments"
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  exit-code:
+    description: "Exit code of the nasca command (1 when fail-on-breaking trips)"
+    value: ${{ steps.run.outputs.exit-code }}
+  command:
+    description: "Resolved nasca command"
+    value: ${{ steps.run.outputs.command }}
+  report:
+    description: "Path to the captured JSON report (or markdown for a commented changes run)"
+    value: ${{ steps.run.outputs.report }}
+  markdown:
+    description: "Path to the changes markdown posted as a PR comment"
+    value: ${{ steps.run.outputs.markdown }}
+  policy-passed:
+    description: "true/false when a policy report was produced, empty otherwise"
+    value: ${{ steps.run.outputs.policy-passed }}
+  violations:
+    description: "Policy violation count (when a policy ran)"
+    value: ${{ steps.run.outputs.violations }}
+  findings:
+    description: "Finding count for the command (stale citations, hygiene findings, contract changes, ...)"
+    value: ${{ steps.run.outputs.findings }}
+  spec:
+    description: "Assembled or verified OpenAPI spec path (assemble/portable verify)"
+    value: ${{ steps.run.outputs.spec }}
+  evidence:
+    description: "Assembled or verified evidence sidecar path (assemble/portable verify)"
+    value: ${{ steps.run.outputs.evidence }}
+  nasca-version:
+    description: "nasca --version output"
+    value: ${{ steps.run.outputs.nasca-version }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Nasca
+      if: inputs.nasca == ''
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_INSTALL_METHOD: ${{ inputs.install-method }}
+        INPUT_TOKEN: ${{ inputs.token }}
+      run: |
+        action_path="$GITHUB_ACTION_PATH"
+        if command -v cygpath >/dev/null 2>&1; then action_path="$(cygpath -u "$action_path")"; fi
+        bash "$action_path/scripts/action/install-nasca.sh"
+
+    - name: Run nasca
+      id: run
+      shell: bash
+      env:
+        INPUT_NASCA: ${{ inputs.nasca }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_SPEC: ${{ inputs.spec }}
+        INPUT_EVIDENCE: ${{ inputs.evidence }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_FROM: ${{ inputs.from }}
+        INPUT_TO: ${{ inputs.to }}
+        INPUT_VIMANAM: ${{ inputs.vimanam }}
+        INPUT_ALLOW_REMOTE: ${{ inputs.allow-remote }}
+        INPUT_CONFIRM_REMOTE: ${{ inputs.confirm-remote }}
+        INPUT_JSON: ${{ inputs.json }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_FAIL_ON_BREAKING: ${{ inputs.fail-on-breaking }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_ARGS: ${{ inputs.args }}
+        INPUT_OUTPUT_DIR: ${{ inputs.output-dir }}
+        INPUT_TOKEN: ${{ inputs.token }}
+      run: |
+        action_path="$GITHUB_ACTION_PATH"
+        if command -v cygpath >/dev/null 2>&1; then action_path="$(cygpath -u "$action_path")"; fi
+        bash "$action_path/scripts/action/run-nasca.sh"
