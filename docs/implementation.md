@@ -546,6 +546,62 @@ earlier relocations persist across runs.
   `previous_commit` / `current_commit` and keeps the old pin instead of
   silently re-pinning. `nasca init --repin` accepts the new SHA.
 
+### Incremental refresh (issue #105)
+
+`nasca refresh` (and MCP `nasca_refresh`) reconciles the workspace with source
+changes since a git ref, reusing the #84 re-verification machinery:
+
+- **Base.** `--since REF` (any commit/branch/tag/remote ref) or, when omitted,
+  the workspace pin `meta.git_commit`. No base at all is
+  `AppError::RefreshBaseMissing` (`refresh_base_missing`); a ref that does not
+  resolve (or an empty/option-looking/whitespace-containing one) is
+  `AppError::InvalidGitRef` (`invalid_git_ref`). The repository root must be
+  the git work-tree top level so repo-relative paths match stored citations.
+- **Change set.** `git diff --no-renames --name-only -z <since>` against the
+  working tree (a rename lists both paths) plus untracked files, through the
+  same hardened `git_command` used by assemble.
+- **Re-discovery** runs exactly like `nasca discover` (same include globs,
+  test switch, and reachable/all schema selection). New routes/schemas are
+  enqueued pending; unreachable schemas stay parked as `excluded` /
+  `unreachable_schema`.
+- **Retirement.** Routes/schemas present in the workspace but no longer
+  discovered (agent-registered routes excluded) are retired in the same short
+  transaction: each kept element is appended to the append-only `drops` trail
+  with reason `removed_since`, the `verified_fragments` row is deleted so the
+  retired operation cannot reach `openapi.yaml`, the canonical task becomes
+  `excluded` with `excluded_reason: "removed_since"` in its payload, and the
+  matching `requeue:<target>` row is marked excluded (also on later runs, when
+  the canonical task is already retired). A later re-discovery resurrects the
+  task to `pending`. Submitting against a retired canonical task is refused
+  with `AppError::TaskRetired` (`task_retired`), so an in-flight requeue
+  submission cannot resurrect it.
+- **Affected fragments.** A stored fragment is affected when its kept
+  citations, earlier drop citations, or canonical task source spans intersect
+  the change set. Only those rows are re-verified (snapshot outside the write
+  lock): relocated citations are persisted without requeue, stale elements are
+  dropped and their tasks requeued exactly like assemble.
+- **Dependency fan-out.** Removed or shape-changed schemas (renamed field,
+  changed type, added/removed property) and schemas whose citations went stale
+  requeue every non-pending route referencing them via `schema_index`, nearby
+  schema spans, or handler schema seeds (reason `dependency_changed`). The
+  stale seed matters when `discover` ran between the source edit and the
+  refresh, because re-discovery has already refreshed the schema task shape.
+  Shape changes of any affected task requeue with `source_changed`.
+  `payload_shape` ignores line numbers, so a moved declaration is not a shape
+  change. Pending routes are skipped because re-discovery already refreshed
+  their payload.
+- **Leases.** Canonical tasks under an unexpired claim are never modified
+  (status, lease, or payload) and are reported in `tasks_skipped_claimed`;
+  their separate requeue row is still enqueued unless it is itself leased.
+  Expired claims are reclaimable.
+- **Atomic apply and pin.** All mutations run in one `IMMEDIATE` transaction
+  that revalidates fragment-row, touched-task, and `meta` snapshots (bounded
+  retries, then `concurrent_modification`). `--repin` moves `meta.git_commit`
+  to `HEAD` in that transaction; without it the pin is unchanged (init-drift
+  behavior). Re-pinning is deferred while `tasks_skipped_claimed` is non-empty
+  so a skipped change is never made permanent. `--dry-run` returns the full
+  `RefreshSummary` without writing.
+
 **Drop-heavy submissions stay claimed (retry loop).** When `dropped > 0`, `submit` still stores the partial verified fragment and its drops atomically, but it does **not** mark the task `done`: the task stays `claimed` under the same `claim_id`/lease and `SubmitResult.task_status` is `"claimed"`. `claimed_at` is refreshed to the submission time on every submission under a valid claim, including drop-heavy submissions, using the task's persisted `lease_secs`; the refreshed `lease_expires_at` is returned in `SubmitResult` (and in `next`'s `NextBatch`/`ClaimPayload`). The agent can therefore fix the dropped citations and resubmit the corrected fragment for the same claimed task with the **same** `claim_id` without re-claiming, and a fix-and-resubmit loop extends the lease; submitting with a different claim id, or one already reclaimed after expiry, fails with `task_not_claimed` (an expired-but-unreclaimed lease still submits and refreshes). If the agent dies mid-retry, the ordinary stale-lease reclaim resets the task to `pending` for the next claimer; long drafting can heartbeat with `renew --claim-id` / `nasca_renew`. Only a clean submission (`dropped == 0`) marks the task `done` (`task_status: "done"`). Assembling a workspace that still holds such partial fragments is safe: stored drafts are pruned to the kept pointer set (see §5 "Canonical JSON Pointer identity" and `App::assemble_into`), so dropped elements — including a schema whose declaration was dropped (also excluded from the verified `$ref` schema index) — never reach `openapi.yaml`/`evidence.json`.
 
 ### Assembly outputs, metadata, and overwrite protection (issue #85)
@@ -629,8 +685,9 @@ Single SQLite database in WAL mode lets `nasca mcp` (including parallel subagent
 2. **`tasks`**: `id TEXT PRIMARY KEY`, `kind TEXT` (`schema` | `route` | `requeue`), `target_key TEXT`, `transport TEXT`, `discovery_source TEXT`, `status TEXT` (`pending` | `claimed` | `done` | `excluded`), `claim_id TEXT`, `claimed_at TEXT`, `lease_secs INTEGER NOT NULL DEFAULT 300`, `payload_json TEXT`.
    - **Schema v5 migration:** the v4 → v5 migration adds `tasks.lease_secs` with `ALTER TABLE tasks ADD COLUMN lease_secs INTEGER NOT NULL DEFAULT 300`; existing rows keep their status, `claim_id`, and `claimed_at`, and default to the five-minute lease.
    - **Lease semantics:** leases are configurable via `next --lease-secs N` / MCP `lease_secs` and `renew --lease-secs N` / MCP `lease_secs`, bounded to `1..=86400` seconds (default `300`). Claiming writes the chosen TTL to each claimed row's `lease_secs` and `claimed_at` to the claim time. Stale checks for both claims and explicit reclaim compare each row against its own persisted `lease_secs` (`claimed_at <= now - lease_secs`), so a task claimed with a custom shorter or longer TTL is honoured by callers using any other lease. A claim that crashes without renewal is reclaimed by the next `next` or `reclaim_stale_claims` after that TTL. Every `submit` under a valid claim (including drop-heavy submissions that leave the task claimed) refreshes `claimed_at` to the submission time using the task's persisted `lease_secs` and returns the new `lease_expires_at`; `renew --claim-id ID` refreshes `claimed_at` for every task still claimed under that id (optionally replacing `lease_secs`), returning the refreshed `task_ids`, `claimed_at`, `lease_ttl_secs`, and `lease_expires_at`, and fails with `claim_not_active` when no task is still claimed under the id, or when the lease has already reached its expiry boundary. `next` returns `lease_ttl_secs` and `lease_expires_at` on each `ClaimPayload` and a batch-level `lease_expires_at`.
+   - **Retirement reason:** `nasca refresh` marks a task whose route/schema disappeared from source as `excluded` and records `excluded_reason: "removed_since"` inside its schema/route payload; re-discovery resurrects it to `pending`. Active leases are never changed by refresh.
 3. **`verified_fragments`**: `task_id TEXT PRIMARY KEY`, `kind TEXT`, `target_key TEXT`, `fragment_json TEXT`, `evidence_json TEXT`, `updated_at TEXT`, `kept_element_count INTEGER NOT NULL DEFAULT 1`, plus schema v3 provenance columns `verified_commit TEXT NOT NULL DEFAULT ''`, `nasca_version TEXT NOT NULL DEFAULT ''`, and `verified_at TEXT NOT NULL DEFAULT ''` (kept-element conservation is counted separately from fragment rows). The v2 → v3 migration adds the provenance columns with defaults, preserves existing rows, and backfills `verified_at` from `updated_at` when empty; unverifiable legacy commit/version values stay empty.
-4. **`drops`**: `id INTEGER PRIMARY KEY`, `task_id TEXT`, `element_kind TEXT`, `pointer TEXT`, `drop_reason TEXT`, `citation_json TEXT`, `created_at TEXT` (append-only audit trail ensuring `proposed == kept + dropped`).
+4. **`drops`**: `id INTEGER PRIMARY KEY`, `task_id TEXT`, `element_kind TEXT`, `pointer TEXT`, `drop_reason TEXT`, `citation_json TEXT`, `created_at TEXT` (append-only audit trail ensuring `proposed == kept + dropped` at submission time). `nasca refresh` also appends audit rows with reason `removed_since` for the kept elements of a retired route/schema before deleting its fragment row; those rows are excluded from `nasca report`'s drop rate (they are retirements, not citation-gate drops) and the reason is reported through route/schema coverage instead.
 5. **`probe_runs`**: `id INTEGER PRIMARY KEY`, `base_url TEXT`, `started_at TEXT`, `finished_at TEXT`, `summary_json TEXT`.
 
 ---
@@ -645,6 +702,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 |---|---|---|---|
 | Init workspace | `nasca init [REPO] [--repin]` | `nasca_init` | Initialize `.nasca/state.db`, pin repo root + git SHA; report drift and keep the old pin unless `--repin`/`repin: true` |
 | Discover | `nasca discover [REPO] [--include GLOB...] [--include-tests] [--schemas reachable\|all]` | `nasca_discover` (`include`, `include_tests`, `schemas`) | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + route exclusions; schemas reachable by default (unreachable parked as excluded `unreachable_schema`; `all` restores every schema); test code excluded by default with `exclusions_by_reason.test_code` |
+| Refresh | `nasca refresh [--since REF] [--include GLOB...] [--include-tests] [--schemas reachable\|all] [--dry-run] [--repin]` | `nasca_refresh` (`since`, `include`, `include_tests`, `schemas`, `dry_run`, `repin`) | Reconcile after source changes (issue #105): diff `since` (default: pin) against the working tree, re-discover, retire removed routes/schemas as excluded `removed_since`, enqueue new work, re-verify affected fragments (relocate or requeue), fan changed schemas out to dependent routes, respect active leases, optionally re-pin; `dry_run` mutates nothing |
 | Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N] [--lease-secs N]` | `nasca_next` (`kind`, `batch`, `lease_secs`) | Lease next batch with source spans, `$ref` schema index, and `lease_ttl_secs`/`lease_expires_at`; `--lease-secs`/`lease_secs` bounded to `1..=86400` (default 300) |
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, refresh `claimed_at` with the task's lease, return counts + `task_status` + `lease_expires_at` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
@@ -724,8 +782,8 @@ scripts.
   full discovered count. CLI human output prints a `schemas: discovered=...
   reachable=... parked=... (mode ...)` line plus any unknown-seed warning.
 - **Wired tools:** All nine tools from issue #58 are advertised, plus
-  `nasca_renew` (issue #87) and `nasca_explain` (issue #109), for eleven
-  advertised tools including `nasca_next`
+  `nasca_renew` (issue #87), `nasca_explain` (issue #109), and `nasca_refresh`
+  (issue #105), for twelve advertised tools including `nasca_next`
   (`kind`, `batch`, `lease_secs`), `nasca_submit` (refreshes `claimed_at` and
   returns `lease_expires_at`), and `nasca_renew` (`claim_id`, optional
   `lease_secs`; returns `RenewResult` or `claim_not_active`). `nasca_probe` is

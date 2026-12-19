@@ -457,8 +457,13 @@ nasca report                   # coverage, drop rate, evidence mix, hygiene, com
 running the plan against a live service upgrades confirmed elements to
 `observed:N`. See [Live probing](./probing.mdx).
 
-A dedicated `refresh` command is planned. Today the refresh is the requeue
-loop: verify, assemble, claim what went stale, and re-draft it.
+`nasca refresh --since <ref>` reconciles the workspace after source changes:
+it retires removed routes/schemas with a recorded reason, enqueues new work,
+re-verifies only affected fragments (relocating moved citations and requeuing
+stale ones), and fans changed schemas out to dependent operations. Omitting
+`--since` diffs from the pin recorded by `nasca init`; `--repin` moves the pin
+to `HEAD` after a successful run. See
+[CLI and MCP](./cli-and-mcp.mdx#nasca-refresh---since-ref---include-glob---include-tests---schemas-reachableall---dry-run---repin).
 
 ## Where each responsibility ends
 

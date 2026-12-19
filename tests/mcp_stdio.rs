@@ -530,6 +530,7 @@ fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
         "nasca_init",
         "nasca_next",
         "nasca_probe",
+        "nasca_refresh",
         "nasca_register_route",
         "nasca_report",
         "nasca_renew",
@@ -575,6 +576,14 @@ fn stdio_server_initializes_lists_tools_and_serves_app_payloads() {
     let discover_payload = assert_success_tool_result(&discover_result);
     assert_eq!(discover_payload["schemas_enqueued"], 1);
     assert_eq!(discover_payload["routes_enqueued"], 1);
+
+    // nasca_refresh is wired: without a git base (this fixture is not a git
+    // repo, so the pin is empty) it reports the structured error, and a bad
+    // ref is invalid_git_ref.
+    let refresh_no_base = server.call_tool(50, "nasca_refresh", json!({}));
+    assert_error_tool_result(&refresh_no_base, "refresh_base_missing");
+    let refresh_bad_ref = server.call_tool(51, "nasca_refresh", json!({ "since": "no-such-ref" }));
+    assert_error_tool_result(&refresh_bad_ref, "invalid_git_ref");
 
     let next_result = server.call_tool(6, "nasca_next", json!({}));
     let next_payload = assert_success_tool_result(&next_result);

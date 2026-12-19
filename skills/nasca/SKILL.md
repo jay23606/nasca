@@ -6,9 +6,9 @@ description: Generate a citation-backed OpenAPI 3.1.0 specification from a repos
 # Nasca
 
 Thin skill wrapper over the Nasca MCP server. The server exposes the
-`nasca_spec_repo` MCP prompt and eleven tools (`nasca_init`, `nasca_discover`,
-`nasca_next`, `nasca_register_route`, `nasca_submit`, `nasca_renew`,
-`nasca_assemble`, `nasca_check`, `nasca_probe`, `nasca_report`,
+`nasca_spec_repo` MCP prompt and twelve tools (`nasca_init`, `nasca_discover`,
+`nasca_refresh`, `nasca_next`, `nasca_register_route`, `nasca_submit`,
+`nasca_renew`, `nasca_assemble`, `nasca_check`, `nasca_probe`, `nasca_report`,
 `nasca_explain`). Read the prompt
 or follow the workflow below. Never hand-write OpenAPI YAML yourself: Nasca
 emits `openapi.yaml` and `evidence.json` only from verified `DraftFragment`
@@ -79,6 +79,14 @@ order:
    call `nasca_register_route` with a citation-gated operation span, then
    claim and draft the enqueued route task normally.
 6. Repeat until no pending schema, route, or requeue tasks remain.
+   After source changes, `nasca_refresh` (`{"since": "<ref>"}`, defaulting to
+   the workspace pin) reconciles the workspace instead of a blind
+   re-discovery: it retires removed routes/schemas as excluded
+   `removed_since`, enqueues new ones, re-verifies only affected fragments
+   (relocating moved citations and requeuing stale ones), and fans changed
+   schemas out to dependent routes. It never touches tasks under an active
+   lease, and `{"dry_run": true}` reports without mutating. Use
+   `{"repin": true}` to move the workspace pin to `HEAD` afterwards.
 7. `nasca_assemble` (optionally `{"inline_evidence": true}`) emits
    `openapi.yaml` + `evidence.json`; `nasca_report` prints coverage, drop
    rate, evidence mix, hygiene, and probe stats. To investigate one

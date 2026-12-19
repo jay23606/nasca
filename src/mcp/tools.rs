@@ -55,6 +55,8 @@ pub const TOOL_INIT: &str = "nasca_init";
 /// Stable MCP tool names exposed by the Nasca server.
 pub const TOOL_DISCOVER: &str = "nasca_discover";
 /// Stable MCP tool names exposed by the Nasca server.
+pub const TOOL_REFRESH: &str = "nasca_refresh";
+/// Stable MCP tool names exposed by the Nasca server.
 pub const TOOL_NEXT: &str = "nasca_next";
 /// Stable MCP tool names exposed by the Nasca server.
 pub const TOOL_REGISTER_ROUTE: &str = "nasca_register_route";
@@ -75,10 +77,11 @@ pub const TOOL_EXPLAIN: &str = "nasca_explain";
 
 /// All tools advertised by the server, in the order documented in the
 /// blueprint (§7) and issue #58, plus `nasca_renew` (issue #87) and
-/// `nasca_explain` (issue #109).
-pub const TOOL_NAMES: [&str; 11] = [
+/// `nasca_explain` (issue #109), and `nasca_refresh` (issue #105).
+pub const TOOL_NAMES: [&str; 12] = [
     TOOL_INIT,
     TOOL_DISCOVER,
+    TOOL_REFRESH,
     TOOL_NEXT,
     TOOL_REGISTER_ROUTE,
     TOOL_SUBMIT,
@@ -155,6 +158,7 @@ pub fn app_error_code(err: &AppError) -> &'static str {
         AppError::ClaimNotActive { .. } => "claim_not_active",
         AppError::SourceKindMismatch { .. } => "source_kind_mismatch",
         AppError::InvalidStoredFragment { .. } => "invalid_stored_fragment",
+        AppError::TaskRetired { .. } => "task_retired",
         AppError::RegisterRoute(_) => "register_route_error",
         AppError::Probe(_) => "probe_error",
         AppError::ProbeRun(_) => "probe_run_error",
@@ -165,6 +169,8 @@ pub fn app_error_code(err: &AppError) -> &'static str {
         AppError::InvalidServerUrl { .. } => "invalid_server_url",
         AppError::BlankAssembleMetadata { .. } => "invalid_arguments",
         AppError::OutputExists { .. } => "output_exists",
+        AppError::RefreshBaseMissing { .. } => "refresh_base_missing",
+        AppError::InvalidGitRef { .. } => "invalid_git_ref",
     }
 }
 
@@ -245,6 +251,31 @@ pub struct DiscoverArgs {
     /// value is rejected as `invalid_arguments`.
     #[serde(default)]
     pub schemas: DiscoverSchemas,
+}
+
+/// Arguments for `nasca_refresh`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct RefreshArgs {
+    /// Git ref to diff against (default: the workspace pin from `nasca_init`).
+    #[serde(default)]
+    pub since: Option<String>,
+    /// Include glob patterns restricting re-discovery (same semantics as
+    /// `nasca discover --include GLOB`).
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// Scan test code as API surface instead of excluding it.
+    #[serde(default)]
+    pub include_tests: bool,
+    /// Schema reachability mode (`reachable` default, or `all`).
+    #[serde(default)]
+    pub schemas: DiscoverSchemas,
+    /// Report the summary without mutating the workspace or moving the pin.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Move the workspace pin (`meta.git_commit`) to HEAD after a successful
+    /// refresh.
+    #[serde(default)]
+    pub repin: bool,
 }
 
 /// Task-kind filter accepted by `nasca_next`.
@@ -780,6 +811,23 @@ pub fn run_discover(
             .with_include_tests(args.include_tests)
             .with_schemas(args.schemas.into()),
     )
+    .map_err(ToolError::from)
+}
+
+/// `nasca_refresh`: reconcile the workspace with source changes since a ref.
+pub fn run_refresh(
+    configured_root: &Path,
+    args: &RefreshArgs,
+) -> Result<crate::app::RefreshSummary, ToolError> {
+    let app = open_existing_workspace(configured_root)?;
+    app.refresh(&crate::app::RefreshOptions {
+        since: args.since.clone(),
+        includes: args.include.clone(),
+        include_tests: args.include_tests,
+        schemas: args.schemas.into(),
+        dry_run: args.dry_run,
+        repin: args.repin,
+    })
     .map_err(ToolError::from)
 }
 

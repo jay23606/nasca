@@ -105,6 +105,8 @@ pub enum Command {
     Init(InitArgs),
     /// Run adapters and enqueue shared schema tasks, route tasks, and exclusions.
     Discover(DiscoverArgs),
+    /// Reconcile the workspace with source changes since a git ref.
+    Refresh(RefreshArgs),
     /// Lease the next batch of tasks with source spans and verified `$ref` index.
     Next(NextArgs),
     /// Verify citations for a DraftFragment JSON payload and store kept elements.
@@ -197,6 +199,47 @@ pub struct DiscoverArgs {
         value_name = "MODE"
     )]
     pub schemas: SchemasArg,
+}
+
+/// Arguments for `nasca refresh [--since REF] [--include GLOB]...
+/// [--include-tests] [--schemas MODE] [--dry-run] [--repin]`.
+#[derive(Debug, Args)]
+pub struct RefreshArgs {
+    /// Git ref to diff against (commit, branch, tag, or remote ref). Defaults
+    /// to the workspace pin recorded by `nasca init`.
+    #[arg(long = "since", value_name = "REF")]
+    pub since: Option<String>,
+
+    /// Restrict re-discovery to files matching GLOB (repeatable). Should
+    /// match the globs used for the original discovery.
+    #[arg(long = "include", value_name = "GLOB")]
+    pub include: Vec<String>,
+
+    /// Include test code (`tests/`, `benches/`, `examples/`, `#[cfg(test)]`
+    /// items, Python `test_*.py`/`*_test.py`/`conftest.py`) as API surface.
+    #[arg(long = "include-tests")]
+    pub include_tests: bool,
+
+    /// Schema selection used for re-discovery: `reachable` keeps schemas
+    /// reachable from route handlers and parks unreachable ones as excluded;
+    /// `all` keeps every discovered schema. Defaults to `reachable`.
+    #[arg(
+        long = "schemas",
+        value_enum,
+        default_value = "reachable",
+        value_name = "MODE"
+    )]
+    pub schemas: SchemasArg,
+
+    /// Report what would be requeued/enqueued/removed without mutating the
+    /// workspace or moving the pin.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+
+    /// Move the workspace pin (`meta.git_commit`) to HEAD after a successful
+    /// refresh (without it the pin is left unchanged, like `init` drift).
+    #[arg(long = "repin")]
+    pub repin: bool,
 }
 
 /// Task-kind filter accepted by `nasca next --kind`.
@@ -639,6 +682,7 @@ impl From<AppError> for CliError {
             AppError::ClaimNotActive { .. } => "claim_not_active",
             AppError::SourceKindMismatch { .. } => "source_kind_mismatch",
             AppError::InvalidStoredFragment { .. } => "invalid_stored_fragment",
+            AppError::TaskRetired { .. } => "task_retired",
             AppError::RegisterRoute(_) => "register_route_error",
             AppError::Probe(_) => "probe_error",
             AppError::ProbeRun(_) => "probe_run_error",
@@ -649,6 +693,8 @@ impl From<AppError> for CliError {
             AppError::InvalidServerUrl { .. } => "invalid_server_url",
             AppError::BlankAssembleMetadata { .. } => "invalid_arguments",
             AppError::OutputExists { .. } => "output_exists",
+            AppError::RefreshBaseMissing { .. } => "refresh_base_missing",
+            AppError::InvalidGitRef { .. } => "invalid_git_ref",
         };
         Self::new(code, err.to_string())
     }
@@ -745,6 +791,15 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 print_json(&summary)?;
             } else {
                 print_discover_human(&summary)?;
+            }
+        }
+        Command::Refresh(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let summary = run_refresh(&repo, &args)?;
+            if json {
+                print_json(&summary)?;
+            } else {
+                print_refresh_human(&summary)?;
             }
         }
         Command::Next(args) => {
@@ -1001,6 +1056,18 @@ fn run_discover(
     )?)
 }
 
+fn run_refresh(repo: &Path, args: &RefreshArgs) -> Result<crate::app::RefreshSummary, CliError> {
+    let app = App::open(repo)?;
+    Ok(app.refresh(&crate::app::RefreshOptions {
+        since: args.since.clone(),
+        includes: args.include.clone(),
+        include_tests: args.include_tests,
+        schemas: args.schemas.into(),
+        dry_run: args.dry_run,
+        repin: args.repin,
+    })?)
+}
+
 fn run_next(
     repo: &Path,
     kind: Option<TaskKind>,
@@ -1248,6 +1315,59 @@ fn print_discover_human(summary: &crate::app::DiscoverSummary) -> Result<(), Cli
         "connect your agent: nasca mcp --repo . \
          (https://vimanam.dev/nasca/setup-guides/)\n",
     );
+    write_stdout(&out)
+}
+
+fn print_refresh_human(summary: &crate::app::RefreshSummary) -> Result<(), CliError> {
+    let mut out = String::new();
+    if summary.dry_run {
+        out.push_str("(dry run: no workspace changes)\n");
+    }
+    let rows = [
+        ("Files changed", summary.changed_files.len()),
+        ("New routes", summary.new_routes.len()),
+        ("Removed routes", summary.removed_routes.len()),
+        ("New schemas", summary.new_schemas.len()),
+        ("Removed schemas", summary.removed_schemas.len()),
+        ("Changed schemas", summary.changed_schemas.len()),
+        ("Invalidated citations", summary.invalidated_citations),
+        ("Relocated citations", summary.relocated_citations),
+        (
+            "Unaffected operations reused",
+            summary.unaffected_operations,
+        ),
+        ("Tasks requiring agent review", summary.tasks_requeued.len()),
+    ];
+    for (label, count) in rows {
+        out.push_str(&format!("{label:<30}{count:>6}\n"));
+    }
+    if !summary.tasks_skipped_claimed.is_empty() {
+        out.push_str(&format!(
+            "skipped (active lease): {}\n",
+            summary.tasks_skipped_claimed.join(", ")
+        ));
+    }
+    if summary.repinned {
+        out.push_str(&format!("pin moved to: {}\n", summary.head));
+    } else if !summary.pinned_commit.is_empty() && summary.pinned_commit != summary.head {
+        out.push_str(&format!(
+            "pin unchanged at {} (HEAD {})",
+            summary.pinned_commit, summary.head
+        ));
+        if summary.tasks_skipped_claimed.is_empty() {
+            out.push_str("; pass --repin to accept HEAD\n");
+        } else {
+            out.push_str(
+                "; --repin deferred while tasks are under an active lease (retry after they finish)\n",
+            );
+        }
+    }
+    if !summary.tasks_requeued.is_empty() {
+        out.push_str(&format!(
+            "\nnext: nasca next --kind requeue --batch {}\n",
+            summary.tasks_requeued.len()
+        ));
+    }
     write_stdout(&out)
 }
 

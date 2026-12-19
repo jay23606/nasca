@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nasca refresh [--since REF] [--dry-run] [--repin]` (issue #105, MCP
+  `nasca_refresh`): incremental contract maintenance after source changes.
+  One run combines the git diff since a ref (default: the workspace pin),
+  re-discovery, citation re-verification, and dependency fan-out: removed
+  routes/schemas are retired as excluded with reason `removed_since` (kept
+  elements audited in `drops`, fragment rows deleted), new work is enqueued,
+  affected fragments are re-verified (moved declarations relocate, stale
+  elements requeue), and a changed or removed schema requeues every dependent
+  route. Active leases are never touched (a leased route still gets its
+  separate requeue row), retired targets refuse further submissions with
+  `task_retired`, `--dry-run` reports without mutating, and `--repin` moves the
+  pin to `HEAD` only when nothing was skipped under an active lease.
 - Versioned `evidence.json` format (issue #128): every sidecar now carries
   `format_version` (`MAJOR.MINOR`, `1.0` today) and `$schema`, the stable URL
   of the published JSON Schema (`schemas/evidence-v1.schema.json`, served at

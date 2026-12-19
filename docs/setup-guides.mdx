@@ -12,7 +12,7 @@ Every guide on this page configures the same server:
 nasca mcp --repo .
 ```
 
-`nasca mcp` serves the ten Nasca tools and the `nasca_spec_repo` prompt over
+`nasca mcp` serves the twelve Nasca tools and the `nasca_spec_repo` prompt over
 stdio using newline-delimited JSON-RPC 2.0. There is no port, URL, daemon, or
 auth token to configure: the agent starts the process, talks to it on stdin and
 stdout, and stops it when the session ends.
@@ -53,7 +53,7 @@ The configuration shapes below were checked on **2026-12-18** against the
 versions listed here. The Nasca side was re-verified on **2026-12-19** against
 the local build of this checkout: `nasca 0.1.1` completed a direct JSON-RPC
 handshake (`initialize`, `prompts/list` returning `nasca_spec_repo`,
-`tools/list` returning all eleven tools, then `nasca_init`, `nasca_discover`,
+`tools/list` returning all twelve tools, then `nasca_init`, `nasca_discover`,
 and `nasca_next` on a fixture repository).
 
 | Agent | Version on test machine | Verified | Not verified here |
@@ -70,12 +70,13 @@ stdio fields), the section says so and points at that agent's documentation.
 Follow the agent's own docs for UI steps that change between releases.
 </Aside>
 
-### The eleven tools your agent will call
+### The twelve tools your agent will call
 
 | Tool | Use |
 |---|---|
 | `nasca_init` | Initialize `.nasca/state.db` when another tool reports `workspace_not_initialized`. |
 | `nasca_discover` | Scan the repository and enqueue schema, route, and exclusion tasks. |
+| `nasca_refresh` | After source changes, reconcile the workspace incrementally: retire removed routes/schemas, enqueue new ones, re-verify affected fragments, and fan changed schemas out to dependent routes. |
 | `nasca_next` | Claim tasks with self-contained `source_spans` and the `$ref` schema index. |
 | `nasca_submit` | Submit a typed `DraftFragment` under a `claim_id`; returns kept and dropped elements. |
 | `nasca_renew` | Heartbeat a long drafting lease. |

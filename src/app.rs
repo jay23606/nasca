@@ -582,6 +582,11 @@ pub struct RouteTaskPayload {
     /// recorded (legacy payloads), which completeness treats as unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_seed_unknown: Option<bool>,
+    /// Stable exclusion reason when this route task is retired (for example
+    /// `removed_since` after `nasca refresh` found the route no longer in the
+    /// source). Omitted for live tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_reason: Option<String>,
 }
 
 /// `payload_json` for a `requeue` task (probe mismatch or hygiene finding).
@@ -1021,6 +1026,7 @@ pub fn build_route_task(
         path_constraints: input.path_constraints.clone(),
         schema_seeds: input.schema_seeds.clone(),
         schema_seed_unknown: input.schema_seed_unknown,
+        excluded_reason: None,
     });
     let payload_json = payload.to_json()?;
     let mut task = Task::pending(task_id, TaskKind::Route, target_key);
@@ -1427,6 +1433,16 @@ pub enum AppError {
         /// Human-readable reason.
         reason: String,
     },
+    /// A submitted fragment answers a canonical task that `nasca refresh`
+    /// retired (`excluded` with a recorded reason such as `removed_since`);
+    /// the route/schema no longer exists in source, so the submission is
+    /// refused instead of resurrecting it.
+    TaskRetired {
+        /// Canonical task id.
+        task_id: String,
+        /// Recorded exclusion reason.
+        reason: String,
+    },
     /// Fallback route registration was rejected (invalid method/path,
     /// deterministic-route override, duplicate agent route, or failed
     /// citation gate).
@@ -1484,6 +1500,20 @@ pub enum AppError {
     OutputExists {
         /// Path of the existing output file.
         path: PathBuf,
+    },
+    /// `nasca refresh` had no git base: neither `--since` nor a workspace pin
+    /// (`meta.git_commit`) was available.
+    RefreshBaseMissing {
+        /// Repository root.
+        repo_root: PathBuf,
+    },
+    /// A git reference supplied to (or pinned for) `nasca refresh` does not
+    /// resolve to a commit in the repository.
+    InvalidGitRef {
+        /// Reference text as supplied.
+        reference: String,
+        /// Human-readable detail from git (or the resolution failure).
+        detail: String,
     },
 }
 
@@ -1554,6 +1584,11 @@ impl fmt::Display for AppError {
             Self::InvalidStoredFragment { task_id, reason } => {
                 write!(f, "invalid stored fragment for task {task_id:?}: {reason}")
             }
+            Self::TaskRetired { task_id, reason } => write!(
+                f,
+                "task {task_id:?} was retired by refresh (reason {reason:?}); \
+                 re-discover the source before submitting"
+            ),
             Self::RegisterRoute(err) => write!(f, "register route error: {err}"),
             Self::Probe(err) => write!(f, "probe error: {err}"),
             Self::ProbeRun(err) => write!(f, "probe run error: {err}"),
@@ -1591,6 +1626,15 @@ impl fmt::Display for AppError {
                  or set force: true (MCP) to overwrite it",
                 path.display()
             ),
+            Self::RefreshBaseMissing { repo_root } => write!(
+                f,
+                "refresh needs a git base: pass --since <REF> or pin the workspace with \
+                 `nasca init` first (workspace: {})",
+                repo_root.display()
+            ),
+            Self::InvalidGitRef { reference, detail } => {
+                write!(f, "invalid git reference {reference:?}: {detail}")
+            }
         }
     }
 }
@@ -1612,12 +1656,15 @@ impl std::error::Error for AppError {
             | Self::ClaimNotActive { .. }
             | Self::SourceKindMismatch { .. }
             | Self::InvalidStoredFragment { .. }
+            | Self::TaskRetired { .. }
             | Self::StaleCitations { .. }
             | Self::ConcurrentModification { .. }
             | Self::ForeignOutput { .. }
             | Self::InvalidServerUrl { .. }
             | Self::BlankAssembleMetadata { .. }
-            | Self::OutputExists { .. } => None,
+            | Self::OutputExists { .. }
+            | Self::RefreshBaseMissing { .. }
+            | Self::InvalidGitRef { .. } => None,
             Self::RegisterRoute(err) => Some(err),
             Self::Probe(err) => Some(err),
             Self::ProbeRun(err) => Some(err),
@@ -2917,6 +2964,10 @@ impl App {
     /// fragment's `task_id`); only the completed task lease belongs to the
     /// requeue task. If no matching claimed task exists the submission fails
     /// with [`AppError::TaskNotClaimed`] before any verification or mutation.
+    /// A canonical task retired by `nasca refresh` (`excluded` with reason
+    /// `removed_since`) is refused with [`AppError::TaskRetired`] before
+    /// claim resolution, so a claimed requeue row cannot resurrect a target
+    /// that no longer exists in source.
     ///
     /// # Source-kind authority
     ///
@@ -3032,6 +3083,16 @@ impl App {
                         fragment_kind.as_str()
                     ),
                 }));
+            }
+            // A retired target no longer exists in source: refuse before claim
+            // resolution so an in-flight requeue submission cannot resurrect it.
+            if canonical.status == TaskStatus::Excluded
+                && task_excluded_reason(&canonical).as_deref() == Some(REASON_REMOVED_SINCE)
+            {
+                return Err(AppError::TaskRetired {
+                    task_id: task_id.clone(),
+                    reason: REASON_REMOVED_SINCE.to_owned(),
+                });
             }
             let canonical_claimed = canonical.status == TaskStatus::Claimed
                 && canonical.claim_id.as_deref() == Some(claim_id);
@@ -4394,8 +4455,9 @@ impl App {
                     TaskStatus::Claimed => coverage.claimed += 1,
                     TaskStatus::Excluded => {
                         coverage.excluded += 1;
-                        let reason =
-                            task_requeue_reason(task).unwrap_or_else(|| "unknown".to_owned());
+                        let reason = task_excluded_reason(task)
+                            .or_else(|| task_requeue_reason(task))
+                            .unwrap_or_else(|| "unknown".to_owned());
                         *coverage.excluded_reasons.entry(reason).or_default() += 1;
                     }
                 },
@@ -4422,13 +4484,21 @@ impl App {
 
         let mut by_element_kind = BTreeMap::new();
         let mut by_drop_reason = BTreeMap::new();
+        // `refresh` appends retirement audit rows for removed routes/schemas
+        // with reason `removed_since`. They are not citation-gate drops, so
+        // they stay out of the drop rate (the retirement reason is reported
+        // through task coverage and `RefreshSummary` instead).
+        let mut dropped = 0usize;
         for drop in &drops {
+            if drop.drop_reason == REASON_REMOVED_SINCE {
+                continue;
+            }
+            dropped += 1;
             *by_element_kind
                 .entry(drop.element_kind.clone())
                 .or_default() += 1;
             *by_drop_reason.entry(drop.drop_reason.clone()).or_default() += 1;
         }
-        let dropped = drops.len();
         let proposed = kept_total + dropped;
         let drop_rate = DropRate {
             dropped,
@@ -6039,6 +6109,8 @@ struct RowReverifyOutcome {
     fragment: DraftFragment,
     evidence: FragmentEvidence,
     changed: bool,
+    /// Kept elements relocated to a new line range in the same file.
+    relocated: usize,
     stale: Vec<StaleCitation>,
 }
 
@@ -6402,6 +6474,7 @@ fn reverify_rows(
                 fragment,
                 evidence,
                 changed: false,
+                relocated: 0,
                 stale: Vec::new(),
             });
             continue;
@@ -6433,6 +6506,7 @@ fn reverify_rows(
         let mut kept_slots: Vec<Option<KeptElementRecord>> = vec![None; original_count];
         let mut stale_slots: Vec<Option<StaleCitation>> = vec![None; original_count];
         let mut resets = Vec::new();
+        let mut relocated_count = 0usize;
         let mut structural_surviving: BTreeSet<String> = BTreeSet::new();
         let invalid_kind = |record: &KeptElementRecord| AppError::InvalidStoredFragment {
             task_id: row.task_id.clone(),
@@ -6501,6 +6575,7 @@ fn reverify_rows(
             if let Some(new_citation) = relocated {
                 let mut updated = record.clone();
                 updated.citation = Some(new_citation.clone());
+                relocated_count += 1;
                 let previous_evidence = updated.evidence.clone();
                 if previous_evidence.starts_with("observed:") {
                     updated.evidence = Evidence::Cited.as_str();
@@ -6573,6 +6648,7 @@ fn reverify_rows(
             fragment,
             evidence,
             changed,
+            relocated: relocated_count,
             stale,
         });
     }
@@ -7939,6 +8015,12 @@ thread_local! {
     /// commit a concurrent assemble metadata update deterministically.
     static BEFORE_INIT_META_TX_HOOK:
         std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Test-only seam invoked after each refresh plan is computed (outside the
+    /// write transaction) so tests can commit a concurrent change and verify
+    /// the optimistic apply detects it and retries or gives up. Unlike the
+    /// assembly hook it runs on every attempt.
+    static AFTER_REFRESH_PLAN_HOOK:
+        std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -7969,6 +8051,29 @@ fn run_before_init_meta_tx_hook() {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+#[cfg(test)]
+fn set_after_refresh_plan_hook(hook: impl FnMut() + 'static) {
+    AFTER_REFRESH_PLAN_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn run_after_refresh_plan_hook() {
+    AFTER_REFRESH_PLAN_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+fn clear_after_refresh_plan_hook() {
+    AFTER_REFRESH_PLAN_HOOK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
 }
 
 /// Prune a stored draft down to the elements that passed the citation gate,
@@ -8758,6 +8863,1307 @@ fn build_exclusion_task(
     Ok(task)
 }
 
+// ---------------------------------------------------------------------------
+// Incremental contract maintenance: `nasca refresh` (issue #105)
+// ---------------------------------------------------------------------------
+
+/// Stable exclusion reason recorded when `nasca refresh` retires a route or
+/// schema that no longer appears in the discovered source.
+pub const REASON_REMOVED_SINCE: &str = "removed_since";
+
+/// Requeue reason recorded when a task's discovered source shape changed
+/// (a declaration was renamed, a field added, a handler signature changed).
+pub const REASON_SOURCE_CHANGED: &str = "source_changed";
+
+/// Requeue reason recorded when a route depends on a schema that changed or
+/// disappeared (shared DTO fan-out).
+pub const REASON_DEPENDENCY_CHANGED: &str = "dependency_changed";
+
+/// Options for [`App::refresh`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RefreshOptions {
+    /// Git reference to diff against. Defaults to the workspace pin
+    /// (`meta.git_commit`); refresh fails when neither is available.
+    pub since: Option<String>,
+    /// Raw `--include` glob patterns, matching `nasca discover`.
+    pub includes: Vec<String>,
+    /// Scan test code as API surface, matching `nasca discover`.
+    pub include_tests: bool,
+    /// Schema reachability selection, matching `nasca discover`.
+    pub schemas: SchemaSelection,
+    /// Compute the full summary without mutating the store or the pin.
+    pub dry_run: bool,
+    /// Move the workspace pin (`meta.git_commit`) to `HEAD` after a
+    /// successful refresh.
+    pub repin: bool,
+}
+
+impl RefreshOptions {
+    /// Default refresh: diff against the workspace pin, production code only,
+    /// reachable schemas, mutating, keeping the pin.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Diff against an explicit git reference instead of the workspace pin.
+    #[must_use]
+    pub fn with_since(mut self, since: impl Into<String>) -> Self {
+        self.since = Some(since.into());
+        self
+    }
+
+    /// Restrict adapter scanning with raw `--include` glob patterns.
+    #[must_use]
+    pub fn with_includes(mut self, includes: Vec<String>) -> Self {
+        self.includes = includes;
+        self
+    }
+
+    /// Scan test code as API surface.
+    #[must_use]
+    pub fn with_include_tests(mut self, include_tests: bool) -> Self {
+        self.include_tests = include_tests;
+        self
+    }
+
+    /// Schema reachability selection.
+    #[must_use]
+    pub fn with_schemas(mut self, schemas: SchemaSelection) -> Self {
+        self.schemas = schemas;
+        self
+    }
+
+    /// Report the summary without mutating the workspace.
+    #[must_use]
+    pub fn with_dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
+
+    /// Move the workspace pin to `HEAD` after a successful refresh.
+    #[must_use]
+    pub fn with_repin(mut self, repin: bool) -> Self {
+        self.repin = repin;
+        self
+    }
+}
+
+/// Structured result of [`App::refresh`] / `nasca refresh` / `nasca_refresh`.
+///
+/// Every field is computed for dry runs too, except that `repinned` is only
+/// true when the pin actually moved (never in a dry run).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshSummary {
+    /// Git reference the diff was taken against (as supplied, or the pin).
+    pub since: String,
+    /// Resolved commit of [`Self::since`].
+    pub since_commit: String,
+    /// Current git `HEAD`.
+    pub head: String,
+    /// Workspace pin before the refresh (`meta.git_commit`, empty when none).
+    pub pinned_commit: String,
+    /// Whether the workspace pin was moved to `head` by this run. Never true
+    /// in a dry run, and false when `tasks_skipped_claimed` is non-empty so a
+    /// leased task's change is never made permanent by re-pinning past it.
+    pub repinned: bool,
+    /// Whether the run was a dry run (no store or pin mutation).
+    pub dry_run: bool,
+    /// Changed repository-relative paths between `since_commit` and the
+    /// working tree (renames list both paths), plus untracked files.
+    pub changed_files: Vec<String>,
+    /// Newly discovered route target keys (`METHOD /path`).
+    pub new_routes: Vec<String>,
+    /// Route target keys retired because discovery no longer finds them.
+    pub removed_routes: Vec<String>,
+    /// Newly discovered schema names.
+    pub new_schemas: Vec<String>,
+    /// Schema names retired because discovery no longer finds them.
+    pub removed_schemas: Vec<String>,
+    /// Existing schema names whose source files changed.
+    pub changed_schemas: Vec<String>,
+    /// Stored kept elements whose citations no longer verify.
+    pub invalidated_citations: usize,
+    /// Stored kept elements relocated to a new line range (not requeued).
+    pub relocated_citations: usize,
+    /// Verified operations (fragment rows) not affected by the change set.
+    pub unaffected_operations: usize,
+    /// Requeue task ids created or refreshed for agent review.
+    pub tasks_requeued: Vec<String>,
+    /// Canonical task ids newly enqueued (new sources or resurrected rows).
+    pub tasks_enqueued: Vec<String>,
+    /// Canonical task ids retired from the spec with reason `removed_since`.
+    pub tasks_removed: Vec<String>,
+    /// Task ids left untouched because an active lease holds them.
+    pub tasks_skipped_claimed: Vec<String>,
+    /// Exact stale-citation details behind [`Self::invalidated_citations`].
+    pub stale_elements: Vec<StaleCitation>,
+}
+
+/// Immutable inputs of one refresh run (git state plus a full re-discovery),
+/// shared by every transactional apply attempt.
+struct RefreshInputs {
+    repo_root: PathBuf,
+    since: String,
+    since_commit: String,
+    head: String,
+    pinned_commit: String,
+    changed_files: BTreeSet<String>,
+    schema_tasks: Vec<Task>,
+    route_tasks: Vec<Task>,
+    exclusion_tasks: Vec<Task>,
+    cleared_parked_payloads: BTreeMap<String, Task>,
+    discovered_payloads: BTreeMap<String, TaskPayload>,
+}
+
+/// One route/schema retired because discovery no longer finds it.
+struct RetiredTask {
+    task: Task,
+    /// Kept elements of the verified fragment, appended to `drops` with
+    /// reason `removed_since` before the row is deleted.
+    retired_elements: Vec<KeptElementRecord>,
+    /// Existing `requeue:<target_key>` row to mark excluded.
+    requeue_task_id: Option<String>,
+}
+
+/// Store-derived plan for one refresh apply attempt.
+struct RefreshPlan {
+    snapshot_rows: Vec<VerifiedFragment>,
+    snapshot_meta: Option<Meta>,
+    snapshot_tasks: BTreeMap<String, Task>,
+    touched_task_ids: BTreeSet<String>,
+    report: ReverifyReport,
+    extra_requeues: Vec<Task>,
+    retired: Vec<RetiredTask>,
+    requeue_cleanup: BTreeSet<String>,
+    meta_after: Option<Meta>,
+    summary: RefreshSummary,
+}
+
+impl App {
+    /// Incrementally reconcile the workspace with source changes since a git
+    /// reference (issue #105).
+    ///
+    /// The run combines:
+    ///
+    /// 1. **Git diff** of `since` (default: the workspace pin
+    ///    `meta.git_commit`) against the working tree, including untracked
+    ///    files and listing renames as both paths.
+    /// 2. **Full re-discovery**, exactly like `nasca discover` (same include
+    ///    globs, test-code switch, and schema reachability). Routes and
+    ///    schemas that no longer exist are retired: their canonical task
+    ///    becomes `excluded` with the recorded reason `removed_since`, their
+    ///    kept elements are appended to the append-only `drops` audit trail
+    ///    with the same reason, and the verified fragment row is deleted so
+    ///    the retired operation cannot reach the assembled spec. Newly
+    ///    discovered routes/schemas are enqueued as pending (unreachable
+    ///    schemas stay parked as `excluded` / `unreachable_schema`).
+    /// 3. **Citation re-verification** of only the affected stored fragments
+    ///    (citations from kept elements, earlier drops, and task payload
+    ///    source spans intersecting the changed files). Relocated citations
+    ///    are updated in place and are *not* requeued; stale elements are
+    ///    dropped and their tasks requeued exactly like `nasca assemble`.
+    /// 4. **Dependency fan-out**: a removed or shape-changed schema (and any
+    ///    schema whose citations went stale) requeues every route that
+    ///    references it through `schema_index`, nearby schema spans, or
+    ///    handler schema seeds (a shared DTO change reaches every dependent
+    ///    operation). Tasks whose discovered shape changed are requeued with
+    ///    `source_changed`; dependency requeues use `dependency_changed`.
+    ///
+    /// **Leases are respected:** a canonical or requeue task currently
+    /// claimed under an unexpired lease is left untouched (status, lease, and
+    /// payload) and reported in [`RefreshSummary::tasks_skipped_claimed`].
+    /// A leased canonical route still gets its separate
+    /// `requeue:<target>` row when that row is unleased, so the fan-out
+    /// signal is not lost. Expired claims are treated as reclaimable.
+    ///
+    /// Mutations run in one short `IMMEDIATE` transaction that revalidates
+    /// the fragment-row, touched-task, and `meta` snapshots (retrying from a
+    /// fresh snapshot, bounded, like [`App::assemble_into_with_options`]);
+    /// git, adapter discovery, source reads, and re-verification run outside
+    /// the write lock. With `options.dry_run` nothing is written. With
+    /// `options.repin` the workspace pin moves to `HEAD` in the same
+    /// transaction, but only when nothing was skipped under an active lease;
+    /// without it the pin is left alone (matching `nasca init`'s drift
+    /// behavior).
+    pub fn refresh(&self, options: &RefreshOptions) -> Result<RefreshSummary, AppError> {
+        const MAX_ATTEMPTS: usize = 3;
+        let repo_root = self
+            .repo_root
+            .clone()
+            .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?;
+        let store = self.require_store()?;
+        let initial_meta = store.get_meta()?;
+        let pinned_commit = initial_meta
+            .as_ref()
+            .map(|meta| meta.git_commit.clone())
+            .unwrap_or_default();
+        let since = match options.since.as_deref() {
+            Some(raw) if raw.trim().is_empty() => {
+                return Err(AppError::InvalidGitRef {
+                    reference: raw.to_owned(),
+                    detail: "empty git reference".to_owned(),
+                });
+            }
+            Some(raw) => raw.to_owned(),
+            None => (!pinned_commit.is_empty())
+                .then(|| pinned_commit.clone())
+                .ok_or_else(|| AppError::RefreshBaseMissing {
+                    repo_root: repo_root.clone(),
+                })?,
+        };
+        let head = git_head(&repo_root);
+        if head.is_empty() {
+            return Err(AppError::InvalidGitRef {
+                reference: since,
+                detail: format!(
+                    "{} has no git HEAD (not a work tree, or no commits yet)",
+                    repo_root.display()
+                ),
+            });
+        }
+        let since_commit = resolve_git_commit(&repo_root, &since)?;
+        let changed_files = changed_files_for_refresh(&repo_root, &since_commit)?;
+
+        let patterns = parse_include_patterns(&options.includes)?;
+        let registry = AdapterRegistry::with_builtin_adapters();
+        let discovery = registry.discover_with_options(
+            &repo_root,
+            &patterns,
+            DiscoverOptions::new()
+                .with_include_tests(options.include_tests)
+                .with_schemas(options.schemas),
+        )?;
+        let schema_index = schema_index_from_verified_fragments(&store.list_verified_fragments()?);
+        let schema_inputs = schema_inputs_from_discovery(&discovery);
+        let route_inputs = route_inputs_from_discovery(&discovery);
+        let route_tasks = build_route_tasks(&route_inputs, &schema_index)?;
+        let (reachable_names, _, _) = schema_reachability(&discovery, options.schemas);
+        let (schema_tasks, cleared_parked_payloads) =
+            build_refresh_schema_tasks(&schema_inputs, &schema_index, &reachable_names)?;
+        let exclusion_tasks = discovery
+            .exclusions
+            .iter()
+            .filter(|exclusion| !exclusion.is_test_code())
+            .map(build_exclusion_task)
+            .collect::<Result<Vec<_>, PayloadError>>()?;
+        let mut discovered_payloads = BTreeMap::new();
+        for task in schema_tasks.iter().chain(route_tasks.iter()) {
+            if let Some(raw) = task.payload_json.as_deref()
+                && let Ok(payload) = TaskPayload::from_json(raw)
+            {
+                discovered_payloads.insert(task.id.clone(), payload);
+            }
+        }
+        let inputs = RefreshInputs {
+            repo_root,
+            since,
+            since_commit,
+            head,
+            pinned_commit,
+            changed_files,
+            schema_tasks,
+            route_tasks,
+            exclusion_tasks,
+            cleared_parked_payloads,
+            discovered_payloads,
+        };
+
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            let plan = plan_refresh(store, &inputs, options)?;
+            #[cfg(test)]
+            run_after_refresh_plan_hook();
+            if options.dry_run {
+                return Ok(plan.summary);
+            }
+            let store_path = store.path().to_path_buf();
+            let mut writer = Store::open(&store_path)?;
+            let now = format_timestamp(unix_now());
+            match writer.with_transaction(|tx| apply_refresh_plan_tx(tx, &inputs, &plan, &now)) {
+                Ok(ApplyAssemblyOutcome::Applied) => return Ok(plan.summary),
+                Ok(ApplyAssemblyOutcome::Conflict) if attempts < MAX_ATTEMPTS => continue,
+                Ok(ApplyAssemblyOutcome::Conflict) => {
+                    return Err(AppError::ConcurrentModification {
+                        attempts,
+                        detail: format!(
+                            "stored fragment rows, tasks, or workspace metadata changed \
+                             concurrently during all {attempts} refresh attempt(s); no \
+                             updates were applied - retry refresh"
+                        ),
+                    });
+                }
+                Err(err) => return Err(AppError::from(err)),
+            }
+        }
+    }
+}
+
+/// Build schema tasks exactly like `discover`, including reachability
+/// parking, and return the payload variants used when a completed/claimed
+/// parked schema must not receive an `unreachable_schema` reason.
+fn build_refresh_schema_tasks(
+    schema_inputs: &[SchemaTaskInput],
+    schema_index: &[SchemaIndexEntry],
+    reachable_names: &BTreeSet<String>,
+) -> Result<(Vec<Task>, BTreeMap<String, Task>), PayloadError> {
+    let mut schema_tasks = Vec::with_capacity(schema_inputs.len());
+    let mut cleared_parked_payloads = BTreeMap::new();
+    for input in schema_inputs {
+        let parked = !reachable_names.contains(&input.name);
+        let task = build_schema_task_with_exclusion(
+            input,
+            schema_index,
+            parked.then_some(REASON_UNREACHABLE_SCHEMA),
+        )?;
+        if task.status == TaskStatus::Excluded
+            && let Some(raw) = task.payload_json.as_deref()
+            && let TaskPayload::Schema(mut payload) = TaskPayload::from_json(raw)?
+        {
+            payload.excluded_reason = None;
+            let mut cleared = task.clone();
+            cleared.payload_json = Some(TaskPayload::Schema(payload).to_json()?);
+            cleared_parked_payloads.insert(task.id.clone(), cleared);
+        }
+        schema_tasks.push(task);
+    }
+    Ok((schema_tasks, cleared_parked_payloads))
+}
+
+/// Resolve a git reference to a commit, rejecting empty or option-looking
+/// references and reporting git's own failure detail.
+fn resolve_git_commit(repo_root: &Path, reference: &str) -> Result<String, AppError> {
+    let invalid = |detail: String| AppError::InvalidGitRef {
+        reference: reference.to_owned(),
+        detail,
+    };
+    if reference.trim().is_empty() {
+        return Err(invalid("empty git reference".to_owned()));
+    }
+    if reference.starts_with('-')
+        || reference
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(invalid(
+            "git reference must not start with '-' or contain whitespace/control characters"
+                .to_owned(),
+        ));
+    }
+    let output = git_command(repo_root)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{reference}^{{commit}}"),
+        ])
+        .output()
+        .map_err(|err| invalid(format!("could not run git: {err}")))?;
+    if !output.status.success() {
+        return Err(invalid(format!("{reference} does not name a commit")));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Changed paths between `base` and the working tree plus untracked files.
+///
+/// The repository root must be the git work-tree top level so paths match the
+/// repo-relative spellings stored in tasks and fragments. `--no-renames`
+/// lists both sides of a rename, so a citation to either path is detected.
+fn changed_files_for_refresh(repo_root: &Path, base: &str) -> Result<BTreeSet<String>, AppError> {
+    let invalid = |detail: String| AppError::InvalidGitRef {
+        reference: base.to_owned(),
+        detail,
+    };
+    let top = run_git_output(repo_root, &["rev-parse", "--show-toplevel"])
+        .ok_or_else(|| invalid("git rev-parse --show-toplevel failed".to_owned()))?;
+    let top = fs::canonicalize(top.trim())?;
+    let root = fs::canonicalize(repo_root)?;
+    if top != root {
+        return Err(invalid(format!(
+            "{} is not the git work-tree root ({})",
+            root.display(),
+            top.display()
+        )));
+    }
+    let diff = run_git_output(
+        repo_root,
+        &["diff", "--no-renames", "--name-only", "-z", base],
+    )
+    .ok_or_else(|| invalid("git diff failed".to_owned()))?;
+    let mut changed: BTreeSet<String> = diff
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let untracked = run_git_output(
+        repo_root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    .ok_or_else(|| invalid("git ls-files failed".to_owned()))?;
+    changed.extend(
+        untracked
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned),
+    );
+    Ok(changed)
+}
+
+/// Whether a task (canonical or requeue) is claimed under an unexpired lease.
+fn task_claim_active(task: Option<&Task>, now_secs: i64) -> bool {
+    task.is_some_and(|task| {
+        task.status == TaskStatus::Claimed
+            && task
+                .claimed_at
+                .as_deref()
+                .and_then(parse_timestamp)
+                .is_some_and(|at| at.saturating_add(task.lease_secs) > now_secs)
+    })
+}
+
+/// Stable exclusion reason of a canonical schema/route task payload.
+fn task_excluded_reason(task: &Task) -> Option<String> {
+    let raw = task.payload_json.as_deref()?;
+    match TaskPayload::from_json(raw).ok()? {
+        TaskPayload::Schema(payload) => payload.excluded_reason,
+        TaskPayload::Route(payload) => payload.excluded_reason,
+        TaskPayload::Requeue(_) => None,
+    }
+}
+
+/// Every source file a task payload cites or describes.
+fn payload_source_files(payload: &TaskPayload) -> BTreeSet<String> {
+    let spans = payload.source_spans();
+    let mut files = BTreeSet::new();
+    for span in [
+        spans.route_span.as_ref(),
+        spans.handler_span.as_ref(),
+        spans.declaration_span.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        files.insert(span.file.clone());
+    }
+    for span in spans.property_spans.values() {
+        files.insert(span.file.clone());
+    }
+    for span in spans.nearby_schema_spans.values() {
+        files.insert(span.file.clone());
+    }
+    files
+}
+
+/// Citation files of one stored fragment plus its earlier drops.
+fn row_citation_files(
+    row: &VerifiedFragment,
+    drops: &[DropRecord],
+) -> Result<BTreeSet<String>, AppError> {
+    let mut files = BTreeSet::new();
+    let evidence: FragmentEvidence = serde_json::from_str(&row.evidence_json).map_err(|err| {
+        AppError::InvalidStoredFragment {
+            task_id: row.task_id.clone(),
+            reason: format!("evidence_json: {err}"),
+        }
+    })?;
+    for kept in &evidence.kept {
+        if let Some(citation) = &kept.citation {
+            files.insert(citation.file.clone());
+        }
+    }
+    for drop in drops.iter().filter(|drop| drop.task_id == row.task_id) {
+        if let Ok(Some(citation)) = serde_json::from_str::<Option<Citation>>(&drop.citation_json) {
+            files.insert(citation.file);
+        }
+    }
+    Ok(files)
+}
+
+/// Shape-relevant description of a task payload.
+///
+/// Line numbers are deliberately excluded: a declaration that only moved is
+/// relocated by re-verification instead of being requeued. Snippets, names,
+/// property sets, and discovery metadata are included, so semantic changes
+/// (renamed field, added property, changed handler signature, changed mount
+/// prefix) produce a different shape.
+fn payload_shape(payload: &TaskPayload) -> Vec<String> {
+    fn span_shape(span: &SourceSpan) -> String {
+        format!("{}::{}", span.file, span.snippet)
+    }
+    match payload {
+        TaskPayload::Schema(schema) => {
+            let mut shape = vec![
+                format!("schema:{}", schema.schema_name),
+                format!("source:{}", schema.source_kind.as_str()),
+                format!("discovery:{}", schema.discovery_source.as_str()),
+            ];
+            if let Some(span) = &schema.source_spans.declaration_span {
+                shape.push(format!("declaration:{}", span_shape(span)));
+            }
+            for (name, span) in &schema.source_spans.property_spans {
+                shape.push(format!("property:{name}:{}", span_shape(span)));
+            }
+            for (name, meta) in &schema.source_spans.property_metadata {
+                shape.push(format!(
+                    "metadata:{name}:{}",
+                    serde_json::to_string(meta).unwrap_or_default()
+                ));
+            }
+            shape
+        }
+        TaskPayload::Route(route) => {
+            let mut shape = vec![
+                format!("route:{} {}", route.method.as_str(), route.path),
+                format!("transport:{}", route.transport.as_str()),
+                format!("discovery:{}", route.discovery_source.as_str()),
+                format!("view:{}", route.view_name.as_deref().unwrap_or("")),
+                format!("seeds:{}", route.schema_seeds.join(",")),
+                format!("seed-unknown:{:?}", route.schema_seed_unknown),
+            ];
+            for (name, constraint) in &route.path_constraints {
+                shape.push(format!("constraint:{name}:{constraint}"));
+            }
+            if let Some(span) = &route.source_spans.route_span {
+                shape.push(format!("operation:{}", span_shape(span)));
+            }
+            if let Some(span) = &route.source_spans.handler_span {
+                shape.push(format!("handler:{}", span_shape(span)));
+            }
+            for (name, span) in &route.source_spans.nearby_schema_spans {
+                shape.push(format!("nearby:{name}:{}", span_shape(span)));
+            }
+            shape
+        }
+        TaskPayload::Requeue(_) => Vec::new(),
+    }
+}
+
+/// Build a `requeue:<target_key>` task for a canonical task, carrying the
+/// canonical source spans/schema index and (for dependency fan-out) the
+/// schema task id that triggered it.
+fn build_refresh_requeue_task(
+    canonical: &Task,
+    reason: &str,
+    dependency: Option<&str>,
+) -> Result<Task, AppError> {
+    let requeue_task_id = format!("requeue:{}", canonical.target_key);
+    let mut payload = RequeuePayload::new(
+        requeue_task_id.clone(),
+        canonical.target_key.clone(),
+        reason.to_owned(),
+    );
+    payload.canonical_task_id = Some(canonical.id.clone());
+    payload.canonical_kind = Some(canonical.kind.as_str().to_owned());
+    if let Some(raw) = canonical.payload_json.as_deref()
+        && let Ok(parsed) = TaskPayload::from_json(raw)
+    {
+        if let TaskPayload::Schema(schema) = &parsed {
+            payload = payload.with_source_kind(schema.source_kind);
+        }
+        payload.source_spans = parsed.source_spans().clone();
+        payload.schema_index = parsed.schema_index().to_vec();
+    }
+    if let Some(dependency) = dependency {
+        payload.pointer = Some(format!(
+            "/components/schemas/{}",
+            dependency.strip_prefix("schema:").unwrap_or(dependency)
+        ));
+        payload.element_kind = Some(ElementKind::RequestField.as_str().to_owned());
+        payload.expected = Some(dependency.to_owned());
+    }
+    let mut task = Task::pending(
+        requeue_task_id,
+        TaskKind::Requeue,
+        canonical.target_key.clone(),
+    );
+    task.transport = canonical.transport.clone();
+    task.discovery_source = canonical.discovery_source.clone();
+    task.payload_json = Some(
+        TaskPayload::Requeue(payload)
+            .to_json()
+            .map_err(AppError::from)?,
+    );
+    Ok(task)
+}
+
+/// Build one refresh plan from a store snapshot: discovery diff, affected
+/// fragments, re-verification, dependency fan-out, retirement, and summary.
+fn plan_refresh(
+    store: &Store,
+    inputs: &RefreshInputs,
+    options: &RefreshOptions,
+) -> Result<RefreshPlan, AppError> {
+    let now_secs = unix_now();
+    let snapshot_rows = store.list_verified_fragments()?;
+    let snapshot_tasks = store.list_tasks(None, None)?;
+    let drops = store.list_drops()?;
+    let snapshot_meta = store.get_meta()?;
+    let tasks_by_id: BTreeMap<String, Task> = snapshot_tasks
+        .iter()
+        .map(|task| (task.id.clone(), task.clone()))
+        .collect();
+    let changed_files = &inputs.changed_files;
+
+    // -- Discovery diff: routes/schemas that disappeared --------------------
+    let discovered_schema_ids: BTreeSet<&str> = inputs
+        .schema_tasks
+        .iter()
+        .map(|task| task.id.as_str())
+        .collect();
+    let discovered_route_ids: BTreeSet<&str> = inputs
+        .route_tasks
+        .iter()
+        .map(|task| task.id.as_str())
+        .collect();
+    let mut removed_ids: BTreeSet<String> = BTreeSet::new();
+    for task in &snapshot_tasks {
+        let removed = match task.kind {
+            TaskKind::Schema => !discovered_schema_ids.contains(task.id.as_str()),
+            TaskKind::Route => {
+                task.discovery_source.as_deref() != Some(DiscoverySource::AgentRegistered.as_str())
+                    && !discovered_route_ids.contains(task.id.as_str())
+            }
+            TaskKind::Requeue => false,
+        };
+        if removed {
+            removed_ids.insert(task.id.clone());
+        }
+    }
+    let removed_schema_names: BTreeSet<String> = removed_ids
+        .iter()
+        .filter_map(|id| id.strip_prefix("schema:").map(str::to_owned))
+        .collect();
+
+    // -- Changed schema set: discovery spans + stored rows/payloads --------
+    let mut schema_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for schema in &inputs.schema_tasks {
+        let files = schema_files.entry(schema.target_key.clone()).or_default();
+        if let Some(raw) = schema.payload_json.as_deref()
+            && let Ok(payload) = TaskPayload::from_json(raw)
+        {
+            files.extend(payload_source_files(&payload));
+        }
+    }
+    for task in &snapshot_tasks {
+        if task.kind != TaskKind::Schema {
+            continue;
+        }
+        let files = schema_files.entry(task.target_key.clone()).or_default();
+        if let Some(raw) = task.payload_json.as_deref()
+            && let Ok(payload) = TaskPayload::from_json(raw)
+        {
+            files.extend(payload_source_files(&payload));
+        }
+    }
+    for row in &snapshot_rows {
+        if row.kind != TaskKind::Schema.as_str() {
+            continue;
+        }
+        let files = schema_files.entry(row.target_key.clone()).or_default();
+        files.extend(row_citation_files(row, &drops)?);
+    }
+    let changed_schema_names: BTreeSet<String> = schema_files
+        .iter()
+        .filter(|(_, files)| files.iter().any(|file| changed_files.contains(file)))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let removed_schema_ids: BTreeSet<String> = removed_schema_names
+        .iter()
+        .map(|name| format!("schema:{name}"))
+        .collect();
+    let changed_schema_ids: BTreeSet<String> = changed_schema_names
+        .iter()
+        .filter(|name| !removed_schema_names.contains(*name))
+        .map(|name| format!("schema:{name}"))
+        .filter(|id| tasks_by_id.contains_key(id))
+        .collect();
+    // Schemas whose discovered shape differs from the stored task payload
+    // (renamed field, changed type, added property, ...). Line-only moves do
+    // not count: `payload_shape` ignores line numbers so a moved declaration
+    // is relocated instead of fanned out.
+    let mut shape_changed_schema_ids: BTreeSet<String> = BTreeSet::new();
+    for task in &snapshot_tasks {
+        if task.kind != TaskKind::Schema {
+            continue;
+        }
+        let (Some(raw), Some(fresh)) = (
+            task.payload_json.as_deref(),
+            inputs.discovered_payloads.get(&task.id),
+        ) else {
+            continue;
+        };
+        let Ok(stored) = TaskPayload::from_json(raw) else {
+            continue;
+        };
+        if payload_shape(&stored) != payload_shape(fresh) {
+            shape_changed_schema_ids.insert(task.id.clone());
+        }
+    }
+
+    // -- Route dependencies on schemas -------------------------------------
+    let mut route_dependencies: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for task in &snapshot_tasks {
+        if task.kind != TaskKind::Route {
+            continue;
+        }
+        let Some(raw) = task.payload_json.as_deref() else {
+            continue;
+        };
+        let Ok(TaskPayload::Route(payload)) = TaskPayload::from_json(raw) else {
+            continue;
+        };
+        let mut deps = BTreeSet::new();
+        for entry in &payload.schema_index {
+            if let Some(task_id) = &entry.task_id {
+                deps.insert(task_id.clone());
+            }
+        }
+        for name in payload.source_spans.nearby_schema_spans.keys() {
+            deps.insert(format!("schema:{name}"));
+        }
+        for seed in &payload.schema_seeds {
+            deps.insert(format!("schema:{seed}"));
+        }
+        route_dependencies.insert(task.id.clone(), deps);
+    }
+    // Routes whose fragment citations must be re-checked because a schema
+    // they depend on changed on disk (or disappeared). This is deliberately
+    // broader than the requeue seeds below: a moved declaration is re-checked
+    // and relocated, not requeued.
+    let dependency_seeds: BTreeSet<String> = changed_schema_ids
+        .iter()
+        .chain(removed_schema_ids.iter())
+        .cloned()
+        .collect();
+    let dependency_targets: BTreeMap<String, BTreeSet<String>> = route_dependencies
+        .iter()
+        .filter(|(route_id, _)| !removed_ids.contains(*route_id))
+        .filter_map(|(route_id, deps)| {
+            let hit: BTreeSet<String> = deps.intersection(&dependency_seeds).cloned().collect();
+            (!hit.is_empty()).then(|| (route_id.clone(), hit))
+        })
+        .collect();
+
+    // -- Affected tasks and fragments --------------------------------------
+    let mut affected_task_ids: BTreeSet<String> = dependency_targets.keys().cloned().collect();
+    affected_task_ids.extend(shape_changed_schema_ids.iter().cloned());
+    for task in &snapshot_tasks {
+        if task.kind == TaskKind::Requeue || removed_ids.contains(&task.id) {
+            continue;
+        }
+        if let Some(raw) = task.payload_json.as_deref()
+            && let Ok(payload) = TaskPayload::from_json(raw)
+            && payload_source_files(&payload)
+                .iter()
+                .any(|file| changed_files.contains(file))
+        {
+            affected_task_ids.insert(task.id.clone());
+        }
+    }
+    let mut skipped_claimed: BTreeSet<String> = BTreeSet::new();
+    let mut unaffected_operations = 0usize;
+    let mut affected_rows: Vec<VerifiedFragment> = Vec::new();
+    for row in &snapshot_rows {
+        if removed_ids.contains(&row.task_id) {
+            continue;
+        }
+        let by_dependency = dependency_targets.contains_key(&row.task_id);
+        let files = row_citation_files(row, &drops)?;
+        let touched = files
+            .iter()
+            .any(|file| changed_files.contains(file) || !inputs.repo_root.join(file).exists());
+        if !by_dependency && !touched {
+            unaffected_operations += 1;
+            continue;
+        }
+        affected_task_ids.insert(row.task_id.clone());
+        let requeue_id = format!("requeue:{}", row.target_key);
+        if task_claim_active(tasks_by_id.get(&row.task_id), now_secs) {
+            skipped_claimed.insert(row.task_id.clone());
+            continue;
+        }
+        if task_claim_active(tasks_by_id.get(&requeue_id), now_secs) {
+            skipped_claimed.insert(requeue_id);
+            continue;
+        }
+        affected_rows.push(row.clone());
+    }
+    for id in &affected_task_ids {
+        if removed_ids.contains(id) {
+            continue;
+        }
+        if task_claim_active(tasks_by_id.get(id), now_secs) {
+            skipped_claimed.insert(id.clone());
+        }
+    }
+
+    // -- Re-verify only the affected rows (relocation included) ------------
+    let context = ReverifyContext::new(&inputs.repo_root, &affected_rows)?;
+    let report = reverify_rows(
+        affected_rows,
+        &mut |task_id| store.get_task(task_id),
+        &context,
+    )?;
+    let mut requeued_ids: BTreeSet<String> =
+        report.verify.requeue_task_ids.iter().cloned().collect();
+    // A schema whose stored citations went stale is a dependency change even
+    // when re-discovery already refreshed its task shape (for example when
+    // `discover` ran between the source edit and this refresh): dependent
+    // routes must still be requeued.
+    let stale_schema_ids: BTreeSet<String> = report
+        .verify
+        .stale
+        .iter()
+        .map(|stale| stale.task_id.clone())
+        .filter(|id| id.starts_with("schema:"))
+        .collect();
+    let dependency_requeue_seeds: BTreeSet<String> = removed_schema_ids
+        .iter()
+        .chain(shape_changed_schema_ids.iter())
+        .chain(stale_schema_ids.iter())
+        .cloned()
+        .collect();
+    let dependency_requeue_targets: BTreeMap<String, BTreeSet<String>> = route_dependencies
+        .iter()
+        .filter(|(route_id, _)| !removed_ids.contains(*route_id))
+        .filter_map(|(route_id, deps)| {
+            // A pending route has never been drafted; re-discovery already
+            // refreshed its payload, so a requeue would be a redundant second
+            // pass. Done/claimed/excluded routes still need review.
+            let canonical = tasks_by_id.get(route_id)?;
+            if canonical.status == TaskStatus::Pending {
+                return None;
+            }
+            let hit: BTreeSet<String> = deps
+                .intersection(&dependency_requeue_seeds)
+                .cloned()
+                .collect();
+            (!hit.is_empty()).then(|| (route_id.clone(), hit))
+        })
+        .collect();
+
+    // -- Dependency fan-out and shape-change requeues ----------------------
+    let mut extra_requeues = Vec::new();
+    // Canonical tasks that already have a requeue in this run (stale or
+    // fan-out), so the shape check does not overwrite a more specific reason.
+    let mut requeued_canonical: BTreeSet<String> = report
+        .rows
+        .iter()
+        .filter(|row| !row.stale.is_empty())
+        .map(|row| row.row.task_id.clone())
+        .collect();
+    for (route_id, deps) in &dependency_requeue_targets {
+        let Some(canonical) = tasks_by_id.get(route_id) else {
+            continue;
+        };
+        // A leased canonical task is not touched, but the separate requeue row
+        // is still enqueued (unless that row itself is leased): the fan-out
+        // signal must not be lost just because an agent is mid-draft.
+        let requeue_id = format!("requeue:{}", canonical.target_key);
+        if requeued_ids.contains(&requeue_id) {
+            continue;
+        }
+        if task_claim_active(tasks_by_id.get(&requeue_id), now_secs) {
+            skipped_claimed.insert(requeue_id);
+            continue;
+        }
+        let task = build_refresh_requeue_task(
+            canonical,
+            REASON_DEPENDENCY_CHANGED,
+            deps.iter().next().map(String::as_str),
+        )?;
+        requeued_ids.insert(requeue_id);
+        requeued_canonical.insert(canonical.id.clone());
+        extra_requeues.push(task);
+    }
+    for id in &affected_task_ids {
+        if removed_ids.contains(id) || requeued_canonical.contains(id) {
+            continue;
+        }
+        let Some(canonical) = tasks_by_id.get(id) else {
+            continue;
+        };
+        if canonical.status == TaskStatus::Pending {
+            continue;
+        }
+        let (Some(raw), Some(fresh)) = (
+            canonical.payload_json.as_deref(),
+            inputs.discovered_payloads.get(id),
+        ) else {
+            continue;
+        };
+        let Ok(stored) = TaskPayload::from_json(raw) else {
+            continue;
+        };
+        if payload_shape(&stored) == payload_shape(fresh) {
+            continue;
+        }
+        let requeue_id = format!("requeue:{}", canonical.target_key);
+        if requeued_ids.contains(&requeue_id) {
+            continue;
+        }
+        if task_claim_active(tasks_by_id.get(&requeue_id), now_secs) {
+            skipped_claimed.insert(requeue_id);
+            continue;
+        }
+        let task = build_refresh_requeue_task(canonical, REASON_SOURCE_CHANGED, None)?;
+        requeued_ids.insert(requeue_id);
+        extra_requeues.push(task);
+    }
+
+    // -- Retire removed routes/schemas -------------------------------------
+    let mut retired = Vec::new();
+    // Requeue rows left behind by an already-retired target (for example an
+    // in-flight requeue that was claimed after the first refresh). They are
+    // excluded even when the canonical task needs no further retirement work.
+    let mut requeue_cleanup: BTreeSet<String> = BTreeSet::new();
+    for id in &removed_ids {
+        let task = tasks_by_id[id].clone();
+        let requeue_id = format!("requeue:{}", task.target_key);
+        if task_claim_active(Some(&task), now_secs) {
+            skipped_claimed.insert(id.clone());
+            if tasks_by_id.contains_key(&requeue_id) {
+                skipped_claimed.insert(requeue_id);
+            }
+            continue;
+        }
+        let requeue_task_id = match tasks_by_id.get(&requeue_id) {
+            Some(requeue) if task_claim_active(Some(requeue), now_secs) => {
+                skipped_claimed.insert(requeue_id);
+                None
+            }
+            Some(requeue) => Some(requeue.id.clone()),
+            None => None,
+        };
+        if let Some(requeue_id) = &requeue_task_id {
+            requeue_cleanup.insert(requeue_id.clone());
+        }
+        let row = snapshot_rows.iter().find(|row| row.task_id == *id);
+        let already_retired = task.status == TaskStatus::Excluded
+            && task_excluded_reason(&task).as_deref() == Some(REASON_REMOVED_SINCE)
+            && row.is_none();
+        if already_retired {
+            continue;
+        }
+        let retired_elements = match row {
+            Some(row) => {
+                serde_json::from_str::<FragmentEvidence>(&row.evidence_json)
+                    .map_err(|err| AppError::InvalidStoredFragment {
+                        task_id: row.task_id.clone(),
+                        reason: format!("evidence_json: {err}"),
+                    })?
+                    .kept
+            }
+            None => Vec::new(),
+        };
+        retired.push(RetiredTask {
+            task,
+            retired_elements,
+            requeue_task_id,
+        });
+    }
+
+    // -- New/resurrected tasks ---------------------------------------------
+    let mut enqueued_ids: BTreeSet<String> = BTreeSet::new();
+    for task in inputs.schema_tasks.iter().chain(inputs.route_tasks.iter()) {
+        match tasks_by_id.get(&task.id) {
+            None => {
+                enqueued_ids.insert(task.id.clone());
+            }
+            Some(existing) => {
+                let reason = task_excluded_reason(existing);
+                let resurrect = existing.status == TaskStatus::Excluded
+                    && (reason.as_deref() == Some(REASON_REMOVED_SINCE)
+                        || (task.kind == TaskKind::Schema
+                            && task.status == TaskStatus::Pending
+                            && reason.as_deref() == Some(REASON_UNREACHABLE_SCHEMA)));
+                if resurrect && task.status == TaskStatus::Pending {
+                    enqueued_ids.insert(task.id.clone());
+                }
+            }
+        }
+    }
+
+    // -- Summary -----------------------------------------------------------
+    let discovered_targets: BTreeMap<&str, &str> = inputs
+        .schema_tasks
+        .iter()
+        .chain(inputs.route_tasks.iter())
+        .map(|task| (task.id.as_str(), task.target_key.as_str()))
+        .collect();
+    let is_new_or_resurrected = |id: &String| match tasks_by_id.get(id) {
+        None => true,
+        Some(task) => task_excluded_reason(task).as_deref() == Some(REASON_REMOVED_SINCE),
+    };
+    let new_routes = enqueued_ids
+        .iter()
+        .filter(|id| id.starts_with("route:") && is_new_or_resurrected(id))
+        .filter_map(|id| {
+            discovered_targets
+                .get(id.as_str())
+                .map(|key| (*key).to_owned())
+        })
+        .collect();
+    let new_schemas = enqueued_ids
+        .iter()
+        .filter(|id| id.starts_with("schema:") && is_new_or_resurrected(id))
+        .filter_map(|id| {
+            discovered_targets
+                .get(id.as_str())
+                .map(|key| (*key).to_owned())
+        })
+        .collect();
+    let removed_routes = retired
+        .iter()
+        .filter(|retired| retired.task.kind == TaskKind::Route)
+        .map(|retired| retired.task.target_key.clone())
+        .collect();
+    let removed_schemas: Vec<String> = retired
+        .iter()
+        .filter(|retired| retired.task.kind == TaskKind::Schema)
+        .map(|retired| retired.task.target_key.clone())
+        .collect();
+    let changed_schemas: Vec<String> = changed_schema_names
+        .iter()
+        .filter(|name| {
+            tasks_by_id.contains_key(&format!("schema:{name}"))
+                && !removed_schema_names.contains(*name)
+        })
+        .cloned()
+        .collect();
+    let invalidated_citations = report.verify.stale.len();
+    let relocated_citations: usize = report.rows.iter().map(|row| row.relocated).sum();
+    let repinned = options.repin
+        && !options.dry_run
+        && inputs.pinned_commit != inputs.head
+        && skipped_claimed.is_empty();
+    let meta_after = if repinned {
+        Some(meta_with_repinned_commit(
+            &inputs.repo_root,
+            snapshot_meta.as_ref(),
+            &inputs.head,
+        )?)
+    } else {
+        None
+    };
+    let summary = RefreshSummary {
+        since: inputs.since.clone(),
+        since_commit: inputs.since_commit.clone(),
+        head: inputs.head.clone(),
+        pinned_commit: inputs.pinned_commit.clone(),
+        repinned,
+        dry_run: options.dry_run,
+        changed_files: changed_files.iter().cloned().collect(),
+        new_routes,
+        removed_routes,
+        new_schemas,
+        removed_schemas,
+        changed_schemas,
+        invalidated_citations,
+        relocated_citations,
+        unaffected_operations,
+        tasks_requeued: requeued_ids.iter().cloned().collect(),
+        tasks_enqueued: enqueued_ids.iter().cloned().collect(),
+        tasks_removed: retired
+            .iter()
+            .map(|retired| retired.task.id.clone())
+            .collect(),
+        tasks_skipped_claimed: skipped_claimed.iter().cloned().collect(),
+        stale_elements: report.verify.stale.clone(),
+    };
+
+    let mut touched_task_ids = enqueued_ids;
+    touched_task_ids.extend(requeued_ids);
+    touched_task_ids.extend(requeue_cleanup.iter().cloned());
+    touched_task_ids.extend(inputs.schema_tasks.iter().map(|task| task.id.clone()));
+    touched_task_ids.extend(inputs.route_tasks.iter().map(|task| task.id.clone()));
+    touched_task_ids.extend(inputs.exclusion_tasks.iter().map(|task| task.id.clone()));
+    for retired in &retired {
+        touched_task_ids.insert(retired.task.id.clone());
+        if let Some(requeue_id) = &retired.requeue_task_id {
+            touched_task_ids.insert(requeue_id.clone());
+        }
+    }
+    Ok(RefreshPlan {
+        snapshot_rows,
+        snapshot_meta,
+        snapshot_tasks: tasks_by_id,
+        touched_task_ids,
+        report,
+        extra_requeues,
+        retired,
+        requeue_cleanup,
+        meta_after,
+        summary,
+    })
+}
+
+/// Metadata row after `--repin`: preserve every other field, or create the row
+/// on a workspace that never ran `init`.
+fn meta_with_repinned_commit(
+    repo_root: &Path,
+    previous: Option<&Meta>,
+    commit: &str,
+) -> Result<Meta, AppError> {
+    let now = format_timestamp(unix_now());
+    match previous {
+        Some(meta) => Ok(Meta {
+            git_commit: commit.to_owned(),
+            ..meta.clone()
+        }),
+        None => {
+            let registry = AdapterRegistry::with_builtin_adapters();
+            let detected = registry.detect_all(repo_root);
+            Ok(Meta {
+                repo_path: repo_root.to_string_lossy().into_owned(),
+                git_commit: commit.to_owned(),
+                adapters_json: serde_json::to_string(&detected)?,
+                created_at: now,
+                spec_title: None,
+                spec_version: None,
+                servers_json: None,
+                emitted_outputs_json: None,
+            })
+        }
+    }
+}
+
+/// Apply one refresh plan inside the caller's `IMMEDIATE` transaction.
+///
+/// Revalidates the fragment-row, touched-task, and `meta` snapshots, then
+/// applies re-verification mutations, fan-out requeues, discovery
+/// reconciliation, retirement, and the optional re-pin. Database-only: no
+/// git, adapter, or source-file work happens under the write lock.
+fn apply_refresh_plan_tx(
+    tx: &mut StoreTx<'_>,
+    inputs: &RefreshInputs,
+    plan: &RefreshPlan,
+    timestamp: &str,
+) -> Result<ApplyAssemblyOutcome, StoreError> {
+    if tx.get_meta()? != plan.snapshot_meta
+        || !assembly_rows_unchanged(&plan.snapshot_rows, &tx.list_verified_fragments()?)
+    {
+        return Ok(ApplyAssemblyOutcome::Conflict);
+    }
+    for id in &plan.touched_task_ids {
+        if tx.get_task(id)? != plan.snapshot_tasks.get(id).cloned() {
+            return Ok(ApplyAssemblyOutcome::Conflict);
+        }
+    }
+
+    // Re-verification: row updates, drops, and stale requeues.
+    apply_verification_mutations_tx(tx, &plan.report.rows, timestamp)?;
+    for task in &plan.extra_requeues {
+        tx.enqueue_requeue_task(task)?;
+    }
+
+    // Discovery reconciliation (same status transitions as `discover`),
+    // plus resurrection of rows retired by an earlier refresh. Tasks under an
+    // active lease are left completely untouched (status, lease, payload).
+    for task in inputs.schema_tasks.iter().chain(inputs.route_tasks.iter()) {
+        if plan
+            .summary
+            .tasks_skipped_claimed
+            .iter()
+            .any(|skipped| skipped == &task.id)
+        {
+            continue;
+        }
+        if let Some(existing) = tx.get_task(&task.id)? {
+            if task.kind == TaskKind::Schema {
+                if task.status == TaskStatus::Excluded {
+                    if matches!(existing.status, TaskStatus::Pending | TaskStatus::Excluded) {
+                        tx.set_task_status(&task.id, TaskStatus::Excluded)?;
+                    } else if let Some(cleared) = inputs.cleared_parked_payloads.get(&task.id) {
+                        tx.enqueue_task(cleared)?;
+                        continue;
+                    }
+                } else if existing.status == TaskStatus::Excluded {
+                    let reason = task_excluded_reason(&existing);
+                    if reason.as_deref() == Some(REASON_UNREACHABLE_SCHEMA)
+                        || reason.as_deref() == Some(REASON_REMOVED_SINCE)
+                    {
+                        tx.set_task_status(&task.id, TaskStatus::Pending)?;
+                    }
+                }
+            } else if existing.status == TaskStatus::Excluded
+                && task_excluded_reason(&existing).as_deref() == Some(REASON_REMOVED_SINCE)
+            {
+                tx.set_task_status(&task.id, TaskStatus::Pending)?;
+            }
+        }
+        tx.enqueue_task(task)?;
+    }
+    for task in &inputs.exclusion_tasks {
+        if plan
+            .summary
+            .tasks_skipped_claimed
+            .iter()
+            .any(|skipped| skipped == &task.id)
+        {
+            continue;
+        }
+        tx.enqueue_task(task)?;
+    }
+
+    // Retirement: audit each kept element in `drops`, delete the fragment so
+    // it cannot reach the spec, and record the reason on the canonical task.
+    for retired in &plan.retired {
+        for element in &retired.retired_elements {
+            let citation_json = match &element.citation {
+                Some(citation) => citation_to_json_string(citation),
+                None => "null".to_owned(),
+            };
+            tx.append_drop(&DropRecord::new(
+                retired.task.id.clone(),
+                element.element_kind.clone(),
+                element.pointer.clone(),
+                REASON_REMOVED_SINCE,
+                citation_json,
+                timestamp.to_owned(),
+            ))?;
+        }
+        tx.delete_verified_fragment(&retired.task.id)?;
+        tx.set_task_status(&retired.task.id, TaskStatus::Excluded)?;
+        let mut updated = retired.task.clone();
+        updated.status = TaskStatus::Excluded;
+        updated.claim_id = None;
+        updated.claimed_at = None;
+        if let Some(raw) = updated.payload_json.as_deref()
+            && let Ok(mut payload) = TaskPayload::from_json(raw)
+        {
+            match &mut payload {
+                TaskPayload::Schema(schema) => {
+                    schema.excluded_reason = Some(REASON_REMOVED_SINCE.to_owned());
+                }
+                TaskPayload::Route(route) => {
+                    route.excluded_reason = Some(REASON_REMOVED_SINCE.to_owned());
+                }
+                TaskPayload::Requeue(_) => {}
+            }
+            updated.payload_json = Some(
+                payload
+                    .to_json()
+                    .map_err(|err| StoreError::InvalidValue(err.to_string()))?,
+            );
+        }
+        tx.enqueue_task(&updated)?;
+        if let Some(requeue_id) = &retired.requeue_task_id {
+            tx.set_task_status(requeue_id, TaskStatus::Excluded)?;
+        }
+    }
+    for requeue_id in &plan.requeue_cleanup {
+        tx.set_task_status(requeue_id, TaskStatus::Excluded)?;
+    }
+
+    if let Some(meta) = &plan.meta_after {
+        tx.set_meta(meta)?;
+    }
+    Ok(ApplyAssemblyOutcome::Applied)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -9117,6 +10523,7 @@ class ApiStatusView(HomeAssistantView):
             path_constraints: BTreeMap::new(),
             schema_seeds: vec!["RunSummary".to_owned()],
             schema_seed_unknown: Some(false),
+            excluded_reason: None,
         });
         for payload in [&schema_payload, &route_payload] {
             let json = payload.to_json().expect("serialize");
@@ -10216,6 +11623,79 @@ class ApiStatusView(HomeAssistantView):
         git_in(&repo, &["add", "-A"]);
         git_in(&repo, &["commit", "-q", "-m", "initial"]);
         Some((dir, repo))
+    }
+
+    #[test]
+    fn refresh_retries_after_concurrent_meta_change() {
+        let Some((_dir, repo)) = committed_git_repo() else {
+            return;
+        };
+        let mut app = App::init(&repo).expect("init");
+        app.discover(&[]).expect("discover");
+        drop(app);
+        let store_path = repo.join(".nasca/state.db");
+        let hook_store_path = store_path.clone();
+        let mut calls = 0usize;
+        set_after_refresh_plan_hook(move || {
+            calls += 1;
+            if calls == 1 {
+                let mut store = Store::open(&hook_store_path).expect("open store");
+                let mut meta = store.get_meta().expect("meta").expect("row");
+                meta.spec_title = Some("concurrent".to_owned());
+                store.set_meta(&meta).expect("set meta");
+            }
+        });
+        let app = App::open(&repo).expect("open");
+        let summary = app
+            .refresh(&RefreshOptions::new())
+            .expect("refresh retries after one conflict");
+        clear_after_refresh_plan_hook();
+        assert!(
+            summary
+                .changed_files
+                .iter()
+                .all(|file| file.starts_with(".nasca/")),
+            "{summary:?}"
+        );
+        let store = Store::open(&store_path).expect("open");
+        assert_eq!(
+            store
+                .get_meta()
+                .expect("meta")
+                .expect("row")
+                .spec_title
+                .as_deref(),
+            Some("concurrent")
+        );
+    }
+
+    #[test]
+    fn refresh_gives_up_after_bounded_conflicts() {
+        let Some((_dir, repo)) = committed_git_repo() else {
+            return;
+        };
+        let mut app = App::init(&repo).expect("init");
+        app.discover(&[]).expect("discover");
+        drop(app);
+        let store_path = repo.join(".nasca/state.db");
+        let hook_store_path = store_path.clone();
+        let mut calls = 0usize;
+        set_after_refresh_plan_hook(move || {
+            calls += 1;
+            let mut store = Store::open(&hook_store_path).expect("open store");
+            let mut meta = store.get_meta().expect("meta").expect("row");
+            meta.spec_title = Some(format!("concurrent-{calls}"));
+            store.set_meta(&meta).expect("set meta");
+        });
+        let app = App::open(&repo).expect("open");
+        let err = app
+            .refresh(&RefreshOptions::new())
+            .expect_err("every attempt conflicts");
+        clear_after_refresh_plan_hook();
+        assert!(
+            matches!(err, AppError::ConcurrentModification { attempts: 3, .. }),
+            "{err:?}"
+        );
     }
 
     fn count_pattern_lines(path: &Path) -> usize {

@@ -1758,6 +1758,7 @@ mod tests {
             path_constraints: BTreeMap::new(),
             schema_seeds: Vec::new(),
             schema_seed_unknown: Some(false),
+            excluded_reason: None,
         }
     }
 

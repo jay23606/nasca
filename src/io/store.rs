@@ -1036,6 +1036,21 @@ impl Store {
         Ok(fragment)
     }
 
+    /// Remove the verified fragment stored for a task, returning whether a
+    /// row was deleted.
+    ///
+    /// Used by `nasca refresh` when a route or schema disappeared from the
+    /// source: the retired elements are first appended to the append-only
+    /// `drops` audit trail with reason `removed_since`, then the fragment row
+    /// is removed so it can no longer reach the assembled spec.
+    pub fn delete_verified_fragment(&mut self, task_id: &str) -> StoreResult<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM verified_fragments WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// List all verified fragments ordered by task id.
     pub fn list_verified_fragments(&self) -> StoreResult<Vec<VerifiedFragment>> {
         let mut stmt = self.conn.prepare(
@@ -1493,6 +1508,16 @@ impl StoreTx<'_> {
             )
             .optional()?;
         Ok(fragment)
+    }
+
+    /// Remove the verified fragment stored for a task inside the transaction.
+    /// See [`Store::delete_verified_fragment`].
+    pub fn delete_verified_fragment(&mut self, task_id: &str) -> StoreResult<bool> {
+        let changed = self.tx.execute(
+            "DELETE FROM verified_fragments WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Upsert a verified fragment inside the transaction.

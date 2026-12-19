@@ -53,7 +53,8 @@ With `--json`, usage errors use the code `usage_error` alongside exit code
 `task_not_found`, `task_not_claimed`, `claim_not_active`, `source_kind_mismatch`,
 `invalid_stored_fragment`, `register_route_error`, `probe_error`,
 `probe_run_error`, `check_error`, `stale_citations`, `concurrent_modification`,
-`foreign_output`, `output_exists`, `invalid_server_url`, and `invalid_arguments` (blank
+`foreign_output`, `output_exists`, `invalid_server_url`, `refresh_base_missing`,
+`invalid_git_ref`, `task_retired`, and `invalid_arguments` (blank
 `--title`/`--api-version` on assemble). The `mcp` entrypoint maps transport
 startup failures to `mcp_error`. Error messages never echo submitted fragment
 payloads or environment secrets.
@@ -228,6 +229,135 @@ adapter-reported exclusion entry counted by reason, including `test_code`
 source exclusions and route exclusions), and `tasks_total` (total task rows in
 the workspace after discovery, including route exclusions and parked schema
 rows but not test-code exclusions).
+
+### `nasca refresh [--since REF] [--include GLOB]... [--include-tests] [--schemas reachable|all] [--dry-run] [--repin]`
+
+Incrementally reconcile the workspace with source changes since a git ref
+(issue #105). One command combines the git diff, re-discovery, citation
+re-verification, and dependency fan-out, so only affected tasks are requeued.
+
+**Flags:** `--since REF` is any git commit/branch/tag/remote ref; it defaults
+to the workspace pin (`meta.git_commit`) recorded by `nasca init`. Without
+either, refresh fails with `refresh_base_missing`. An empty, option-looking,
+whitespace-containing, or unresolvable ref fails with `invalid_git_ref`. The
+repository root must be the git work-tree top level (a nested workspace root
+fails rather than matching the wrong paths). `--include`, `--include-tests`,
+and `--schemas` have exactly the `nasca discover` semantics (pass the same
+globs used for the original discovery so nothing is mistaken for removed).
+`--dry-run` reports the full summary without mutating the store or pin.
+`--repin` moves the workspace pin to `HEAD` in the same transaction as the
+refresh; without it the pin stays put (like `init` drift), so repeated
+refreshes diff from the same base. Re-pinning is deferred (reported as
+`repinned: false`) while any task is under an active lease, so a skipped
+change can never be made permanent by moving past it.
+
+**Semantics:**
+
+- **Changed files** are `git diff --no-renames --name-only <since>` against
+  the working tree (renames list both paths) plus untracked files.
+- **Re-discovery** runs the built-in adapters exactly like `nasca discover`.
+  Newly discovered routes/schemas are enqueued pending; schemas unreachable
+  from routes stay parked as `excluded` with reason `unreachable_schema`.
+- **Removed routes/schemas** (present in the workspace, no longer discovered)
+  are retired: the canonical task becomes `excluded` with reason
+  `removed_since` (written into the schema/route payload), each kept element is
+  appended to the append-only `drops` audit trail with the same reason, the
+  verified fragment row is deleted so it cannot reach `openapi.yaml`, and the
+  matching `requeue:<target>` row is marked excluded (including on a later run
+  when the task was already retired). Agent-registered routes
+  (`register-route`) are never retired by discovery. A retired target refuses
+  further submissions with `task_retired`, so an in-flight requeue cannot
+  resurrect it.
+- **Affected fragments** are those citing a changed file in their kept
+  citations, earlier drops, or canonical task source spans, plus routes whose
+  schema dependencies changed. They are re-verified with the #84 gate:
+  relocated citations are updated in place (not requeued), stale elements are
+  dropped and their tasks requeued.
+- **Dependency fan-out**: a removed or shape-changed schema (renamed field,
+  changed type, added/removed property) and any schema whose citations went
+  stale requeue every non-pending route that references it through
+  `schema_index`, nearby schema spans, or handler schema seeds, with requeue
+  reason `dependency_changed`.
+- **Shape-change requeues** use reason `source_changed` when a task's
+  discovered payload changed (renamed schema/route, changed mount prefix,
+  changed handler signature, ...). Line-only moves do not change the shape.
+- **Pending routes are not requeued**: re-discovery already refreshed their
+  payload, so an agent drafting them sees the new source. Done, claimed, and
+  excluded routes still get the fan-out.
+- **Leases are respected:** a canonical task under an unexpired claim is never
+  modified (no status, lease, or payload writes) and is listed in
+  `tasks_skipped_claimed`. Its separate `requeue:<target>` row is still
+  enqueued unless that row is itself leased, so the fan-out signal is not
+  lost. Expired claims are reclaimable.
+- Mutations run in one short `IMMEDIATE` transaction that revalidates the
+  fragment-row, touched-task, and `meta` snapshots (bounded retries, then
+  `concurrent_modification`), mirroring `nasca assemble`.
+
+**Caveats:** re-discovery scans the whole repository (the git diff only
+decides what is *affected*), so pass the same `--include` globs as the original
+discovery. `refresh` never writes `openapi.yaml`/`evidence.json`; run
+`nasca assemble` afterwards to regenerate the outputs. A retired schema that a
+still-verified route fragment references by `$ref` is requeued, but
+`nasca assemble` may report a dangling `$ref` until that route is re-drafted.
+`refresh` does not re-check semantic claims or re-run probes.
+
+**Human output:**
+
+```text
+Files changed                      8
+New routes                         2
+Removed routes                     1
+New schemas                        0
+Removed schemas                    0
+Changed schemas                    3
+Invalidated citations             12
+Relocated citations                1
+Unaffected operations reused      84
+Tasks requiring agent review       5
+
+next: nasca next --kind requeue --batch 5
+```
+
+**`--json` payload (`RefreshSummary`):**
+
+```json
+{
+  "since": "origin/main",
+  "since_commit": "0f1e2d...",
+  "head": "9a8b7c...",
+  "pinned_commit": "0f1e2d...",
+  "repinned": false,
+  "dry_run": false,
+  "changed_files": ["src/routes/orders.ts", "src/types.ts"],
+  "new_routes": ["GET /api/orders"],
+  "removed_routes": ["DELETE /api/orders/{id}"],
+  "new_schemas": [],
+  "removed_schemas": [],
+  "changed_schemas": ["OrderSummary"],
+  "invalidated_citations": 12,
+  "relocated_citations": 1,
+  "unaffected_operations": 84,
+  "tasks_requeued": ["requeue:OrderSummary", "requeue:GET /api/orders"],
+  "tasks_enqueued": ["route:GET /api/orders"],
+  "tasks_removed": ["route:DELETE /api/orders/{id}"],
+  "tasks_skipped_claimed": [],
+  "stale_elements": []
+}
+```
+
+Fields: `since` (as supplied or the pin), `since_commit` (resolved),
+`head`, `pinned_commit` (pin before the run), `repinned` (never true in a dry
+run, and false when anything was skipped under an active lease), `dry_run`,
+`changed_files`, `new_routes`/`removed_routes` (target keys),
+`new_schemas`/`removed_schemas`/`changed_schemas` (names; `changed_schemas`
+means a source file of the schema changed and it still exists),
+`invalidated_citations` (stale kept elements), `relocated_citations`,
+`unaffected_operations` (verified fragment rows not affected), `tasks_requeued`
+(requeue task ids), `tasks_enqueued`/`tasks_removed` (canonical task ids;
+`tasks_enqueued` counts rows left claimable, not resurrected-but-parked ones),
+`tasks_skipped_claimed`, and `stale_elements` (the exact `StaleCitation`
+details: task id, target key, pointer, element kind, drop reason, old/new
+bounded snippets).
 
 ### `nasca next [--kind schema|route|requeue] [--batch N] [--lease-secs N]`
 
@@ -1736,9 +1866,9 @@ the guided workflow. Every tool exposes an object `inputSchema`.
   always opens the configured root, so a nested `repo` creates a separate
   workspace that other tools do not target.
 - **Other tools open an existing workspace only.** `nasca_discover`,
-  `nasca_next`, `nasca_register_route`, `nasca_submit`, `nasca_renew`,
-  `nasca_assemble`, `nasca_check`, `nasca_probe`, `nasca_report`, and
-  `nasca_explain` call
+  `nasca_refresh`, `nasca_next`, `nasca_register_route`, `nasca_submit`,
+  `nasca_renew`, `nasca_assemble`, `nasca_check`, `nasca_probe`,
+  `nasca_report`, and `nasca_explain` call
   `App::open` against the existing `.nasca/state.db`. When the workspace is
   missing, they return a structured `workspace_not_initialized` tool error
   telling the caller to run `nasca_init`; they do not auto-initialize.
@@ -1784,12 +1914,13 @@ errors.
 
 ### Tools
 
-All eleven tools are wired to the real application service layer, including
+All twelve tools are wired to the real application service layer, including
 `nasca_check` (which runs the real `vimanam surface` hygiene check and
 degrades cleanly for a missing or incompatible binary), `nasca_probe`
 (which executes the configured probe plan or generates one with
 `plan_from_spec: true`), `nasca_renew` (which refreshes
-active claim leases), and `nasca_explain` (which reads stored provenance for
+active claim leases), `nasca_refresh` (which reconciles the workspace after
+source changes), and `nasca_explain` (which reads stored provenance for
 one target without re-reading source). Each tool's success payload is the same
 payload as the corresponding CLI `--json` result.
 
@@ -1798,6 +1929,7 @@ payload as the corresponding CLI `--json` result.
 | `nasca_init` | `repo` string (must be a relative path inside the configured root), `repin` boolean default `false` | `InitResult` | Explicit workspace initialization; calls `App::init_with_options` on the configured root by default. Drift (`meta.git_commit` != `HEAD`) is reported and keeps the old pin unless `repin` is true. In a git work tree it also appends `.nasca/` to the `info/exclude` file of the enclosing git repository (reported as `git_exclude`, with an absolute `path` whose git directory is canonicalized). That file is outside the configured root when, for example, the root is not the top of its own repository: a subdirectory of a work tree (for example `nasca mcp --repo services/api` in a monorepo), a linked worktree, or a submodule. The repository's own `.git` (a `.git` file, `.git/commondir`, or a symlinked `.git`) decides which git directory that is, so a crafted repository can point it at another git directory; only the `.nasca/` line is appended there, and `path` reports where. If `info/` or `info/exclude` is a symbolic link (or not a directory or regular file), nothing is written and `git_exclude` is `failed`. Apart from creating a missing `info/` directory, this append to the file at the reported `path` is the only `nasca_init` write outside `.nasca/`. |
 | `nasca_discover` | `include` array of strings, `include_tests` boolean default `false`, `schemas` `"reachable"` (default) or `"all"` | `DiscoverSummary` | Empty `include` scans the whole repository; same glob semantics as `nasca discover --include`. Test code is excluded with reason `test_code` by default; set `include_tests: true` to scan it (same as `nasca discover --include-tests`). `schemas` defaults to `reachable` (unreachable schemas parked as excluded `unreachable_schema`); `"all"` keeps every discovered schema; any other value is `invalid_arguments`. |
 | `nasca_next` | `kind` (`schema`, `route`, or `requeue`), `batch` integer default `1`, `lease_secs` integer default `300` (`1..=86400`) | `NextBatch` | Schema tasks are claimed before routes unless `kind` filters; `batch: 0` or an out-of-range/non-integer `lease_secs` returns `invalid_arguments`; payloads include `lease_ttl_secs` and `lease_expires_at`. |
+| `nasca_refresh` | `since` string (default: workspace pin), `include` array of strings, `include_tests` boolean default `false`, `schemas` `"reachable"` (default) or `"all"`, `dry_run` boolean default `false`, `repin` boolean default `false` | `RefreshSummary` | Incrementally reconciles the workspace with changes since `since` (see `nasca refresh`): retires removed routes/schemas as excluded `removed_since`, enqueues new work, re-verifies affected fragments, and fans changed schemas out to dependent routes. No base returns `refresh_base_missing`; a bad ref returns `invalid_git_ref`. `dry_run` reports without mutating; `repin` moves the pin to HEAD. |
 | `nasca_register_route` | Required: `method`, `path`, `file`, `start_line`, `end_line`, `snippet`. Optional: `handler_file`, `handler_start_line`, `handler_end_line`, `handler_snippet` (all four together), `transport` (`http`, `sse`, `websocket`, `static_fallback`; alias `static-fallback`) | `RegisterRouteResult` | Same citation gate and duplicate/override checks as the CLI; partial handler citation fields or non-positive line values return `invalid_arguments`. |
 | `nasca_submit` | Required: `claim_id` string, `fragment` (DraftFragment JSON object or a string containing the fragment JSON) | `SubmitResult` | Non-object/non-string `fragment` returns `invalid_arguments`; every valid-claim submit refreshes `claimed_at` with the task's lease and returns `lease_expires_at`; drops keep the task claimed under `claim_id` with `task_status: "claimed"`. |
 | `nasca_renew` | Required: `claim_id` string. Optional: `lease_secs` integer (`1..=86400`) | `RenewResult` | Refreshes `claimed_at` for tasks still claimed under `claim_id`, optionally replacing their lease TTL; out-of-range `lease_secs` returns `invalid_arguments`; no claimed tasks under the id returns `claim_not_active`. |
@@ -1814,8 +1946,8 @@ built-in prompt, `nasca_spec_repo`, whose description walks an agent from
 `nasca_init` and `nasca_discover` through `nasca_next`, drafting typed
 `DraftFragment` JSON from `source_spans`, `nasca_submit` and drop-retry loops
 (plus `nasca_renew` for long drafts), fallback `nasca_register_route`,
-`nasca_assemble`, `nasca_report`, and optional `nasca_check` and
-`nasca_probe`.
+`nasca_refresh` after source changes, `nasca_assemble`, `nasca_report`, and
+optional `nasca_check` and `nasca_probe`.
 
 **Arguments:** two optional string arguments, both `required: false`:
 
