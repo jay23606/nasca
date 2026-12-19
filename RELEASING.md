@@ -57,12 +57,12 @@ anything.
 
 ```bash
 git add -A
-git commit -m "release: v0.2.0"
+git commit -m "release: v0.3.0"
 git push origin main
 # Wait until CI is green on that exact commit: the release plan job refuses
 # to run otherwise and only polls for ten minutes.
-git tag -a v0.2.0 -m "nasca 0.2.0"
-git push origin v0.2.0
+git tag -a v0.3.0 -m "nasca 0.3.0"
+git push origin v0.3.0
 ```
 
 Pushing the tag is the release trigger: `.github/workflows/release.yml` runs
@@ -86,7 +86,8 @@ below), so a version can never reach crates.io without a human deciding to.
 
 > **Green-CI guard.** The plan job runs `scripts/require-green-ci.py` before any
 > dist command, so the tagged commit must have a successful full `CI` run on
-> `main` (all four jobs: stable tests, MSRV, Lean checks, packaged crate).
+> `main` (all five jobs: stable tests, packaged crate, Action self-test, MSRV,
+> Lean checks).
 
 ### Required token
 

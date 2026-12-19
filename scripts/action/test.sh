@@ -413,7 +413,7 @@ expect_in "$case_dir/summary" 'GET /x\|y'
 
 # 24. The installer rejects an unsupported platform when prebuilt is forced.
 case_name=install-unsupported
-if RUNNER_OS=Plan9 RUNNER_ARCH=MIPS INPUT_INSTALL_METHOD=prebuilt INPUT_VERSION=v0.2.0 \
+if RUNNER_OS=Plan9 RUNNER_ARCH=MIPS INPUT_INSTALL_METHOD=prebuilt INPUT_VERSION=v0.3.0 \
   bash "${root}/scripts/action/install-nasca.sh" >/dev/null 2>"$tmp/install.err"; then
   failures=$((failures + 1))
   echo "FAIL install-unsupported: expected a non-zero exit" >&2

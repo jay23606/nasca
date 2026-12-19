@@ -889,7 +889,7 @@ demoted to `cited` for this gate when their citation verifies.
     "recorded_commit": "…",
     "head": "…",
     "matches_head": true,
-    "nasca_version": "0.2.0",
+    "nasca_version": "0.3.0",
     "generated_at": "2026-12-17T04:00:21Z"
   },
   "checked": 14,
@@ -1590,12 +1590,13 @@ allow_regressions_vs_baseline = false
 
 Every key is optional; unknown keys and out-of-range values are rejected.
 Percent limits are `0..=100`, basis-point limits `0..=10000`.
+`max_drop_rate_bp` is accepted as an alias for `max_drop_rate_bps`.
 
 | Rule (JSON `rule`) | Policy key | Unit | Fails when |
 | --- | --- | --- | --- |
-| `route_coverage` | `min_route_coverage` | basis points | `done / (done + pending + claimed)` is below |
-| `drop_rate` | `max_drop_rate_bps` | basis points | `dropped / (kept + dropped)` is above |
-| `response_schema_coverage` | `min_response_schema_coverage` | basis points | `response_schema` completeness `known / (known + unknown)` is below |
+| `route_coverage` | `min_route_coverage` | percent (0–100) | `done / (done + pending + claimed)` is below |
+| `drop_rate` | `max_drop_rate_bps` | basis points (0–10000) | `dropped / (kept + dropped)` is above |
+| `response_schema_coverage` | `min_response_schema_coverage` | percent (0–100) | `response_schema` completeness `known / (known + unknown)` is below |
 | `type_mismatches` | `fail_on_type_mismatch` / `max_type_mismatches` | count | above |
 | `semantic_findings` | `max_semantic_findings` | count | above |
 | `unknown_completeness` | `max_unknown_completeness` | count | above |
@@ -2333,7 +2334,7 @@ The document is:
         "driver": {
           "name": "nasca",
           "informationUri": "https://vimanam.dev/nasca",
-          "version": "0.2.0",
+          "version": "0.3.0",
           "rules": [
             {
               "id": "nasca/drop/snippet-mismatch",
@@ -2412,7 +2413,7 @@ headers. There is no daemon, listening socket, or auth surface.
 
 The `initialize` response advertises both `tools` and `prompts` capabilities.
 `serverInfo` reports `name: "nasca"` and the crate package `version`
-(currently `0.2.0`), and the server instructions tell clients to call
+(currently `0.3.0`), and the server instructions tell clients to call
 `nasca_init` before other tools and to use the `nasca_spec_repo` prompt for
 the guided workflow. Every tool exposes an object `inputSchema`.
 

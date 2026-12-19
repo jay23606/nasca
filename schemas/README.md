@@ -4,7 +4,7 @@
 `evidence.json` sidecar that `nasca assemble` writes next to `openapi.yaml`.
 
 - `$id` / stable URL: <https://vimanam.dev/nasca/schemas/evidence-v1.schema.json>
-- Format version: `format_version` is `MAJOR.MINOR` (`1.0` today).
+- Format version: `format_version` is `MAJOR.MINOR` (`1.1` today).
 - Compatibility policy: additive changes bump the minor version and update
   this document in place; breaking changes bump the major version and publish
   a new `evidence-v{N}.schema.json` with a new `$id`.

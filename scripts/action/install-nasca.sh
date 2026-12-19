@@ -6,7 +6,7 @@
 # caller asks for a source build.
 #
 # Environment (all optional):
-#   INPUT_VERSION         release tag (v0.2.0), bare version (0.2.0), or "latest".
+#   INPUT_VERSION         release tag (v0.3.0), bare version (0.3.0), or "latest".
 #                         Defaults to the action's own v* ref, else latest.
 #   INPUT_INSTALL_METHOD  auto (default) | prebuilt | cargo
 #   INPUT_TOKEN           GitHub token used by `gh release download`

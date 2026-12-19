@@ -1,0 +1,145 @@
+---
+title: "Nasca 0.3.0"
+description: "SARIF export for code scanning, dependency evidence and evidence format 1.1, portable verification of an assembled contract pair, a contract change report between git revisions, the official GitHub Action, and a citation-gate fix for undeclared schema properties."
+sidebar:
+  label: "0.3.0"
+  order: 0
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Nasca 0.3.0 makes findings portable and evidence deeper. Results can leave the
+tool as SARIF for code scanning, an assembled `openapi.yaml` + `evidence.json`
+pair can be verified without a workspace, two committed revisions can be
+compared with their evidence attached, and a GitHub Action runs any of it in
+CI. Evidence now records the source dependencies behind each kept element
+(format 1.1), and a schema-property gate bypass is closed. As before, the
+binary makes no model calls: a coding agent drafts typed `DraftFragment` JSON
+over the CLI or MCP, and the deterministic Rust core verifies, drops, and
+emits.
+
+For the full list, see the [0.3.0 changelog entry](https://github.com/noemaforge/nasca/blob/main/CHANGELOG.md#030---2026-12-19).
+
+Install the current version from crates.io with `cargo install nasca --locked`;
+see [Installation](../installation.mdx) for source builds and prebuilt binary
+status.
+
+## SARIF export
+
+<Badge text="New" variant="success" />
+
+`nasca report|verify|check --sarif [PATH]` and `nasca policy check --sarif
+[PATH]` (issue #111) serialize findings as SARIF 2.1.0 for GitHub code scanning
+and SARIF-aware editors; `PATH` defaults to stdout. Results carry stable rule
+ids (`nasca/drop/<reason>`, `nasca/stale/<reason>`, `nasca/type-mismatch`,
+`nasca/semantic/<kind>`, `nasca/path/<kind>`, `nasca/policy/<rule>`,
+`nasca/hygiene/<kind>`, `nasca/exclusion/<reason>`,
+`nasca/completeness/<status>`, `nasca/standalone/<kind>`), repo-relative
+locations under `%SRCROOT%` only for real citations, and
+`partialFingerprints.nascaFinding/v1` (a SHA-256 of the canonical finding
+identity) so the same finding stays the same across runs. Only unresolved
+findings are exported: drops on done tasks, drops whose pointer is kept again,
+`removed_since` audit rows, and closed requeues are skipped. Portable
+verification also reports a `nasca/standalone/provenance-mismatch` result, and
+citation paths that are absolute or traverse (`..`) are rejected by sidecar
+validation and never become artifact locations. Rules and results are
+deterministically ordered, and the output validates against the vendored
+official SARIF 2.1.0 schema. The GitHub Action gained `sarif: true` and a
+`sarif-file` output for `github/codeql-action/upload-sarif`.
+
+## Dependency evidence and `evidence.json` 1.1
+
+<Badge text="New" variant="success" />
+
+Every kept element now records an optional `depends_on` set
+(`type_definition`, `helper`, `impl`, `schema_ref`, `module`) plus a
+`known`/`unknown` derivation status (issue #103), derived at submit time only
+from adapter metadata: the schema index including kept member spans, nearby
+schema spans, the handler span and seeds, and `$ref` targets. `verify` and
+`assemble` re-check each dependency: unchanged spans pass, a uniquely moved
+declaration relocates, and a changed, removed, ambiguous, or missing one marks
+the element stale with reason `dependencyStale` (carrying the dependency and its
+`dependency_reason`) and requeues its task. Empty unknown sets are re-derived
+during re-verification, and both the touched-file optimization and `refresh`
+affected selection include dependency files. Dependencies appear in
+`evidence.json` (format 1.1, `$defs.dependency` in the published schema),
+inline `x-evidence`, `nasca explain`, portable `nasca verify --spec`, and the
+`dependencies` section of `nasca report`.
+
+## Portable verification
+
+<Badge text="New" variant="success" />
+
+`nasca verify --spec openapi.yaml --evidence evidence.json [--strict]` (issue
+#110) verifies an assembled contract pair with no `.nasca/state.db`. The
+standalone report validates the evidence sidecar against the published schema
+invariants, cross-checks 100 % pointer coverage of the emitted OpenAPI
+elements in both directions (`missing_evidence`/`orphan_evidence`),
+re-verifies every citation's file, line range, span cap, and element anchor
+against the checkout, compares the recorded provenance commit with `HEAD`, and
+reports `observed:N` grades it cannot reproduce with their recorded counts.
+Exit `0` reports findings; `--strict` exits `1` on stale, missing/orphan, or
+commit-mismatched claims.
+
+## Contract change report
+
+<Badge text="New" variant="success" />
+
+`nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]` (issue
+#107) is an evidence-aware contract change report between two committed git
+revisions. Each structural change (operation added/removed/moved, parameter,
+request body, response status, media type, schema property
+type/requiredness/enum/rename, `$ref` target) is classified `breaking`,
+`review`, or `non_breaking` and joined to the `evidence.json` element and
+`file:line` citation on both sides. `--spec` reads a committed contract plus
+its sibling evidence; without it, each revision is assembled in a throwaway
+worktree from a SQLite backup of the workspace. The configured `vimanam`
+binary's `diff` is used when available and the built-in Nasca diff otherwise.
+Output is a Markdown PR comment by default and a deterministic `ChangeReport`
+JSON with `--json`.
+
+## GitHub Action
+
+<Badge text="New" variant="success" />
+
+`action.yml` is a composite action (issue #108) that installs a pinned Nasca
+release (a checksum-verified cargo-dist archive, or `cargo install` when the
+runner has no archive), runs one command (`verify`, `assemble`, `check`,
+`policy`, `probe`, `changes`, `explain`, `report`, `refresh`, `doctor`), writes
+a job summary table with `::error::`/`::warning::` annotations, exposes
+report/policy/findings/paths as outputs, and can post a `changes` markdown
+report as a PR comment. It never calls a model. Copy-paste workflows live under
+`examples/action/`, and this repository's CI exercises the action against a
+demo fixture.
+
+## Fixed: schema-property gating and the unchanged-file shortcut
+
+<Badge text="Fixed" variant="danger" />
+
+Undeclared schema properties are now gated as ordinary drafts (issue #131),
+and the unchanged-file shortcut trusts a fragment only when every kept element
+is `gate_verified`. Rows written before the flag existed read as unverified
+and are re-verified in full once.
+
+## Already shipped in 0.2.0
+
+`nasca refresh` (issue #105) and the CI policy thresholds (issue #106) landed
+in the 0.2.0 release. They are listed here only so they are not mistaken for
+new in 0.3.0; see the [0.2.0 release notes](./v0-2-0.mdx) for their details.
+
+## Known limits
+
+- SARIF exports only unresolved findings. Drops on done tasks, drops whose
+  pointer is kept again, `removed_since` audit rows, and closed requeues are
+  intentionally omitted.
+- Portable verification cannot re-run probes, so `observed:N` grades are
+  reported with their recorded counts rather than reproduced.
+- Dependency evidence is only as complete as adapter metadata; a dependency
+  set derived as `unknown` is re-derived during re-verification, not guessed.
+- The unchanged-file shortcut is conservative: rows written before
+  `gate_verified` existed pay a one-time full re-verification.
+- `nasca changes` needs committed revisions and git history; `--spec` needs a
+  committed contract and its sibling evidence. `vimanam diff` is optional and
+  the built-in diff is used when it is unavailable.
+- The Action's prebuilt install needs a published release archive for the
+  runner platform and falls back to `cargo install` otherwise.

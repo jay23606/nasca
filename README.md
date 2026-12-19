@@ -220,11 +220,11 @@ option, how to verify the binary, and where to put completion scripts.
 
 ## Quickstart
 
-Install the binary (Rust 1.96+, binary `nasca` version `0.2.0`):
+Install the binary (Rust 1.96+, binary `nasca` version `0.3.0`):
 
 ```bash
 cargo install nasca --locked
-nasca --version                 # nasca 0.2.0
+nasca --version                 # nasca 0.3.0
 ```
 
 See the whole pipeline work before you have a repository or an agent:
@@ -439,7 +439,8 @@ upload example above).
 
 ## Downloadable example outputs
 
-Real output from three runs, captured with `nasca 0.1.1`, is committed under
+Real output from three runs (the quickstart and walkthrough captured with
+`nasca 0.1.1`, the demo re-captured with `nasca 0.2.0`) is committed under
 [`docs/examples/`](docs/examples/README.md) and served at
 `https://vimanam.dev/nasca/examples/`:
 
@@ -503,7 +504,7 @@ The documentation pages below are published at **[vimanam.dev/nasca](https://vim
 - **[Live probing](https://vimanam.dev/nasca/probing/)** — probe plan TOML, the localhost lock, reconciliation, sanitization, and persistence.
 - **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — the generated benchmark dashboard (repo and Nasca commits, run dates, completeness, known limitations, and reproduce commands) plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)**, **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)**, **[Express](https://vimanam.dev/nasca/benchmarks/express/)**, **[Accuracy](https://vimanam.dev/nasca/benchmarks/accuracy/)**, and **[Adversarial draft scorecard](https://vimanam.dev/nasca/benchmarks/bad-drafts/)** reports.
 - **[Nasca ❤️ Lean](https://vimanam.dev/nasca/nasca-hearts-lean/)** — Lean 4 models, the differential oracle, drift and axiom checks, and the theorem table.
-- **[Release notes](https://vimanam.dev/nasca/release-notes/v0-2-0/)** — what shipped in each release; see also [`CHANGELOG.md`](CHANGELOG.md).
+- **[Release notes](https://vimanam.dev/nasca/release-notes/v0-3-0/)** — what shipped in each release; see also [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Evidence grades
 
@@ -521,7 +522,7 @@ confirming probes):
 ```json
 {
   "openapi": "3.1.0",
-  "format_version": "1.0",
+  "format_version": "1.1",
   "$schema": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
   "elements": {
     "/components/schemas/RunSummary": {"evidence": "static", "citation": {"file": "src/server.rs", "start_line": 5, "end_line": 5}},
@@ -723,11 +724,11 @@ walks the combined loop end to end, including the accept file and the CI gate.
 ## Installation, status, and license
 
 - **Install:** `cargo install nasca --locked` from crates.io (Rust 1.96+,
-  edition 2024, binary `nasca` 0.2.0); from source,
+  edition 2024, binary `nasca` 0.3.0); from source,
   `cargo install --git https://github.com/noemaforge/nasca --locked` or
   `cargo install --path . --locked` from a clone. See the
   [Installation guide](https://vimanam.dev/nasca/installation/).
-- **crates.io:** [`nasca`](https://crates.io/crates/nasca) 0.2.0 is published.
+- **crates.io:** [`nasca`](https://crates.io/crates/nasca) 0.3.0 is published.
 - **Prebuilt binaries:** v0.2.0 is the first cargo-dist release, with archives
   for macOS (aarch64, x86_64), Linux (aarch64, x86_64), and Windows (x86_64),
   SHA-256 checksums, and shell/PowerShell installers on the
