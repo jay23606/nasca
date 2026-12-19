@@ -1,6 +1,6 @@
 ---
 title: "Framework Adapters"
-description: "The FrameworkAdapter trait, registry and detection, glob includes, discovery merge semantics, the built-in rust-axum, python-ha, express, and fastapi adapters, fallback register-route, and how to write a new adapter."
+description: "The FrameworkAdapter trait, registry and detection, glob includes, discovery merge semantics, the built-in rust-axum, python-ha, express, fastapi, and go adapters, fallback register-route, and how to write a new adapter."
 ---
 
 Nasca separates framework-specific static scanning (`src/adapters/`) from the
@@ -10,7 +10,7 @@ They never verify evidence and never emit `observed` evidence; trust isolation
 is enforced by construction and proved in `formal/NascaProofs/Discovery.lean`.
 
 This page covers the adapter contract, glob scoping, registry merge semantics,
-the four built-in adapters, the citation-gated fallback route, and how to add
+the five built-in adapters, the citation-gated fallback route, and how to add
 a new adapter. For evidence grades and the citation gate, see
 [Evidence and Citations](./evidence-and-citations.mdx).
 
@@ -19,7 +19,7 @@ a new adapter. For evidence grades and the citation gate, see
 ```rust
 pub trait FrameworkAdapter: Send + Sync {
     /// Stable adapter identifier (e.g. "rust-axum", "python-ha", "express",
-    /// "fastapi").
+    /// "fastapi", "go").
     fn id(&self) -> &'static str;
 
     /// Cheap auto-detection on a target repository.
@@ -113,6 +113,7 @@ in deterministic order:
 2. `python-ha` (`PythonHaAdapter`)
 3. `express` (`ExpressAdapter`)
 4. `fastapi` (`FastApiAdapter`)
+5. `go` (`GoAdapter`)
 
 `register` rejects a duplicate adapter id. `adapter_ids` and `detect_all(repo)`
 return ids in registration order; `detect_all` is what `nasca init` records as
@@ -210,7 +211,8 @@ Normalization and caps:
 Adapter traversal also skips hidden names (leading `.`) and `target`,
 `vendor`, and `node_modules` for all adapters. `python-ha` additionally skips
 `__pycache__` and `.venv`; `express` additionally skips `__pycache__`, `.venv`,
-`dist`, `build`, `coverage`, and `__mocks__`. Include globs are applied to the
+`dist`, `build`, `coverage`, and `__mocks__`; `go` additionally skips
+`__pycache__`, `.venv`, `dist`, and `build`. Include globs are applied to the
 resulting file list.
 
 ## Discovery merge semantics
@@ -279,6 +281,8 @@ and run the shared pure normalizer (`src/core/path_template.rs`, re-exported as
 | aiohttp regex | `/api/raw/{id:\d+}` | `/api/raw/{id}` | constraint `id -> \d+` |
 | Express regex | `/users/:id(\d+)` | `/users/{id}` | constraint `id -> \d+` |
 | Flask converter | `/item/<int:item_id>` | `/item/{item_id}` | converter `item_id -> int` |
+| Go 1.22 / chi braces | `/users/{id}` | `/users/{id}` | parameter `id` |
+| Go 1.22 wildcard | `/files/{path...}` | reported | `unsupported_path_template` |
 | axum wildcard | `/files/*rest`, `/files/{*rest}` | reported | `unsupported_path_template` |
 | Express optional / wildcard | `/users/:id?`, `/files/*` | reported | `unsupported_path_template` |
 
@@ -348,6 +352,8 @@ skip it and record each skipped source in `AdapterDiscovery.exclusions` as
 - **`express`:** JS/TS files under any `tests/`, `test/`, or `__tests__/`
   directory segment, plus files whose names contain `.test.` or `.spec.` (for
   example `*.test.js`, `*.spec.ts`).
+- **`go`:** `*_test.go` files and `.go` files under any `testdata/` directory
+  segment.
 
 `nasca discover --include-tests` or MCP `nasca_discover` with
 `include_tests: true` opts back into scanning them. Test-code exclusions are
@@ -903,11 +909,122 @@ Requiredness follows Pydantic v1 semantics (`Optional[T]` without a default is
 not required); Pydantic v2's stricter rule for that spelling is not
 distinguished.
 
+## `go` adapter
+
+`GoAdapter` (`src/adapters/go.rs`) scans Go `net/http` (`http.ServeMux`) and
+`chi` routers plus JSON-tagged structs in `.go` files.
+
+### Detection
+
+`detect` returns true when a bounded walk finds either:
+
+- a `go.mod` requiring `github.com/go-chi/chi`, or
+- a `.go` file importing `net/http` or `github.com/go-chi/chi` (comments are
+  masked first; import paths are read from string literals, so strings are
+  deliberately not masked here).
+
+The walk uses the same bounds (256 files, depth 8, 1 MB per file) and skips
+hidden names plus `target`, `node_modules`, `vendor`, `__pycache__`, `.venv`,
+`dist`, and `build`.
+
+### Route discovery
+
+The scanner masks `//` and `/* ... */` comments, interpreted strings, raw
+strings, and rune literals with the shared Go lexer, then matches balanced
+calls in sorted repo-relative file order:
+
+- **`net/http`:** `mux.HandleFunc(pattern, h)` and `mux.Handle(pattern, h)` on a
+  `http.NewServeMux()` value, plus package-level `http.HandleFunc` /
+  `http.Handle` (DefaultServeMux). Go 1.22 patterns `"GET /users/{id}"`,
+  `"POST /users"`, and `"/users/{id}"` are parsed; a method-less pattern is
+  emitted as one `GET` operation (ServeMux matches every method, but one
+  predictable operation per handler avoids seven duplicates). Host patterns
+  (`"example.com/x"`) are `unsupported_path`; `{id...}` wildcards and `{$}`
+  end markers are `unsupported_path_template` exclusions.
+- **`chi`:** `r.Get`/`Post`/`Put`/`Patch`/`Delete`/`Head`/`Options` (the seven
+  standard methods Nasca models; `CONNECT` and `TRACE` are skipped),
+  `r.Handle`/`HandleFunc`, and `r.Method("GET", path, h)`.
+- **Nested prefixes:** `r.Route("/prefix", func(r chi.Router) { ... })`
+  composes a prefix, `r.Group(func(r chi.Router) { ... })` inherits it, and
+  `r.Mount("/prefix", sub)` mounts another router. The callback may be an
+  inline function literal or a named function (`r.Route("/api", apiRoutes)`).
+  Prefixes resolve through closure parameters, package-level router variables,
+  statically returning router factories, and static imports across files. A
+  dynamic/invalid `Mount` or `Route` prefix is never used as a literal path:
+  it is reported at the known prefix and the target/closure routes stay
+  fail-closed. Unresolved mounts fail closed as `mounted_router_unresolved`
+  exclusions at the known prefix plus a `<mounted-router-unresolved>` segment;
+  routes are never silently rooted. Prefix expansion is capped at 16 prefixes
+  per router and a global budget; dropped expansions are reported as
+  `mount_prefix_limit_exceeded`/`mount_prefix_budget_exhausted`.
+- **Path literals:** static interpreted/raw strings; computed expressions emit
+  `dynamic_url`, invalid/missing paths `invalid_url`/`missing_path`, and
+  wildcard/optional templates `unsupported_path_template`.
+- **Transport:** every route is `http`.
+- **Receiver validation:** a `.Get`/`.Post`/`.Handle`/`.HandleFunc`/`.Method`
+  call is only a registration when the receiver resolves to a router (created
+  by `chi.NewRouter`/`http.NewServeMux`, mounted, carrying a prefix edge, or
+  declared as `chi.Router`/`chi.Mux`/`http.ServeMux`). `cache.Get("/k")` and
+  `r.URL.Query().Get("q")`/`r.Header.Get("X")` are ignored, not excluded as
+  invalid routes.
+- **Handler citations:** same-file (then any-file) `func h(...)`,
+  `func (s *Server) h(...)`, `http.HandlerFunc(h)`, and simple middleware
+  wrappers resolve to a signature citation; inline closures and unresolved
+  handlers fall back to the operation citation. A selector into an imported
+  package never resolves to an unrelated same-named local function.
+- **Operation citations:** the smallest deterministic window (at most 16 lines)
+  around the registration that passes the Go operation anchor (method and path
+  in the same registration). Registrations that cannot be anchored within the
+  cap emit `operation_citation_exceeds_span_cap`.
+
+### Handler facts
+
+Handler bodies are scanned for request/response body schema references:
+`json.NewDecoder(r.Body).Decode(&req)`, `json.Unmarshal(body, &req)`,
+`render.Bind(r, &req)`, `json.NewEncoder(w).Encode(resp)`, and
+`render.Render`/`render.JSON`/`render.Respond`/`render.RenderList` seed
+`schema_seeds` from local variable and parameter types, with `schema_seed_unknown` when a decode/encode target's type
+cannot be determined. Referenced discovered structs are attached as
+`nearby_schema_spans`. Path parameters come from the path template itself;
+query (`r.URL.Query().Get`), header (`r.Header.Get`) and form reads are visible
+in the cited handler source but are not carried in the task payload (it has no
+parameter field).
+
+### Struct schema discovery
+
+`type X struct { ... }` declarations become `deterministic_static` schemas:
+
+- `json:"name,omitempty"` sets the wire name and optionality; `json:"-"` skips
+  the field; without a tag the Go field name is used (and `rust_name` keeps the
+  Go field for anchors).
+- Pointer fields are nullable; `omitempty` or a pointer makes a field not
+  required; `,string` maps to `string`.
+- Mappings: Go strings/`time.Time`/`uuid.UUID`/`[]byte` → `string`;
+  integers → `integer`; floats → `number`; `bool` → `boolean`; slices/arrays →
+  `array` with `item_type`; maps → `object`; named structs → `object` with
+  `type_name`/`type_refs`; `interface{}`/`any` → `object`.
+- Embedded structs are inlined when discovered in the same run (own fields win,
+  cycles cut); embedded fields with a JSON tag stay one referenced property.
+- Schemas are deduplicated by name in sorted file order and sorted by name.
+  Generics are not specialized and `MarshalJSON` implementations are not
+  interpreted.
+
+### Status symbols and implicit-OK markers
+
+`status_symbols(code)` returns `http.Status<Name>` for the standard statuses
+(`http.StatusOK`, `http.StatusCreated`, `http.StatusBadRequest`,
+`http.StatusNotFound`, `http.StatusInternalServerError`, ...).
+`implicit_ok_markers()` returns `w.Write(`, `json.NewEncoder(`,
+`json.Marshal(`, `io.WriteString(w,`, `fmt.Fprint(w,`, `render.Render(`,
+`render.JSON(`, `render.Respond(`, `render.RenderList(`, `pprof.Handler(`,
+`pprof.Index`, `pprof.Profile`, `pprof.Symbol`, `pprof.Cmdline`, `pprof.Trace`,
+and `expvar.Handler(`.
+
 ## Fallback `register-route`
 
 The citation-gated fallback (`nasca register-route` or MCP
 `nasca_register_route`) is always available for frameworks without a built-in
-adapter (Next.js, Django, Flask, Spring, Rails, Go, and others) and dynamically computed
+adapter (Next.js, Django, Flask, Spring, Rails, and others) and dynamically computed
 routes. It does not use a framework adapter; it registers one route after the
 citation gate and conflict checks pass. See the
 [CLI and MCP reference](./cli-and-mcp.mdx) for flags and payloads.

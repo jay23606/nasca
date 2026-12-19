@@ -369,7 +369,7 @@ emission, and the CLI/MCP surfaces. See the model boundaries in
 ### Framework coverage and adapters
 
 Built-in discovery covers Rust `axum`, Python Home Assistant views/`aiohttp`,
-Express, and FastAPI. Other frameworks and dynamically computed routes need
+Express, FastAPI, and Go `net/http`/`chi`. Other frameworks and dynamically computed routes need
 the citation-gated `register-route` fallback. Adapters are deterministic lexical
 scanners with bounded detection walks (256 files, depth 8, 1 MB per file), not
 full language front ends. Unsupported forms are excluded with a stable reason
@@ -386,7 +386,8 @@ a `test_code` exclusion; `--include-tests` opts back in. The classification is
 heuristic ([`excludes_test_directories_and_cfg_test_items_by_default`](https://github.com/noemaforge/nasca/blob/main/src/adapters/rust_axum.rs#L7780),
 [`excludes_python_test_paths_by_default`](https://github.com/noemaforge/nasca/blob/main/src/adapters/python_ha.rs#L5807),
 [`test_code_is_excluded_by_default_and_included_on_option`](https://github.com/noemaforge/nasca/blob/main/src/adapters/express.rs#L6450),
-[`test_code_excluded_by_default_and_included_on_request`](https://github.com/noemaforge/nasca/blob/main/src/adapters/fastapi.rs#L5352)),
+[`test_code_excluded_by_default_and_included_on_request`](https://github.com/noemaforge/nasca/blob/main/src/adapters/fastapi.rs#L5352),
+[`test_code_is_excluded_by_default_and_included_on_option`](https://github.com/noemaforge/nasca/blob/main/src/adapters/go.rs#L4526)),
 so a mis-classified file can be hidden from discovery or a test fixture can still slip in under `--include-tests`.
 
 Reachable-schema selection (#90) is also a heuristic: it follows handler seeds
@@ -404,6 +405,12 @@ unknown. Parked schemas are excluded rows, not deleted ones.
 - **axum:** `.merge(...)` is scanned for inline routes, but a router held in a
   variable is not expanded across files; it is found by its own file scan and
   deduplicated by canonical key.
+- **Go:** chi `Route`/`Group` closures, `Mount` edges and statically returning
+  router factories resolve across files through closure parameters,
+  package-level variables and static imports. An unresolved mount target fails
+  closed as `mounted_router_unresolved` at the known prefix, and a router that
+  is only referenced as a mount target is never emitted at the root. The
+  static alias approximation can conflate two calls of the same factory.
 - **Python HA:** when the path and handler are inherited from different files,
   no single citation span can anchor both, so the view is excluded as
   `operation_anchor_unavailable`.
@@ -472,6 +479,7 @@ The measured scorecard, including its known misses, is published in
   [Home Assistant](./benchmarks/home-assistant.mdx),
   [Express](./benchmarks/express.mdx),
   [FastAPI](./benchmarks/fastapi.mdx),
+  [Go](./benchmarks/go.mdx),
   [Accuracy](./benchmarks/accuracy.mdx),
   [Adversarial draft scorecard](./benchmarks/bad-drafts.mdx)
 - [README](../README.md)

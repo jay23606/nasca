@@ -26,6 +26,7 @@ node scripts/bench/generate-benchmark-index.mjs
 | [Home Assistant](./home-assistant.mdx) | `home-assistant/core` @ `974e452` | 2026-12-17 | nasca 0.1.0 @ `219806a` | 7 / 185 dropped (3.78%) | not measured | 12/22 route tasks covered · 7/185 elements dropped (3.78%) |
 | [Express](./express.mdx) | `janikdotzel/demo-shop-api` @ `657d83b` | 2026-12-18 | nasca 0.1.0 working tree (based on @ `cf51d49`) | 0 / 63 dropped (0.00%) | 45.21% | 9/9 route tasks covered · 0/63 elements dropped (0.00%) |
 | [FastAPI](./fastapi.mdx) | `fastapi/full-stack-fastapi-template` @ `1924503` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `ca0ba69`) | 0 / 159 dropped (0.00%) | 73.30% | 23/23 route tasks covered · 0/159 elements dropped (0.00%) |
+| [Go](./go.mdx) | `go-chi/chi` @ `3a33ba5` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `7e23e1d`) | 0 / 258 dropped (0.00%) | 43.15% | 42/49 route tasks covered · 0/258 elements dropped (0.00%) |
 | [Accuracy](./accuracy.mdx) | `nasca (in-repo fixtures)` | 2026-12-18 | nasca 0.1.1 working tree (commit not recorded) | 0 / 96 dropped (0.00%) | 68.25% | Mean F1 0.973 (operations 1.000, schemas 0.909, security 0.750) |
 | [Adversarial drafts](./bad-drafts.mdx) | `nasca (in-repo fixtures)` | not recorded | not recorded | not recorded | not measured | 23/26 bad drafts caught, 3 known misses, 5/5 valid kept |
 
@@ -42,6 +43,7 @@ automatically once a report records them.
 | Home Assistant | `home-assistant/core` at commit `974e452dfbf6fea1a497b79173a9abb4c988dcf7`, scoped to the eight component directories (bench copy at `/tmp/opencode/home-assistant-core`) | 2026-12-17 | nasca 0.1.0 @ `219806a` | vimanam 2.7.1 @ `b0cab19` | [Read](./home-assistant.mdx) |
 | Express | `janikdotzel/demo-shop-api` at commit `657d83ba73e735e0abe7e417da1580fc66fd2e8f` (isolated clone; the workspace was not retained after the run) | 2026-12-18 | nasca 0.1.0 working tree (based on @ `cf51d49`) | not used | [Read](./express.mdx) |
 | FastAPI | `fastapi/full-stack-fastapi-template` at commit `19245037d83a87900fa78a23940a315cc98c8cc4` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `ca0ba69`) | not used | [Read](./fastapi.mdx) |
+| Go | `go-chi/chi` at tag `v5.5.0`, commit `3a33ba578e0dd93444e0ff386cc26e665d92e31e` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `7e23e1d`) | not used | [Read](./go.mdx) |
 | Accuracy | `tests/fixtures/accuracy/<case>/` | 2026-12-18 | nasca 0.1.1 working tree (commit not recorded) | not used | [Read](./accuracy.mdx) |
 | Adversarial drafts | `tests/fixtures/bad-drafts/` | not recorded | not recorded | not used | [Read](./bad-drafts.mdx) |
 
@@ -105,6 +107,7 @@ denominator is `known + unknown`.
 | Home Assistant | not measured | — | — | — | — | — | — |
 | Express | 2026-12-19 | 33 | 9 | 40 | 9 | 73 | 45.21% |
 | FastAPI | 2026-12-20 | 140 | 10 | 51 | 21 | 191 | 73.30% |
+| Go | 2026-12-20 | 145 | 0 | 191 | 68 | 336 | 43.15% |
 | Accuracy | 2026-12-19 | 86 | 4 | 40 | 20 | 126 | 68.25% |
 | Adversarial drafts | not measured | — | — | — | — | — | — |
 
@@ -240,6 +243,34 @@ $NASCA --repo . verify --json
 $NASCA --repo . report --json
 ```
 
+### Go
+
+The full recorded recipe:
+
+```sh
+# isolated public clone pinned to the measured commit (the remote is untouched)
+mkdir -p .scratch/go-bench
+git -C .scratch/go-bench init -q
+git -C .scratch/go-bench fetch --depth 1 \
+  https://github.com/go-chi/chi \
+  3a33ba578e0dd93444e0ff386cc26e665d92e31e
+git -C .scratch/go-bench checkout -q FETCH_HEAD
+git -C .scratch/go-bench rev-parse HEAD   # 3a33ba578e0dd93444e0ff386cc26e665d92e31e
+# build the issue #118 working tree binary and run discovery
+cargo build --locked --manifest-path /path/to/nasca/Cargo.toml
+NASCA=/path/to/nasca/target/debug/nasca
+cd .scratch/go-bench
+$NASCA --repo . init --json
+$NASCA --repo . discover --json
+# claim schema/route batches, draft fragments from source_spans, and submit:
+# $NASCA --repo . next --kind schema --batch 200 --json
+# $NASCA --repo . submit fragment.json --claim-id "$CLAIM_ID" --json
+# (repeat for route tasks)
+$NASCA --repo . assemble --json --title "Go chi benchmark"
+$NASCA --repo . verify --json
+$NASCA --repo . report --json
+```
+
 ### Accuracy
 
 One-line entry point: `scripts/bench/score`. The full recorded recipe:
@@ -312,6 +343,16 @@ measured detail and caveats.
 - Security is a heuristic hint.
 - No runtime or live checks.
 
+### Go
+
+[5 documented limits](./go.mdx#honest-limits-and-caveats) in the report:
+
+- Static prefix resolution only.
+- Legacy http.HandleFunc("/x", h) is emitted as one GET operation.
+- No parameter or response drafting by the adapter.
+- Schema model coverage.
+- No runtime or live checks.
+
 ### Accuracy
 
 [1 documented limit](./accuracy.mdx#honest-limits) in the report:
@@ -376,6 +417,7 @@ report totals and exclude the extra cited security-scheme element that
 - [Home Assistant Benchmark](./home-assistant.mdx) - Measured Nasca scoped discovery, MCP drafting, citation-gate, assembly, live-probe, and skill-tree results against the Home Assistant core REST API (HomeAssistantView components).
 - [Express Benchmark](./express.mdx) - Measured Nasca Express-adapter discovery, schema and route drafting, citation-gate, and assembly results against the public Express TypeScript API demo-shop-api, before and after cross-file router-mount resolution.
 - [FastAPI Benchmark](./fastapi.mdx) - Measured Nasca FastAPI-adapter discovery, Pydantic schema and route drafting, citation-gate, assembly, verification and completeness results against the public FastAPI full-stack template.
+- [Go Benchmark](./go.mdx) - Measured Nasca Go-adapter discovery, struct schema and route drafting, citation-gate, assembly, verification and completeness results against the public go-chi/chi repository.
 - [Accuracy Benchmark](./accuracy.mdx) - Measured precision and recall of assembled Nasca contracts against hand-written expected contracts for axum, Express, Home Assistant, and an edge case, with the misses documented.
 - [Adversarial Draft Scorecard](./bad-drafts.mdx) - Deliberately bad drafts run through Nasca's real citation, submission, assembly, re-verification and probe-reconciliation stages, with the measured caught/missed outcome for each case - including the cases Nasca does not catch.
 

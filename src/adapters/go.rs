@@ -1,0 +1,4845 @@
+//! Go adapter for `net/http` (`http.ServeMux`) and `chi` routers.
+//!
+//! See `docs/implementation.md`, section 4.
+//!
+//! # Scope
+//!
+//! Go HTTP servers register handlers either on the standard library
+//! [`http.ServeMux`] or on a `chi` router:
+//!
+//! ```go
+//! mux := http.NewServeMux()
+//! mux.HandleFunc("GET /users/{id}", getUser)
+//! mux.Handle("POST /users", createUser)
+//! http.HandleFunc("/legacy", legacyHandler) // matches every method
+//!
+//! r := chi.NewRouter()
+//! r.Get("/runs/{id}", getRun)
+//! r.Route("/items", func(r chi.Router) {
+//!     r.Post("/", createItem)
+//! })
+//! r.Mount("/api", apiRouter())
+//! ```
+//!
+//! The adapter is a deterministic, std-only lexical scanner over `.go` files
+//! (sorted by repo-relative path). It masks comments and string/rune literals
+//! with the shared Go lexer before any structural match, so a registration
+//! inside a comment, an interpreted string or a raw string never becomes a
+//! route. Gin is intentionally not handled: issue #118 scopes the adapter to
+//! `net/http` and `chi`.
+//!
+//! ## Route discovery
+//!
+//! - **`net/http`:** `mux.HandleFunc(pattern, handler)` and
+//!   `mux.Handle(pattern, handler)` on a `http.NewServeMux()` value, plus the
+//!   package-level `http.HandleFunc` / `http.Handle` (DefaultServeMux).
+//!   Go 1.22 patterns `"GET /users/{id}"`, `"POST /users"` and bare
+//!   `"/users/{id}"` are parsed: the method prefix selects one operation, a
+//!   method-less pattern is emitted as a single `GET` operation (ServeMux
+//!   actually matches every method; one predictable operation per handler is
+//!   deliberate, documented in `docs/adapters.mdx`). `{id...}` wildcards and
+//!   `{$}` end-of-path markers are reported as
+//!   `unsupported_path_template` exclusions, host patterns
+//!   (`"example.com/x"`) as `unsupported_path`.
+//! - **`chi`:** `r.Get` / `Post` / `Put` / `Patch` / `Delete` / `Head` /
+//!   `Options` (the seven standard methods Nasca models; `CONNECT` and
+//!   `TRACE` registrations are skipped), `r.Handle(pattern, h)`,
+//!   `r.HandleFunc(pattern, h)` and `r.Method("GET", path, h)`.
+//!   `r.Route("/prefix", func(r chi.Router) { ... })` nests a prefix,
+//!   `r.Group(func(r chi.Router) { ... })` inherits the parent prefix, and
+//!   `r.Mount("/prefix", subRouter)` mounts another router.
+//! - **Nested prefixes:** same-file closures shadow the outer router; mounts
+//!   compose through package-level variables and statically returning router
+//!   factories, including across files of one package and through static
+//!   imports (`pkg.Router()`, `pkg.SubRouter`). A mount target that cannot be
+//!   resolved statically fails closed: its routes are reported as
+//!   `mounted_router_unresolved` exclusions (at the known prefix plus a
+//!   `<mounted-router-unresolved>` segment) instead of being rooted.
+//! - **Path templates:** `{id}` (Go 1.22 and chi), `:id` (gin spelling, not
+//!   discovered but normalized if it appears), `{id...}` wildcards are
+//!   classified by the shared normalizer (issue #99). Expressible forms stay
+//!   as declared; wildcard/optional forms become exclusions.
+//! - **Handler citations:** same-file (then any-file) `func h(...)`,
+//!   `func (s *Server) h(...)` declarations, `http.HandlerFunc(h)` wrappers and
+//!   simple middleware wrappers resolve to a citation of the declaration's
+//!   signature; inline closures and unresolved handlers fall back to the
+//!   operation citation.
+//! - **Operation citations:** the smallest deterministic window (at most 16
+//!   lines) around the registration that passes the Go operation anchor
+//!   (method and path in the same registration). Registrations that cannot be
+//!   anchored within the cap emit `operation_citation_exceeds_span_cap`.
+//!
+//! ## Handler facts
+//!
+//! The route task payload has no parameter field, so the adapter can only
+//! carry what the payload models: `schema_seeds` (named Go types decoded from
+//! the request body or encoded into the response), `nearby_schema_spans`, and
+//! `schema_seed_unknown` when a decode/encode target's type cannot be
+//! determined. Path parameters come from the path template itself (normalized
+//! at assembly), while query parameters (`r.URL.Query().Get("x")`) and headers
+//! (`r.Header.Get("X")`) are visible to the agent through the handler
+//! citation; they are not drafted by the adapter.
+//!
+//! ## Shared schema discovery
+//!
+//! `type X struct { ... }` declarations become `deterministic_static` schemas:
+//!
+//! - `json:"name,omitempty"` sets the wire name and optionality; `json:"-"`
+//!   skips a field; a missing tag keeps the Go field name.
+//! - Pointer fields are nullable and optional when tagged `omitempty`.
+//! - Slices/arrays map to `array` with `item_type`, maps to `object`,
+//!   `time.Time`/`uuid.UUID` to `string`, `[]byte` to `string`, and named
+//!   struct references are kept as `type_name`/`type_refs`.
+//! - Embedded structs are inlined when discovered in the same run (their own
+//!   property spans win), cycles are cut, and embedded fields with a tag stay
+//!   one referenced property.
+//! - Schemas are deduplicated by name (sorted file order wins) and sorted by
+//!   name. Reachable-only selection happens in App (issue #90).
+//!
+//! ## Test-code exclusion
+//!
+//! By default `*_test.go` files and `.go` files under `testdata/` directory
+//! segments are skipped and reported as [`AdapterExclusion::test_code`]
+//! entries; `DiscoverOptions { include_tests: true }` scans them normally.
+//!
+//! ## Status symbols and implicit-OK markers
+//!
+//! `status_symbols(code)` returns the `http.Status*` constant spellings
+//! (`http.StatusNotFound`, ...). `implicit_ok_markers()` returns body markers
+//! (`w.Write(`, `json.NewEncoder(`, `json.Marshal(`, ...) consulted only for an
+//! implicit 200.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::core::discovery::{Method, RouteKey, Transport};
+use crate::core::fragment::{Citation, SchemaType, SourceKind, is_valid_route_path};
+use crate::io::citation_reader::{
+    AnchorLanguage, MAX_SPAN_LINE_DIFF, operation_anchor_matches_in, strip_comments_in,
+};
+use crate::io::go_lex::lex_go;
+
+use super::{
+    AdapterDiscovery, AdapterError, AdapterExclusion, AdapterProperty, AdapterRoute, AdapterSchema,
+    DiscoverOptions, FrameworkAdapter, GlobPattern, path_template::normalize_path_template,
+    route_key,
+};
+
+const REASON_DYNAMIC_URL: &str = "dynamic_url";
+const REASON_UNSUPPORTED_PATH: &str = "unsupported_path";
+const REASON_INVALID_URL: &str = "invalid_url";
+const REASON_MISSING_PATH: &str = "missing_path";
+const REASON_MOUNTED_ROUTER_UNRESOLVED: &str = "mounted_router_unresolved";
+const REASON_OPERATION_SPAN_CAP: &str = "operation_citation_exceeds_span_cap";
+const REASON_UNSUPPORTED_PATH_TEMPLATE: &str = "unsupported_path_template";
+
+const DYNAMIC_PATH: &str = "/<dynamic-url>";
+const UNSUPPORTED_PATH: &str = "/<unsupported-path>";
+const INVALID_PATH: &str = "/<invalid-url>";
+const UNRESOLVED_MOUNT_SEGMENT: &str = "/<mounted-router-unresolved>";
+
+const MAX_DETECT_FILES: usize = 256;
+const MAX_DETECT_DEPTH: usize = 8;
+const MAX_DETECT_FILE_BYTES: u64 = 1_000_000;
+
+/// Directory names skipped by both detection and discovery.
+const SKIP_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    "vendor",
+    "__pycache__",
+    ".venv",
+    "dist",
+    "build",
+];
+
+const IMPLICIT_OK_MARKERS: &[&str] = &[
+    "w.Write(",
+    "json.NewEncoder(",
+    "json.Marshal(",
+    "io.WriteString(w,",
+    "fmt.Fprint(w,",
+    "render.Render(",
+    "render.JSON(",
+    "render.Respond(",
+    "render.RenderList(",
+    "pprof.Handler(",
+    "pprof.Index",
+    "pprof.Profile",
+    "pprof.Symbol",
+    "pprof.Cmdline",
+    "pprof.Trace",
+    "expvar.Handler(",
+];
+
+/// Go (`net/http`, `chi`) discovery adapter.
+#[derive(Debug, Default)]
+pub struct GoAdapter;
+
+impl FrameworkAdapter for GoAdapter {
+    fn id(&self) -> &'static str {
+        "go"
+    }
+
+    fn detect(&self, repo: &Path) -> bool {
+        repo.is_dir() && detect_walk(repo)
+    }
+
+    fn discover_with_options(
+        &self,
+        repo: &Path,
+        includes: &[GlobPattern],
+        options: DiscoverOptions,
+    ) -> Result<AdapterDiscovery, AdapterError> {
+        discover_repo(repo, includes, options)
+    }
+
+    fn status_symbols(&self, code: u16) -> &'static [&'static str] {
+        go_status_symbols(code)
+    }
+
+    fn implicit_ok_markers(&self) -> &'static [&'static str] {
+        IMPLICIT_OK_MARKERS
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Detection
+// ---------------------------------------------------------------------------
+
+struct DetectBudget {
+    files: usize,
+}
+
+impl DetectBudget {
+    fn new() -> Self {
+        Self {
+            files: MAX_DETECT_FILES,
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        if self.files == 0 {
+            return false;
+        }
+        self.files -= 1;
+        true
+    }
+
+    fn exhausted(&self) -> bool {
+        self.files == 0
+    }
+}
+
+fn detect_walk(dir: &Path) -> bool {
+    let mut budget = DetectBudget::new();
+    detect_walk_bounded(dir, 0, &mut budget)
+}
+
+fn detect_walk_bounded(dir: &Path, depth: usize, budget: &mut DetectBudget) -> bool {
+    if depth > MAX_DETECT_DEPTH || budget.exhausted() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    children.sort();
+    for path in children {
+        if budget.exhausted() {
+            return false;
+        }
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        if should_skip_name(&name) {
+            continue;
+        }
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            if detect_walk_bounded(&path, depth + 1, budget) {
+                return true;
+            }
+            continue;
+        }
+        if !metadata.is_file() || metadata.len() > MAX_DETECT_FILE_BYTES || !budget.take() {
+            continue;
+        }
+        if name == "go.mod" {
+            if let Ok(content) = fs::read_to_string(&path)
+                && go_mod_mentions_chi(&content)
+            {
+                return true;
+            }
+        } else if name.ends_with(".go")
+            && let Ok(content) = fs::read_to_string(&path)
+            && go_source_mentions_router(&content)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn go_mod_mentions_chi(content: &str) -> bool {
+    content.contains("github.com/go-chi/chi")
+}
+
+/// Detection reads import paths from string literals: comments are masked,
+/// strings are intentionally kept.
+fn go_source_mentions_router(content: &str) -> bool {
+    let lexed = lex_go(content);
+    lexed.no_comments.contains("net/http") || lexed.no_comments.contains("github.com/go-chi/chi")
+}
+
+// ---------------------------------------------------------------------------
+// File collection
+// ---------------------------------------------------------------------------
+
+type CollectedGoFiles = (Vec<(String, PathBuf)>, Vec<AdapterExclusion>);
+
+fn collect_go_files(
+    repo: &Path,
+    includes: &[GlobPattern],
+    include_tests: bool,
+) -> Result<CollectedGoFiles, AdapterError> {
+    let mut out = Vec::new();
+    let mut exclusions = Vec::new();
+    walk_go_repo(
+        repo,
+        repo,
+        includes,
+        include_tests,
+        &mut out,
+        &mut exclusions,
+    )?;
+    out.sort_by(|left, right| left.0.cmp(&right.0));
+    exclusions.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok((out, exclusions))
+}
+
+fn is_go_test_path(rel: &str) -> bool {
+    let segments: Vec<&str> = rel.split('/').collect();
+    let Some((file_name, directories)) = segments.split_last() else {
+        return false;
+    };
+    file_name.ends_with("_test.go") || directories.contains(&"testdata")
+}
+
+fn walk_go_repo(
+    repo: &Path,
+    dir: &Path,
+    includes: &[GlobPattern],
+    include_tests: bool,
+    out: &mut Vec<(String, PathBuf)>,
+    exclusions: &mut Vec<AdapterExclusion>,
+) -> Result<(), AdapterError> {
+    let entries = fs::read_dir(dir).map_err(|err| {
+        AdapterError::new(format!(
+            "go: failed to read directory {}: {err}",
+            dir.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            AdapterError::new(format!(
+                "go: failed to read directory entry in {}: {err}",
+                dir.display()
+            ))
+        })?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if should_skip_name(&name) {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|err| {
+            AdapterError::new(format!(
+                "go: failed to inspect {}: {err}",
+                entry.path().display()
+            ))
+        })?;
+        let path = entry.path();
+        if file_type.is_dir() {
+            walk_go_repo(repo, &path, includes, include_tests, out, exclusions)?;
+        } else if file_type.is_file() && name.ends_with(".go") {
+            let rel = path
+                .strip_prefix(repo)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if includes.is_empty() || includes.iter().any(|glob| glob.matches_path(&rel)) {
+                if !include_tests && is_go_test_path(&rel) {
+                    exclusions.push(AdapterExclusion::test_code(rel));
+                } else {
+                    out.push((rel, path));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn should_skip_name(name: &str) -> bool {
+    name.starts_with('.') || SKIP_DIRS.contains(&name)
+}
+
+// ---------------------------------------------------------------------------
+// Line map and citation helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct LineMap {
+    line_starts: Vec<usize>,
+    lines: Vec<String>,
+}
+
+impl LineMap {
+    fn new(source: &str) -> Self {
+        let bytes = source.as_bytes();
+        let mut line_starts = Vec::new();
+        let mut lines = Vec::new();
+        let mut start = 0usize;
+        for (idx, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                line_starts.push(start);
+                let mut end = idx;
+                if end > start && bytes[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                lines.push(source[start..end].to_owned());
+                start = idx + 1;
+            }
+        }
+        if start < source.len() {
+            line_starts.push(start);
+            let mut end = source.len();
+            if end > start && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            lines.push(source[start..end].to_owned());
+        }
+        Self { line_starts, lines }
+    }
+
+    fn line_index(&self, offset: usize) -> usize {
+        if self.line_starts.is_empty() {
+            return 0;
+        }
+        let index = self.line_starts.partition_point(|start| *start <= offset);
+        index
+            .saturating_sub(1)
+            .min(self.lines.len().saturating_sub(1))
+    }
+
+    fn citation(&self, file: &str, start_line: usize, end_line: usize) -> Citation {
+        if self.lines.is_empty() {
+            return Citation {
+                file: file.to_owned(),
+                start_line: 1,
+                end_line: 1,
+                snippet: String::new(),
+            };
+        }
+        let last = self.lines.len() - 1;
+        let start = start_line.min(last);
+        let max_end = start + MAX_SPAN_LINE_DIFF as usize;
+        let end = end_line.min(max_end).min(last).max(start);
+        Citation {
+            file: file.to_owned(),
+            start_line: (start + 1) as u32,
+            end_line: (end + 1) as u32,
+            snippet: self.lines[start..=end].join("\n"),
+        }
+    }
+}
+
+fn trim_range(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let mut s = start.min(bytes.len());
+    let mut e = end.min(bytes.len());
+    while s < e && bytes[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && bytes[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    (s, e)
+}
+
+fn skip_ws(text: &str, mut idx: usize) -> usize {
+    let bytes = text.as_bytes();
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn skip_ws_back(text: &str, mut idx: usize) -> usize {
+    let bytes = text.as_bytes();
+    while idx > 0 && bytes[idx - 1].is_ascii_whitespace() {
+        idx -= 1;
+    }
+    idx
+}
+
+fn is_go_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_go_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Read a Go identifier starting at `idx`, returning `(ident, end)`.
+fn ident_at(text: &str, idx: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    if !bytes.get(idx).is_some_and(|byte| is_go_ident_start(*byte)) {
+        return None;
+    }
+    let mut end = idx + 1;
+    while end < bytes.len() && is_go_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    Some((&text[idx..end], end))
+}
+
+/// Index of the delimiter closing `open` (`(`/`[`/`{`) in masked text.
+fn matching_delim(text: &str, open: usize, open_byte: u8, close_byte: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open) != Some(&open_byte) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, byte) in bytes.iter().enumerate().skip(open) {
+        if *byte == open_byte {
+            depth += 1;
+        } else if *byte == close_byte {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Index of the opening delimiter matching `close` (`)`/`]`/`}`), scanning
+/// backwards in masked text.
+fn matching_delim_back(text: &str, close: usize, open_byte: u8, close_byte: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(close) != Some(&close_byte) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for idx in (0..=close).rev() {
+        if bytes[idx] == close_byte {
+            depth += 1;
+        } else if bytes[idx] == open_byte {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Split `[start, end)` on top-level commas (masked text: no strings or
+/// comments to worry about).
+fn split_top_level(text: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut depth = 0usize;
+    let mut item = start;
+    let mut i = start;
+    while i < end.min(bytes.len()) {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                ranges.push((item, i));
+                item = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    ranges.push((item, end));
+    ranges
+}
+
+/// End of the expression starting at `start`: the next newline or `;` at
+/// delimiter depth zero (Go's automatic semicolon insertion is approximated
+/// conservatively).
+fn expression_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            b'\n' | b';' if depth == 0 => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+// ---------------------------------------------------------------------------
+// Parsed file model
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct ParamDecl {
+    name: String,
+    offset: usize,
+    type_text: String,
+}
+
+#[derive(Debug, Clone)]
+struct FuncDecl {
+    file: usize,
+    name: Option<String>,
+    receiver: Option<String>,
+    params: Vec<ParamDecl>,
+    start: usize,
+    signature_end: usize,
+    body_open: Option<usize>,
+    body_close: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct TopVar {
+    name: String,
+    offset: usize,
+    init: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone)]
+struct BindingEvent {
+    offset: usize,
+    name: String,
+    depth: usize,
+    scope_end: usize,
+    init: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedFile {
+    rel: String,
+    source: String,
+    lex: crate::io::go_lex::GoLexed,
+    lines: LineMap,
+    package: String,
+    imports: BTreeMap<String, String>,
+    funcs: Vec<FuncDecl>,
+    top_vars: Vec<TopVar>,
+    bindings: Vec<BindingEvent>,
+}
+
+impl ParsedFile {
+    fn masked(&self) -> &str {
+        &self.lex.masked
+    }
+
+    fn citation(&self, start_line: usize, end_line: usize) -> Citation {
+        self.lines.citation(&self.rel, start_line, end_line)
+    }
+
+    fn line_of(&self, offset: usize) -> usize {
+        self.lines.line_index(offset)
+    }
+}
+
+fn parse_go_file(rel: String, source: String, file_index: usize) -> ParsedFile {
+    let lex = lex_go(&source);
+    let lines = LineMap::new(&source);
+    let package = scan_package(&lex.masked);
+    let imports = scan_imports(&lex);
+    let funcs = scan_funcs(&lex.masked, file_index);
+    let top_vars = scan_top_vars(&lex.masked);
+    let mut bindings = scan_bindings(&lex.masked);
+    for func in &funcs {
+        for param in &func.params {
+            bindings.push(BindingEvent {
+                offset: param.offset,
+                name: param.name.clone(),
+                depth: brace_depth_at(&lex.masked, param.offset),
+                scope_end: func.body_close.unwrap_or(lex.masked.len()),
+                init: None,
+            });
+        }
+    }
+    bindings.sort_by_key(|event| event.offset);
+    ParsedFile {
+        rel,
+        source,
+        lex,
+        lines,
+        package,
+        imports,
+        funcs,
+        top_vars,
+        bindings,
+    }
+}
+
+fn scan_package(masked: &str) -> String {
+    let mut i = 0usize;
+    while i < masked.len() {
+        if masked[i..].starts_with("package") {
+            let after = i + "package".len();
+            if masked[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !is_go_ident_char(ch))
+                && masked[after..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+                && let Some((name, _)) = ident_at(masked, skip_ws(masked, after))
+            {
+                return name.to_owned();
+            }
+        }
+        i += 1;
+    }
+    String::new()
+}
+
+fn is_go_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Brace nesting depth at `offset` in masked text.
+fn brace_depth_at(masked: &str, offset: usize) -> usize {
+    let bytes = masked.as_bytes();
+    let mut depth = 0usize;
+    for byte in bytes.iter().take(offset.min(bytes.len())) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// Offset of the `}` closing the innermost brace block containing `offset`
+/// (or the end of text at top level).
+fn enclosing_block_end(masked: &str, offset: usize) -> usize {
+    let bytes = masked.as_bytes();
+    let mut depth = 0usize;
+    let mut i = offset;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+// ---------------------------------------------------------------------------
+// Imports, functions, variables, bindings
+// ---------------------------------------------------------------------------
+
+fn scan_imports(lex: &crate::io::go_lex::GoLexed) -> BTreeMap<String, String> {
+    let masked = &lex.masked;
+    let mut imports = BTreeMap::new();
+    let mut i = 0usize;
+    while i < masked.len() {
+        if !masked[i..].starts_with("import") {
+            i += 1;
+            continue;
+        }
+        let after = i + "import".len();
+        if masked[..i]
+            .chars()
+            .next_back()
+            .is_some_and(is_go_ident_char)
+            || masked[after..].chars().next().is_some_and(is_go_ident_char)
+        {
+            i = after;
+            continue;
+        }
+        let mut cursor = skip_ws(masked, after);
+        let end = if masked.as_bytes().get(cursor) == Some(&b'(') {
+            let close = matching_delim(masked, cursor, b'(', b')').unwrap_or(masked.len());
+            cursor += 1;
+            close
+        } else {
+            expression_end(masked, cursor)
+        };
+        for span in &lex.strings {
+            if span.start < cursor || span.start >= end || span.quote != b'"' {
+                continue;
+            }
+            let path = span.content(&lex.no_comments);
+            let entry_start = masked[..span.start]
+                .rfind(['\n', ';', '(', '\t'])
+                .map_or(cursor, |pos| pos + 1);
+            let alias_text = masked[entry_start..span.start]
+                .trim()
+                .trim_end_matches('=')
+                .trim();
+            let alias = if alias_text.is_empty() {
+                default_import_alias(path)
+            } else {
+                alias_text.to_owned()
+            };
+            imports
+                .entry(alias.clone())
+                .or_insert_with(|| path.to_owned());
+            if alias == "." {
+                imports.insert(
+                    path.rsplit('/').next().unwrap_or(path).to_owned(),
+                    path.to_owned(),
+                );
+            }
+        }
+        i = end.saturating_add(1);
+    }
+    imports
+}
+
+fn default_import_alias(path: &str) -> String {
+    let mut segments = path.split('/').rev();
+    let last = segments.next().unwrap_or(path);
+    if last.len() > 1
+        && last.starts_with('v')
+        && last[1..].bytes().all(|byte| byte.is_ascii_digit())
+        && let Some(previous) = segments.next()
+    {
+        return previous.to_owned();
+    }
+    last.to_owned()
+}
+
+fn scan_funcs(masked: &str, file: usize) -> Vec<FuncDecl> {
+    let bytes = masked.as_bytes();
+    let mut funcs = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !masked[i..].starts_with("func") {
+            i += 1;
+            continue;
+        }
+        let after = i + "func".len();
+        if masked[..i]
+            .chars()
+            .next_back()
+            .is_some_and(is_go_ident_char)
+            || masked[after..].chars().next().is_some_and(is_go_ident_char)
+        {
+            i = after;
+            continue;
+        }
+        if let Some(func) = parse_func_decl(masked, i, file) {
+            // Keep scanning inside the body: nested func literals (chi Route
+            // closures) declare the router parameters routes use.
+            i = func
+                .body_open
+                .map_or(func.signature_end.max(i + 4), |open| open + 1);
+            funcs.push(func);
+        } else {
+            i = after;
+        }
+    }
+    funcs
+}
+
+fn parse_func_decl(masked: &str, start: usize, file: usize) -> Option<FuncDecl> {
+    let bytes = masked.as_bytes();
+    let mut cursor = skip_ws(masked, start + "func".len());
+    let mut receiver = None;
+    let mut name = None;
+    let mut params = Vec::new();
+    if bytes.get(cursor) == Some(&b'(') {
+        let close = matching_delim(masked, cursor, b'(', b')')?;
+        let after = skip_ws(masked, close + 1);
+        if let Some((ident, ident_end)) = ident_at(masked, after)
+            && masked.as_bytes().get(skip_ws(masked, ident_end)) == Some(&b'(')
+        {
+            receiver = receiver_type_name(&masked[cursor + 1..close]);
+            name = Some(ident.to_owned());
+            cursor = ident_end;
+        } else {
+            params = parse_params(masked, cursor);
+            cursor = close + 1;
+        }
+    } else if let Some((ident, ident_end)) = ident_at(masked, cursor) {
+        name = Some(ident.to_owned());
+        cursor = ident_end;
+    } else {
+        return None;
+    }
+    if name.is_some() {
+        cursor = skip_ws(masked, cursor);
+        if bytes.get(cursor) == Some(&b'[') {
+            cursor = matching_delim(masked, cursor, b'[', b']')? + 1;
+        }
+        cursor = skip_ws(masked, cursor);
+        if bytes.get(cursor) == Some(&b'(') {
+            params = parse_params(masked, cursor);
+            let close = matching_delim(masked, cursor, b'(', b')')?;
+            cursor = close + 1;
+        }
+    }
+    // Result list, then the body brace.
+    let signature_end = skip_ws(masked, cursor);
+    let body_open = masked[signature_end..]
+        .find('{')
+        .map(|offset| signature_end + offset);
+    let body_open = body_open.filter(|open| {
+        // A `{` in the result type (struct/interface) is still the body; Go
+        // results cannot be composite literals here.
+        *open > signature_end.saturating_sub(1)
+    });
+    let body_close = body_open.and_then(|open| matching_delim(masked, open, b'{', b'}'));
+    Some(FuncDecl {
+        file,
+        name,
+        receiver,
+        params,
+        start,
+        signature_end: body_open.unwrap_or(cursor),
+        body_open,
+        body_close,
+    })
+}
+
+fn receiver_type_name(text: &str) -> Option<String> {
+    let mut last = None;
+    for token in text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')) {
+        if !token.is_empty() {
+            last = Some(token.to_owned());
+        }
+    }
+    last
+}
+
+fn parse_params(masked: &str, open: usize) -> Vec<ParamDecl> {
+    let Some(close) = matching_delim(masked, open, b'(', b')') else {
+        return Vec::new();
+    };
+    let mut params = Vec::new();
+    for (start, end) in split_top_level(masked, open + 1, close) {
+        let (start, end) = trim_range(masked, start, end);
+        if start >= end {
+            continue;
+        }
+        let mut names = Vec::new();
+        let mut cursor = start;
+        while cursor < end
+            && let Some((name, name_end)) = ident_at(masked, cursor)
+        {
+            let after = skip_ws(masked, name_end);
+            if names.is_empty() && masked.as_bytes().get(after) == Some(&b'.') {
+                // `http.ResponseWriter` is an unnamed parameter type, not a
+                // parameter named `http`.
+                break;
+            }
+            if masked.as_bytes().get(after) == Some(&b',') && after + 1 < end {
+                names.push((name.to_owned(), cursor));
+                cursor = skip_ws(masked, after + 1);
+            } else {
+                names.push((name.to_owned(), cursor));
+                cursor = after.min(end);
+                break;
+            }
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let type_text = masked[cursor.min(end)..end].trim().to_owned();
+        for (name, offset) in names {
+            params.push(ParamDecl {
+                name,
+                offset,
+                type_text: type_text.clone(),
+            });
+        }
+    }
+    params
+}
+
+fn scan_top_vars(masked: &str) -> Vec<TopVar> {
+    let bytes = masked.as_bytes();
+    let mut vars = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0
+            && masked[i..].starts_with("var")
+            && masked[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !is_go_ident_char(ch))
+            && masked[i + 3..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_whitespace() || ch == '(')
+        {
+            let mut cursor = skip_ws(masked, i + 3);
+            if bytes.get(cursor) == Some(&b'(') {
+                let close = matching_delim(masked, cursor, b'(', b')').unwrap_or(masked.len());
+                cursor += 1;
+                while cursor < close {
+                    let line_end = masked[cursor..close]
+                        .find('\n')
+                        .map_or(close, |offset| cursor + offset);
+                    if let Some(var) = parse_var_spec(masked, cursor, line_end) {
+                        vars.push(var);
+                    }
+                    cursor = line_end + 1;
+                }
+                i = close + 1;
+                continue;
+            }
+            let end = expression_end(masked, cursor);
+            if let Some(var) = parse_var_spec(masked, cursor, end) {
+                vars.push(var);
+            }
+            i = end.saturating_add(1);
+            continue;
+        }
+        i += 1;
+    }
+    vars
+}
+
+fn parse_var_spec(masked: &str, start: usize, end: usize) -> Option<TopVar> {
+    let cursor = skip_ws(masked, start);
+    let (name, name_end) = ident_at(masked, cursor)?;
+    if name_end > end {
+        return None;
+    }
+    let mut i = name_end;
+    let bytes = masked.as_bytes();
+    let mut depth = 0usize;
+    while i < end {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 && bytes.get(i + 1) != Some(&b'=') => {
+                let init_start = skip_ws(masked, i + 1);
+                return Some(TopVar {
+                    name: name.to_owned(),
+                    offset: cursor,
+                    init: (init_start < end).then_some((init_start, end)),
+                });
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(TopVar {
+        name: name.to_owned(),
+        offset: cursor,
+        init: None,
+    })
+}
+
+fn scan_bindings(masked: &str) -> Vec<BindingEvent> {
+    let bytes = masked.as_bytes();
+    let mut events = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_go_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let Some((name, end)) = ident_at(masked, i) else {
+            i += 1;
+            continue;
+        };
+        if matches!(
+            name,
+            "func"
+                | "var"
+                | "const"
+                | "type"
+                | "package"
+                | "import"
+                | "return"
+                | "if"
+                | "for"
+                | "range"
+                | "switch"
+                | "case"
+                | "go"
+                | "defer"
+                | "struct"
+                | "interface"
+                | "map"
+                | "chan"
+                | "select"
+        ) {
+            i = end;
+            continue;
+        }
+        let after = skip_ws(masked, end);
+        let init_start = if masked[after..].starts_with(":=") {
+            Some(after + 2)
+        } else if bytes.get(after) == Some(&b'=') && bytes.get(after + 1) != Some(&b'=') {
+            Some(after + 1)
+        } else {
+            None
+        };
+        if let Some(init_start) = init_start {
+            let init_start = skip_ws(masked, init_start);
+            let init_end = expression_end(masked, init_start);
+            events.push(BindingEvent {
+                offset: i,
+                name: name.to_owned(),
+                depth: brace_depth_at(masked, i),
+                scope_end: enclosing_block_end(masked, i),
+                init: (init_start < init_end).then_some((init_start, init_end)),
+            });
+            i = init_end.max(end);
+            continue;
+        }
+        i = end;
+    }
+    events
+}
+
+// ---------------------------------------------------------------------------
+// Call scanning
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct GoCall {
+    callee: String,
+    receiver: Option<(String, usize)>,
+    dot: usize,
+    open: usize,
+    close: usize,
+    args: Vec<(usize, usize)>,
+}
+
+impl GoCall {
+    fn arg(&self, index: usize) -> Option<(usize, usize)> {
+        self.args.get(index).copied()
+    }
+}
+
+fn scan_calls(masked: &str) -> Vec<GoCall> {
+    let bytes = masked.as_bytes();
+    let mut calls = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'.' {
+            i += 1;
+            continue;
+        }
+        let name_start = skip_ws(masked, i + 1);
+        let Some((callee, name_end)) = ident_at(masked, name_start) else {
+            i += 1;
+            continue;
+        };
+        let open = skip_ws(masked, name_end);
+        if bytes.get(open) != Some(&b'(') {
+            i = name_end;
+            continue;
+        }
+        let Some(close) = matching_delim(masked, open, b'(', b')') else {
+            i = name_end;
+            continue;
+        };
+        calls.push(GoCall {
+            callee: callee.to_owned(),
+            receiver: receiver_before(masked, i),
+            dot: i,
+            open,
+            close,
+            args: split_top_level(masked, open + 1, close),
+        });
+        i = open + 1;
+    }
+    calls
+}
+
+/// Base identifier of the receiver expression ending before `dot`:
+/// `r.Get` -> `r`, `r.With(mw).Get` -> `r`, `chi.NewRouter` -> `chi`.
+fn receiver_before(masked: &str, dot: usize) -> Option<(String, usize)> {
+    let bytes = masked.as_bytes();
+    let mut i = dot;
+    loop {
+        i = skip_ws_back(masked, i);
+        if i == 0 {
+            return None;
+        }
+        if bytes[i - 1] == b')' {
+            let open = matching_delim_back(masked, i - 1, b'(', b')')?;
+            let callee_end = skip_ws_back(masked, open);
+            let callee_start = {
+                let mut start = callee_end;
+                while start > 0 && is_go_ident_byte(bytes[start - 1]) {
+                    start -= 1;
+                }
+                start
+            };
+            if callee_start == callee_end {
+                return None;
+            }
+            let before = skip_ws_back(masked, callee_start);
+            if before > 0 && bytes[before - 1] == b'.' {
+                i = before - 1;
+                continue;
+            }
+            // A plain function call has no receiver binding.
+            return None;
+        }
+        let end = i;
+        let mut start = i;
+        while start > 0 && is_go_ident_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        if start == end {
+            return None;
+        }
+        // A selector base (`s.r.Get`) is a field, not a local binding we can
+        // type; fail closed rather than attributing the call to a same-named
+        // local router.
+        if start > 0 && bytes[start - 1] == b'.' {
+            return None;
+        }
+        return Some((masked[start..end].to_owned(), start));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Router graph: bindings, mounts and composed prefixes
+// ---------------------------------------------------------------------------
+
+/// Identity of one router binding: a variable, parameter or package-level
+/// value declared at a byte offset in a file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct BindingId {
+    file: usize,
+    offset: usize,
+    name: String,
+}
+
+impl BindingId {
+    fn new(file: usize, offset: usize, name: impl Into<String>) -> Self {
+        Self {
+            file,
+            offset,
+            name: name.into(),
+        }
+    }
+}
+
+/// What a router expression statically resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RouterTarget {
+    /// An existing router binding.
+    Node(BindingId),
+    /// A freshly created router (`chi.NewRouter()`, `http.NewServeMux()`)
+    /// with no routes registered inside the expression itself.
+    Fresh,
+    /// Not statically resolvable.
+    Unresolved,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RouterInfo {
+    /// Incoming prefix edges `(parent router, mount prefix)`.
+    edges: Vec<(BindingId, String)>,
+    /// Created as a router and never mounted under another one.
+    is_root: bool,
+    /// Referenced as a mount target (so it must never be rooted implicitly).
+    targeted: bool,
+    /// Mount prefixes that could not be resolved for this router.
+    unresolved_mounts: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PrefixOutcome {
+    prefixes: BTreeSet<String>,
+    fail_closed: bool,
+}
+
+struct RouterGraph<'a> {
+    files: &'a [ParsedFile],
+    module_path: Option<String>,
+    parent: HashMap<BindingId, BindingId>,
+    info: HashMap<BindingId, RouterInfo>,
+    applied: HashSet<BindingId>,
+    factory_memo: HashMap<(usize, usize), RouterTarget>,
+    prefix_memo: HashMap<BindingId, PrefixOutcome>,
+    prefix_visiting: HashSet<BindingId>,
+    budget: usize,
+    /// Mounts that could not be resolved, at their known prefix.
+    unresolved_mount_exclusions: BTreeSet<String>,
+    /// Route prefixes whose path argument was dynamic or invalid.
+    dynamic_prefix_exclusions: Vec<(BindingId, String, &'static str)>,
+    /// Prefixes dropped by the per-router or global expansion cap, with the
+    /// stable exclusion reason.
+    prefix_limit_exclusions: BTreeSet<(String, &'static str)>,
+}
+
+const MAX_ROUTER_DEPTH: usize = 8;
+const MAX_PREFIXES_PER_ROUTER: usize = 16;
+const PREFIX_BUDGET: usize = 4096;
+
+/// Prefix budget for this process (a test hook can lower it).
+fn prefix_budget() -> usize {
+    #[cfg(test)]
+    {
+        if let Some(budget) = TEST_PREFIX_BUDGET.with(std::cell::Cell::get) {
+            return budget;
+        }
+    }
+    PREFIX_BUDGET
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PREFIX_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+impl<'a> RouterGraph<'a> {
+    fn new(files: &'a [ParsedFile], module_path: Option<String>) -> Self {
+        Self {
+            files,
+            module_path,
+            parent: HashMap::new(),
+            info: HashMap::new(),
+            applied: HashSet::new(),
+            factory_memo: HashMap::new(),
+            prefix_memo: HashMap::new(),
+            prefix_visiting: HashSet::new(),
+            budget: prefix_budget(),
+            unresolved_mount_exclusions: BTreeSet::new(),
+            dynamic_prefix_exclusions: Vec::new(),
+            prefix_limit_exclusions: BTreeSet::new(),
+        }
+    }
+
+    fn find(&mut self, id: &BindingId) -> BindingId {
+        let mut current = id.clone();
+        let mut path = Vec::new();
+        while let Some(next) = self.parent.get(&current) {
+            if next == &current {
+                break;
+            }
+            path.push(current.clone());
+            current = next.clone();
+        }
+        for node in path {
+            self.parent.insert(node, current.clone());
+        }
+        current
+    }
+
+    fn union(&mut self, left: &BindingId, right: &BindingId) -> BindingId {
+        let left_root = self.find(left);
+        let right_root = self.find(right);
+        if left_root == right_root {
+            return right_root;
+        }
+        self.parent.insert(left_root.clone(), right_root.clone());
+        let old = self.info.remove(&left_root).unwrap_or_default();
+        let merged = self.info.entry(right_root.clone()).or_default();
+        merged.edges.extend(old.edges);
+        merged.is_root |= old.is_root;
+        merged.targeted |= old.targeted;
+        merged.unresolved_mounts.extend(old.unresolved_mounts);
+        right_root
+    }
+
+    fn ensure(&mut self, id: &BindingId) -> BindingId {
+        let root = self.find(id);
+        self.info.entry(root.clone()).or_default();
+        root
+    }
+
+    /// Resolve a simple identifier at `use_offset` to its binding, searching
+    /// the enclosing function first, then the file, then the package.
+    fn resolve_binding(&mut self, file: usize, name: &str, use_offset: usize) -> Option<BindingId> {
+        let parsed = &self.files[file];
+        let use_depth = brace_depth_at(parsed.masked(), use_offset);
+        let local = parsed
+            .bindings
+            .iter()
+            .filter(|event| {
+                event.name == name
+                    && event.offset <= use_offset
+                    && use_offset < event.scope_end
+                    && event.depth <= use_depth
+            })
+            .max_by_key(|event| event.offset);
+        if let Some(event) = local {
+            return Some(BindingId::new(file, event.offset, name));
+        }
+        if let Some(var) = parsed.top_vars.iter().find(|var| var.name == name) {
+            return Some(BindingId::new(file, var.offset, name));
+        }
+        let dir = parent_dir(&parsed.rel);
+        for (other_file, other) in self.files.iter().enumerate() {
+            if other_file == file
+                || parent_dir(&other.rel) != dir
+                || other.package != parsed.package
+            {
+                continue;
+            }
+            if let Some(var) = other.top_vars.iter().find(|var| var.name == name) {
+                return Some(BindingId::new(other_file, var.offset, name));
+            }
+        }
+        None
+    }
+
+    /// Apply every static initializer once: aliases union their routers and
+    /// router constructors mark a root.
+    fn apply_all_inits(&mut self) {
+        let mut inits: Vec<(BindingId, usize, usize)> = Vec::new();
+        for (file_index, file) in self.files.iter().enumerate() {
+            for event in &file.bindings {
+                if let Some((start, end)) = event.init {
+                    inits.push((
+                        BindingId::new(file_index, event.offset, &event.name),
+                        start,
+                        end,
+                    ));
+                }
+            }
+            for var in &file.top_vars {
+                if let Some((start, end)) = var.init {
+                    inits.push((
+                        BindingId::new(file_index, var.offset, &var.name),
+                        start,
+                        end,
+                    ));
+                }
+            }
+        }
+        inits.sort_by(|left, right| left.0.cmp(&right.0));
+        for (binding, start, end) in inits {
+            self.apply_init(&binding, start, end);
+        }
+    }
+
+    fn apply_init(&mut self, binding: &BindingId, start: usize, end: usize) {
+        if !self.applied.insert(binding.clone()) {
+            return;
+        }
+        let target = self.resolve_router_expr(binding.file, start, end, 0, &mut HashSet::new());
+        match target {
+            RouterTarget::Node(node) => {
+                self.union(binding, &node);
+            }
+            RouterTarget::Fresh => {
+                let root = self.ensure(binding);
+                self.info.entry(root).or_default().is_root = true;
+            }
+            RouterTarget::Unresolved => {}
+        }
+    }
+
+    /// Static resolution of a router expression.
+    fn resolve_router_expr(
+        &mut self,
+        file: usize,
+        start: usize,
+        end: usize,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+    ) -> RouterTarget {
+        if depth > MAX_ROUTER_DEPTH {
+            return RouterTarget::Unresolved;
+        }
+        let masked = self.files[file].masked().to_owned();
+        let (start, end) = trim_range(&masked, start, end);
+        if start >= end {
+            return RouterTarget::Unresolved;
+        }
+        let mut text = masked[start..end].trim();
+        while text.starts_with('(') && text.ends_with(')') {
+            text = text[1..text.len() - 1].trim();
+        }
+        if text.starts_with("func") {
+            return RouterTarget::Unresolved;
+        }
+        if let Some(rest) = text.strip_prefix('&') {
+            let offset = end - rest.len();
+            return self.resolve_router_expr(file, offset, end, depth + 1, visiting);
+        }
+        let bytes = text.as_bytes();
+        let Some((first, first_end)) = ident_at(text, 0) else {
+            return RouterTarget::Unresolved;
+        };
+        let after_first = skip_ws(text, first_end);
+        if bytes.get(after_first) == Some(&b'.') {
+            let second_start = skip_ws(text, after_first + 1);
+            let Some((second, second_end)) = ident_at(text, second_start) else {
+                return RouterTarget::Unresolved;
+            };
+            let after_second = skip_ws(text, second_end);
+            let is_call = bytes.get(after_second) == Some(&b'(');
+            if first == "chi" && second == "NewRouter" {
+                return RouterTarget::Fresh;
+            }
+            if first == "http" && matches!(second, "NewServeMux" | "DefaultServeMux") {
+                return RouterTarget::Fresh;
+            }
+            if matches!(second, "With" | "Group") && is_call {
+                return self
+                    .resolve_binding(file, first, start)
+                    .map_or(RouterTarget::Unresolved, RouterTarget::Node);
+            }
+            if is_call {
+                let dir = self.import_dir(file, first);
+                if let Some(dir) = dir {
+                    return self.resolve_package_member(&dir, second, depth + 1, visiting);
+                }
+                return RouterTarget::Unresolved;
+            }
+            let dir = self.import_dir(file, first);
+            if let Some(dir) = dir {
+                return self.resolve_package_member(&dir, second, depth + 1, visiting);
+            }
+            return RouterTarget::Unresolved;
+        }
+        if bytes.get(after_first) == Some(&b'(') {
+            // Local function call: `NewRouter()`.
+            let func = self.files[file]
+                .funcs
+                .iter()
+                .find(|func| func.name.as_deref() == Some(first) && func.receiver.is_none())
+                .cloned();
+            if let Some(func) = func {
+                return self.analyze_function(&func, depth + 1, visiting);
+            }
+            return RouterTarget::Unresolved;
+        }
+        self.resolve_binding(file, first, start)
+            .map_or(RouterTarget::Unresolved, RouterTarget::Node)
+    }
+
+    /// Directory (repo-relative, `.` for the root) an import alias refers to.
+    fn import_dir(&self, file: usize, alias: &str) -> Option<String> {
+        let import_path = self.files[file].imports.get(alias)?;
+        self.dir_for_import_path(import_path)
+    }
+
+    fn dir_for_import_path(&self, import_path: &str) -> Option<String> {
+        dir_for_import_path(self.files, self.module_path.as_deref(), import_path)
+    }
+
+    fn resolve_package_member(
+        &mut self,
+        dir: &str,
+        name: &str,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+    ) -> RouterTarget {
+        if depth > MAX_ROUTER_DEPTH {
+            return RouterTarget::Unresolved;
+        }
+        let files: Vec<usize> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| parent_dir(&file.rel) == dir)
+            .map(|(index, _)| index)
+            .collect();
+        for file_index in &files {
+            if let Some(var) = self.files[*file_index]
+                .top_vars
+                .iter()
+                .find(|var| var.name == name)
+            {
+                return RouterTarget::Node(BindingId::new(*file_index, var.offset, name));
+            }
+        }
+        for file_index in &files {
+            if let Some(func) = self.files[*file_index]
+                .funcs
+                .iter()
+                .find(|func| func.name.as_deref() == Some(name) && func.receiver.is_none())
+            {
+                return self.analyze_function(&func.clone(), depth + 1, visiting);
+            }
+        }
+        RouterTarget::Unresolved
+    }
+
+    /// Resolve what a factory function statically returns.
+    fn analyze_function(
+        &mut self,
+        func: &FuncDecl,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+    ) -> RouterTarget {
+        let key = (func.file, func.start);
+        if let Some(target) = self.factory_memo.get(&key) {
+            return target.clone();
+        }
+        if !visiting.insert(key) {
+            return RouterTarget::Unresolved;
+        }
+        let target = self.compute_function_return(func, depth, visiting);
+        visiting.remove(&key);
+        self.factory_memo.insert(key, target.clone());
+        target
+    }
+
+    fn compute_function_return(
+        &mut self,
+        func: &FuncDecl,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+    ) -> RouterTarget {
+        let (Some(open), Some(close)) = (func.body_open, func.body_close) else {
+            return RouterTarget::Unresolved;
+        };
+        let masked = self.files[func.file].masked().to_owned();
+        let body = &masked[open + 1..close];
+        let mut results: Vec<RouterTarget> = Vec::new();
+        let mut i = 0usize;
+        while let Some(offset) = body[i..].find("return") {
+            let start = i + offset;
+            if !word_boundary(body, start, "return") {
+                i = start + "return".len();
+                continue;
+            }
+            let expr_start = skip_ws(body, start + "return".len());
+            if expr_start >= body.len() || body.as_bytes()[expr_start] == b'\n' {
+                i = expr_start;
+                continue;
+            }
+            let expr_end = expression_end(body, expr_start);
+            results.push(self.resolve_router_expr(
+                func.file,
+                open + 1 + expr_start,
+                open + 1 + expr_end,
+                depth + 1,
+                visiting,
+            ));
+            i = expr_end;
+        }
+        results.dedup();
+        match results.as_slice() {
+            [target] => target.clone(),
+            _ => RouterTarget::Unresolved,
+        }
+    }
+
+    /// Process Route/Group closures and Mount calls into prefix edges.
+    fn prepare_prefix_calls(&mut self, calls: &[Vec<GoCall>]) {
+        for (file_index, file_calls) in calls.iter().enumerate() {
+            for call in file_calls {
+                let lower = call.callee.to_ascii_lowercase();
+                match lower.as_str() {
+                    "route" | "group" => {
+                        let Some(receiver) = call.receiver.as_ref() else {
+                            continue;
+                        };
+                        let Some(parent) = self.resolve_binding(file_index, &receiver.0, call.open)
+                        else {
+                            continue;
+                        };
+                        let (prefix, prefix_resolved) = if lower == "group" {
+                            (String::new(), true)
+                        } else {
+                            match call.arg(0) {
+                                Some((start, end)) => {
+                                    match static_string_arg(&self.files[file_index], start, end) {
+                                        StaticArg::Static(value) => {
+                                            (normalize_prefix(&value), true)
+                                        }
+                                        StaticArg::Dynamic => {
+                                            self.dynamic_prefix_exclusions.push((
+                                                parent.clone(),
+                                                DYNAMIC_PATH.to_owned(),
+                                                REASON_DYNAMIC_URL,
+                                            ));
+                                            (DYNAMIC_PATH.to_owned(), false)
+                                        }
+                                        StaticArg::Invalid => {
+                                            self.dynamic_prefix_exclusions.push((
+                                                parent.clone(),
+                                                INVALID_PATH.to_owned(),
+                                                REASON_INVALID_URL,
+                                            ));
+                                            (INVALID_PATH.to_owned(), false)
+                                        }
+                                        StaticArg::Missing => (String::new(), true),
+                                    }
+                                }
+                                None => (String::new(), true),
+                            }
+                        };
+                        let closure_index = usize::from(lower == "route");
+                        let callback = call
+                            .arg(closure_index)
+                            .and_then(|(start, end)| self.callback_param(file_index, start, end));
+                        match (prefix_resolved, callback) {
+                            (true, Some((param_name, param_offset))) => {
+                                let child = BindingId::new(file_index, param_offset, param_name);
+                                let parent_root = self.ensure(&parent);
+                                let child_root = self.ensure(&child);
+                                self.info
+                                    .entry(child_root)
+                                    .or_default()
+                                    .edges
+                                    .push((parent_root, prefix));
+                            }
+                            (true, None) => {
+                                // The callback cannot be resolved: report the
+                                // nested router instead of rooting its routes.
+                                let known = self.known_prefix(&parent);
+                                self.unresolved_mount_exclusions.insert(join_prefix(
+                                    &join_prefix(&known, &prefix),
+                                    UNRESOLVED_MOUNT_SEGMENT,
+                                ));
+                            }
+                            (false, Some((param_name, param_offset))) => {
+                                // Dynamic prefix: the closure's routes must not
+                                // be served at the root.
+                                let child = BindingId::new(file_index, param_offset, param_name);
+                                let child_root = self.ensure(&child);
+                                self.info.entry(child_root).or_default().targeted = true;
+                            }
+                            (false, None) => {}
+                        }
+                    }
+                    "mount" => {
+                        let Some(receiver) = call.receiver.as_ref() else {
+                            continue;
+                        };
+                        let parent = self.resolve_binding(file_index, &receiver.0, call.open);
+                        let (prefix, prefix_resolved) =
+                            call.arg(0).map_or((String::new(), true), |(start, end)| {
+                                match static_string_arg(&self.files[file_index], start, end) {
+                                    StaticArg::Static(value) => (normalize_prefix(&value), true),
+                                    StaticArg::Dynamic => (DYNAMIC_PATH.to_owned(), false),
+                                    StaticArg::Invalid => (INVALID_PATH.to_owned(), false),
+                                    StaticArg::Missing => (String::new(), true),
+                                }
+                            });
+                        let target_range = call.arg(1);
+                        let target =
+                            target_range.map_or(RouterTarget::Unresolved, |(start, end)| {
+                                self.resolve_router_expr(
+                                    file_index,
+                                    start,
+                                    end,
+                                    0,
+                                    &mut HashSet::new(),
+                                )
+                            });
+                        // Whatever the expression statically contains must not
+                        // also be served at the root: mark every reachable
+                        // router binding as a mount target, even when the mount
+                        // itself stays unresolved (fail closed).
+                        if let Some((start, end)) = target_range {
+                            let mut possible = BTreeSet::new();
+                            self.collect_bindings(
+                                file_index,
+                                start,
+                                end,
+                                0,
+                                &mut HashSet::new(),
+                                &mut possible,
+                            );
+                            for binding in possible {
+                                let root = self.ensure(&binding);
+                                self.info.entry(root).or_default().targeted = true;
+                            }
+                        }
+                        if !prefix_resolved {
+                            // A dynamic/invalid mount prefix is never used as a
+                            // literal route prefix; report it at the known
+                            // parent prefix and keep the target fail-closed.
+                            let known = parent
+                                .as_ref()
+                                .map_or(String::new(), |parent| self.known_prefix(parent));
+                            self.unresolved_mount_exclusions
+                                .insert(join_prefix(&known, UNRESOLVED_MOUNT_SEGMENT));
+                            continue;
+                        }
+                        match target {
+                            RouterTarget::Node(node) => {
+                                let node_root = self.ensure(&node);
+                                if let Some(parent) = &parent {
+                                    let parent_root = self.ensure(parent);
+                                    self.info
+                                        .entry(node_root.clone())
+                                        .or_default()
+                                        .edges
+                                        .push((parent_root, prefix));
+                                } else {
+                                    self.unresolved_mount_exclusions
+                                        .insert(join_prefix(&prefix, UNRESOLVED_MOUNT_SEGMENT));
+                                }
+                                self.info.entry(node_root).or_default().targeted = true;
+                            }
+                            RouterTarget::Fresh => {}
+                            RouterTarget::Unresolved => {
+                                let known = parent
+                                    .as_ref()
+                                    .map_or(String::new(), |parent| self.known_prefix(parent));
+                                let mount_path = join_prefix(&known, &prefix);
+                                self.unresolved_mount_exclusions
+                                    .insert(join_prefix(&mount_path, UNRESOLVED_MOUNT_SEGMENT));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Router parameter of a `Route`/`Group` callback: an inline
+    /// `func(r chi.Router) { ... }` literal or a named callback function.
+    fn callback_param(&mut self, file: usize, start: usize, end: usize) -> Option<(String, usize)> {
+        if let Some(param) = closure_param(self.files[file].masked(), start, end) {
+            return Some(param);
+        }
+        let func = self.resolve_callback_func(file, start, end)?;
+        func.params
+            .first()
+            .map(|param| (param.name.clone(), param.offset))
+    }
+
+    /// Resolve a callback argument (`apiRoutes`, `api.Routes`, `s.routes`) to
+    /// its function declaration.
+    fn resolve_callback_func(&mut self, file: usize, start: usize, end: usize) -> Option<FuncDecl> {
+        let masked = self.files[file].masked().to_owned();
+        let (start, end) = trim_range(&masked, start, end);
+        let text = &masked[start..end];
+        let (name, name_start) = trailing_ident(text)?;
+        let head = text[..name_start].trim().trim_end_matches('.').trim();
+        if !head.is_empty()
+            && let Some((alias, _)) = trailing_ident(head)
+            && self.files[file].imports.contains_key(&alias)
+            && let Some(dir) = self.import_dir(file, &alias)
+            && let Some(func) = self.find_package_func(&dir, &name)
+        {
+            return Some(func);
+        }
+        if let Some(func) = self.files[file]
+            .funcs
+            .iter()
+            .find(|func| func.name.as_deref() == Some(&name))
+        {
+            return Some(func.clone());
+        }
+        let dir = parent_dir(&self.files[file].rel);
+        self.find_package_func(&dir, &name)
+    }
+
+    fn find_package_func(&self, dir: &str, name: &str) -> Option<FuncDecl> {
+        self.files
+            .iter()
+            .filter(|file| parent_dir(&file.rel) == dir)
+            .flat_map(|file| file.funcs.iter())
+            .find(|func| func.name.as_deref() == Some(name))
+            .cloned()
+    }
+
+    /// Whether a receiver binding really is a router: it was created as one,
+    /// is mounted somewhere, has a resolved prefix edge, or its declared type
+    /// names chi/http router types. `cache.Get(...)` and
+    /// `r.URL.Query().Get(...)` fail this check and are not registrations.
+    fn binding_is_router(&mut self, binding: &BindingId) -> bool {
+        let root = self.find(binding);
+        if let Some(info) = self.info.get(&root)
+            && (info.is_root || info.targeted || !info.edges.is_empty())
+        {
+            return true;
+        }
+        self.binding_type_mentions_router(binding)
+    }
+
+    fn binding_type_mentions_router(&self, binding: &BindingId) -> bool {
+        let file = &self.files[binding.file];
+        for func in &file.funcs {
+            for param in &func.params {
+                if param.offset == binding.offset && mentions_router_type(&param.type_text) {
+                    return true;
+                }
+            }
+        }
+        // Only the binding's own declaration statement counts: a router
+        // variable on a nearby line must not leak router-ness onto an
+        // unrelated binding. Multi-line declarations continue while a
+        // delimiter is still open.
+        let start = file.line_of(binding.offset);
+        let lines = &file.lines.lines;
+        let mut depth = 0i64;
+        let mut end = start;
+        while end < lines.len() {
+            let line = &lines[end];
+            if mentions_router_type(line) {
+                return true;
+            }
+            for byte in line.bytes() {
+                match byte {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth <= 0 {
+                break;
+            }
+            end += 1;
+        }
+        false
+    }
+
+    /// First known prefix of a router, for exclusion paths.
+    fn known_prefix(&mut self, binding: &BindingId) -> String {
+        self.prefixes(binding)
+            .prefixes
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+    }
+
+    fn prefixes(&mut self, binding: &BindingId) -> PrefixOutcome {
+        let root = self.find(binding);
+        if let Some(outcome) = self.prefix_memo.get(&root) {
+            return outcome.clone();
+        }
+        if !self.prefix_visiting.insert(root.clone()) {
+            return PrefixOutcome {
+                prefixes: BTreeSet::new(),
+                fail_closed: true,
+            };
+        }
+        let outcome = self.compute_prefixes(&root);
+        self.prefix_visiting.remove(&root);
+        self.prefix_memo.insert(root, outcome.clone());
+        outcome
+    }
+
+    fn compute_prefixes(&mut self, root: &BindingId) -> PrefixOutcome {
+        let info = self.info.get(root).cloned().unwrap_or_default();
+        if info.edges.is_empty() {
+            if info.targeted {
+                return PrefixOutcome {
+                    prefixes: BTreeSet::new(),
+                    fail_closed: true,
+                };
+            }
+            let mut prefixes = BTreeSet::new();
+            prefixes.insert(String::new());
+            return PrefixOutcome {
+                prefixes,
+                fail_closed: false,
+            };
+        }
+        let mut prefixes = BTreeSet::new();
+        let mut fail_closed = false;
+        for (parent, prefix) in &info.edges {
+            let parent_outcome = self.prefixes(parent);
+            if parent_outcome.fail_closed || parent_outcome.prefixes.is_empty() {
+                fail_closed = true;
+                continue;
+            }
+            for parent_prefix in parent_outcome.prefixes {
+                if prefixes.len() >= MAX_PREFIXES_PER_ROUTER || self.budget == 0 {
+                    let reason = if prefixes.len() >= MAX_PREFIXES_PER_ROUTER {
+                        "mount_prefix_limit_exceeded"
+                    } else {
+                        "mount_prefix_budget_exhausted"
+                    };
+                    self.prefix_limit_exclusions
+                        .insert((join_prefix(&parent_prefix, prefix), reason));
+                    fail_closed = true;
+                    break;
+                }
+                if prefixes.insert(join_prefix(&parent_prefix, prefix)) {
+                    self.budget = self.budget.saturating_sub(1);
+                }
+            }
+        }
+        if prefixes.is_empty() {
+            fail_closed = true;
+        }
+        PrefixOutcome {
+            prefixes,
+            fail_closed,
+        }
+    }
+}
+
+/// Router-ish Go type spellings used to validate a call receiver.
+fn mentions_router_type(text: &str) -> bool {
+    [
+        "chi.Router",
+        "chi.Mux",
+        "http.ServeMux",
+        "http.Router",
+        "*chi.Mux",
+        "*http.ServeMux",
+    ]
+    .iter()
+    .any(|spelling| text.contains(spelling))
+}
+
+fn word_boundary(text: &str, start: usize, word: &str) -> bool {
+    let end = start + word.len();
+    text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !is_go_ident_char(ch))
+        && text[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !is_go_ident_char(ch))
+}
+
+fn parent_dir(rel: &str) -> String {
+    rel.rsplit_once('/').map_or(".", |(dir, _)| dir).to_owned()
+}
+
+/// Repo-relative directory an import path refers to: the `go.mod` module
+/// prefix is stripped exactly, otherwise a unique repo-directory suffix match
+/// is accepted.
+fn dir_for_import_path(
+    files: &[ParsedFile],
+    module_path: Option<&str>,
+    import_path: &str,
+) -> Option<String> {
+    if let Some(module) = module_path {
+        if import_path == module {
+            return Some(".".to_owned());
+        }
+        if let Some(rest) = import_path.strip_prefix(&format!("{module}/")) {
+            return Some(rest.trim_end_matches('/').to_owned());
+        }
+    }
+    let mut candidates: Vec<String> = files
+        .iter()
+        .map(|file| parent_dir(&file.rel))
+        .filter(|dir| {
+            dir != "."
+                && (import_path == dir
+                    || import_path.ends_with(&format!("/{dir}"))
+                    || dir.ends_with(import_path))
+        })
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+    match candidates.len() {
+        1 => candidates.pop(),
+        _ => None,
+    }
+}
+
+fn normalize_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if trimmed == "/" || trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed.trim_end_matches('/').to_owned()
+}
+
+fn join_prefix(prefix: &str, mount: &str) -> String {
+    let prefix = prefix.trim_end_matches('/');
+    let mount = mount.trim_matches('/');
+    match (prefix.is_empty(), mount.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => format!("/{mount}"),
+        (false, true) => prefix.to_owned(),
+        (false, false) => format!("{prefix}/{mount}"),
+    }
+}
+
+fn join_route_paths(prefix: &str, path: &str) -> String {
+    let prefix = prefix.trim_end_matches('/');
+    let path = path.trim_start_matches('/');
+    if path.is_empty() {
+        return if prefix.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("{prefix}/")
+        };
+    }
+    if prefix.is_empty() {
+        format!("/{path}")
+    } else {
+        format!("{prefix}/{path}")
+    }
+}
+
+/// First parameter of a `func(r chi.Router) { ... }` closure argument.
+fn closure_param(masked: &str, start: usize, end: usize) -> Option<(String, usize)> {
+    let (start, end) = trim_range(masked, start, end);
+    if !masked[start..end].starts_with("func") {
+        return None;
+    }
+    let after = skip_ws(masked, start + "func".len());
+    if masked.as_bytes().get(after) != Some(&b'(') {
+        return None;
+    }
+    let params = parse_params(masked, after);
+    params
+        .first()
+        .map(|param| (param.name.clone(), param.offset))
+}
+
+// ---------------------------------------------------------------------------
+// Path arguments and route registration classification
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StaticArg {
+    Static(String),
+    Dynamic,
+    Invalid,
+    Missing,
+}
+
+fn static_string_arg(file: &ParsedFile, start: usize, end: usize) -> StaticArg {
+    let (start, end) = trim_range(&file.source, start, end);
+    if start >= end {
+        return StaticArg::Missing;
+    }
+    if let Some((value, after)) = go_string_at(&file.source, start) {
+        if after == end {
+            return StaticArg::Static(value.to_owned());
+        }
+        return StaticArg::Dynamic;
+    }
+    let masked = file.masked();
+    let text = &masked[start..end];
+    if text.contains('+')
+        || text.contains('(')
+        || text.chars().any(|ch| ch.is_ascii_alphabetic())
+        || file
+            .lex
+            .strings
+            .iter()
+            .any(|span| span.start >= start && span.start < end)
+    {
+        StaticArg::Dynamic
+    } else {
+        StaticArg::Invalid
+    }
+}
+
+fn go_string_at(source: &str, idx: usize) -> Option<(&str, usize)> {
+    use crate::io::go_lex::go_string_literal_at;
+    go_string_literal_at(source, idx)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathArg {
+    Static(String),
+    Dynamic,
+    Unsupported,
+    Invalid,
+    Missing,
+}
+
+#[derive(Debug, Clone)]
+struct Registration {
+    methods: Vec<Method>,
+    path: PathArg,
+    handler: Option<(usize, usize)>,
+}
+
+fn method_from_token(token: &str) -> Option<Method> {
+    match token.to_ascii_uppercase().as_str() {
+        "GET" => Some(Method::Get),
+        "POST" => Some(Method::Post),
+        "PUT" => Some(Method::Put),
+        "PATCH" => Some(Method::Patch),
+        "DELETE" => Some(Method::Delete),
+        "HEAD" => Some(Method::Head),
+        "OPTIONS" => Some(Method::Options),
+        _ => None,
+    }
+}
+
+fn method_from_callee(callee: &str) -> Option<Method> {
+    method_from_token(callee)
+}
+
+/// Split a net/http pattern into `(method, path)`; `None` method means every
+/// method. A pattern that does not start with `/` after an optional method is
+/// a host pattern, reported as unsupported by the caller.
+fn split_http_pattern(pattern: &str) -> (Option<Method>, &str) {
+    let trimmed = pattern.trim();
+    if trimmed.starts_with('/') {
+        return (None, trimmed);
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+    match method_from_token(first) {
+        Some(method) if rest.starts_with('/') => (Some(method), rest),
+        _ => (None, trimmed),
+    }
+}
+
+fn classify_registration(file: &ParsedFile, call: &GoCall) -> Option<Registration> {
+    let lower = call.callee.to_ascii_lowercase();
+    if let Some(method) = method_from_callee(&call.callee) {
+        return Some(Registration {
+            methods: vec![method],
+            path: call.arg(0).map_or(PathArg::Missing, |(start, end)| {
+                path_arg_from_literal(file, start, end, false)
+            }),
+            handler: call.arg(1),
+        });
+    }
+    match lower.as_str() {
+        "handle" | "handlefunc" => {
+            let pattern = call.arg(0).map_or(PathArg::Missing, |(start, end)| {
+                path_arg_from_literal(file, start, end, true)
+            });
+            match &pattern {
+                PathArg::Static(raw) => {
+                    let (method, path) = split_http_pattern(raw);
+                    let methods = vec![method.unwrap_or(Method::Get)];
+                    let path = if path.starts_with('/') {
+                        PathArg::Static(path.to_owned())
+                    } else {
+                        PathArg::Unsupported
+                    };
+                    Some(Registration {
+                        methods,
+                        path,
+                        handler: call.arg(1),
+                    })
+                }
+                other => Some(Registration {
+                    methods: vec![Method::Get],
+                    path: other.clone(),
+                    handler: call.arg(1),
+                }),
+            }
+        }
+        "method" | "methodfunc" => {
+            let method =
+                call.arg(0)
+                    .and_then(|(start, end)| match static_string_arg(file, start, end) {
+                        StaticArg::Static(value) => method_from_token(&value),
+                        _ => None,
+                    });
+            let path = call.arg(1).map_or(PathArg::Missing, |(start, end)| {
+                path_arg_from_literal(file, start, end, false)
+            });
+            method.map(|method| Registration {
+                methods: vec![method],
+                path,
+                handler: call.arg(2),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn path_arg_from_literal(file: &ParsedFile, start: usize, end: usize, pattern: bool) -> PathArg {
+    match static_string_arg(file, start, end) {
+        StaticArg::Static(value) => {
+            if pattern || value.starts_with('/') {
+                PathArg::Static(value)
+            } else {
+                PathArg::Invalid
+            }
+        }
+        StaticArg::Dynamic => PathArg::Dynamic,
+        StaticArg::Invalid => PathArg::Invalid,
+        StaticArg::Missing => PathArg::Missing,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers and schema seeds
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct HandlerResolution {
+    citation: Citation,
+    func: Option<FuncDecl>,
+    unknown: bool,
+}
+
+fn func_index(files: &[ParsedFile]) -> HashMap<String, Vec<(usize, usize)>> {
+    let mut index: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for (file_index, file) in files.iter().enumerate() {
+        for (func_index, func) in file.funcs.iter().enumerate() {
+            if let Some(name) = &func.name {
+                index
+                    .entry(name.clone())
+                    .or_default()
+                    .push((file_index, func_index));
+            }
+        }
+    }
+    index
+}
+
+fn resolve_handler(
+    files: &[ParsedFile],
+    module_path: Option<&str>,
+    index: &HashMap<String, Vec<(usize, usize)>>,
+    file_index: usize,
+    expr: Option<(usize, usize)>,
+    operation: &Citation,
+) -> HandlerResolution {
+    let Some((start, end)) = expr else {
+        return HandlerResolution {
+            citation: operation.clone(),
+            func: None,
+            unknown: true,
+        };
+    };
+    let file = &files[file_index];
+    let masked = file.masked();
+    let (start, end) = trim_range(masked, start, end);
+    if start >= end {
+        return HandlerResolution {
+            citation: operation.clone(),
+            func: None,
+            unknown: true,
+        };
+    }
+    let text = &masked[start..end];
+    if text.starts_with("func") {
+        if let Some(func) = file
+            .funcs
+            .iter()
+            .find(|func| func.start == start && func.name.is_none())
+        {
+            return HandlerResolution {
+                citation: operation.clone(),
+                func: Some(func.clone()),
+                unknown: false,
+            };
+        }
+        return HandlerResolution {
+            citation: operation.clone(),
+            func: None,
+            unknown: false,
+        };
+    }
+    if let Some((name, name_start)) = trailing_ident(text) {
+        let head = text[..name_start].trim().trim_end_matches('.').trim();
+        let selector_target = if head.is_empty() {
+            None
+        } else if let Some((receiver, _)) = trailing_ident(head) {
+            Some(receiver)
+        } else {
+            None
+        };
+        let resolved = match &selector_target {
+            Some(receiver) if file.imports.contains_key(receiver) => {
+                resolve_imported_func(files, module_path, file_index, receiver, &name)
+            }
+            _ => lookup_func(files, index, file_index, &name),
+        };
+        if let Some(func) = resolved {
+            let decl = &files[func.0].funcs[func.1];
+            let citation = func_citation(&files[func.0], decl);
+            return HandlerResolution {
+                citation,
+                func: Some(decl.clone()),
+                unknown: false,
+            };
+        }
+        if selector_target
+            .as_ref()
+            .is_some_and(|receiver| file.imports.contains_key(receiver))
+        {
+            // A selector into an imported package never resolves to an
+            // unrelated same-named local function.
+            return HandlerResolution {
+                citation: operation.clone(),
+                func: None,
+                unknown: true,
+            };
+        }
+    }
+    // Wrapper call: http.HandlerFunc(h), middleware(h). Try the last argument
+    // that resolves to a handler.
+    if text.ends_with(')') {
+        let open = text.find('(');
+        if let Some(open) = open
+            && let Some(close) = matching_delim(text, open, b'(', b')')
+        {
+            let args = split_top_level(text, open + 1, close);
+            for (arg_start, arg_end) in args.into_iter().rev() {
+                let resolution = resolve_handler(
+                    files,
+                    module_path,
+                    index,
+                    file_index,
+                    Some((start + arg_start, start + arg_end)),
+                    operation,
+                );
+                if resolution.func.is_some() {
+                    return resolution;
+                }
+            }
+        }
+    }
+    HandlerResolution {
+        citation: operation.clone(),
+        func: None,
+        unknown: true,
+    }
+}
+
+fn trailing_ident(text: &str) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && is_go_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    (start < end).then(|| (text[start..end].to_owned(), start))
+}
+
+fn lookup_func(
+    files: &[ParsedFile],
+    index: &HashMap<String, Vec<(usize, usize)>>,
+    file_index: usize,
+    name: &str,
+) -> Option<(usize, usize)> {
+    let candidates = index.get(name)?;
+    candidates
+        .iter()
+        .copied()
+        .find(|(file, _)| *file == file_index)
+        .or_else(|| candidates.first().copied())
+        .filter(|_| files.get(file_index).is_some())
+}
+
+/// Resolve `pkg.Name` where `pkg` is an import alias: search the imported
+/// package's files only, never unrelated same-named functions elsewhere.
+fn resolve_imported_func(
+    files: &[ParsedFile],
+    module_path: Option<&str>,
+    file_index: usize,
+    alias: &str,
+    name: &str,
+) -> Option<(usize, usize)> {
+    let import_path = files[file_index].imports.get(alias)?;
+    let dir = dir_for_import_path(files, module_path, import_path)?;
+    for (other_index, other) in files.iter().enumerate() {
+        if parent_dir(&other.rel) != dir {
+            continue;
+        }
+        for (func_index, func) in other.funcs.iter().enumerate() {
+            if func.name.as_deref() == Some(name) && func.receiver.is_none() {
+                return Some((other_index, func_index));
+            }
+        }
+    }
+    None
+}
+
+fn func_citation(file: &ParsedFile, func: &FuncDecl) -> Citation {
+    let start = file.line_of(func.start);
+    let mut end = file.line_of(func.signature_end);
+    if end < start {
+        end = start;
+    }
+    if end - start > MAX_SPAN_LINE_DIFF as usize {
+        end = start;
+    }
+    file.citation(start, end)
+}
+
+/// Named Go type at the start of a type expression (`*CreateUser`,
+/// `[]Item`, `pkg.Model`).
+fn leading_type_name(text: &str) -> Option<String> {
+    let mut rest = text.trim();
+    while let Some(stripped) = rest.strip_prefix(['*', '&', ']', '[']) {
+        rest = stripped.trim_start();
+    }
+    if let Some(inner) = rest.strip_prefix("[]") {
+        return leading_type_name(inner);
+    }
+    if let Some(inner) = rest.strip_prefix("map[") {
+        let close = inner.find(']')?;
+        return leading_type_name(&inner[close + 1..]);
+    }
+    let (name, _) = ident_at(rest, 0)?;
+    if matches!(
+        name,
+        "string" | "bool" | "int" | "float64" | "float32" | "byte" | "rune" | "any"
+    ) {
+        return None;
+    }
+    let after = skip_ws(rest, name.len());
+    if rest.as_bytes().get(after) == Some(&b'.')
+        && let Some((second, _)) = ident_at(rest, skip_ws(rest, after + 1))
+    {
+        return Some(second.to_owned());
+    }
+    Some(name.to_owned())
+}
+
+/// Collect `name -> type` for locals and parameters visible in a handler body.
+fn collect_local_types(func: &FuncDecl, body: &str) -> HashMap<String, String> {
+    let mut locals = HashMap::new();
+    for param in &func.params {
+        if let Some(name) = leading_type_name(&param.type_text) {
+            locals.insert(param.name.clone(), name);
+        }
+    }
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_go_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let Some((name, end)) = ident_at(body, i) else {
+            i += 1;
+            continue;
+        };
+        let after = skip_ws(body, end);
+        if body[after..].starts_with(":=")
+            || (bytes.get(after) == Some(&b'=') && bytes.get(after + 1) != Some(&b'='))
+        {
+            let init = skip_ws(
+                body,
+                after
+                    + if body[after..].starts_with(":=") {
+                        2
+                    } else {
+                        1
+                    },
+            );
+            if let Some(type_name) = leading_composite_type(body, init) {
+                locals.insert(name.to_owned(), type_name);
+            }
+            i = init.max(end);
+            continue;
+        }
+        if name == "var" {
+            let var_start = skip_ws(body, end);
+            if let Some((var_name, var_end)) = ident_at(body, var_start) {
+                let type_start = skip_ws(body, var_end);
+                let type_end = expression_end(body, type_start);
+                if let Some(type_name) = leading_type_name(&body[type_start..type_end]) {
+                    locals.insert(var_name.to_owned(), type_name);
+                }
+                i = type_end;
+                continue;
+            }
+        }
+        i = end;
+    }
+    locals
+}
+
+/// Type name of a composite literal or allocation at `idx`:
+/// `Type{...}`, `&Type{...}`, `new(Type)`, `Type(...)`.
+fn leading_composite_type(text: &str, idx: usize) -> Option<String> {
+    let rest = text[idx.min(text.len())..].trim_start();
+    let rest = rest
+        .strip_prefix('&')
+        .map_or(rest, |rest| rest.trim_start());
+    if let Some(inner) = rest.strip_prefix("new(") {
+        return leading_type_name(inner);
+    }
+    let (name, end) = ident_at(rest, 0)?;
+    let mut cursor = end;
+    let mut name = name.to_owned();
+    while rest.as_bytes().get(cursor) == Some(&b'.') {
+        let (segment, segment_end) = ident_at(rest, skip_ws(rest, cursor + 1))?;
+        name = segment.to_owned();
+        cursor = segment_end;
+    }
+    let next = skip_ws(rest, cursor);
+    let type_like = name.chars().next().is_some_and(char::is_uppercase) && !name.starts_with("New");
+    match rest.as_bytes().get(next) {
+        Some(b'{') => Some(name),
+        Some(b'(') if type_like => Some(name),
+        _ => None,
+    }
+}
+
+fn analyze_seeds(
+    file: &ParsedFile,
+    func: Option<&FuncDecl>,
+    body: Option<(usize, usize)>,
+    schema_spans: &BTreeMap<String, Citation>,
+) -> (Vec<String>, bool, BTreeMap<String, Citation>) {
+    let Some((body_open, body_close)) = body else {
+        return (Vec::new(), true, BTreeMap::new());
+    };
+    let masked = file.masked();
+    let body = &masked[body_open..body_close.min(masked.len())];
+    let locals = func.map_or_else(HashMap::new, |func| collect_local_types(func, body));
+    let mut seeds: BTreeSet<String> = BTreeSet::new();
+    let mut unknown = false;
+    let mut i = 0usize;
+    while i < body.len() {
+        if !is_go_ident_start(body.as_bytes()[i]) {
+            i += 1;
+            continue;
+        }
+        let Some((name, end)) = ident_at(body, i) else {
+            i += 1;
+            continue;
+        };
+        let open = skip_ws(body, end);
+        if body.as_bytes().get(open) == Some(&b'(')
+            && matches!(
+                name,
+                "Decode"
+                    | "Unmarshal"
+                    | "BindJSON"
+                    | "ShouldBindJSON"
+                    | "Bind"
+                    | "Encode"
+                    | "Render"
+                    | "JSON"
+                    | "Respond"
+                    | "RenderList"
+            )
+        {
+            let Some(close) = matching_delim(body, open, b'(', b')') else {
+                i = open;
+                continue;
+            };
+            let ranges = split_top_level(body, open + 1, close);
+            let is_response = matches!(
+                name,
+                "Encode" | "Render" | "JSON" | "Respond" | "RenderList"
+            );
+            let considered: Vec<(usize, usize)> = if is_response || ranges.len() > 1 {
+                ranges.last().copied().into_iter().collect()
+            } else {
+                ranges
+            };
+            for (arg_start, arg_end) in considered {
+                let (arg_start, arg_end) = trim_range(body, arg_start, arg_end);
+                let arg = body[arg_start..arg_end].trim();
+                if arg.is_empty() {
+                    continue;
+                }
+                let target = arg
+                    .strip_prefix('&')
+                    .map_or(arg, |stripped| stripped.trim_start());
+                let target_name = target
+                    .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                    .next()
+                    .unwrap_or("");
+                if let Some(type_name) = leading_composite_type(body, arg_start) {
+                    seeds.insert(type_name);
+                } else if let Some(type_name) = locals.get(target_name) {
+                    seeds.insert(type_name.clone());
+                } else if !target_name.is_empty()
+                    && !matches!(target_name, "nil" | "true" | "false")
+                    && matches!(
+                        name,
+                        "Encode" | "Bind" | "Decode" | "Unmarshal" | "BindJSON" | "ShouldBindJSON"
+                    )
+                {
+                    unknown = true;
+                }
+            }
+            i = close + 1;
+            continue;
+        }
+        i = end;
+    }
+    let nearby: BTreeMap<String, Citation> = seeds
+        .iter()
+        .filter_map(|seed| {
+            schema_spans
+                .get(seed)
+                .map(|citation| (seed.clone(), citation.clone()))
+        })
+        .collect();
+    (seeds.into_iter().collect(), unknown, nearby)
+}
+
+// ---------------------------------------------------------------------------
+// Struct schemas
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RawField {
+    names: Vec<(String, usize)>,
+    type_text: String,
+    tag: Option<String>,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Debug, Clone)]
+struct StructDecl {
+    file: usize,
+    name: String,
+    start: usize,
+    brace_open: usize,
+    fields: Vec<RawField>,
+}
+
+fn scan_structs(
+    file_index: usize,
+    file: &ParsedFile,
+) -> (Vec<StructDecl>, BTreeMap<String, String>) {
+    let masked = file.masked();
+    let bytes = masked.as_bytes();
+    let mut structs = Vec::new();
+    let mut aliases = BTreeMap::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !masked[i..].starts_with("type") || !word_boundary(masked, i, "type") {
+            i += 1;
+            continue;
+        }
+        let after = skip_ws(masked, i + "type".len());
+        let Some((name, name_end)) = ident_at(masked, after) else {
+            i += "type".len();
+            continue;
+        };
+        let mut cursor = skip_ws(masked, name_end);
+        if bytes.get(cursor) == Some(&b'[')
+            && let Some(close) = matching_delim(masked, cursor, b'[', b']')
+        {
+            cursor = skip_ws(masked, close + 1);
+        }
+        if let Some(eq) = masked[cursor..].strip_prefix('=') {
+            cursor = skip_ws(masked, cursor + 1 + (masked[cursor..].len() - eq.len()));
+        }
+        if masked[cursor..].starts_with("struct") {
+            let brace = skip_ws(masked, cursor + "struct".len());
+            if bytes.get(brace) == Some(&b'{')
+                && let Some(close) = matching_delim(masked, brace, b'{', b'}')
+            {
+                let fields = parse_struct_fields(file, brace + 1, close);
+                structs.push(StructDecl {
+                    file: file_index,
+                    name: name.to_owned(),
+                    start: i,
+                    brace_open: brace,
+                    fields,
+                });
+                i = close + 1;
+                continue;
+            }
+        }
+        let end = expression_end(masked, cursor);
+        let type_text = masked[cursor..end].trim();
+        if !type_text.is_empty() {
+            aliases
+                .entry(name.to_owned())
+                .or_insert_with(|| type_text.to_owned());
+        }
+        i = end.max(name_end);
+    }
+    (structs, aliases)
+}
+
+fn parse_struct_fields(file: &ParsedFile, open: usize, close: usize) -> Vec<RawField> {
+    let masked = file.masked();
+    let bytes = masked.as_bytes();
+    let mut fields = Vec::new();
+    let mut depth = 0usize;
+    let mut field_start: Option<usize> = None;
+    let mut i = open;
+    while i <= close && i < bytes.len() {
+        let byte = bytes[i];
+        match byte {
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => {
+                if i == close {
+                    break;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            b'\n' | b';' if depth == 0 => {
+                if let Some(start) = field_start.take()
+                    && let Some(field) = parse_raw_field(file, start, i)
+                {
+                    fields.push(field);
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0
+            && !byte.is_ascii_whitespace()
+            && field_start.is_none()
+            && !masked[i..].starts_with("//")
+        {
+            field_start = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(start) = field_start
+        && let Some(field) = parse_raw_field(file, start, close)
+    {
+        fields.push(field);
+    }
+    fields
+}
+
+fn parse_raw_field(file: &ParsedFile, start: usize, end: usize) -> Option<RawField> {
+    let masked = file.masked();
+    let raw_end = end;
+    let (start, end) = trim_range(masked, start, end);
+    if start >= end {
+        return None;
+    }
+    let text = &masked[start..end];
+    if text.is_empty() {
+        return None;
+    }
+    let tag = file
+        .lex
+        .strings
+        .iter()
+        .find(|span| span.quote == b'`' && span.start >= start && span.start < raw_end)
+        .map(|span| span.content(&file.source).to_owned());
+    let bytes = text.as_bytes();
+    let mut names = Vec::new();
+    let first = ident_at(text, 0);
+    let starts_type = matches!(bytes[0], b'*' | b'[' | b'(' | b'&')
+        || first.is_none()
+        || first.is_some_and(|(word, _)| {
+            matches!(
+                word,
+                "map" | "chan" | "func" | "interface" | "struct" | "any" | "error"
+            )
+        })
+        || first.is_some_and(|(_, word_end)| {
+            matches!(text.as_bytes().get(word_end), Some(b'.' | b'[' | b'<'))
+        });
+    let type_text = if starts_type {
+        text.to_owned()
+    } else {
+        let mut cursor = 0usize;
+        loop {
+            let (name, name_end) = ident_at(text, cursor)?;
+            names.push((name.to_owned(), start + cursor));
+            let mut after = skip_ws(text, name_end);
+            if text.as_bytes().get(after) == Some(&b',') {
+                cursor = skip_ws(text, after + 1);
+                after = cursor;
+                continue;
+            }
+            cursor = after;
+            break;
+        }
+        if cursor >= text.len() {
+            // A lone identifier is an embedded type, not a field name.
+            return Some(RawField {
+                names: Vec::new(),
+                type_text: names
+                    .first()
+                    .map_or_else(String::new, |(name, _)| name.clone()),
+                tag,
+                start,
+                end,
+            });
+        }
+        masked[start + cursor..end].trim().to_owned()
+    };
+    Some(RawField {
+        names,
+        type_text,
+        tag,
+        start,
+        end,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JsonTag {
+    name: Option<String>,
+    omitempty: bool,
+    skip: bool,
+    as_string: bool,
+}
+
+fn parse_json_tag(tag: &str) -> Option<JsonTag> {
+    let start = tag.find("json:\"")? + "json:\"".len();
+    let rest = &tag[start..];
+    let mut end = 0usize;
+    let bytes = rest.as_bytes();
+    while end < bytes.len() {
+        if bytes[end] == b'\\' {
+            end += 2;
+            continue;
+        }
+        if bytes[end] == b'"' {
+            break;
+        }
+        end += 1;
+    }
+    let value = &rest[..end.min(rest.len())];
+    let mut parts = value.split(',');
+    let name = parts.next().unwrap_or("");
+    let options: Vec<&str> = parts.collect();
+    Some(JsonTag {
+        name: (!name.is_empty()).then(|| name.to_owned()),
+        omitempty: options.contains(&"omitempty"),
+        skip: name == "-",
+        as_string: options.contains(&"string"),
+    })
+}
+
+/// One mapped Go type.
+#[derive(Debug, Clone)]
+struct GoTypeInfo {
+    schema_type: SchemaType,
+    item_type: Option<SchemaType>,
+    type_name: Option<String>,
+    type_refs: Vec<String>,
+    pointer: bool,
+}
+
+impl Default for GoTypeInfo {
+    fn default() -> Self {
+        Self {
+            schema_type: SchemaType::Object,
+            item_type: None,
+            type_name: None,
+            type_refs: Vec::new(),
+            pointer: false,
+        }
+    }
+}
+
+impl GoTypeInfo {
+    fn new(schema_type: SchemaType) -> Self {
+        Self {
+            schema_type,
+            ..Self::default()
+        }
+    }
+}
+
+fn map_go_type(
+    text: &str,
+    aliases: &BTreeMap<String, String>,
+    schema_names: &HashSet<String>,
+    depth: usize,
+) -> GoTypeInfo {
+    if depth > 8 {
+        return GoTypeInfo::new(SchemaType::Object);
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return GoTypeInfo::new(SchemaType::Object);
+    }
+    if let Some(rest) = text.strip_prefix('*') {
+        let mut info = map_go_type(rest, aliases, schema_names, depth + 1);
+        info.pointer = true;
+        return info;
+    }
+    if let Some(rest) = text.strip_prefix("...") {
+        return map_go_type(rest, aliases, schema_names, depth + 1);
+    }
+    if text == "[]byte" {
+        return GoTypeInfo::new(SchemaType::String);
+    }
+    if text.starts_with("[]") || (text.starts_with('[') && text.contains(']')) {
+        let inner = text.find(']').map_or("", |close| &text[close + 1..]).trim();
+        let inner_info = map_go_type(inner, aliases, schema_names, depth + 1);
+        let mut info = GoTypeInfo::new(SchemaType::Array);
+        info.item_type = Some(inner_info.schema_type);
+        info.type_name = inner_info.type_name;
+        info.type_refs = inner_info.type_refs;
+        return info;
+    }
+    if let Some(rest) = text.strip_prefix("map[") {
+        let close = rest.find(']').unwrap_or(rest.len());
+        let value = &rest[close + 1..];
+        let value_info = map_go_type(value, aliases, schema_names, depth + 1);
+        let mut info = GoTypeInfo::new(SchemaType::Object);
+        info.type_refs = value_info.type_refs;
+        return info;
+    }
+    if text.starts_with("interface{") || text == "any" || text == "interface{}" {
+        return GoTypeInfo::new(SchemaType::Object);
+    }
+    if text.starts_with("struct") {
+        return GoTypeInfo::new(SchemaType::Object);
+    }
+    if text.starts_with("func") || text.starts_with("chan") {
+        return GoTypeInfo::new(SchemaType::Object);
+    }
+    let base = text.split('[').next().unwrap_or(text).trim();
+    let last = base.rsplit('.').next().unwrap_or(base).trim();
+    match last {
+        "string" | "error" => return GoTypeInfo::new(SchemaType::String),
+        "bool" => return GoTypeInfo::new(SchemaType::Boolean),
+        "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32"
+        | "uint64" | "uintptr" | "byte" | "rune" => {
+            return GoTypeInfo::new(SchemaType::Integer);
+        }
+        "float32" | "float64" => return GoTypeInfo::new(SchemaType::Number),
+        "Time" if base == "time.Time" => return GoTypeInfo::new(SchemaType::String),
+        "Duration" if base == "time.Duration" => return GoTypeInfo::new(SchemaType::Integer),
+        "UUID" if base.ends_with("uuid.UUID") => return GoTypeInfo::new(SchemaType::String),
+        "IP" if base.ends_with("net.IP") => return GoTypeInfo::new(SchemaType::String),
+        "RawMessage" if base.ends_with("json.RawMessage") => {
+            return GoTypeInfo::new(SchemaType::Object);
+        }
+        "NullString" => {
+            let mut info = GoTypeInfo::new(SchemaType::String);
+            info.pointer = true;
+            return info;
+        }
+        "NullInt64" | "NullInt32" => {
+            let mut info = GoTypeInfo::new(SchemaType::Integer);
+            info.pointer = true;
+            return info;
+        }
+        "NullFloat64" => {
+            let mut info = GoTypeInfo::new(SchemaType::Number);
+            info.pointer = true;
+            return info;
+        }
+        "NullBool" => {
+            let mut info = GoTypeInfo::new(SchemaType::Boolean);
+            info.pointer = true;
+            return info;
+        }
+        "NullTime" => {
+            let mut info = GoTypeInfo::new(SchemaType::String);
+            info.pointer = true;
+            return info;
+        }
+        _ => {}
+    }
+    if let Some(alias) = aliases.get(last)
+        && depth < 8
+    {
+        return map_go_type(alias, aliases, schema_names, depth + 1);
+    }
+    let mut info = GoTypeInfo::new(SchemaType::Object);
+    if schema_names.contains(last) {
+        info.type_name = Some(last.to_owned());
+    }
+    info.type_refs.push(last.to_owned());
+    info
+}
+
+struct SchemaSet {
+    schemas: Vec<AdapterSchema>,
+    spans: BTreeMap<String, Citation>,
+}
+
+fn build_schema_set(files: &[ParsedFile]) -> SchemaSet {
+    let mut all_structs: Vec<StructDecl> = Vec::new();
+    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+    for (file_index, file) in files.iter().enumerate() {
+        let (structs, file_aliases) = scan_structs(file_index, file);
+        all_structs.extend(structs);
+        for (name, alias) in file_aliases {
+            aliases.entry(name).or_insert(alias);
+        }
+    }
+    let index: HashMap<String, usize> = {
+        let mut map = HashMap::new();
+        for (idx, decl) in all_structs.iter().enumerate() {
+            map.entry(decl.name.clone()).or_insert(idx);
+        }
+        map
+    };
+    let schema_names: HashSet<String> = all_structs.iter().map(|decl| decl.name.clone()).collect();
+    let mut resolver = SchemaResolver {
+        structs: &all_structs,
+        index: &index,
+        files,
+        aliases: &aliases,
+        schema_names: &schema_names,
+        memo: HashMap::new(),
+        visiting: HashSet::new(),
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut schemas = Vec::new();
+    let mut spans = BTreeMap::new();
+    for (idx, decl) in all_structs.iter().enumerate() {
+        if !seen.insert(decl.name.clone()) {
+            continue;
+        }
+        let file = &files[decl.file];
+        let start = file.line_of(decl.start);
+        let mut end = file.line_of(decl.brace_open);
+        if end - start > MAX_SPAN_LINE_DIFF as usize {
+            end = start;
+        }
+        let citation = file.citation(start, end);
+        let (props, prop_spans) = resolver.properties(idx);
+        let mut schema = AdapterSchema::new(
+            decl.name.clone(),
+            SourceKind::DeterministicStatic,
+            citation.clone(),
+        );
+        for (name, property) in props {
+            schema = schema.with_property_metadata(name, property);
+        }
+        for (name, span) in prop_spans {
+            schema = schema.with_property_span(name, span);
+        }
+        spans.insert(decl.name.clone(), citation);
+        schemas.push(schema);
+    }
+    schemas.sort_by(|left, right| left.name.cmp(&right.name));
+    SchemaSet { schemas, spans }
+}
+
+type StructProperties = (
+    BTreeMap<String, AdapterProperty>,
+    BTreeMap<String, Citation>,
+);
+
+struct SchemaResolver<'a> {
+    structs: &'a [StructDecl],
+    index: &'a HashMap<String, usize>,
+    files: &'a [ParsedFile],
+    aliases: &'a BTreeMap<String, String>,
+    schema_names: &'a HashSet<String>,
+    memo: HashMap<usize, StructProperties>,
+    visiting: HashSet<usize>,
+}
+
+impl SchemaResolver<'_> {
+    fn properties(&mut self, idx: usize) -> StructProperties {
+        if let Some(cached) = self.memo.get(&idx) {
+            return cached.clone();
+        }
+        if !self.visiting.insert(idx) {
+            return (BTreeMap::new(), BTreeMap::new());
+        }
+        let decl = &self.structs[idx];
+        let file = &self.files[decl.file];
+        let mut props: BTreeMap<String, AdapterProperty> = BTreeMap::new();
+        let mut spans: BTreeMap<String, Citation> = BTreeMap::new();
+        let mut embedded: Vec<String> = Vec::new();
+        for field in &decl.fields {
+            let tag = field.tag.as_deref().and_then(parse_json_tag);
+            if tag.as_ref().is_some_and(|tag| tag.skip) {
+                continue;
+            }
+            let is_embedded = field.names.is_empty();
+            if is_embedded && tag.as_ref().and_then(|tag| tag.name.as_ref()).is_none() {
+                embedded.push(field.type_text.clone());
+                continue;
+            }
+            let base_name = if is_embedded {
+                leading_type_name(&field.type_text).unwrap_or_else(|| field.type_text.clone())
+            } else {
+                field.names[0].0.clone()
+            };
+            let mut info = map_go_type(&field.type_text, self.aliases, self.schema_names, 0);
+            if tag.as_ref().is_some_and(|tag| tag.as_string) {
+                info.schema_type = SchemaType::String;
+            }
+            let wire_name = tag
+                .as_ref()
+                .and_then(|tag| tag.name.clone())
+                .unwrap_or_else(|| base_name.clone());
+            let required = !tag.as_ref().is_some_and(|tag| tag.omitempty) && !info.pointer;
+            let nullable = info.pointer;
+            let property = AdapterProperty {
+                rust_name: base_name,
+                wire_name: wire_name.clone(),
+                schema_type: info.schema_type,
+                required,
+                nullable: Some(nullable),
+                item_type: info.item_type,
+                type_name: info.type_name,
+                type_refs: info.type_refs,
+            };
+            let start = file.line_of(field.start);
+            let mut end = file.line_of(field.end.saturating_sub(1));
+            if end - start > MAX_SPAN_LINE_DIFF as usize {
+                end = start;
+            }
+            props.insert(wire_name.clone(), property);
+            spans.insert(wire_name, file.citation(start, end));
+        }
+        for embedded_type in embedded {
+            let Some(base) = leading_type_name(&embedded_type) else {
+                continue;
+            };
+            let Some(target) = self.index.get(&base).copied() else {
+                continue;
+            };
+            let (target_props, target_spans) = self.properties(target);
+            for (name, property) in target_props {
+                props.entry(name).or_insert(property);
+            }
+            for (name, span) in target_spans {
+                spans.entry(name).or_insert(span);
+            }
+        }
+        self.visiting.remove(&idx);
+        self.memo.insert(idx, (props.clone(), spans.clone()));
+        (props, spans)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+fn read_module_path(repo: &Path) -> Option<String> {
+    let content = fs::read_to_string(repo.join("go.mod")).ok()?;
+    for line in content.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("module") {
+            let module = rest.trim().trim_matches('"');
+            if !module.is_empty() {
+                return Some(module.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn push_route_exclusion(
+    exclusions: &mut Vec<AdapterExclusion>,
+    seen: &mut HashSet<RouteKey>,
+    method: Method,
+    path: &str,
+    reason: &str,
+) {
+    let (path, reason) = if is_valid_route_path(path) {
+        (path, reason)
+    } else {
+        (INVALID_PATH, REASON_INVALID_URL)
+    };
+    if seen.insert(route_key(method, path)) {
+        exclusions.push(AdapterExclusion::new(method, path, reason));
+    }
+}
+
+fn select_operation_citation(
+    file: &ParsedFile,
+    call: &GoCall,
+    method: Method,
+    path: &str,
+) -> Option<Citation> {
+    let lines = &file.lines;
+    let outer_start = lines.line_index(call.dot);
+    let outer_end = lines.line_index(call.close);
+    let path_line = call
+        .arg(0)
+        .map_or(outer_start, |(start, _)| lines.line_index(start));
+    let method_line = outer_start;
+    let mut windows = vec![
+        (outer_start, outer_end),
+        (path_line.min(method_line), path_line.max(method_line)),
+        (path_line, outer_end),
+        (outer_start, path_line),
+        (method_line, outer_end),
+        (method_line, method_line),
+        (path_line, path_line),
+    ];
+    windows.sort_by_key(|&(start, end)| (end.saturating_sub(start), start, end));
+    windows.dedup();
+    for (start, end) in windows {
+        if end < start || end - start > MAX_SPAN_LINE_DIFF as usize {
+            continue;
+        }
+        let citation = file.citation(start, end);
+        let stripped = strip_comments_in(&citation.snippet, AnchorLanguage::Go);
+        if operation_anchor_matches_in(&stripped, method.as_str(), path, AnchorLanguage::Go) {
+            return Some(citation);
+        }
+    }
+    None
+}
+
+fn discover_repo(
+    repo: &Path,
+    includes: &[GlobPattern],
+    options: DiscoverOptions,
+) -> Result<AdapterDiscovery, AdapterError> {
+    let (files, mut exclusions) = collect_go_files(repo, includes, options.include_tests)?;
+    let mut parsed = Vec::with_capacity(files.len());
+    for (index, (rel, path)) in files.iter().enumerate() {
+        let source = fs::read_to_string(path)
+            .map_err(|err| AdapterError::new(format!("go: failed to read {rel}: {err}")))?;
+        parsed.push(parse_go_file(rel.clone(), source, index));
+    }
+
+    let module_path = read_module_path(repo);
+    let mut graph = RouterGraph::new(&parsed, module_path.clone());
+    graph.apply_all_inits();
+    let calls: Vec<Vec<GoCall>> = parsed
+        .iter()
+        .map(|file| scan_calls(file.masked()))
+        .collect();
+    graph.prepare_prefix_calls(&calls);
+
+    let schema_set = build_schema_set(&parsed);
+    let schema_spans = schema_set.spans.clone();
+    let handlers = func_index(&parsed);
+
+    let mut routes: Vec<AdapterRoute> = Vec::new();
+    let mut seen_routes: HashSet<RouteKey> = HashSet::new();
+    let mut seen_exclusions: HashSet<RouteKey> = HashSet::new();
+
+    for (file_index, file_calls) in calls.iter().enumerate() {
+        let file = &parsed[file_index];
+        for call in file_calls {
+            let Some(registration) = classify_registration(file, call) else {
+                continue;
+            };
+            // `http` is the standard-library package unless a local binding
+            // shadows it; any other receiver must resolve to a real router.
+            let root_http = call
+                .receiver
+                .as_ref()
+                .is_some_and(|(name, _)| name == "http");
+            let resolved = call
+                .receiver
+                .as_ref()
+                .and_then(|(name, _)| graph.resolve_binding(file_index, name, call.open));
+            let binding = match (root_http, resolved) {
+                (true, None) => None,
+                (true, Some(binding)) | (false, Some(binding)) => {
+                    // A `.Get`/`.Handle` call is only a route registration
+                    // when the receiver is actually a router:
+                    // `cache.Get("/k")` and `r.URL.Query().Get("q")` are not.
+                    if !graph.binding_is_router(&binding) {
+                        continue;
+                    }
+                    Some(binding)
+                }
+                (false, None) => continue,
+            };
+            let outcome = match &binding {
+                Some(binding) => graph.prefixes(binding),
+                None => PrefixOutcome {
+                    prefixes: BTreeSet::from([String::new()]),
+                    fail_closed: false,
+                },
+            };
+            let local_path = match &registration.path {
+                PathArg::Static(path) => Some(path.clone()),
+                _ => None,
+            };
+            if outcome.prefixes.is_empty() {
+                if let Some(path) = &local_path {
+                    for method in &registration.methods {
+                        push_route_exclusion(
+                            &mut exclusions,
+                            &mut seen_exclusions,
+                            *method,
+                            path,
+                            REASON_MOUNTED_ROUTER_UNRESOLVED,
+                        );
+                    }
+                }
+                continue;
+            }
+            for prefix in &outcome.prefixes {
+                let path = match &registration.path {
+                    PathArg::Static(local) => {
+                        let joined = join_route_paths(prefix, local);
+                        if !is_valid_route_path(&joined) {
+                            for method in &registration.methods {
+                                push_route_exclusion(
+                                    &mut exclusions,
+                                    &mut seen_exclusions,
+                                    *method,
+                                    INVALID_PATH,
+                                    REASON_INVALID_URL,
+                                );
+                            }
+                            continue;
+                        }
+                        joined
+                    }
+                    PathArg::Dynamic => {
+                        for method in &registration.methods {
+                            push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_exclusions,
+                                *method,
+                                DYNAMIC_PATH,
+                                REASON_DYNAMIC_URL,
+                            );
+                        }
+                        continue;
+                    }
+                    PathArg::Unsupported => {
+                        for method in &registration.methods {
+                            push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_exclusions,
+                                *method,
+                                UNSUPPORTED_PATH,
+                                REASON_UNSUPPORTED_PATH,
+                            );
+                        }
+                        continue;
+                    }
+                    PathArg::Invalid => {
+                        for method in &registration.methods {
+                            push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_exclusions,
+                                *method,
+                                INVALID_PATH,
+                                REASON_INVALID_URL,
+                            );
+                        }
+                        continue;
+                    }
+                    PathArg::Missing => {
+                        for method in &registration.methods {
+                            push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_exclusions,
+                                *method,
+                                INVALID_PATH,
+                                REASON_MISSING_PATH,
+                            );
+                        }
+                        continue;
+                    }
+                };
+                let template = normalize_path_template(&path);
+                if !template.is_expressible() {
+                    for method in &registration.methods {
+                        push_route_exclusion(
+                            &mut exclusions,
+                            &mut seen_exclusions,
+                            *method,
+                            &path,
+                            REASON_UNSUPPORTED_PATH_TEMPLATE,
+                        );
+                    }
+                    continue;
+                }
+                for method in &registration.methods {
+                    let Some(operation_citation) =
+                        select_operation_citation(file, call, *method, &path)
+                    else {
+                        push_route_exclusion(
+                            &mut exclusions,
+                            &mut seen_exclusions,
+                            *method,
+                            &path,
+                            REASON_OPERATION_SPAN_CAP,
+                        );
+                        continue;
+                    };
+                    if !seen_routes.insert(route_key(*method, &path)) {
+                        continue;
+                    }
+                    let handler = resolve_handler(
+                        &parsed,
+                        module_path.as_deref(),
+                        &handlers,
+                        file_index,
+                        registration.handler,
+                        &operation_citation,
+                    );
+                    let body = handler
+                        .func
+                        .as_ref()
+                        .and_then(|func| Some((func.body_open?, func.body_close?)));
+                    let (seeds, seed_unknown, nearby) = analyze_seeds(
+                        &parsed[handler.func.as_ref().map_or(file_index, |func| func.file)],
+                        handler.func.as_ref(),
+                        body,
+                        &schema_spans,
+                    );
+                    let mut route = AdapterRoute::new(
+                        *method,
+                        path.clone(),
+                        Transport::Http,
+                        operation_citation,
+                        handler.citation,
+                    )
+                    .with_schema_seeds(seeds, seed_unknown || handler.unknown)
+                    .with_path_constraints(template.constraints.clone());
+                    for (name, span) in nearby {
+                        route = route.with_nearby_schema_span(name, span);
+                    }
+                    routes.push(route);
+                }
+            }
+        }
+    }
+
+    for path in graph.unresolved_mount_exclusions.clone() {
+        push_route_exclusion(
+            &mut exclusions,
+            &mut seen_exclusions,
+            Method::Get,
+            &path,
+            REASON_MOUNTED_ROUTER_UNRESOLVED,
+        );
+    }
+    for (binding, path, reason) in graph.dynamic_prefix_exclusions.clone() {
+        let prefix = graph.known_prefix(&binding);
+        let full = join_prefix(&prefix, &path);
+        push_route_exclusion(
+            &mut exclusions,
+            &mut seen_exclusions,
+            Method::Get,
+            &full,
+            reason,
+        );
+    }
+    for (path, reason) in graph.prefix_limit_exclusions.clone() {
+        push_route_exclusion(
+            &mut exclusions,
+            &mut seen_exclusions,
+            Method::Get,
+            &path,
+            reason,
+        );
+    }
+
+    exclusions.retain(|exclusion| {
+        exclusion.is_test_code()
+            || !seen_routes.contains(&route_key(exclusion.method, &exclusion.path))
+    });
+    exclusions.sort_by(|left, right| {
+        (left.path.as_str(), left.reason.as_str(), left.method.rank()).cmp(&(
+            right.path.as_str(),
+            right.reason.as_str(),
+            right.method.rank(),
+        ))
+    });
+
+    Ok(AdapterDiscovery {
+        routes,
+        schemas: schema_set.schemas,
+        exclusions,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Status symbols
+// ---------------------------------------------------------------------------
+
+fn go_status_symbols(code: u16) -> &'static [&'static str] {
+    match code {
+        100 => &["http.StatusContinue"],
+        101 => &["http.StatusSwitchingProtocols"],
+        102 => &["http.StatusProcessing"],
+        103 => &["http.StatusEarlyHints"],
+        200 => &["http.StatusOK"],
+        201 => &["http.StatusCreated"],
+        202 => &["http.StatusAccepted"],
+        203 => &["http.StatusNonAuthoritativeInfo"],
+        204 => &["http.StatusNoContent"],
+        205 => &["http.StatusResetContent"],
+        206 => &["http.StatusPartialContent"],
+        207 => &["http.StatusMultiStatus"],
+        208 => &["http.StatusAlreadyReported"],
+        226 => &["http.StatusIMUsed"],
+        300 => &["http.StatusMultipleChoices"],
+        301 => &["http.StatusMovedPermanently"],
+        302 => &["http.StatusFound"],
+        303 => &["http.StatusSeeOther"],
+        304 => &["http.StatusNotModified"],
+        305 => &["http.StatusUseProxy"],
+        // 306 is reserved/unused in net/http and has no Status constant.
+        307 => &["http.StatusTemporaryRedirect"],
+        308 => &["http.StatusPermanentRedirect"],
+        400 => &["http.StatusBadRequest"],
+        401 => &["http.StatusUnauthorized"],
+        402 => &["http.StatusPaymentRequired"],
+        403 => &["http.StatusForbidden"],
+        404 => &["http.StatusNotFound"],
+        405 => &["http.StatusMethodNotAllowed"],
+        406 => &["http.StatusNotAcceptable"],
+        407 => &["http.StatusProxyAuthRequired"],
+        408 => &["http.StatusRequestTimeout"],
+        409 => &["http.StatusConflict"],
+        410 => &["http.StatusGone"],
+        411 => &["http.StatusLengthRequired"],
+        412 => &["http.StatusPreconditionFailed"],
+        413 => &["http.StatusRequestEntityTooLarge"],
+        414 => &["http.StatusRequestURITooLong"],
+        415 => &["http.StatusUnsupportedMediaType"],
+        416 => &["http.StatusRequestedRangeNotSatisfiable"],
+        417 => &["http.StatusExpectationFailed"],
+        418 => &["http.StatusTeapot"],
+        421 => &["http.StatusMisdirectedRequest"],
+        422 => &["http.StatusUnprocessableEntity"],
+        423 => &["http.StatusLocked"],
+        424 => &["http.StatusFailedDependency"],
+        425 => &["http.StatusTooEarly"],
+        426 => &["http.StatusUpgradeRequired"],
+        428 => &["http.StatusPreconditionRequired"],
+        429 => &["http.StatusTooManyRequests"],
+        431 => &["http.StatusRequestHeaderFieldsTooLarge"],
+        451 => &["http.StatusUnavailableForLegalReasons"],
+        500 => &["http.StatusInternalServerError"],
+        501 => &["http.StatusNotImplemented"],
+        502 => &["http.StatusBadGateway"],
+        503 => &["http.StatusServiceUnavailable"],
+        504 => &["http.StatusGatewayTimeout"],
+        505 => &["http.StatusHTTPVersionNotSupported"],
+        506 => &["http.StatusVariantAlsoNegotiates"],
+        507 => &["http.StatusInsufficientStorage"],
+        508 => &["http.StatusLoopDetected"],
+        510 => &["http.StatusNotExtended"],
+        511 => &["http.StatusNetworkAuthenticationRequired"],
+        _ => &[],
+    }
+}
+
+impl<'a> RouterGraph<'a> {
+    /// Every router binding a mount-target expression can statically reach
+    /// (used to fail those routers closed when the mount itself is unresolved).
+    fn collect_bindings(
+        &mut self,
+        file: usize,
+        start: usize,
+        end: usize,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+        out: &mut BTreeSet<BindingId>,
+    ) {
+        if depth > MAX_ROUTER_DEPTH {
+            return;
+        }
+        let masked = self.files[file].masked().to_owned();
+        let (start, end) = trim_range(&masked, start, end);
+        if start >= end {
+            return;
+        }
+        let mut text = masked[start..end].trim();
+        while text.starts_with('(') && text.ends_with(')') {
+            text = text[1..text.len() - 1].trim();
+        }
+        if let Some(rest) = text.strip_prefix('&') {
+            let offset = end - rest.len();
+            self.collect_bindings(file, offset, end, depth + 1, visiting, out);
+            return;
+        }
+        let bytes = text.as_bytes();
+        let Some((first, first_end)) = ident_at(text, 0) else {
+            return;
+        };
+        let after = skip_ws(text, first_end);
+        if bytes.get(after) == Some(&b'.') {
+            let second_start = skip_ws(text, after + 1);
+            let Some((second, second_end)) = ident_at(text, second_start) else {
+                return;
+            };
+            let is_call = bytes.get(skip_ws(text, second_end)) == Some(&b'(');
+            if first == "chi" && second == "NewRouter" {
+                return;
+            }
+            if matches!(second, "With" | "Group") {
+                if let Some(binding) = self.resolve_binding(file, first, start) {
+                    out.insert(binding);
+                }
+                return;
+            }
+            if let Some(dir) = self.import_dir(file, first) {
+                self.collect_package_member(&dir, second, depth + 1, visiting, out);
+            }
+            let _ = is_call;
+            return;
+        }
+        if bytes.get(after) == Some(&b'(') {
+            let func = self.files[file]
+                .funcs
+                .iter()
+                .find(|func| func.name.as_deref() == Some(first) && func.receiver.is_none())
+                .cloned();
+            if let Some(func) = func {
+                self.collect_function_returns(&func, depth + 1, visiting, out);
+            }
+            return;
+        }
+        if let Some(binding) = self.resolve_binding(file, first, start) {
+            out.insert(binding);
+        }
+    }
+
+    fn collect_package_member(
+        &mut self,
+        dir: &str,
+        name: &str,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+        out: &mut BTreeSet<BindingId>,
+    ) {
+        let files: Vec<usize> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| parent_dir(&file.rel) == dir)
+            .map(|(index, _)| index)
+            .collect();
+        for file_index in &files {
+            if let Some(var) = self.files[*file_index]
+                .top_vars
+                .iter()
+                .find(|var| var.name == name)
+            {
+                out.insert(BindingId::new(*file_index, var.offset, name));
+                return;
+            }
+        }
+        for file_index in &files {
+            if let Some(func) = self.files[*file_index]
+                .funcs
+                .iter()
+                .find(|func| func.name.as_deref() == Some(name) && func.receiver.is_none())
+            {
+                let func = func.clone();
+                self.collect_function_returns(&func, depth + 1, visiting, out);
+                return;
+            }
+        }
+    }
+
+    fn collect_function_returns(
+        &mut self,
+        func: &FuncDecl,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+        out: &mut BTreeSet<BindingId>,
+    ) {
+        let key = (func.file, func.start);
+        if !visiting.insert(key) {
+            return;
+        }
+        for (start, end) in self.function_return_ranges(func) {
+            self.collect_bindings(func.file, start, end, depth + 1, visiting, out);
+        }
+        visiting.remove(&key);
+    }
+
+    /// Expression ranges of every `return <expr>` in a function body.
+    fn function_return_ranges(&self, func: &FuncDecl) -> Vec<(usize, usize)> {
+        let (Some(open), Some(close)) = (func.body_open, func.body_close) else {
+            return Vec::new();
+        };
+        let masked = self.files[func.file].masked();
+        let body = &masked[open + 1..close];
+        let mut ranges = Vec::new();
+        let mut i = 0usize;
+        while let Some(offset) = body[i..].find("return") {
+            let start = i + offset;
+            if !word_boundary(body, start, "return") {
+                i = start + "return".len();
+                continue;
+            }
+            let expr_start = skip_ws(body, start + "return".len());
+            if expr_start >= body.len() || body.as_bytes()[expr_start] == b'\n' {
+                i = expr_start;
+                continue;
+            }
+            let expr_end = expression_end(body, expr_start);
+            ranges.push((open + 1 + expr_start, open + 1 + expr_end));
+            i = expr_end;
+        }
+        ranges
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::adapters::AdapterAnchorRules;
+    use crate::core::discovery::DiscoverySource;
+    use crate::core::evidence::ElementKind;
+    use crate::core::fragment::SourceKind;
+    use crate::io::citation_reader::{AnchorRules, AnchorTarget, CitationReader, ElementRequest};
+
+    fn write_repo(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempdir().expect("tempdir");
+        for (rel, content) in files {
+            let path = dir.path().join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(&path, content).expect("write fixture");
+        }
+        let root = dir.path().to_path_buf();
+        (dir, root)
+    }
+
+    fn discover(repo: &Path) -> AdapterDiscovery {
+        GoAdapter.discover(repo, &[]).expect("discover fixture")
+    }
+
+    fn discover_options(
+        repo: &Path,
+        includes: &[GlobPattern],
+        options: DiscoverOptions,
+    ) -> AdapterDiscovery {
+        GoAdapter
+            .discover_with_options(repo, includes, options)
+            .expect("discover fixture")
+    }
+
+    fn find_route(discovery: &AdapterDiscovery, method: Method, path: &str) -> AdapterRoute {
+        discovery
+            .routes
+            .iter()
+            .find(|route| route.method == method && route.path == path)
+            .unwrap_or_else(|| {
+                let found: Vec<String> = discovery
+                    .routes
+                    .iter()
+                    .map(|route| format!("{} {}", route.method.as_str(), route.path))
+                    .collect();
+                panic!("missing route {} {path}; found {found:?}", method.as_str())
+            })
+            .clone()
+    }
+
+    fn find_exclusion<'a>(
+        discovery: &'a AdapterDiscovery,
+        method: Method,
+        path: &str,
+    ) -> &'a AdapterExclusion {
+        discovery
+            .exclusions
+            .iter()
+            .find(|exclusion| exclusion.method == method && exclusion.path == path)
+            .unwrap_or_else(|| {
+                let found: Vec<String> = discovery
+                    .exclusions
+                    .iter()
+                    .map(|exclusion| {
+                        format!(
+                            "{} {} ({})",
+                            exclusion.method.as_str(),
+                            exclusion.path,
+                            exclusion.reason
+                        )
+                    })
+                    .collect();
+                panic!(
+                    "missing exclusion {} {path}; found {found:?}",
+                    method.as_str()
+                )
+            })
+    }
+
+    fn route_paths(discovery: &AdapterDiscovery) -> Vec<String> {
+        discovery
+            .routes
+            .iter()
+            .map(|route| format!("{} {}", route.method.as_str(), route.path))
+            .collect()
+    }
+
+    fn assert_citation_matches(repo: &Path, citation: &Citation) {
+        let content = fs::read_to_string(repo.join(&citation.file)).expect("read cited file");
+        let lines: Vec<&str> = content
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .collect();
+        let start = citation.start_line as usize;
+        let end = citation.end_line as usize;
+        assert!(start >= 1, "start_line must be 1-based: {citation:?}");
+        assert!(end >= start, "end_line < start_line: {citation:?}");
+        assert!(
+            end - start <= MAX_SPAN_LINE_DIFF as usize,
+            "span exceeds cap: {citation:?}"
+        );
+        assert!(end <= lines.len(), "span beyond file: {citation:?}");
+        let expected = lines[start - 1..end].join("\n");
+        assert_eq!(
+            citation.snippet, expected,
+            "snippet must match source lines exactly: {citation:?}"
+        );
+    }
+
+    fn assert_all_citations(repo: &Path, discovery: &AdapterDiscovery) {
+        for route in &discovery.routes {
+            assert_eq!(route.discovery_source, DiscoverySource::AdapterStatic);
+            assert_citation_matches(repo, &route.operation_citation);
+            assert_citation_matches(repo, &route.handler_citation);
+            for span in route.nearby_schema_spans.values() {
+                assert_citation_matches(repo, span);
+            }
+        }
+        for schema in &discovery.schemas {
+            assert_citation_matches(repo, &schema.declaration_span);
+            for span in schema.property_spans.values() {
+                assert_citation_matches(repo, span);
+            }
+        }
+    }
+
+    fn assert_operation_citations_pass_gate(repo: &Path, discovery: &AdapterDiscovery) {
+        let reader = CitationReader::new(repo).expect("citation reader");
+        let rules = AnchorRules::empty();
+        for route in &discovery.routes {
+            let request = ElementRequest::new(
+                route.task_id(),
+                ElementKind::Operation,
+                "/paths",
+                SourceKind::LlmDraft,
+                route.operation_citation.clone(),
+                AnchorTarget::operation(route.method.as_str(), &route.path),
+            );
+            let result = reader.verify_element_citation(&request, &rules);
+            assert!(
+                result.is_kept(),
+                "operation citation must pass the gate for {} {}: {result:?}",
+                route.method.as_str(),
+                route.path
+            );
+        }
+    }
+
+    const NETHTTP_APP: &str = r#"package main
+
+import "net/http"
+
+func routes() {
+    mux := http.NewServeMux()
+    mux.HandleFunc("GET /users/{id}", getUser)
+    mux.Handle("POST /users", createUser)
+    mux.HandleFunc("/legacy", legacy)
+    mux.HandleFunc("GET /files/{path...}", serveFile)
+    mux.HandleFunc("GET example.com/hosted", hosted)
+}
+
+func getUser(w http.ResponseWriter, r *http.Request) {}
+func createUser(w http.ResponseWriter, r *http.Request) {}
+func legacy(w http.ResponseWriter, r *http.Request) {}
+func serveFile(w http.ResponseWriter, r *http.Request) {}
+func hosted(w http.ResponseWriter, r *http.Request) {}
+"#;
+
+    #[test]
+    fn detects_go_module_and_http_sources() {
+        let (_dir, chi_mod) = write_repo(&[(
+            "go.mod",
+            "module example.com/app\n\nrequire github.com/go-chi/chi/v5 v5.0.0\n",
+        )]);
+        assert!(GoAdapter.detect(&chi_mod));
+
+        let (_dir, http_source) = write_repo(&[(
+            "main.go",
+            "package main\n\nimport \"net/http\"\n\nfunc main() { http.ListenAndServe(\":8080\", nil) }\n",
+        )]);
+        assert!(GoAdapter.detect(&http_source));
+
+        let (_dir, plain) = write_repo(&[(
+            "main.go",
+            "package main\n\nfunc main() { println(\"hello\") }\n",
+        )]);
+        assert!(!GoAdapter.detect(&plain));
+
+        let (_dir, quoted) = write_repo(&[(
+            "main.go",
+            "package main\n\n// import \"net/http\" is only a comment\nfunc main() {}\n",
+        )]);
+        assert!(!GoAdapter.detect(&quoted));
+    }
+
+    #[test]
+    fn discovers_nethttp_patterns_legacy_and_reports_unsupported_forms() {
+        let (_dir, repo) = write_repo(&[("main.go", NETHTTP_APP)]);
+        let discovery = discover(&repo);
+        assert_eq!(
+            route_paths(&discovery),
+            ["GET /users/{id}", "POST /users", "GET /legacy",]
+        );
+        find_exclusion(&discovery, Method::Get, "/files/{path...}");
+        assert_eq!(
+            find_exclusion(&discovery, Method::Get, "/files/{path...}").reason,
+            REASON_UNSUPPORTED_PATH_TEMPLATE
+        );
+        let host = discovery
+            .exclusions
+            .iter()
+            .find(|exclusion| exclusion.reason == REASON_UNSUPPORTED_PATH)
+            .expect("host pattern exclusion");
+        assert_eq!(host.path, UNSUPPORTED_PATH);
+        assert_all_citations(&repo, &discovery);
+        assert_operation_citations_pass_gate(&repo, &discovery);
+    }
+
+    const CHI_APP: &str = r#"package main
+
+import "github.com/go-chi/chi/v5"
+
+func routes() {
+    r := chi.NewRouter()
+    r.Get("/runs", listRuns)
+    r.Post("/runs", createRun)
+    r.Route("/items", func(r chi.Router) {
+        r.Get("/{id}", getItem)
+        r.Group(func(r chi.Router) {
+            r.Delete("/{id}", deleteItem)
+        })
+    })
+    r.With(paginate).Get("/page", page)
+    r.Method("PUT", "/method", methodHandler)
+    r.Handle("/handle", handleHandler)
+}
+"#;
+
+    #[test]
+    fn discovers_chi_routes_route_group_with_and_method() {
+        let (_dir, repo) = write_repo(&[("main.go", CHI_APP)]);
+        let discovery = discover(&repo);
+        assert_eq!(
+            route_paths(&discovery),
+            [
+                "GET /runs",
+                "POST /runs",
+                "GET /items/{id}",
+                "DELETE /items/{id}",
+                "GET /page",
+                "PUT /method",
+                "GET /handle",
+            ]
+        );
+        assert_all_citations(&repo, &discovery);
+        assert_operation_citations_pass_gate(&repo, &discovery);
+    }
+
+    #[test]
+    fn mounts_compose_across_files_and_package_variables() {
+        let (_dir, repo) = write_repo(&[
+            ("go.mod", "module example.com/app\n"),
+            (
+                "main.go",
+                r#"package main
+
+import (
+    "github.com/go-chi/chi/v5"
+    "example.com/app/api"
+)
+
+func routes() {
+    r := chi.NewRouter()
+    r.Mount("/api", api.Router())
+    r.Mount("/sub", sub)
+    r.Get("/health", health)
+}
+"#,
+            ),
+            (
+                "api/router.go",
+                r#"package api
+
+import "github.com/go-chi/chi/v5"
+
+func Router() chi.Router {
+    r := chi.NewRouter()
+    r.Route("/items", func(r chi.Router) {
+        r.Get("/{id}", getItem)
+    })
+    return r
+}
+"#,
+            ),
+            (
+                "sub.go",
+                r#"package main
+
+import "github.com/go-chi/chi/v5"
+
+var sub = chi.NewRouter()
+
+func registerSub() {
+    sub.Get("/ping", ping)
+}
+"#,
+            ),
+        ]);
+        let discovery = discover(&repo);
+        assert_eq!(
+            route_paths(&discovery),
+            ["GET /api/items/{id}", "GET /health", "GET /sub/ping"]
+        );
+        assert_all_citations(&repo, &discovery);
+        assert_operation_citations_pass_gate(&repo, &discovery);
+    }
+
+    #[test]
+    fn unresolved_mounts_fail_closed_instead_of_rooting_routes() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "github.com/go-chi/chi/v5"
+
+func buildRouter(flag bool) chi.Router {
+    if flag {
+        a := chi.NewRouter()
+        a.Get("/a", handlerA)
+        return a
+    }
+    b := chi.NewRouter()
+    b.Get("/b", handlerB)
+    return b
+}
+
+func routes() {
+    r := chi.NewRouter()
+    r.Mount("/api", buildRouter(true))
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert!(discovery.routes.is_empty(), "{:?}", route_paths(&discovery));
+        find_exclusion(&discovery, Method::Get, "/api/<mounted-router-unresolved>");
+        find_exclusion(&discovery, Method::Get, "/a");
+        find_exclusion(&discovery, Method::Get, "/b");
+        for path in ["/a", "/b", "/api/a", "/api/b"] {
+            assert!(
+                !discovery.routes.iter().any(|route| route.path == path),
+                "{path} must not be rooted"
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_router_declarations_and_selector_bases_do_not_leak_router_ness() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "chi"
+
+type cache struct{}
+
+func (c *cache) Get(key string) string { return key }
+
+func routes() {
+    c := &cache{}
+    var rr chi.Router
+    _ = rr
+    _ = c.Get("/not-a-route")
+    s := struct{ r chi.Router }{}
+    _ = s.r.Get("/field", handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert!(
+            route_paths(&discovery).is_empty(),
+            "{:?}",
+            route_paths(&discovery)
+        );
+    }
+
+    #[test]
+    fn non_router_receivers_are_not_registrations() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+type cache struct{}
+
+func (c *cache) Get(key string) string { return key }
+func (c *cache) Handle(key string)    {}
+
+func routes() {
+    c := &cache{}
+    _ = c.Get("/not-a-route")
+    c.Handle("/also-not-a-route")
+    mux := http.NewServeMux()
+    mux.HandleFunc("GET /real", real)
+    mux.HandleFunc("GET /query", func(w http.ResponseWriter, r *http.Request) {
+        _ = r.URL.Query().Get("err")
+        _ = r.Header.Get("Accept-Encoding")
+    })
+}
+
+func real(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /real", "GET /query"]);
+        assert!(
+            discovery
+                .exclusions
+                .iter()
+                .all(|exclusion| exclusion.reason != REASON_INVALID_URL),
+            "{:?}",
+            discovery.exclusions
+        );
+        assert!(
+            discovery
+                .exclusions
+                .iter()
+                .all(|exclusion| exclusion.path != "/not-a-route"
+                    && exclusion.path != "/also-not-a-route")
+        );
+    }
+
+    #[test]
+    fn dynamic_mount_prefix_is_reported_and_never_used_as_a_route_prefix() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "github.com/go-chi/chi/v5"
+
+func routes(dynamic string) {
+    r := chi.NewRouter()
+    sub := chi.NewRouter()
+    sub.Get("/x", handler)
+    r.Mount(dynamic, sub)
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert!(discovery.routes.is_empty(), "{:?}", route_paths(&discovery));
+        find_exclusion(&discovery, Method::Get, "/<mounted-router-unresolved>");
+        find_exclusion(&discovery, Method::Get, "/x");
+    }
+
+    #[test]
+    fn dynamic_route_prefix_does_not_root_the_closure_routes() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "github.com/go-chi/chi/v5"
+
+func routes(dynamic string) {
+    r := chi.NewRouter()
+    r.Route(dynamic, func(r chi.Router) {
+        r.Get("/x", handler)
+    })
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert!(discovery.routes.is_empty(), "{:?}", route_paths(&discovery));
+        find_exclusion(&discovery, Method::Get, "/<dynamic-url>");
+        find_exclusion(&discovery, Method::Get, "/x");
+    }
+
+    #[test]
+    fn named_route_callback_keeps_its_prefix() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "github.com/go-chi/chi/v5"
+
+func apiRoutes(r chi.Router) {
+    r.Get("/x", handler)
+}
+
+func routes() {
+    r := chi.NewRouter()
+    r.Route("/api", apiRoutes)
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /api/x"]);
+    }
+
+    #[test]
+    fn prefix_expansion_cap_is_reported() {
+        let mut source = String::from(
+            "package main\n\nimport \"github.com/go-chi/chi/v5\"\n\nfunc routes() {\n    r := chi.NewRouter()\n    sub := chi.NewRouter()\n    sub.Get(\"/x\", handler)\n",
+        );
+        for index in 0..17 {
+            source.push_str(&format!("    r.Mount(\"/m{index}\", sub)\n"));
+        }
+        source.push_str("}\n");
+        let (_dir, repo) = write_repo(&[("main.go", &source)]);
+        let discovery = discover(&repo);
+        assert_eq!(discovery.routes.len(), 16, "{:?}", route_paths(&discovery));
+        let exclusion = discovery
+            .exclusions
+            .iter()
+            .find(|exclusion| exclusion.reason == "mount_prefix_limit_exceeded")
+            .expect("prefix-limit exclusion");
+        assert_eq!(exclusion.path, "/m16");
+    }
+
+    #[test]
+    fn prefix_budget_exhaustion_is_reported() {
+        let mut source = String::from(
+            "package main\n\nimport \"github.com/go-chi/chi/v5\"\n\nfunc routes() {\n    r := chi.NewRouter()\n    sub := chi.NewRouter()\n    sub.Get(\"/x\", handler)\n",
+        );
+        for index in 0..20 {
+            source.push_str(&format!("    r.Mount(\"/m{index}\", sub)\n"));
+        }
+        source.push_str("}\n");
+        let (_dir, repo) = write_repo(&[("main.go", &source)]);
+        TEST_PREFIX_BUDGET.with(|cell| cell.set(Some(4)));
+        let discovery = discover(&repo);
+        TEST_PREFIX_BUDGET.with(|cell| cell.set(None));
+        assert!(
+            discovery
+                .exclusions
+                .iter()
+                .any(|exclusion| exclusion.reason == "mount_prefix_budget_exhausted"),
+            "{:?}",
+            discovery.exclusions
+        );
+    }
+
+    #[test]
+    fn render_response_calls_seed_schemas() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+type UserResponse struct {
+    ID string `json:"id"`
+}
+
+type ArticleResponse struct {
+    Title string `json:"title"`
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {
+    user := UserResponse{}
+    render.JSON(w, r, user)
+    render.Render(w, r, ArticleResponse{})
+    render.Respond(w, r, user)
+    render.RenderList(w, r, nil)
+}
+
+func routes() {
+    mux := http.NewServeMux()
+    mux.HandleFunc("GET /render", handler)
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        let route = find_route(&discovery, Method::Get, "/render");
+        assert_eq!(route.schema_seeds, ["ArticleResponse", "UserResponse"]);
+        assert!(!route.schema_seed_unknown);
+    }
+
+    #[test]
+    fn one_router_mounted_at_two_prefixes_yields_both_paths() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "github.com/go-chi/chi/v5"
+
+func routes() {
+    r := chi.NewRouter()
+    sub := chi.NewRouter()
+    sub.Get("/x", handler)
+    r.Mount("/a", sub)
+    r.Mount("/b", sub)
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /a/x", "GET /b/x"]);
+    }
+
+    #[test]
+    fn mount_cycles_terminate_fail_closed() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "github.com/go-chi/chi/v5"
+
+var a chi.Router
+var b chi.Router
+
+func init() {
+    a = chi.NewRouter()
+    b = chi.NewRouter()
+    a.Mount("/a", b)
+    b.Mount("/b", a)
+    a.Get("/x", handler)
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert!(discovery.routes.is_empty(), "{:?}", route_paths(&discovery));
+        find_exclusion(&discovery, Method::Get, "/x");
+    }
+
+    #[test]
+    fn handler_citations_and_schema_seeds_resolve_functions_and_methods() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import (
+    "encoding/json"
+    "net/http"
+)
+
+type CreateUserRequest struct {
+    Name string `json:"name"`
+}
+
+type UserResponse struct {
+    ID string `json:"id"`
+}
+
+type Server struct{}
+
+func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
+    var req CreateUserRequest
+    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+        http.Error(w, "bad request", http.StatusBadRequest)
+        return
+    }
+    resp := UserResponse{ID: "1"}
+    w.WriteHeader(http.StatusCreated)
+    json.NewEncoder(w).Encode(resp)
+}
+
+func routes(s *Server) {
+    mux := http.NewServeMux()
+    mux.HandleFunc("POST /users", s.createUser)
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        let route = find_route(&discovery, Method::Post, "/users");
+        assert_eq!(route.schema_seeds, ["CreateUserRequest", "UserResponse"]);
+        assert!(!route.schema_seed_unknown);
+        assert_eq!(route.nearby_schema_spans.len(), 2);
+        assert!(
+            route
+                .handler_citation
+                .snippet
+                .contains("func (s *Server) createUser"),
+            "{:?}",
+            route.handler_citation
+        );
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn unknown_decode_targets_mark_schema_seeds_unknown() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import (
+    "encoding/json"
+    "net/http"
+)
+
+func dynamic(w http.ResponseWriter, r *http.Request) {
+    payload := buildPayload()
+    json.NewDecoder(r.Body).Decode(&payload)
+    json.NewEncoder(w).Encode(payload)
+}
+
+func routes() {
+    mux := http.NewServeMux()
+    mux.HandleFunc("POST /dynamic", dynamic)
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        let route = find_route(&discovery, Method::Post, "/dynamic");
+        assert!(route.schema_seed_unknown);
+    }
+
+    #[test]
+    fn struct_schemas_map_tags_pointers_collections_time_and_references() {
+        let (_dir, repo) = write_repo(&[(
+            "models.go",
+            r#"package models
+
+import "time"
+
+type Base struct {
+    ID string `json:"id"`
+}
+
+type Address struct {
+    Street string `json:"street"`
+}
+
+type UserID string
+
+type User struct {
+    Base
+    Name      string            `json:"name"`
+    Nick      *string           `json:"nick,omitempty"`
+    Age       int               `json:"age"`
+    Score     float64           `json:"score"`
+    Active    bool              `json:"active"`
+    Tags      []string          `json:"tags"`
+    Addresses []Address         `json:"addresses"`
+    Meta      map[string]string `json:"meta"`
+    CreatedAt time.Time         `json:"created_at"`
+    Address   Address           `json:"address"`
+    Ignored   string            `json:"-"`
+    Untagged  string
+    Ref       UserID            `json:"ref"`
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        let names: Vec<&str> = discovery
+            .schemas
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .collect();
+        assert_eq!(names, ["Address", "Base", "User"]);
+        let user = discovery
+            .schemas
+            .iter()
+            .find(|schema| schema.name == "User")
+            .expect("User schema");
+        let props = &user.property_metadata;
+        assert_eq!(props["id"].schema_type, SchemaType::String);
+        assert!(props["id"].required);
+        assert_eq!(props["name"].schema_type, SchemaType::String);
+        assert!(!props["nick"].required);
+        assert_eq!(props["nick"].nullable, Some(true));
+        assert_eq!(props["age"].schema_type, SchemaType::Integer);
+        assert_eq!(props["score"].schema_type, SchemaType::Number);
+        assert_eq!(props["active"].schema_type, SchemaType::Boolean);
+        assert_eq!(props["tags"].schema_type, SchemaType::Array);
+        assert_eq!(props["tags"].item_type, Some(SchemaType::String));
+        assert_eq!(props["addresses"].schema_type, SchemaType::Array);
+        assert_eq!(props["addresses"].item_type, Some(SchemaType::Object));
+        assert!(props["addresses"].type_refs.contains(&"Address".to_owned()));
+        assert_eq!(props["meta"].schema_type, SchemaType::Object);
+        assert_eq!(props["created_at"].schema_type, SchemaType::String);
+        assert_eq!(props["address"].type_name.as_deref(), Some("Address"));
+        assert_eq!(props["ref"].schema_type, SchemaType::String);
+        assert!(!props.contains_key("Ignored"));
+        assert!(props.contains_key("Untagged"));
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn test_code_is_excluded_by_default_and_included_on_option() {
+        let files = [
+            (
+                "main.go",
+                "package main\n\nimport \"net/http\"\n\nfunc routes() {\n    http.HandleFunc(\"GET /real\", real)\n}\n",
+            ),
+            (
+                "main_test.go",
+                "package main\n\nimport \"net/http\"\n\nfunc testRoutes() {\n    http.HandleFunc(\"GET /test\", test)\n}\n",
+            ),
+            (
+                "testdata/fixture.go",
+                "package fixture\n\nimport \"net/http\"\n\nfunc fixture() {\n    http.HandleFunc(\"GET /fixture\", fixture)\n}\n",
+            ),
+        ];
+        let (_dir, repo) = write_repo(&files);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /real"]);
+        let excluded: Vec<&str> = discovery
+            .exclusions
+            .iter()
+            .filter(|exclusion| exclusion.is_test_code())
+            .map(|exclusion| exclusion.path.as_str())
+            .collect();
+        assert_eq!(excluded, ["main_test.go", "testdata/fixture.go"]);
+
+        let included = discover_options(
+            &repo,
+            &[],
+            DiscoverOptions::default().with_include_tests(true),
+        );
+        assert_eq!(
+            route_paths(&included),
+            ["GET /real", "GET /test", "GET /fixture"]
+        );
+        assert!(
+            included
+                .exclusions
+                .iter()
+                .all(|exclusion| !exclusion.is_test_code())
+        );
+    }
+
+    #[test]
+    fn comments_and_string_literals_never_become_routes() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+// http.HandleFunc("GET /commented", h)
+var doc = `http.HandleFunc("GET /raw", h)`
+
+func routes() {
+    s := "http.HandleFunc(\"GET /quoted\", h)"
+    _ = s
+    http.HandleFunc("GET /real", h)
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /real"]);
+    }
+
+    #[test]
+    fn dynamic_and_invalid_paths_are_excluded() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+func routes(path string) {
+    http.HandleFunc("GET "+path, dynamicHandler)
+    http.HandleFunc(path, variableHandler)
+    http.HandleFunc("GET /ok", okHandler)
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /ok"]);
+        assert!(discovery.exclusions.iter().any(|exclusion| {
+            exclusion.reason == REASON_DYNAMIC_URL && exclusion.path == DYNAMIC_PATH
+        }));
+    }
+
+    #[test]
+    fn routes_dedupe_by_canonical_key_and_keep_file_order() {
+        let (_dir, repo) = write_repo(&[
+            (
+                "a.go",
+                "package main\n\nimport \"net/http\"\n\nfunc a() {\n    http.HandleFunc(\"GET /users/{id}\", h)\n    http.HandleFunc(\"GET /users/:id\", h)\n}\n",
+            ),
+            (
+                "b.go",
+                "package main\n\nimport \"net/http\"\n\nfunc b() {\n    http.HandleFunc(\"GET /users/{id}\", h)\n    http.HandleFunc(\"GET /health\", h)\n}\n",
+            ),
+        ]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /users/{id}", "GET /health"]);
+        let first = find_route(&discovery, Method::Get, "/users/{id}");
+        assert_eq!(first.operation_citation.file, "a.go");
+    }
+
+    #[test]
+    fn include_globs_restrict_scanned_files() {
+        let (_dir, repo) = write_repo(&[
+            (
+                "api/routes.go",
+                "package api\n\nimport \"net/http\"\n\nfunc api() { http.HandleFunc(\"GET /api\", h) }\n",
+            ),
+            (
+                "cmd/main.go",
+                "package main\n\nimport \"net/http\"\n\nfunc main() { http.HandleFunc(\"GET /cmd\", h) }\n",
+            ),
+        ]);
+        let includes = [GlobPattern::new("api/**")];
+        let discovery = discover_options(&repo, &includes, DiscoverOptions::default());
+        assert_eq!(route_paths(&discovery), ["GET /api"]);
+    }
+
+    #[test]
+    fn imported_selector_handlers_never_resolve_to_unrelated_local_functions() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import (
+    "net/http"
+    "net/http/pprof"
+)
+
+func Trace(pattern string) {}
+
+func routes() {
+    mux := http.NewServeMux()
+    mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        let route = find_route(&discovery, Method::Get, "/debug/pprof/trace");
+        // The imported `pprof.Trace` is not the local `Trace`; the handler
+        // falls back to the operation citation and stays unknown.
+        assert_eq!(route.handler_citation, route.operation_citation);
+        assert!(route.schema_seed_unknown);
+    }
+
+    #[test]
+    fn imported_package_handlers_resolve_through_the_module_path() {
+        let (_dir, repo) = write_repo(&[
+            ("go.mod", "module example.com/app\n"),
+            (
+                "api/handlers.go",
+                "package api\n\nimport \"net/http\"\n\nfunc Get(w http.ResponseWriter, r *http.Request) {}\n",
+            ),
+            (
+                "main.go",
+                "package main\n\nimport (\n\t\"net/http\"\n\n\t\"example.com/app/api\"\n)\n\nfunc routes() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /api\", api.Get)\n}\n",
+            ),
+        ]);
+        let discovery = discover(&repo);
+        let route = find_route(&discovery, Method::Get, "/api");
+        assert_eq!(route.handler_citation.file, "api/handlers.go");
+        assert!(!route.schema_seed_unknown);
+    }
+
+    #[test]
+    fn render_bind_seeds_request_schemas_from_the_target_argument() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import (
+    "net/http"
+
+    "github.com/go-chi/render"
+)
+
+type ArticleRequest struct {
+    Title string `json:"title"`
+}
+
+func update(w http.ResponseWriter, r *http.Request) {
+    var data ArticleRequest
+    if err := render.Bind(r, &data); err != nil {
+        return
+    }
+    render.Render(w, r, nil)
+}
+
+func routes() {
+    mux := http.NewServeMux()
+    mux.HandleFunc("PUT /articles", update)
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        let route = find_route(&discovery, Method::Put, "/articles");
+        assert_eq!(route.schema_seeds, ["ArticleRequest"]);
+        assert!(!route.schema_seed_unknown);
+        assert!(route.nearby_schema_spans.contains_key("ArticleRequest"));
+    }
+
+    #[test]
+    fn status_symbols_and_implicit_markers_cover_net_http() {
+        assert_eq!(GoAdapter.status_symbols(404), ["http.StatusNotFound"]);
+        assert_eq!(GoAdapter.status_symbols(200), ["http.StatusOK"]);
+        assert_eq!(
+            GoAdapter.status_symbols(413),
+            ["http.StatusRequestEntityTooLarge"]
+        );
+        assert_eq!(GoAdapter.status_symbols(207), ["http.StatusMultiStatus"]);
+        assert_eq!(GoAdapter.status_symbols(510), ["http.StatusNotExtended"]);
+        // net/http has no constant for the reserved 306.
+        assert!(GoAdapter.status_symbols(306).is_empty());
+        assert!(GoAdapter.status_symbols(599).is_empty());
+        let markers = GoAdapter.implicit_ok_markers();
+        assert!(markers.contains(&"w.Write("));
+        assert!(markers.contains(&"json.NewEncoder("));
+    }
+
+    #[test]
+    fn adapter_anchor_rules_anchor_go_status_and_identifier_citations() {
+        let (_dir, repo) = write_repo(&[(
+            "handler.go",
+            r#"package main
+
+import "net/http"
+
+type UserResponse struct {
+    ID string `json:"id"`
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {
+    w.WriteHeader(http.StatusNotFound)
+}
+"#,
+        )]);
+        let reader = CitationReader::new(&repo).expect("reader");
+        let bound = AdapterAnchorRules::new(&GoAdapter);
+        let rules = bound.rules();
+        let lines: Vec<String> = fs::read_to_string(repo.join("handler.go"))
+            .expect("read")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let citation = |line: u32| Citation {
+            file: "handler.go".to_owned(),
+            start_line: line,
+            end_line: line,
+            snippet: lines[line as usize - 1].clone(),
+        };
+        let status = reader.verify_element_citation(
+            &ElementRequest::new(
+                "route:GET /x",
+                ElementKind::StatusCode,
+                "/responses/404",
+                SourceKind::LlmDraft,
+                citation(10),
+                AnchorTarget::status_code(404),
+            ),
+            &rules,
+        );
+        assert!(status.is_kept(), "{status:?}");
+        let ident = reader.verify_element_citation(
+            &ElementRequest::new(
+                "schema:UserResponse",
+                ElementKind::RequestField,
+                "/properties/id",
+                SourceKind::LlmDraft,
+                citation(6),
+                AnchorTarget::identifier("ID"),
+            ),
+            &rules,
+        );
+        assert!(ident.is_kept(), "{ident:?}");
+    }
+}

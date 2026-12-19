@@ -100,7 +100,9 @@ pub fn handler_body(source: &str, handler: &Citation, language: AnchorLanguage) 
     }
     match language {
         AnchorLanguage::Python => python_body(&lines, start),
-        AnchorLanguage::Rust | AnchorLanguage::JavaScript => braced_body(&lines, start, language),
+        AnchorLanguage::Rust | AnchorLanguage::JavaScript | AnchorLanguage::Go => {
+            braced_body(&lines, start, language)
+        }
     }
 }
 
@@ -169,6 +171,13 @@ fn braced_body(lines: &[&str], start: usize, language: AnchorLanguage) -> Option
                 }
                 b'\'' | b'`' if language == AnchorLanguage::JavaScript => {
                     index = skip_quoted(bytes, index, bytes[index]);
+                }
+                b'`' if language == AnchorLanguage::Go => {
+                    index = skip_quoted(bytes, index, b'`');
+                }
+                b'\'' if language == AnchorLanguage::Go => {
+                    // Go rune literal: an escape or one character, then `'`.
+                    index = skip_quoted(bytes, index, b'\'');
                 }
                 b'{' => {
                     depth += 1;
@@ -242,7 +251,8 @@ fn mask_strings(line: &str, language: AnchorLanguage) -> String {
                 language,
                 AnchorLanguage::Python | AnchorLanguage::JavaScript
             ) && quote == b'\'')
-            || (language == AnchorLanguage::JavaScript && quote == b'`');
+            || (language == AnchorLanguage::JavaScript && quote == b'`')
+            || (language == AnchorLanguage::Go && matches!(quote, b'`' | b'\''));
         if !starts_string {
             index += 1;
             continue;

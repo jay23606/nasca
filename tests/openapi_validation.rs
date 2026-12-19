@@ -219,6 +219,7 @@ fn scratch_benchmark_specs() {
     for candidate in [
         ".scratch/express-bench/openapi.yaml",
         ".scratch/fastapi-bench/openapi.yaml",
+        ".scratch/go-bench/openapi.yaml",
         ".scratch/kindread-plan-check/openapi.yaml",
         ".scratch/home-assistant/openapi.yaml",
     ] {

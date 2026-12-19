@@ -30,7 +30,7 @@ Build-ready specification for **`github.com/noemaforge/nasca`** (crate/binary `n
 │  2. nasca binary  (Rust, NO LLM calls)                                │
 │     src/core/     — 100% pure, rule-for-rule mirror of Lean models    │
 │     src/adapters/ — FrameworkAdapter trait (rust-axum, python-ha,     │
-│                     express)                                           │
+│                     express, fastapi, go)                            │
 │     src/io/       — citation reader, SQLite WAL, YAML/JSON, probe,    │
 │                     vimanam CLI runner                          │
 │     src/app.rs    — shared service layer over .nasca/state.db         │
@@ -108,6 +108,7 @@ nasca/
 │   │   ├── python_ha.rs             # Home Assistant / aiohttp HomeAssistantView
 │   │   ├── express.rs               # Express (JS/TS) routes, mounts, TS interfaces
 │   │   ├── fastapi.rs               # FastAPI decorators, routers, Pydantic models
+│   │   ├── go.rs                    # Go net/http ServeMux + chi routers, JSON structs
 │   │   ├── fallback.rs              # citation-gated register-route fallback
 │   │   └── glob.rs                  # std-only --include glob matching
 │   ├── io/
@@ -137,7 +138,8 @@ nasca/
 │       ├── kindread.mdx
 │       ├── home-assistant.mdx
 │       ├── express.mdx
-│       └── fastapi.mdx
+│       ├── fastapi.mdx
+│       └── go.mdx
 └── site/                            # Astro Starlight site for vimanam.dev/nasca
 ```
 
@@ -177,7 +179,7 @@ Nasca separates framework-specific scanning from the Lean-verified core via a cl
 ```rust
 pub trait FrameworkAdapter: Send + Sync {
     /// Stable adapter identifier (e.g. "rust-axum", "python-ha", "express",
-    /// "fastapi").
+    /// "fastapi", "go").
     fn id(&self) -> &'static str;
 
     /// Cheap auto-detection on a target repository.
@@ -228,6 +230,8 @@ each discovered path before enqueueing it:
 | aiohttp `{id:\d+}` | `/users/{id}` | constraint `id -> \d+` |
 | Express `:id(\d+)` | `/users/{id}` | constraint `id -> \d+` |
 | Flask-style `<int:id>` | `/users/{id}` | converter `id -> int` |
+| Go 1.22 / chi `{id}` | `/users/{id}` | parameter `id` |
+| Go 1.22 `{path...}` | reported, not normalized | `unsupported_path_template` (wildcard) |
 | axum `*rest` / `{*rest}`, Express `*` / `*name` | reported, not normalized | `unsupported_path_template` |
 | Express `:id?` | reported, not normalized | `unsupported_path_template` |
 
@@ -282,10 +286,18 @@ route that still carries an unsupported form is skipped and requeued there.
    - **Shared schema discovery (Phase 1.5):** Pydantic `BaseModel`/`SQLModel` classes (origin resolved transitively through base classes, inherited fields merged, own fields win) with per-property `AdapterProperty` metadata keyed by wire name (`rust_name`, `wire_name` from `Field(alias=...)`, `schema_type`, `required` false for `Optional`/defaults, `nullable`, `item_type`, `type_name`, `type_refs`); `Enum` classes project members as string properties. `alias_generator`, validators, computed fields and generic model specialization are not interpreted.
    - **Status & OK markers:** `status.HTTP_200_OK`, `status.HTTP_201_CREATED`, `status.HTTP_404_NOT_FOUND`, etc.; implicit `200` markers `JSONResponse(`, `ORJSONResponse(`, `PlainTextResponse(`, `Response(`, `return {`, `return [`, and `return`.
 
-5. **Schema reachability (issue #90):** `discover --schemas reachable|all` (CLI) and `nasca_discover.schemas` (MCP, `"reachable"` default; any other value is `invalid_arguments`). In `reachable` mode App seeds the transitive, cycle-safe closure of discovered schemas from all route `schema_seeds` over `AdapterSchema::referenced_schemas()` (derived from `AdapterProperty::type_refs` and `type_name`). If any route has `schema_seed_unknown`, reachable mode fails open to keeping every discovered schema and reports `schema_fallback_all: true`, `unknown_seed_routes`, and a warning in human output (never silently missing route `$ref`s). Unreachable schema tasks are still stored as visible `TaskKind::Schema` rows with `status = excluded` and `SchemaTaskPayload.excluded_reason = "unreachable_schema"`; `discover --schemas all` re-enables previously parked rows to `pending` (completed/claimed rows are preserved). `DiscoverSummary` reports `schemas_discovered`, `schemas_reachable`, `schemas_parked`, `schemas_enqueued` (reachable count), `schema_selection`, `schema_fallback_all`, and `unknown_seed_routes`; reachable/parked counts are computed from stored schema task statuses after the discovery transaction so preserved done/claimed rows are not miscounted or tagged with a stale `excluded_reason`. `report` adds `schema_coverage` (`total`, `done`, `pending`, `claimed`, `excluded`, `reachable`, `parked`, `excluded_reasons`).
+5. **`go` (`src/adapters/go.rs`)** — Go `net/http` and `chi` applications
+   - **Detection:** bounded walk (256 files, depth 8, 1 MB) for a `go.mod` requiring `github.com/go-chi/chi`, or `.go` files importing `net/http` or `github.com/go-chi/chi` (comments masked first).
+   - **Test-code exclusion (default; issue #86):** skips `*_test.go` files and `.go` files under any `testdata/` directory segment, recording each as `AdapterExclusion { kind: TestCode, path, reason: "test_code" }`; `--include-tests` scans them.
+   - **Route discovery:** token-aware masking of comments, interpreted/raw strings and runes, then `mux.HandleFunc`/`mux.Handle` and `http.HandleFunc`/`http.Handle` on `http.NewServeMux()` (Go 1.22 method patterns `"GET /x/{id}"`, method-less patterns as one `GET` operation, host patterns as `unsupported_path`), plus chi `r.Get`/`Post`/`Put`/`Patch`/`Delete`/`Head`/`Options` (the seven standard methods Nasca models; `CONNECT`/`TRACE` are skipped), `r.Handle`/`HandleFunc`, and `r.Method("GET", path, h)`. `r.Route("/x", func(r chi.Router) { ... })` (or a named callback) composes a prefix, `r.Group` inherits it, and `r.Mount("/api", sub)` mounts another router. Prefixes resolve through same-file closure parameters, package-level router variables, statically returning router factories and static imports across files; dynamic/invalid prefixes and unresolved mounts fail closed as `mounted_router_unresolved`/`dynamic_url` exclusions (never rooted), and prefix-cap truncation is reported as `mount_prefix_limit_exceeded`/`mount_prefix_budget_exhausted`. A `.Get`/`.Handle`/`.Method` call is a registration only when its receiver resolves to a router. Dynamic/computed path arguments emit `dynamic_url`, invalid ones `invalid_url`/`missing_path`, and wildcard/`{$}` forms `unsupported_path_template`.
+   - **Handler facts:** same-file (then any-file) `func h(...)`, `func (s *Server) h(...)`, `http.HandlerFunc(h)` wrappers and middleware wrappers resolve to a signature citation; inline closures and unresolved handlers fall back to the operation citation. JSON body decode/encode calls (`json.NewDecoder(r.Body).Decode(&req)`, `json.Unmarshal`, `render.Bind`, `json.NewEncoder(w).Encode(resp)`, `render.Render`/`JSON`) seed `schema_seeds` from local variable types, with `schema_seed_unknown` when a target type cannot be determined. Query (`r.URL.Query().Get`), header (`r.Header.Get`) and path parameter reads stay visible in the cited handler source; the task payload has no parameter field.
+   - **Shared schema discovery (Phase 1.5):** `type X struct { ... }` declarations with per-property `AdapterProperty` metadata keyed by the effective `json` tag name (or Go field name): `rust_name` is the Go field, `wire_name` the tag name, `schema_type` maps Go scalars/`time.Time`/`uuid.UUID`/slices/maps/pointers, `required` is false for `omitempty` or pointer fields, `nullable` for pointers, `item_type` for arrays, and `type_name`/`type_refs` for named struct references. Embedded structs are inlined when discovered in the same run (own fields win, cycles cut); `json:"-"` fields are skipped; schemas dedupe by name in sorted file order and sort by name.
+   - **Status & OK markers:** `http.StatusOK`, `http.StatusCreated`, `http.StatusBadRequest`, `http.StatusNotFound`, `http.StatusInternalServerError`, etc.; implicit `200` markers `w.Write(`, `json.NewEncoder(`, `json.Marshal(`, `io.WriteString(w,`, `fmt.Fprint(w,`, `render.Render(`, `render.JSON(`, `render.Respond(`, `render.RenderList(`, `pprof.Handler(`, `pprof.Index`, `pprof.Profile`, `pprof.Symbol`, `pprof.Cmdline`, `pprof.Trace`, and `expvar.Handler(`.
 
-6. **Fallback (`nasca_register_route` / `nasca register-route`)**
-   - Always available for frameworks without a built-in adapter (Next.js, Django, Flask, Spring, Rails, Go) or dynamically computed routes. Requires a valid code citation and never overrides an identical `(Method, Path)` already discovered by a deterministic adapter (`Discovery.lean`); existing routes are checked against fresh adapter discovery merged with stored route tasks, and duplicate agent registrations are rejected (see §7).
+6. **Schema reachability (issue #90):** `discover --schemas reachable|all` (CLI) and `nasca_discover.schemas` (MCP, `"reachable"` default; any other value is `invalid_arguments`). In `reachable` mode App seeds the transitive, cycle-safe closure of discovered schemas from all route `schema_seeds` over `AdapterSchema::referenced_schemas()` (derived from `AdapterProperty::type_refs` and `type_name`). If any route has `schema_seed_unknown`, reachable mode fails open to keeping every discovered schema and reports `schema_fallback_all: true`, `unknown_seed_routes`, and a warning in human output (never silently missing route `$ref`s). Unreachable schema tasks are still stored as visible `TaskKind::Schema` rows with `status = excluded` and `SchemaTaskPayload.excluded_reason = "unreachable_schema"`; `discover --schemas all` re-enables previously parked rows to `pending` (completed/claimed rows are preserved). `DiscoverSummary` reports `schemas_discovered`, `schemas_reachable`, `schemas_parked`, `schemas_enqueued` (reachable count), `schema_selection`, `schema_fallback_all`, and `unknown_seed_routes`; reachable/parked counts are computed from stored schema task statuses after the discovery transaction so preserved done/claimed rows are not miscounted or tagged with a stale `excluded_reason`. `report` adds `schema_coverage` (`total`, `done`, `pending`, `claimed`, `excluded`, `reachable`, `parked`, `excluded_reasons`).
+
+7. **Fallback (`nasca_register_route` / `nasca register-route`)**
+   - Always available for frameworks without a built-in adapter (Next.js, Django, Flask, Spring, Rails) or dynamically computed routes. Requires a valid code citation and never overrides an identical `(Method, Path)` already discovered by a deterministic adapter (`Discovery.lean`); existing routes are checked against fresh adapter discovery merged with stored route tasks, and duplicate agent registrations are rejected (see §7).
 
 ---
 
@@ -1540,6 +1552,12 @@ live server (`nasca probe`, above).
 - **Second app (discovery only):** `nsidnev/fastapi-realworld-example-app` at `029eb7781c60d5f563ee8990a0cbfb79b244538c` yields 19 routes across three levels of cross-file routers with a settings-derived `/api` prefix, 28 schemas (20 reachable), and 0 route exclusions.
 - **Limits:** No live probing, Vimanam `check`, or drift diff was run; scripted route drafts are minimal (path parameters, one response, no inline response properties), so the 12 reported `status-code-mismatch` findings reflect draft minimality; dynamic prefixes and Pydantic `alias_generator` configuration are not interpreted.
 
+### Target E: Go (`go-chi/chi`)
+
+- **Surface:** Public chi router repository (`go-chi/chi` at tag `v5.5.0`, commit `3a33ba578e0dd93444e0ff386cc26e665d92e31e`): 43 `net/http`/chi operations across the library, middleware, and `_examples` apps, plus 32 Go structs; isolated shallow clone under `.scratch/go-bench`.
+- **Discovery/benchmark:** Default discovery yields 43 canonical route tasks with 6 route exclusions and 33 `test_code` files, and 32 schemas (all kept by fail-open reachable selection because 11 routes have unknown handler seeds). A scripted drafter produced 258/258 kept elements with 0 drops (165 static, 93 cited), assembled to 32 paths / 38 operations / 32 schemas and verified by `nasca verify`. Contract completeness documents 145 of 336 known-or-unknown rows (43.15%; the report has 404 rows in total). See `docs/benchmarks/go.mdx`.
+- **Limits:** No live probing, Vimanam `check`, or drift diff was run; one panic-only route stays undrafted, and four `{id}` operations are requeued because the parameter name appears only in the template string (no citable code line).
+
 ---
 
 ## 11. Documentation as First-Class Citizen & `vimanam.dev/nasca`
@@ -1556,7 +1574,7 @@ Documentation lives inside `noemaforge/nasca` and is written alongside each buil
   - `probing.mdx`
   - `cli-and-mcp.mdx`
   - `nasca-hearts-lean.mdx`
-  - `benchmarks/kindread.mdx`, `benchmarks/home-assistant.mdx`, `benchmarks/express.mdx` & `benchmarks/fastapi.mdx`
+  - `benchmarks/kindread.mdx`, `benchmarks/home-assistant.mdx`, `benchmarks/express.mdx`, `benchmarks/fastapi.mdx` & `benchmarks/go.mdx`
 - **Starlight site & `vimanam.dev/nasca`:** `site/` inside `noemaforge/nasca` builds an Astro Starlight site matching Vimanam's doc quality, deployed to Cloudflare as Worker `nasca-docs` and exposed at **`vimanam.dev/nasca/`** via Worker routes `vimanam.dev/nasca` and `vimanam.dev/nasca/*` (`site/wrangler.toml`, `base: '/nasca'`, assets from `dist/nasca`, `workers_dev = false`). The rest of `vimanam.dev` keeps being served by the existing `vimanam-docs` Pages project. `npm run build` in `site/` syncs docs, builds `dist/nasca/`, and packages `dist/_worker.js` via `site/cloudflare/package.mjs`; `npm run deploy` (or CI `.github/workflows/docs.yml` with `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN`) publishes it. The cross-link from the Vimanam homepage lives in the separate `vimanam` repo (`site/cloudflare/home/index.html` nav/footer) and is deployed with that repo's Pages docs workflow.
 
 ---

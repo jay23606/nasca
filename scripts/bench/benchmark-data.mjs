@@ -17,6 +17,7 @@ export const REPORTS = [
   { id: 'home-assistant', file: 'home-assistant.mdx' },
   { id: 'express', file: 'express.mdx' },
   { id: 'fastapi', file: 'fastapi.mdx' },
+  { id: 'go', file: 'go.mdx' },
   { id: 'accuracy', file: 'accuracy.mdx' },
   { id: 'bad-drafts', file: 'bad-drafts.mdx' },
 ];

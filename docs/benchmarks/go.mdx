@@ -1,0 +1,425 @@
+---
+title: "Go Benchmark"
+description: "Measured Nasca Go-adapter discovery, struct schema and route drafting, citation-gate, assembly, verification and completeness results against the public go-chi/chi repository."
+---
+
+Measured end-to-end run of Nasca's fifth built-in adapter (`go`, covering
+`net/http` and `chi`) against a public Go repository (`go-chi/chi`):
+`init -> discover -> next -> draft/submit schema and route fragments -> assemble -> verify -> report`.
+Every number on this page comes from the isolated run described below;
+nothing is estimated. The run covers discovery, drafting, citation-gate
+accounting, assembly, verification, and contract completeness; it does
+**not** run live probing, `vimanam check`, or a multi-commit drift diff.
+
+The repository is the chi router project itself: the `chi` library plus its
+`_examples` applications (`rest`, `versions`, `todos-resource`, `limits`,
+`pathvalue`, ...) and middleware. Its routers are nested across files with
+`Route`, `Group`, `Mount` and `With`, and its handlers read path parameters
+through `chi.URLParam`/`r.PathValue`. What these numbers do and do not
+guarantee is stated in the [trust model](../trust-model.mdx).
+
+## TL;DR scorecard
+
+| Metric | Result |
+|---|---|
+| Target | `go-chi/chi` at tag `v5.5.0`, commit `3a33ba578e0dd93444e0ff386cc26e665d92e31e` |
+| Adapter | `adapters_used: ["go"]` |
+| Route tasks | `routes_enqueued: 43`, `exclusions: 6` route exclusions, `exclusions_by_reason.test_code: 33`; report `route_coverage`: 42 done / 49 total, 6 excluded, 1 claimed, 0 pending |
+| Schema tasks | 32 discovered Go structs (`schemas_discovered: 32`, `schemas_enqueued: 32`, `schemas_parked: 0`); `schema_fallback_all: true` with 11 unknown-seed routes |
+| Citation-gate drops | proposed 258; kept 258; dropped 0 (0 basis points); 75 route/schema submissions, no drops |
+| Evidence mix | 165 `static`, 93 `cited`, 0 `inferred`, 0 `observed` (258 report elements) |
+| Assembly | `paths: 32`, `operations: 38`, `schemas: 32`, `evidence_elements: 250`; `openapi.yaml` 14,953 bytes (747 lines), `evidence.json` 72,971 bytes (2,881 lines) |
+| Verification | `nasca verify --json`: 258 checked, 258 valid, 0 stale, 0 observed resets, 0 requeued |
+| Honest caveats | Reachable-only schema selection falls back to all 32 schemas because 11 routes (pprof/expvar handlers built from external packages) have unknown handler seeds. One route (`GET /panic`) was claimed but not drafted: a handler that only panics has no anchorable success status. Four `{id}` operations are skipped at assembly because the parameter name appears only in the template string, never in code, so the drafter cannot cite it; they are requeued as `missing-path-parameter`. Route fragments are scripted and minimal: path parameters only, one response per operation, no query/header parameters, no response body schemas. The 25 `status-code-mismatch` semantic findings are that minimality, not adapter errors. |
+
+## Method
+
+- **Date:** 2026-12-20 (local; the generated evidence provenance timestamp is
+  `2026-12-19T22:05:01Z` UTC).
+- **Nasca binary:** `nasca 0.3.0` built from this issue #118 working tree with
+  `cargo build --locked` (`./target/debug/nasca`). The working tree is based on
+  commit `7e23e1d`; the Go adapter was measured uncommitted (this task does not
+  commit or push).
+- **Source under test:** `go-chi/chi` at tag `v5.5.0`, commit
+  `3a33ba578e0dd93444e0ff386cc26e665d92e31e` (shallow clone under
+  `.scratch/go-bench`, pinned to that commit; the real GitHub repository was
+  never modified). The workspace root is the repository root; every non-test
+  `.go` file is in scope (33 `_test.go`/`testdata/` files are excluded by
+  default and reported as `test_code`).
+- **Pipeline surface:** CLI JSON commands (`nasca --json init`, `discover`,
+  `next --kind schema`, `next --kind route`, `submit`, `assemble`, `verify`,
+  `report`) in the isolated copy. All workspace state (`.nasca/state.db`,
+  `openapi.yaml`, `evidence.json`) lives only in `.scratch/go-bench`.
+- **Drafting approach:** a scratch Python script (`draft.py` in
+  `.scratch/go-bench`, not part of the repository) answers each claim from its
+  `source_spans` only. Schema fragments are built from `declaration_span`,
+  `property_spans`, and `property_metadata` (`source_kind:
+  deterministic_static`). Route fragments are built from `route_span` and
+  `handler_span`: path parameters come from the path template and are cited
+  from the first source line that reads the name (`chi.URLParam`,
+  `r.PathValue`, `Vars`, or a code occurrence, including a middleware line when
+  the handler itself never reads it), one response is emitted from the first
+  explicit status line (`http.Status*`, `status.HTTP_*`, `WriteHeader(NNN)`) or
+  the first implicit-200 marker (`w.Write(`, `json.NewEncoder(`,
+  `render.Render(`/`Respond(`, `pprof.Handler(`, ...), and a request body is
+  emitted only when a `Decode`/`Bind` line names a discovered schema. Every
+  submission used the same claim id; nothing was dropped.
+- **Install/dependencies:** the benchmark did not build or run the Go code;
+  Nasca is a static scanner and needs no Go runtime.
+
+## Discovery
+
+Verbatim `nasca discover --json`:
+
+```json
+{
+  "adapters_used": [
+    "go"
+  ],
+  "schemas_enqueued": 32,
+  "schemas_discovered": 32,
+  "schemas_reachable": 32,
+  "schemas_parked": 0,
+  "schema_selection": "reachable",
+  "schema_fallback_all": true,
+  "unknown_seed_routes": [
+    "route:GET /pprof/allocs",
+    "route:GET /pprof/block",
+    "route:GET /pprof/cmdline",
+    "route:GET /pprof/goroutine",
+    "route:GET /pprof/heap",
+    "route:GET /pprof/mutex",
+    "route:GET /pprof/profile",
+    "route:GET /pprof/symbol",
+    "route:GET /pprof/threadcreate",
+    "route:GET /pprof/trace",
+    "route:GET /vars"
+  ],
+  "routes_enqueued": 43,
+  "exclusions": 6,
+  "exclusions_by_reason": {
+    "dynamic_url": 1,
+    "mounted_router_unresolved": 3,
+    "operation_citation_exceeds_span_cap": 1,
+    "test_code": 33,
+    "unsupported_path_template": 1
+  },
+  "tasks_total": 81
+}
+```
+
+`tasks_total` and the exclusion counts are discovery-time numbers; the task
+statuses quoted later are from `report` after drafting and assembly.
+
+### Route coverage
+
+The adapter scans `net/http` and `chi` registrations across the library,
+middleware, and examples: `r.Get`/`Post`/`Put`/`Patch`/`Delete`/`Head`/`Options`,
+`r.Handle`/`HandleFunc`, `r.Method`, `http.HandleFunc`/`Handle`, and
+`r.Route`/`r.Group`/`r.Mount` nesting. Calls on non-router receivers
+(`cache.Get("/k")`, `r.URL.Query().Get("q")`, `r.Header.Get("X")`) are ignored
+rather than reported as invalid routes. It discovers **43 operations**, for
+example:
+
+| Method + path | Source |
+|---|---|
+| `GET /`, `POST /`, `PUT /` | `_examples/versions/main.go` |
+| `GET /articles/`, `POST /articles/`, `GET /articles/{articleID}/`, `PUT /articles/{articleID}/`, `DELETE /articles/{articleID}/` | `_examples/rest/main.go` |
+| `GET /articles/{articleSlug:[a-z-]+}`, `GET /articles/search` | `_examples/rest/main.go` |
+| `GET /v1/articles/`, `GET /v1/articles/{articleID}/`, `GET /v2/articles/`, `GET /v3/articles/{articleID}/` | `_examples/versions/main.go` |
+| `GET /admin/`, `GET /admin/accounts`, `GET /admin/users/{userId}` | `_examples/rest/main.go` |
+| `GET /{id}/`, `PUT /{id}/`, `DELETE /{id}/`, `GET /{id}/sync` | `_examples/todos-resource/todos.go` |
+| `GET /ping`, `POST /road/right`, `GET /road/left`, `GET /panic`, `GET /slow`, `GET /everything` | `_examples/limits/main.go`, `_examples/custom-handler/main.go` |
+| `GET /pprof` and the `GET /pprof/...` family (cmdline, profile, symbol, trace, block, ...), `GET /vars` | `middleware/profiler.go` |
+
+All 43 routes have transport `http`. The adapter resolves nested prefixes
+(`r.Route("/articles", ...)`, `r.Mount("/api", sub)`, `r.Group(...)`) through
+closure parameters, named callbacks, package-level router variables, and
+statically returning router factories across files; `r.With(...)` composes
+middleware on the same prefix rather than adding a path segment.
+
+### Exclusions
+
+Six route exclusions are reported (`exclusions_by_reason`, route entries
+only):
+
+| Reason | Count | Example |
+|---|---:|---|
+| `dynamic_url` | 1 | a computed chi pattern |
+| `mounted_router_unresolved` | 3 | a mounted router whose target cannot be resolved statically |
+| `operation_citation_exceeds_span_cap` | 1 | a registration whose anchor cannot fit in 16 lines |
+| `unsupported_path_template` | 1 | `GET /pprof/*` wildcard |
+
+Skipped test code (reported in `exclusions_by_reason.test_code`, creating no
+task rows) is the 33 files ending in `_test.go` or under `testdata/`.
+
+### Schema coverage
+
+32 Go structs were discovered as `deterministic_static` schemas with
+per-property citations and metadata. Reachable selection falls back to all of
+them (`schema_fallback_all: true`) because 11 routes have unknown handler
+seeds; the pprof/expvar handlers are external-package constructors with no
+local declaration to analyze.
+
+| Schema group | Examples |
+|---|---|
+| REST example models | `Article`, `ArticleRequest`, `ArticleResponse`, `User`, `UserPayload`, `ErrResponse` |
+| Resource examples | `todosResource`, `usersResource`, `endpoint` |
+| chi internals exposed by examples/middleware | `Mux`, `Route`, `Pattern`, `RouteParams`, `Context`, `ChainHandler` |
+| Middleware helpers | `Compressor`, `ThrottleOpts`, `throttler`, `DefaultLogFormatter`, `HeaderRoute` |
+
+The 32 schema declarations plus 133 property elements yield **165 static
+elements**. JSON tags set wire names and `omitempty` optionality; pointer
+fields are nullable; embedded structs are inlined when discovered in the same
+run.
+
+## Drafting and citation-gate drops
+
+Across 75 submissions (32 schemas, 43 routes), the gate proposed **258**
+elements, kept **258**, and dropped **0** - drop rate **0 / 258 = 0 basis
+points**. There were no `anchorMismatch`, `fileMissing`, `rangeInvalid`,
+`spanTooWide`, or `snippetMismatch` drops.
+
+| Task group | Tasks | Proposed | Kept | Dropped |
+|---|---:|---:|---:|---:|
+| Schemas | 32 | 165 | 165 | 0 |
+| Routes | 43 | 93 | 93 | 0 |
+| Total | 75 | 258 | 258 | 0 |
+
+### Verbatim report
+
+Verbatim `nasca report --json` excerpt for the benchmark copy (the full output
+is much larger; the `completeness.by_capability` detail is summarized in
+[Contract completeness](#contract-completeness-issue-102)):
+
+```json
+{
+  "schema_coverage": {
+    "total": 32,
+    "done": 32,
+    "pending": 0,
+    "claimed": 0,
+    "excluded": 0,
+    "reachable": 32,
+    "parked": 0,
+    "excluded_reasons": {}
+  },
+  "route_coverage": {
+    "total": 49,
+    "done": 42,
+    "pending": 0,
+    "claimed": 1,
+    "excluded": 6,
+    "excluded_reasons": {
+      "dynamic_url": 1,
+      "mounted_router_unresolved": 3,
+      "operation_citation_exceeds_span_cap": 1,
+      "unsupported_path_template": 1
+    }
+  },
+  "drop_rate": {
+    "dropped": 0,
+    "kept": 258,
+    "proposed": 258,
+    "rate": {
+      "numerator": 0,
+      "denominator": 258,
+      "basis_points": 0
+    },
+    "by_element_kind": {},
+    "by_drop_reason": {}
+  },
+  "evidence_mix": {
+    "total": 258,
+    "static": 165,
+    "cited": 93,
+    "inferred": 0,
+    "observed": 0
+  },
+  "hygiene": {
+    "requeue_tasks": 29,
+    "pending": 29,
+    "claimed": 0,
+    "done": 0,
+    "excluded": 0,
+    "by_reason": {
+      "missing-path-parameter": 4,
+      "status-code-mismatch": 25
+    },
+    "hygiene_findings": 29,
+    "by_hygiene_finding": {
+      "missing-path-parameter": 4,
+      "status-code-mismatch": 25
+    }
+  }
+}
+```
+
+The 25 `status-code-mismatch` findings are the semantic check (issue #101)
+comparing each operation's documented responses with the handler body: the
+scripted draft documents one response per operation, so a second status the
+handler writes (`400` from `render.Render(w, r, ErrInvalidRequest(err))`, a
+`404` from `ErrNotFound`, ...) is undocumented, or a documented `200` carries
+no body schema. They are pending requeue tasks for an agent to complete; none
+is a citation failure.
+
+The 4 `missing-path-parameter` findings come from the four `todosResource`
+operations (`GET/PUT/DELETE /{id}/`, `GET /{id}/sync`): their handlers never
+read `id`, so the only source occurrence is the template string
+`r.Route("/{id}", ...)`. The identifier anchor does not accept a bare string
+occurrence, so the drafter omitted the parameter rather than inventing a
+citation; assembly caught the gap and requeued the operations.
+
+## Assembly
+
+`nasca assemble --json --title "Go chi benchmark"` succeeded:
+
+- `paths: 32`, `operations: 38`, `schemas: 32`, `evidence_elements: 250`.
+- `openapi.yaml`: **14,953 bytes** (747 lines); OpenAPI `"3.1.0"`.
+- `evidence.json`: **72,971 bytes** (2,881 lines), 250 map elements; the
+  report's 258 kept elements include the 8 elements of the four operations
+  skipped for missing path parameters.
+- `evidence.json` provenance: commit
+  `3a33ba578e0dd93444e0ff386cc26e665d92e31e`, `nasca_version: "0.3.0"`.
+- `nasca verify --json`: `{"checked_elements":258,"valid_elements":258,"stale":[],"observed_resets":[],"requeued_tasks":[],"requeue_task_ids":[]}`.
+
+The assembled document groups 38 operations under 32 paths (for example
+`/articles/{articleID}/` carries `GET`, `PUT` and `DELETE`).
+
+### Independent OpenAPI 3.1 validation
+
+The retained `openapi.yaml` was validated against the official OpenAPI 3.1 JSON
+Schema (`spec.openapis.org/oas/3.1/schema/2025-09-15`, vendored under
+`tests/fixtures/openapi/`) with the ignored `scratch_benchmark_specs` test in
+`tests/openapi_validation.rs`:
+
+- **The assembled `openapi.yaml`: 0 schema errors** - structurally valid
+  OpenAPI 3.1.
+- Every path template variable of the 38 assembled operations has a matching
+  `in: path` parameter, because assembly enforces it (issue #99) and the
+  drafter declared them; the four `{id}` operations the drafter could not cite
+  were skipped and requeued instead.
+
+### Evidence mix
+
+| Grade | Elements | Share of total (258) |
+|---|---:|---:|
+| `static` | 165 | 63.95% |
+| `cited` | 93 | 36.05% |
+| `inferred` | 0 | 0.00% |
+| `observed` | 0 | 0.00% |
+
+```text
+static    165 ██████████████████████████████▏      63.95%
+cited      93 █████████████████▏                    36.05%
+inferred    0                                       0.00%
+observed    0                                       0.00%
+```
+
+## Contract completeness (issue #102)
+
+Measured 2026-12-20 on the same run, from `App::report().completeness` after
+`App::assemble`.
+
+Totals (404 rows; 336 is the denominator):
+
+| Known | Absent | Unknown | Not applicable | Denominator | Documented (bp) |
+|---|---|---|---|---|---|
+| 145 | 0 | 191 | 68 | 336 | 4315 |
+
+Per capability:
+
+| Capability | Known | Absent | Unknown | Not applicable | Denominator | Documented (bp) |
+|---|---|---|---|---|---|---|
+| `adapter` | 1 | 0 | 0 | 0 | 1 | 10000 |
+| `fields` | 28 | 0 | 0 | 4 | 28 | 10000 |
+| `handler_schema` | 32 | 0 | 11 | 0 | 43 | 7442 |
+| `live_verification` | 0 | 0 | 43 | 0 | 43 | 0 |
+| `operation` | 42 | 0 | 7 | 0 | 49 | 8571 |
+| `path_parameters` | 9 | 0 | 4 | 30 | 13 | 6923 |
+| `referenced_by_routes` | 1 | 0 | 31 | 0 | 32 | 313 |
+| `request_body` | 0 | 0 | 9 | 34 | 9 | 0 |
+| `response_schema` | 0 | 0 | 43 | 0 | 43 | 0 |
+| `schema` | 32 | 0 | 0 | 0 | 32 | 10000 |
+| `security` | 0 | 0 | 43 | 0 | 43 | 0 |
+
+The denominator is `known + unknown`; `absent` and `not applicable` are
+excluded. Grades of known rows: 51 `cited`, 60 `static`, 34 unspecified.
+
+Honest caveats:
+
+- **Scripted drafter, not a model.** Request bodies exist only where a
+  `Decode`/`Bind` line names a discovered schema; query and header parameters
+  are not drafted; responses are one per operation with no inline properties.
+  So `response_schema` is unknown for all 43 routes, `request_body` unknown for
+  all 9 applicable operations, and `live_verification` unknown for all 43 (no
+  probe run).
+- **Adapter-seeded capabilities.** `handler_schema` is known for 32 of 43
+  routes (11 unknown pprof/expvar handlers), `operation` for 42 of 49
+  (6 exclusions plus one claimed task), and `path_parameters` for 9 of 13
+  (4 uncitable `{id}` parameters).
+- **Security.** The Go adapter does not derive a `requires_auth` hint (chi's
+  auth middleware is application-specific), so `security` is unknown for every
+  route; an agent drafts it with citations.
+
+## Honest limits and caveats
+
+- **Static prefix resolution only.** Mounts resolve through same-file closure
+  parameters, package-level variables, and statically returning router
+  factories (including across files and static imports). A computed target, an
+  ambiguous factory return, or a router from an unscanned package fails
+  closed: routes are reported as `mounted_router_unresolved` exclusions, never
+  rooted. The static alias approximation can conflate two calls of the same
+  factory.
+- **Legacy `http.HandleFunc("/x", h)` is emitted as one `GET` operation.**
+  `ServeMux` matches every method for a method-less pattern; one operation per
+  handler keeps the contract predictable. Go 1.22 patterns with a method
+  prefix are emitted exactly.
+- **No parameter or response drafting by the adapter.** Query
+  (`r.URL.Query().Get`), header (`r.Header.Get`), cookie and form parameters
+  are visible in the handler citation but are not carried in the task payload.
+- **Schema model coverage.** Struct fields with `json` tags, pointers, slices,
+  maps, embedded structs, and common scalar types are extracted. Anonymous
+  struct fields map to `object` without inner properties; generic type
+  parameters are not specialized; `alias_generator`-style JSON configuration
+  and custom `MarshalJSON` implementations are not interpreted; embedded types
+  from packages with no discovered schema are not inlined.
+- **No runtime or live checks.** This benchmark did not build or run the Go
+  server, run live probes, run `nasca check`, or compare commits with
+  `vimanam diff`. It measures the adapter's discovery, citation gate,
+  assembly, verification, and completeness path only.
+
+## Reproduction
+
+```bash
+# isolated public clone pinned to the measured commit (the remote is untouched)
+mkdir -p .scratch/go-bench
+git -C .scratch/go-bench init -q
+git -C .scratch/go-bench fetch --depth 1 \
+  https://github.com/go-chi/chi \
+  3a33ba578e0dd93444e0ff386cc26e665d92e31e
+git -C .scratch/go-bench checkout -q FETCH_HEAD
+git -C .scratch/go-bench rev-parse HEAD   # 3a33ba578e0dd93444e0ff386cc26e665d92e31e
+
+# build the issue #118 working tree binary and run discovery
+cargo build --locked --manifest-path /path/to/nasca/Cargo.toml
+NASCA=/path/to/nasca/target/debug/nasca
+cd .scratch/go-bench
+$NASCA --repo . init --json
+$NASCA --repo . discover --json
+# claim schema/route batches, draft fragments from source_spans, and submit:
+# $NASCA --repo . next --kind schema --batch 200 --json
+# $NASCA --repo . submit fragment.json --claim-id "$CLAIM_ID" --json
+# (repeat for route tasks)
+$NASCA --repo . assemble --json --title "Go chi benchmark"
+$NASCA --repo . verify --json
+$NASCA --repo . report --json
+```
+
+The drafting loop was a scratch script (`draft.py` in `.scratch/go-bench`, not
+part of the repository): it builds each fragment strictly from the claim's
+`source_spans`, submits it with `submit - --claim-id ...`, and never reads the
+assembled document.
+
+`proposed = kept + dropped` holds in every run (258 = 258 + 0), and the
+scorecard above is quoted from the command output.

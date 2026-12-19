@@ -25,7 +25,7 @@ evidence, and `evidence.json`; the oracle encodes `Observed(n)` as the pair
 
 | Grade | Meaning | Where it comes from |
 |---|---|---|
-| `static` | Deterministic adapter-derived static fact. | Schema tasks whose stored payload has `source_kind = deterministic_static` (shared schema declarations and properties discovered by `rust-axum`, `python-ha`, `express`, or `fastapi`). The exemption is limited to elements the adapter declared (`property_spans` / `property_metadata`); an undeclared property is gated as an ordinary draft (issue #131, see [Citation gate rules](#citation-gate-rules)). The pure discovery model also grades an `adapter_static` route source as `static`; emitted route fragments still pass the citation gate as LLM drafts and carry `cited` evidence. |
+| `static` | Deterministic adapter-derived static fact. | Schema tasks whose stored payload has `source_kind = deterministic_static` (shared schema declarations and properties discovered by `rust-axum`, `python-ha`, `express`, `fastapi`, or `go`). The exemption is limited to elements the adapter declared (`property_spans` / `property_metadata`); an undeclared property is gated as an ordinary draft (issue #131, see [Citation gate rules](#citation-gate-rules)). The pure discovery model also grades an `adapter_static` route source as `static`; emitted route fragments still pass the citation gate as LLM drafts and carry `cited` evidence. |
 | `cited` | A verified LLM-drafted element backed by a passing `file:line` citation. | Route fragments (operation, parameters, request body, responses/status codes, headers, security, inline fields) and schema fragments submitted as `llm_draft`. Every structural element proposed by a route or an `llm_draft` schema must pass all five gate rules. |
 | `observed:N` | Confirmed live at least `N` times by probing. | `nasca probe` reconciliation upgrades a confirmed element's grade: `observed n` increments to `observed n+1`, and every other grade becomes `observed:1`. Mismatches never upgrade evidence. The count saturates at `u32::MAX` in Rust. |
 | `inferred` | Uncited free-text annotation permitted only under a verified parent. | Operation `summary`/`description` and schema/property/parameter/response/header `description` fields. Inferred descriptions are never structural; if the parent element fails verification, the description is dropped. |
@@ -302,6 +302,11 @@ evidence. The algorithm is deliberately minimal and **fail-closed**:
   at their leading `#`.
 - Everything else, in `.rs` and every non-`.rs` file including Python, is cut
   at the earliest `//` or `#` unconditionally.
+- **Go (`.go`) is the exception on the other side:** it uses the shared Go
+  lexer, so `//` line comments and `/* ... */` block comments are removed only
+  outside interpreted strings (`"..."`), raw strings (`` `...` ``) and rune
+  literals (`'x'`). A `//` inside a raw string or a URL literal is string
+  content, not a comment.
 
 All consequences are over-stripping (fail-closed) examples:
 
@@ -318,17 +323,20 @@ let raw = r#"pub id: String"#;               // keeps `let raw = r`
 
 In Python, `//` floor division is cut like a Rust comment, and `#` starts a
 comment even inside a raw string if it appears before any other marker.
-Multiline string continuation lines are additionally masked fail-closed in
-both languages: Rust normal/raw strings and Python triple-quoted or
-backslash-continued strings are tracked from the start of the full file so a
-span starting inside a string cannot expose string content as code.
+Multiline string continuation lines are additionally masked fail-closed:
+Rust normal/raw strings, Python triple-quoted or backslash-continued strings,
+JavaScript template literals, and Go raw strings are tracked from the start of
+the full file so a span starting inside a string cannot expose string content
+as code.
 
 ### Rule 5: element-aware anchors
 
 Anchor checks run over the comment-stripped span text. String-literal handling
 is language-aware: `.rs` files use Rust string/raw-string/char/lifetime
-scanning; every other file uses Python-style same-line single/double-quoted
-strings. A mismatched kind/target pair fails closed.
+scanning, `.go` files use Go interpreted/raw/rune scanning, JavaScript and
+TypeScript files use JS string/template/regex scanning, and every other file
+uses Python-style same-line single/double-quoted strings. A mismatched
+kind/target pair fails closed.
 
 #### `Operation`
 
@@ -345,6 +353,13 @@ The span must anchor the route in the same declaration or class block:
 - **Rust fallback:** a balanced `.fallback(...)` or `.fallback_service(...)`
   declaration anchors only the canonical `GET /*` static-fallback operation.
   Any other method or path requires the normal route or handler rules.
+- **Go registrations:** a balanced `mux.HandleFunc("GET /x", h)` /
+  `mux.Handle(...)` / `http.HandleFunc(...)` call, a chi `r.Get(...)`-style
+  call, `r.Handle`/`HandleFunc`, or `r.Method("GET", "/x", h)` must carry the
+  method and path in the same call. A method-less `net/http` pattern matches
+  every method. Mount prefixes are a suffix of the emitted path, so a local
+  `r.Get("/{id}", h)` anchors `/api/items/{id}`. `r.Route`/`Mount`/`Group`
+  arguments are scanned for the registrations they scope.
 - **Python class blocks:** each indentation-scoped `class ...:` block is
   checked independently. The path must be the string assigned to `url =` or an
   entry in `extra_urls = [...]`/`(...)`, never a handler-body string; the
@@ -378,6 +393,12 @@ Matching is applied in three places:
    content is exactly `<name>` in key position (`"<name>"` or `'<name>'`
    followed by optional whitespace and `:`). This covers Python dict literals
    and JSON macros.
+4. **Go parameter lookups:** in `.go` files, a string literal whose entire
+   content is `<name>` and is the key of a recognized accessor:
+   `URLParam(r, "<name>")`, `r.PathValue("<name>")`, `Vars(r)["<name>"]`,
+   `r.URL.Query().Get("<name>")`, `r.Header.Get("<name>")`, or
+   `r.FormValue("<name>")`. Arbitrary strings that merely mention the name
+   still never anchor.
 
 For schema elements, the identifier is derived from the canonical pointer:
 the schema name for the declaration, each property name, and for array item
@@ -412,7 +433,11 @@ inline fields carry the individual anchors.
 The span must contain an auth guard token outside string literals:
 `requires_auth`, `middleware`, `authenticate`, `auth_guard`, `check_auth`, or
 `verify_auth`, or any identifier token starting with `require_` (for example
-`require_write_gate`). Ordinary log or error strings mentioning these words
+`require_write_gate`). JavaScript additionally accepts framework guard names
+(`authMiddleware`, `requireAuth`, ...), Python accepts FastAPI dependency
+names (`get_current_user`, `OAuth2PasswordBearer`, ...), and Go accepts
+`AuthMiddleware`, `RequireAuth`, `ValidateToken`, `ParseToken`, `BearerToken`,
+and `JWTMiddleware`. Ordinary log or error strings mentioning these words
 never anchor.
 
 #### `Description` parent gating

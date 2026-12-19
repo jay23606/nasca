@@ -58,6 +58,7 @@ use crate::core::dependency::Dependency;
 use crate::core::evidence::{ElementKind, Evidence};
 use crate::core::fragment::{description_allowed, is_valid_route_path};
 use crate::core::path_template::normalize_path_template;
+use crate::io::go_lex::{go_string_literal_at, lex_go, skip_go_literal_at};
 use crate::io::js_lex::JsLexTracker;
 use crate::io::store::DropRecord;
 
@@ -104,6 +105,12 @@ pub enum AnchorLanguage {
     /// stripped before anchor checks. Operation anchors match Express route
     /// declarations (`.get('/x', h)`, `.route('/x').post(h)`).
     JavaScript,
+    /// Go: interpreted strings (`"..."`), raw strings (`` `...` ``, which may
+    /// span lines), and rune literals (`'x'`) are string spans. Both `//`
+    /// line comments and `/* ... */` block comments are stripped before
+    /// anchor checks. Operation anchors match net/http and chi route
+    /// registrations (`mux.HandleFunc("GET /x", h)`, `r.Get("/x", h)`).
+    Go,
 }
 
 /// Language-aware anchor predicate used by [`CitationReader::check`] and
@@ -682,6 +689,9 @@ pub fn operation_anchor_matches_in(
     if language == AnchorLanguage::JavaScript {
         return express_operation_anchor_matches(text, method, path);
     }
+    if language == AnchorLanguage::Go {
+        return go_operation_anchor_matches(text, method, path);
+    }
     if language == AnchorLanguage::Rust
         && path == "/*"
         && method.eq_ignore_ascii_case("GET")
@@ -1053,6 +1063,9 @@ fn matching_paren(text: &str, open_idx: usize, language: AnchorLanguage) -> Opti
     if language == AnchorLanguage::JavaScript {
         return js_matching_paren(text, open_idx);
     }
+    if language == AnchorLanguage::Go {
+        return go_matching_paren(text, open_idx);
+    }
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let mut i = open_idx;
@@ -1274,6 +1287,68 @@ pub fn identifier_anchor_matches_in(text: &str, name: &str, language: AnchorLang
     contains_identifier_outside_strings(text, name, &strings, language)
         || contains_serde_rename(text, name)
         || contains_quoted_key(text, name, &strings)
+        || (language == AnchorLanguage::Go && contains_go_parameter_lookup(text, name, &strings))
+}
+
+/// Go parameter lookup in a string position: `URLParam(r, "id")`,
+/// `r.PathValue("id")`, `Vars(r)["id"]`, `r.URL.Query().Get("q")`,
+/// `r.Header.Get("X-Token")`, `r.FormValue("f")`.
+///
+/// This is the Go analogue of a serialization rename: the parameter name is
+/// code evidence only when the literal is the lookup key of a recognized
+/// router/request accessor. Arbitrary strings mentioning the name still never
+/// anchor.
+fn contains_go_parameter_lookup(text: &str, name: &str, spans: &[StringSpan]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    spans.iter().any(|span| {
+        (span.quote == b'"' || span.quote == b'`')
+            && &text[span.content_start..span.content_end] == name
+            && {
+                let before = &text[..span.content_start.saturating_sub(1)];
+                let callee = enclosing_callee(before).unwrap_or("");
+                match callee {
+                    "URLParam" | "PathValue" | "FormValue" | "PostFormValue" => true,
+                    "Get" => {
+                        before.contains("Query()")
+                            || before.contains("Header")
+                            || before.contains("Form")
+                    }
+                    _ => false,
+                }
+            }
+    })
+}
+
+/// Identifier of the call/index whose opening delimiter encloses the end of
+/// `text`: `URLParam(r, ` -> `URLParam`, `r.PathValue(` -> `PathValue`.
+fn enclosing_callee(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' => {
+                if depth == 0 {
+                    let mut start = i;
+                    while start > 0 && bytes[start - 1].is_ascii_whitespace() {
+                        start -= 1;
+                    }
+                    let end = start;
+                    while start > 0 && is_ident_byte(bytes[start - 1]) {
+                        start -= 1;
+                    }
+                    return (start < end).then(|| &text[start..end]);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Rule-5 anchor for [`ElementKind::StatusCode`].
@@ -1367,6 +1442,23 @@ pub fn security_anchor_matches_in(text: &str, language: AnchorLanguage) -> bool 
             "verifyToken",
             "isAuthenticated",
             "passport",
+        ] {
+            if contains_bounded_token(text, token, language) {
+                return true;
+            }
+        }
+    }
+    if language == AnchorLanguage::Go {
+        for token in [
+            "AuthMiddleware",
+            "authMiddleware",
+            "RequireAuth",
+            "requireAuth",
+            "ValidateToken",
+            "ParseToken",
+            "BearerToken",
+            "jwtMiddleware",
+            "JWTMiddleware",
         ] {
             if contains_bounded_token(text, token, language) {
                 return true;
@@ -1512,7 +1604,44 @@ fn closing_single_quote_on_line(
         AnchorLanguage::Rust => closing_rust_char_literal(text, content_start),
         AnchorLanguage::Python => closing_python_single_quote_on_line(text, content_start),
         AnchorLanguage::JavaScript => closing_js_single_quote(text, content_start),
+        AnchorLanguage::Go => closing_go_rune_literal(text, content_start),
     }
+}
+
+/// Closing quote index of a Go rune literal whose content starts at
+/// `content_start`, or `None` when it is not closed on the same line.
+///
+/// Go rune escapes include `\n`, `\'`, `\xNN`, `\uNNNN`, `\UNNNNNNNN` and
+/// octal `\NNN`; the scanner skips the escape body so an escaped quote is not
+/// mistaken for the closer.
+fn closing_go_rune_literal(text: &str, content_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = content_start;
+    match *bytes.get(i)? {
+        b'\'' | b'\n' | b'\r' => return None,
+        b'\\' => {
+            i += 1;
+            match *bytes.get(i)? {
+                b'u' => i += 5,
+                b'U' => i += 9,
+                b'x' => i += 3,
+                b'0'..=b'7' => {
+                    i += 1;
+                    for _ in 0..2 {
+                        if matches!(bytes.get(i), Some(b'0'..=b'7')) {
+                            i += 1;
+                        }
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        _ => {
+            let ch = text[i..].chars().next()?;
+            i += ch.len_utf8();
+        }
+    }
+    (bytes.get(i) == Some(&b'\'')).then_some(i)
 }
 
 /// Closing quote for a JavaScript single-quoted literal, which must close on
@@ -1975,6 +2104,9 @@ fn string_literal_at(text: &str, idx: usize, language: AnchorLanguage) -> Option
     if language == AnchorLanguage::JavaScript {
         return js_string_literal_at(text, idx);
     }
+    if language == AnchorLanguage::Go {
+        return go_string_literal_at(text, idx);
+    }
     if language == AnchorLanguage::Python {
         let start = python_string_start_at(text, idx)?;
         let (content_start, content_end, after_end) = scan_python_string_literal(text, start);
@@ -2007,6 +2139,9 @@ fn skip_string_literal_at(text: &str, idx: usize, language: AnchorLanguage) -> O
     if language == AnchorLanguage::JavaScript {
         return js_skip_literal_at(text, idx);
     }
+    if language == AnchorLanguage::Go {
+        return skip_go_literal_at(text, idx);
+    }
     if language == AnchorLanguage::Python {
         let start = python_string_start_at(text, idx)?;
         let (_, _, after_end) = scan_python_string_literal(text, start);
@@ -2031,6 +2166,17 @@ fn skip_string_literal_at(text: &str, idx: usize, language: AnchorLanguage) -> O
 /// quotes) are masked as one span. Unterminated strings extend to the end of
 /// the span (fail closed). Rust lifetimes are never string spans.
 fn find_string_spans(text: &str, language: AnchorLanguage) -> Vec<StringSpan> {
+    if language == AnchorLanguage::Go {
+        return lex_go(text)
+            .strings
+            .into_iter()
+            .map(|span| StringSpan {
+                content_start: span.content_start,
+                content_end: span.content_end,
+                quote: span.quote,
+            })
+            .collect();
+    }
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
     let mut i = 0;
@@ -2466,6 +2612,53 @@ fn js_strip_comments_preserve_len(source: &str) -> String {
     }
     String::from_utf8(out).expect("comment masking preserves UTF-8")
 }
+
+/// Byte index after the `)` matching `(` at `open_idx` in Go source, skipping
+/// comments and string/rune literals.
+fn go_matching_paren(text: &str, open_idx: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(after) = skip_go_literal_at(text, i) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Byte index after the `)` matching `(` at `open_idx` for JS operation
 /// declarations.
 fn js_matching_paren(text: &str, open_idx: usize) -> Option<usize> {
@@ -2959,6 +3152,288 @@ fn express_operation_anchor_matches(text: &str, method: &str, path: &str) -> boo
         i = close + 1;
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Go lexical helpers and net/http / chi operation anchors
+// ---------------------------------------------------------------------------
+
+/// Comment-stripped span text for Go anchor checks, with continuation lines of
+/// multi-line raw strings blanked (over-masking is deliberate and fail-closed).
+fn go_anchor_text(full_text: &str, start: u32, end: u32) -> String {
+    let lexed = lex_go(full_text);
+    let raw_lines: Vec<&str> = lexed.no_comments.split('\n').collect();
+    let first = (start as usize).saturating_sub(1);
+    let last = (end as usize).min(raw_lines.len());
+    if first >= last {
+        return String::new();
+    }
+    let mut line_starts = Vec::with_capacity(raw_lines.len());
+    let mut offset = 0usize;
+    for line in &raw_lines {
+        line_starts.push(offset);
+        offset += line.len() + 1;
+    }
+    let continuation_lines: Vec<bool> = (first..last)
+        .map(|line_idx| {
+            let line_start = *line_starts.get(line_idx).unwrap_or(&usize::MAX);
+            lexed
+                .strings
+                .iter()
+                .any(|span| span.content_start < line_start && line_start <= span.content_end)
+        })
+        .collect();
+    let mut lines: Vec<&str> = raw_lines[first..last]
+        .iter()
+        .map(|line| line.trim_end_matches('\r').trim_end())
+        .collect();
+    for (idx, continuation) in continuation_lines.iter().enumerate() {
+        if *continuation && idx < lines.len() {
+            lines[idx] = "";
+        }
+    }
+    lines.join("\n")
+}
+
+/// Top-level comma-separated argument ranges of a Go call.
+fn go_call_arg_ranges(text: &str, open_idx: usize, close_idx: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut depth = 0usize;
+    let mut start = open_idx + 1;
+    let mut i = open_idx + 1;
+    while i < close_idx {
+        if let Some(after) = skip_go_literal_at(text, i) {
+            i = after.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                ranges.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    ranges.push((start, close_idx));
+    ranges
+}
+
+fn trim_go_range(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let mut s = start.min(bytes.len());
+    let mut e = end.min(bytes.len());
+    while s < e && bytes[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && bytes[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    (s, e)
+}
+
+/// Parse a net/http pattern argument into `(method, path)`.
+///
+/// Go 1.22 patterns are `"METHOD /path"` or `"/path"`; the method is optional
+/// and a pattern without one matches every method. A pattern that names a host
+/// (`"example.com/x"`) is returned with no method and a non-`/` path so the
+/// caller can exclude it.
+fn go_pattern_method_and_path(pattern: &str) -> (Option<&str>, &str) {
+    let trimmed = pattern.trim();
+    if trimmed.starts_with('/') {
+        return (None, trimmed);
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+    if is_known_http_method(first) && rest.starts_with('/') {
+        (Some(first), rest)
+    } else {
+        (None, trimmed)
+    }
+}
+
+fn is_known_http_method(token: &str) -> bool {
+    matches!(
+        token.to_ascii_uppercase().as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "CONNECT" | "TRACE"
+    )
+}
+
+/// Whether a declared Go route path anchors the expected (possibly
+/// mount-prefixed) operation path.
+fn go_path_matches(expected: &str, declared: &str) -> bool {
+    let expected_trimmed = trim_trailing_slash(expected);
+    let declared_trimmed = trim_trailing_slash(declared);
+    if expected_trimmed == declared_trimmed {
+        return true;
+    }
+    if declared == "/" || declared.is_empty() {
+        return expected.ends_with('/') || expected_trimmed.is_empty();
+    }
+    if declared.starts_with('/') && expected_trimmed.ends_with(declared_trimmed) {
+        return true;
+    }
+    let expected_norm = normalize_path_template(expected).path;
+    let declared_norm = normalize_path_template(declared).path;
+    expected_norm == declared_norm
+        || (!declared_norm.is_empty() && expected_norm.ends_with(&declared_norm))
+}
+
+/// Whether `text` (comment-stripped) contains a net/http or chi route
+/// registration for the expected method and path.
+///
+/// Recognized registrations, each checked as one balanced call so a path from
+/// one call can never combine with a method from another:
+///
+/// - `mux.HandleFunc("GET /x", h)`, `mux.Handle("GET /x", h)` (method optional
+///   in the pattern; a method-less pattern matches every method);
+/// - `http.HandleFunc("/x", h)` and `http.Handle("/x", h)`;
+/// - chi `r.Get("/x", h)` / `r.Post` / ... / `r.Options`, `r.Handle("/x", h)`,
+///   `r.HandleFunc`, and `r.Method("GET", "/x", h)`.
+///
+/// `r.Route`, `r.Mount`, and `r.Group` are prefix declarations, not operations;
+/// an inner registration anchors the full mounted path by suffix.
+fn go_operation_anchor_matches(text: &str, method: &str, path: &str) -> bool {
+    if method.is_empty() || path.is_empty() {
+        return false;
+    }
+    let lexed = lex_go(text);
+    let spans: Vec<StringSpan> = lexed
+        .strings
+        .iter()
+        .map(|span| StringSpan {
+            content_start: span.content_start,
+            content_end: span.content_end,
+            quote: span.quote,
+        })
+        .collect();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'.' || occurrence_in_string(&spans, i, i + 1) {
+            i += 1;
+            continue;
+        }
+        let name_start = skip_go_ws(text, i + 1);
+        if name_start >= bytes.len() || !is_go_ident_start(bytes[name_start]) {
+            i += 1;
+            continue;
+        }
+        let mut name_end = name_start + 1;
+        while name_end < bytes.len() && is_go_ident_byte(bytes[name_end]) {
+            name_end += 1;
+        }
+        let name = &text[name_start..name_end];
+        let open = skip_go_ws(text, name_end);
+        if bytes.get(open) != Some(&b'(') {
+            i = name_end;
+            continue;
+        }
+        let Some(close) = go_matching_paren(text, open) else {
+            i = name_end;
+            continue;
+        };
+        if go_registration_matches(text, name, open, close, method, path) {
+            return true;
+        }
+        // Prefix declarations (Route/Mount/Group) contain the registrations
+        // they scope, so keep scanning inside their arguments.
+        i = if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "route" | "mount" | "group"
+        ) {
+            open + 1
+        } else {
+            close + 1
+        };
+    }
+    false
+}
+
+fn skip_go_ws(text: &str, mut idx: usize) -> usize {
+    let bytes = text.as_bytes();
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn is_go_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_go_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Check one `.Name(...)` Go call against the expected operation.
+fn go_registration_matches(
+    text: &str,
+    name: &str,
+    open: usize,
+    close: usize,
+    method: &str,
+    path: &str,
+) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let chi_method = matches!(
+        lower.as_str(),
+        "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "connect" | "trace"
+    );
+    let args = go_call_arg_ranges(text, open, close);
+    if chi_method {
+        let Some((start, end)) = args.first().copied() else {
+            return false;
+        };
+        let (start, end) = trim_go_range(text, start, end);
+        return lower.eq_ignore_ascii_case(method)
+            && string_literal_at(text, start, AnchorLanguage::Go)
+                .is_some_and(|(declared, after)| after == end && go_path_matches(path, declared));
+    }
+    match lower.as_str() {
+        "handle" | "handlefunc" => {
+            let Some((start, end)) = args.first().copied() else {
+                return false;
+            };
+            let (start, end) = trim_go_range(text, start, end);
+            let Some((pattern, after)) = string_literal_at(text, start, AnchorLanguage::Go) else {
+                return false;
+            };
+            if after != end {
+                return false;
+            }
+            let (declared_method, declared_path) = go_pattern_method_and_path(pattern);
+            let method_matches =
+                declared_method.is_none_or(|declared| declared.eq_ignore_ascii_case(method));
+            method_matches && go_path_matches(path, declared_path)
+        }
+        "method" | "methodfunc" => {
+            if args.len() < 2 {
+                return false;
+            }
+            let (m_start, m_end) = trim_go_range(text, args[0].0, args[0].1);
+            let (p_start, p_end) = trim_go_range(text, args[1].0, args[1].1);
+            let Some((declared_method, m_after)) =
+                string_literal_at(text, m_start, AnchorLanguage::Go)
+            else {
+                return false;
+            };
+            let Some((declared_path, p_after)) =
+                string_literal_at(text, p_start, AnchorLanguage::Go)
+            else {
+                return false;
+            };
+            m_after == m_end
+                && p_after == p_end
+                && declared_method.eq_ignore_ascii_case(method)
+                && go_path_matches(path, declared_path)
+        }
+        _ => false,
+    }
 }
 
 fn occurrence_in_string(spans: &[StringSpan], idx: usize, end: usize) -> bool {
@@ -4047,15 +4522,20 @@ impl CitationReader {
                     .join("\n");
                 let is_rust = is_rust_path(resolved);
                 let is_js = is_javascript_path(resolved);
+                let is_go = is_go_path(resolved);
                 let language = if is_rust {
                     AnchorLanguage::Rust
                 } else if is_js {
                     AnchorLanguage::JavaScript
+                } else if is_go {
+                    AnchorLanguage::Go
                 } else {
                     AnchorLanguage::Python
                 };
                 let full_text = String::from_utf8_lossy(content);
-                let anchor_text = if is_js {
+                let anchor_text = if is_go {
+                    go_anchor_text(&full_text, start, end)
+                } else if is_js {
                     let stripped_full = js_strip_comments_preserve_len(&full_text);
                     let raw_lines: Vec<&str> = stripped_full.split('\n').collect();
                     let first = (start as usize).saturating_sub(1);
@@ -4174,6 +4654,13 @@ pub fn is_javascript_path(path: &Path) -> bool {
     )
 }
 
+/// True when `path` is a Go source file (`.go`), selecting
+/// [`AnchorLanguage::Go`] and Go comment rules.
+#[must_use]
+pub fn is_go_path(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()) == Some("go")
+}
+
 /// Strip comments using the lexical rules of `language`.
 ///
 /// Rust and Python keep the fail-closed line cutting documented on
@@ -4186,6 +4673,14 @@ pub fn strip_comments_in(source: &str, language: AnchorLanguage) -> String {
         AnchorLanguage::Python => strip_comments(source, false),
         AnchorLanguage::JavaScript => {
             let masked = js_strip_comments_preserve_len(source);
+            masked
+                .lines()
+                .map(|line| line.trim_end())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        AnchorLanguage::Go => {
+            let masked = lex_go(source).no_comments;
             masked
                 .lines()
                 .map(|line| line.trim_end())
@@ -6535,6 +7030,43 @@ class MyView(HomeAssistantView):
     }
 
     #[test]
+    fn security_anchor_matches_go_guards_and_rejects_plain_mentions() {
+        let go = "\
+func routes(r chi.Router) {
+    r.Use(RequireAuth)
+    log.Println(\"RequireAuth\")
+    // RequireAuth is configured elsewhere
+}
+";
+        let (_dir, reader) = repo_with_file("handler.go", go);
+        let rules = AnchorRules::empty();
+        let verify = |line: u32, snippet: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Security,
+                    "/security",
+                    cite("handler.go", line, line, snippet),
+                    AnchorTarget::security(),
+                ),
+                &rules,
+            )
+        };
+        assert!(verify(2, "    r.Use(RequireAuth)").is_kept());
+        for (line, snippet) in [
+            (3, "    log.Println(\"RequireAuth\")"),
+            (4, "    // RequireAuth is configured elsewhere"),
+        ] {
+            let result = verify(line, snippet);
+            assert_eq!(
+                result.drop_record().map(|d| d.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "line {line}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn description_is_gated_on_verified_parent() {
         assert!(!description_allowed(false));
         assert!(description_allowed(true));
@@ -7526,6 +8058,175 @@ async def root() -> dict:
         );
         assert!(verify(second.clone(), "GET", "/root").is_kept());
         assert!(verify(second, "POST", "/root").drop_record().is_some());
+    }
+
+    fn go_status_symbols(code: u16) -> &'static [&'static str] {
+        match code {
+            200 => &["http.StatusOK"],
+            201 => &["http.StatusCreated"],
+            400 => &["http.StatusBadRequest"],
+            404 => &["http.StatusNotFound"],
+            _ => &[],
+        }
+    }
+
+    const GO_IMPLICIT_OK: &[&str] = &["w.Write(", "json.NewEncoder("];
+
+    fn go_rules() -> AnchorRules<'static> {
+        static SYMBOLS: fn(u16) -> &'static [&'static str] = go_status_symbols;
+        AnchorRules::new(SYMBOLS, GO_IMPLICIT_OK)
+    }
+
+    #[test]
+    fn operation_anchor_matches_go_nethttp_and_chi_registrations() {
+        let go = "\
+package main
+
+func routes() {
+    mux := http.NewServeMux()
+    mux.HandleFunc(\"GET /api/users/{id}\", getUser)
+    mux.Handle(\"POST /api/users\", createUser)
+    http.HandleFunc(\"/legacy\", legacy)
+    r := chi.NewRouter()
+    r.Get(\"/api/runs/{id}\", getRun)
+    r.Route(\"/items\", func(r chi.Router) {
+        r.Post(\"/\", createItem)
+    })
+}
+";
+        let (_dir, reader) = repo_with_file("routes.go", go);
+        let rules = AnchorRules::empty();
+        let verify = |method: &str, path: &str, citation: &Citation| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    citation.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        let span = |start: u32, end: u32| {
+            let lines: Vec<&str> = go.lines().collect();
+            cite(
+                "routes.go",
+                start,
+                end,
+                &lines[start as usize - 1..end as usize].join("\n"),
+            )
+        };
+
+        assert!(verify("GET", "/api/users/{id}", &span(5, 5)).is_kept());
+        assert!(verify("POST", "/api/users", &span(6, 6)).is_kept());
+        // A method-less net/http pattern matches every method.
+        assert!(verify("GET", "/legacy", &span(7, 7)).is_kept());
+        assert!(verify("DELETE", "/legacy", &span(7, 7)).is_kept());
+        // A mounted prefix is a suffix of the emitted path.
+        assert!(verify("GET", "/v1/api/runs/{id}", &span(9, 9)).is_kept());
+        // A chi Route prefix plus a local root registration.
+        assert!(verify("POST", "/items/", &span(10, 12)).is_kept());
+
+        for (method, path, lines) in [
+            ("POST", "/api/users/{id}", (5, 5)),
+            ("GET", "/api/users", (5, 5)),
+            ("GET", "/api/runs", (9, 9)),
+            ("POST", "/items", (10, 12)),
+        ] {
+            let result = verify(method, path, &span(lines.0, lines.1));
+            assert_eq!(
+                result.drop_record().map(|drop| drop.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "{method} {path} must not anchor"
+            );
+        }
+    }
+
+    #[test]
+    fn operation_anchor_go_ignores_comments_and_raw_strings() {
+        let go = "\
+package main
+
+// mux.HandleFunc(\"GET /fake\", h)
+var doc = `
+mux.HandleFunc(\"GET /raw\", h)
+`
+func real() {
+    mux.HandleFunc(\"GET /real\", h)
+}
+";
+        let (_dir, reader) = repo_with_file("routes.go", go);
+        let rules = AnchorRules::empty();
+        let verify = |method: &str, path: &str, start: u32, end: u32| {
+            let lines: Vec<&str> = go.lines().collect();
+            let citation = cite(
+                "routes.go",
+                start,
+                end,
+                &lines[start as usize - 1..end as usize].join("\n"),
+            );
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    citation,
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert!(verify("GET", "/real", 8, 8).is_kept());
+        for (path, lines) in [("/fake", (3, 3)), ("/raw", (4, 6))] {
+            let result = verify("GET", path, lines.0, lines.1);
+            assert_eq!(
+                result.drop_record().map(|drop| drop.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "{path} inside a comment or raw string must not anchor"
+            );
+        }
+    }
+
+    #[test]
+    fn status_anchor_matches_go_symbols_and_implicit_ok_markers() {
+        let go = "\
+func handler(w http.ResponseWriter, r *http.Request) {
+    w.WriteHeader(http.StatusNotFound)
+    json.NewEncoder(w).Encode(map[string]string{\"error\": \"missing\"})
+}
+";
+        let (_dir, reader) = repo_with_file("handler.go", go);
+        let rules = go_rules();
+        let verify = |code: u16, start: u32, end: u32| {
+            let lines: Vec<&str> = go.lines().collect();
+            let citation = cite(
+                "handler.go",
+                start,
+                end,
+                &lines[start as usize - 1..end as usize].join("\n"),
+            );
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::StatusCode,
+                    "/responses",
+                    citation,
+                    AnchorTarget::status_code(code),
+                ),
+                &rules,
+            )
+        };
+        assert!(verify(404, 1, 4).is_kept());
+        assert!(verify(200, 1, 4).is_kept());
+        assert!(verify(400, 1, 4).drop_record().is_some());
+    }
+
+    #[test]
+    fn go_comment_stripping_keeps_strings_and_raw_string_contents() {
+        let go = "r.Get(\"/x\") // r.Get(\"/hidden\")\n/* r.Post(\"/block\") */\nr.Get(\"/y\")\nvar q = `// raw`\n";
+        let stripped = strip_comments_in(go, AnchorLanguage::Go);
+        assert_eq!(stripped, "r.Get(\"/x\")\n\nr.Get(\"/y\")\nvar q = `// raw`");
     }
 
     #[test]
@@ -10029,5 +10730,66 @@ const ok = 404;
         assert!(!is_javascript_path(Path::new("a.rs")));
         assert!(!is_rust_path(Path::new("a.js")));
         let _ = AnchorLanguage::JavaScript;
+    }
+}
+
+#[cfg(test)]
+mod go_parameter_anchor_tests {
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::core::evidence::ElementKind;
+    use crate::core::fragment::SourceKind;
+
+    fn repo_with_file(contents: &str) -> (tempfile::TempDir, CitationReader) {
+        let dir = tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.go"), contents).expect("write");
+        let reader = CitationReader::new(dir.path()).expect("reader");
+        (dir, reader)
+    }
+
+    fn verify(reader: &CitationReader, line: u32, snippet: &str, name: &str) -> bool {
+        reader
+            .verify_element_citation(
+                &ElementRequest::new(
+                    "route:GET /x/{id}",
+                    ElementKind::Param,
+                    "/parameters/0",
+                    SourceKind::LlmDraft,
+                    Citation {
+                        file: "main.go".to_owned(),
+                        start_line: line,
+                        end_line: line,
+                        snippet: snippet.to_owned(),
+                    },
+                    AnchorTarget::identifier(name),
+                ),
+                &AnchorRules::empty(),
+            )
+            .is_kept()
+    }
+
+    #[test]
+    fn go_parameter_lookups_anchor_but_arbitrary_strings_do_not() {
+        let source = "package main\n\nimport (\n\t\"net/http\"\n\n\t\"github.com/go-chi/chi/v5\"\n)\n\nfunc h(w http.ResponseWriter, r *http.Request) {\n\tid := chi.URLParam(r, \"id\")\n\tq := r.URL.Query().Get(\"q\")\n\thdr := r.Header.Get(\"X-Token\")\n\tpv := r.PathValue(\"slug\")\n\t_ = id\n\t_ = q\n\t_ = hdr\n\t_ = pv\n\tlog(\"id\")\n}\n";
+        let (_dir, reader) = repo_with_file(source);
+        assert!(verify(&reader, 10, "\tid := chi.URLParam(r, \"id\")", "id"));
+        assert!(verify(&reader, 11, "\tq := r.URL.Query().Get(\"q\")", "q"));
+        assert!(verify(
+            &reader,
+            12,
+            "\thdr := r.Header.Get(\"X-Token\")",
+            "X-Token"
+        ));
+        assert!(verify(&reader, 13, "\tpv := r.PathValue(\"slug\")", "slug"));
+        // A plain string mention never anchors.
+        assert!(!verify(&reader, 17, "\tlog(\"id\")", "id"));
+        // The identifier in code still anchors normally.
+        assert!(verify(
+            &reader,
+            10,
+            "\tid := chi.URLParam(r, \"id\")",
+            "chi"
+        ));
     }
 }

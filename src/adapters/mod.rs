@@ -48,6 +48,7 @@ pub mod express;
 pub mod fallback;
 pub mod fastapi;
 pub mod glob;
+pub mod go;
 pub mod python_ha;
 pub mod rust_axum;
 
@@ -68,6 +69,7 @@ pub use fallback::{
 };
 pub use fastapi::FastApiAdapter;
 pub use glob::{GlobPattern, glob_pattern_matches};
+pub use go::GoAdapter;
 pub use python_ha::PythonHaAdapter;
 pub use rust_axum::RustAxumAdapter;
 
@@ -769,7 +771,7 @@ impl AdapterRegistry {
     }
 
     /// A registry with the built-in adapters (`rust-axum`, `python-ha`,
-    /// `express`, `fastapi`) registered in that order.
+    /// `express`, `fastapi`, `go`) registered in that order.
     #[must_use]
     pub fn with_builtin_adapters() -> Self {
         let mut registry = Self::new();
@@ -785,6 +787,9 @@ impl AdapterRegistry {
         registry
             .register(Box::new(FastApiAdapter))
             .expect("fastapi is not yet registered");
+        registry
+            .register(Box::new(GoAdapter))
+            .expect("go is not yet registered");
         registry
     }
 
@@ -1327,14 +1332,15 @@ mod tests {
     fn trait_is_object_safe_and_builtin_adapters_implement_it() {
         fn takes_object_safe(_adapter: &dyn FrameworkAdapter) {}
 
-        let adapters: [Box<dyn FrameworkAdapter>; 4] = [
+        let adapters: [Box<dyn FrameworkAdapter>; 5] = [
             Box::new(RustAxumAdapter),
             Box::new(PythonHaAdapter),
             Box::new(ExpressAdapter),
             Box::new(FastApiAdapter),
+            Box::new(GoAdapter),
         ];
         let ids: Vec<&'static str> = adapters.iter().map(|adapter| adapter.id()).collect();
-        assert_eq!(ids, ["rust-axum", "python-ha", "express", "fastapi"]);
+        assert_eq!(ids, ["rust-axum", "python-ha", "express", "fastapi", "go"]);
         for adapter in &adapters {
             takes_object_safe(adapter.as_ref());
             // Trait methods are callable through the trait object.
@@ -1348,9 +1354,9 @@ mod tests {
         let registry = AdapterRegistry::with_builtin_adapters();
         assert_eq!(
             registry.adapter_ids(),
-            ["rust-axum", "python-ha", "express", "fastapi"]
+            ["rust-axum", "python-ha", "express", "fastapi", "go"]
         );
-        assert_eq!(registry.iter().count(), 4);
+        assert_eq!(registry.iter().count(), 5);
     }
 
     #[test]
@@ -1807,20 +1813,26 @@ mod tests {
         assert!(empty.implicit_ok_markers().is_empty());
         assert!(empty.rules().status_symbols(404).is_empty());
 
-        // The built-in registry unions rust-axum, python-ha, express, and
-        // fastapi tables in registration order.
+        // The built-in registry unions rust-axum, python-ha, express, fastapi
+        // and go tables in registration order.
         let builtins = AdapterRegistry::with_builtin_adapters().anchor_rules();
         assert_eq!(
             builtins.status_symbols(404),
             [
                 "StatusCode::NOT_FOUND",
                 "HTTPStatus.NOT_FOUND",
-                "status.HTTP_404_NOT_FOUND"
+                "status.HTTP_404_NOT_FOUND",
+                "http.StatusNotFound"
             ]
         );
         assert_eq!(
             builtins.status_symbols(200),
-            ["StatusCode::OK", "HTTPStatus.OK", "status.HTTP_200_OK"]
+            [
+                "StatusCode::OK",
+                "HTTPStatus.OK",
+                "status.HTTP_200_OK",
+                "http.StatusOK"
+            ]
         );
         assert_eq!(
             builtins.implicit_ok_markers(),
@@ -1842,7 +1854,23 @@ mod tests {
                 "Response(",
                 "return {",
                 "return [",
-                "return "
+                "return ",
+                "w.Write(",
+                "json.NewEncoder(",
+                "json.Marshal(",
+                "io.WriteString(w,",
+                "fmt.Fprint(w,",
+                "render.Render(",
+                "render.JSON(",
+                "render.Respond(",
+                "render.RenderList(",
+                "pprof.Handler(",
+                "pprof.Index",
+                "pprof.Profile",
+                "pprof.Symbol",
+                "pprof.Cmdline",
+                "pprof.Trace",
+                "expvar.Handler("
             ]
         );
     }

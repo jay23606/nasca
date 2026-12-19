@@ -4,6 +4,7 @@
     "docs/benchmarks/home-assistant.mdx",
     "docs/benchmarks/express.mdx",
     "docs/benchmarks/fastapi.mdx",
+    "docs/benchmarks/go.mdx",
     "docs/benchmarks/accuracy.mdx",
     "docs/benchmarks/bad-drafts.mdx"
   ],
@@ -618,6 +619,149 @@
         "short": null
       },
       "headline": "23/23 route tasks covered · 0/159 elements dropped (0.00%)"
+    },
+    {
+      "id": "go",
+      "source": "docs/benchmarks/go.mdx",
+      "title": "Go Benchmark",
+      "description": "Measured Nasca Go-adapter discovery, struct schema and route drafting, citation-gate, assembly, verification and completeness results against the public go-chi/chi repository.",
+      "target": {
+        "repo": "go-chi/chi",
+        "detail": "`go-chi/chi` at tag `v5.5.0`, commit `3a33ba578e0dd93444e0ff386cc26e665d92e31e`",
+        "commit": "3a33ba578e0dd93444e0ff386cc26e665d92e31e"
+      },
+      "runDate": "2026-12-20",
+      "nasca": {
+        "version": "0.3.0",
+        "commit": "7e23e1d",
+        "workingTree": true,
+        "detail": "nasca 0.3.0 built from this issue #118 working tree with cargo build --locked (./target/debug/nasca). The working tree is based on commit 7e23e1d; the Go adapter was measured uncommitted (this task does not commit or push)."
+      },
+      "vimanam": null,
+      "scorecard": [
+        {
+          "metric": "Target",
+          "result": "`go-chi/chi` at tag `v5.5.0`, commit `3a33ba578e0dd93444e0ff386cc26e665d92e31e`"
+        },
+        {
+          "metric": "Adapter",
+          "result": "`adapters_used: [\"go\"]`"
+        },
+        {
+          "metric": "Route tasks",
+          "result": "`routes_enqueued: 43`, `exclusions: 6` route exclusions, `exclusions_by_reason.test_code: 33`; report `route_coverage`: 42 done / 49 total, 6 excluded, 1 claimed, 0 pending"
+        },
+        {
+          "metric": "Schema tasks",
+          "result": "32 discovered Go structs (`schemas_discovered: 32`, `schemas_enqueued: 32`, `schemas_parked: 0`); `schema_fallback_all: true` with 11 unknown-seed routes"
+        },
+        {
+          "metric": "Citation-gate drops",
+          "result": "proposed 258; kept 258; dropped 0 (0 basis points); 75 route/schema submissions, no drops"
+        },
+        {
+          "metric": "Evidence mix",
+          "result": "165 `static`, 93 `cited`, 0 `inferred`, 0 `observed` (258 report elements)"
+        },
+        {
+          "metric": "Assembly",
+          "result": "`paths: 32`, `operations: 38`, `schemas: 32`, `evidence_elements: 250`; `openapi.yaml` 14,953 bytes (747 lines), `evidence.json` 72,971 bytes (2,881 lines)"
+        },
+        {
+          "metric": "Verification",
+          "result": "`nasca verify --json`: 258 checked, 258 valid, 0 stale, 0 observed resets, 0 requeued"
+        },
+        {
+          "metric": "Honest caveats",
+          "result": "Reachable-only schema selection falls back to all 32 schemas because 11 routes (pprof/expvar handlers built from external packages) have unknown handler seeds. One route (`GET /panic`) was claimed but not drafted: a handler that only panics has no anchorable success status. Four `{id}` operations are skipped at assembly because the parameter name appears only in the template string, never in code, so the drafter cannot cite it; they are requeued as `missing-path-parameter`. Route fragments are scripted and minimal: path parameters only, one response per operation, no query/header parameters, no response body schemas. The 25 `status-code-mismatch` semantic findings are that minimality, not adapter errors."
+        }
+      ],
+      "routes": {
+        "covered": 42,
+        "total": 49,
+        "excluded": 6,
+        "metric": "Route tasks",
+        "result": "`routes_enqueued: 43`, `exclusions: 6` route exclusions, `exclusions_by_reason.test_code: 33`; report `route_coverage`: 42 done / 49 total, 6 excluded, 1 claimed, 0 pending"
+      },
+      "schemas": {
+        "discovered": 32,
+        "drafted": null,
+        "result": "32 discovered Go structs (`schemas_discovered: 32`, `schemas_enqueued: 32`, `schemas_parked: 0`); `schema_fallback_all: true` with 11 unknown-seed routes"
+      },
+      "gate": {
+        "proposed": 258,
+        "kept": 258,
+        "dropped": 0,
+        "percent": 0
+      },
+      "observed": null,
+      "completeness": {
+        "known": 145,
+        "absent": 0,
+        "unknown": 191,
+        "notApplicable": 68,
+        "denominator": 336,
+        "documented": 43.15,
+        "date": "2026-12-20"
+      },
+      "accuracy": null,
+      "adversarial": null,
+      "cost": {
+        "recorded": false,
+        "note": "not recorded yet (issue #120)"
+      },
+      "headlineCaveat": "Reachable-only schema selection falls back to all 32 schemas because 11 routes (pprof/expvar handlers built from external packages) have unknown handler seeds. One route (`GET /panic`) was claimed but not drafted: a handler that only panics has no anchorable success status. Four `{id}` operations are skipped at assembly because the parameter name appears only in the template string, never in code, so the drafter cannot cite it; they are requeued as `missing-path-parameter`. Route fragments are scripted and minimal: path parameters only, one response per operation, no query/header parameters, no response body schemas. The 25 `status-code-mismatch` semantic findings are that minimality, not adapter errors.",
+      "limitations": [
+        {
+          "title": "Static prefix resolution only.",
+          "detail": "Mounts resolve through same-file closure parameters, package-level variables, and statically returning router factories (including across files and static imports). A computed target, an ambiguous factory return, or a router from an unscanned package fails closed: routes are reported as mountedrouterunresolved exclusions, never rooted. The static alias approximation can conflate two calls of the same factory."
+        },
+        {
+          "title": "Legacy http.HandleFunc(\"/x\", h) is emitted as one GET operation.",
+          "detail": "ServeMux matches every method for a method-less pattern; one operation per handler keeps the contract predictable. Go 1.22 patterns with a method prefix are emitted exactly."
+        },
+        {
+          "title": "No parameter or response drafting by the adapter.",
+          "detail": "Query (r.URL.Query().Get), header (r.Header.Get), cookie and form parameters are visible in the handler citation but are not carried in the task payload."
+        },
+        {
+          "title": "Schema model coverage.",
+          "detail": "Struct fields with json tags, pointers, slices, maps, embedded structs, and common scalar types are extracted. Anonymous struct fields map to object without inner properties; generic type parameters are not specialized; aliasgenerator-style JSON configuration and custom MarshalJSON implementations are not interpreted; embedded types from packages with no discovered schema are not inlined."
+        },
+        {
+          "title": "No runtime or live checks.",
+          "detail": "This benchmark did not build or run the Go server, run live probes, run nasca check, or compare commits with vimanam diff. It measures the adapter's discovery, citation gate, assembly, verification, and completeness path only."
+        }
+      ],
+      "limitationsAnchor": "honest-limits-and-caveats",
+      "limitationsHeading": "Honest limits and caveats",
+      "reproduce": {
+        "lines": [
+          "# isolated public clone pinned to the measured commit (the remote is untouched)",
+          "mkdir -p .scratch/go-bench",
+          "git -C .scratch/go-bench init -q",
+          "git -C .scratch/go-bench fetch --depth 1 \\",
+          "  https://github.com/go-chi/chi \\",
+          "  3a33ba578e0dd93444e0ff386cc26e665d92e31e",
+          "git -C .scratch/go-bench checkout -q FETCH_HEAD",
+          "git -C .scratch/go-bench rev-parse HEAD   # 3a33ba578e0dd93444e0ff386cc26e665d92e31e",
+          "# build the issue #118 working tree binary and run discovery",
+          "cargo build --locked --manifest-path /path/to/nasca/Cargo.toml",
+          "NASCA=/path/to/nasca/target/debug/nasca",
+          "cd .scratch/go-bench",
+          "$NASCA --repo . init --json",
+          "$NASCA --repo . discover --json",
+          "# claim schema/route batches, draft fragments from source_spans, and submit:",
+          "# $NASCA --repo . next --kind schema --batch 200 --json",
+          "# $NASCA --repo . submit fragment.json --claim-id \"$CLAIM_ID\" --json",
+          "# (repeat for route tasks)",
+          "$NASCA --repo . assemble --json --title \"Go chi benchmark\"",
+          "$NASCA --repo . verify --json",
+          "$NASCA --repo . report --json"
+        ],
+        "short": null
+      },
+      "headline": "42/49 route tasks covered · 0/258 elements dropped (0.00%)"
     },
     {
       "id": "accuracy",

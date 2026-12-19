@@ -10,7 +10,10 @@
 //!
 //! [`normalize_path_template`] returns the normalized template, the parameter
 //! names it declares, any regex/converter constraints it recorded, and the
-//! forms OpenAPI cannot express with a stable reason each. It is pure string
+//! forms OpenAPI cannot express with a stable reason each: wildcards
+//! (`*rest`, `{*rest}`, Go 1.22 `{path...}`), Express optional/modifier forms,
+//! and Go 1.22's `{$}` end-of-path marker (reported as an invalid parameter
+//! because OpenAPI has no equivalent). It is pure string
 //! processing (no I/O), so it lives in the core and is shared by the adapters
 //! (`crate::adapters::path_template`), the citation reader, and App.
 
@@ -117,9 +120,10 @@ impl PathTemplate {
 /// | `<id>` / `<int:id>` | Flask-style fallback | `{id}` (+ converter) |
 ///
 /// Reported instead of normalized (kept verbatim in [`PathTemplate::path`]):
-/// `*`, `*rest`, `{*rest}` ([`REASON_WILDCARD`]), `:id?` and a modifier after a
-/// regex group ([`REASON_OPTIONAL_PARAMETER`]), and `:id+`/`:id*`
-/// ([`REASON_MODIFIER`]).
+/// `*`, `*rest`, `{*rest}` and Go 1.22 `{path...}` ([`REASON_WILDCARD`]),
+/// `:id?` and a modifier after a regex group ([`REASON_OPTIONAL_PARAMETER`]),
+/// `:id+`/`:id*` ([`REASON_MODIFIER`]), and Go 1.22 `{$}` (an end-of-path
+/// marker with no OpenAPI spelling, [`REASON_INVALID_PARAMETER`]).
 ///
 /// # Constraint kinds
 ///
@@ -153,7 +157,13 @@ pub fn normalize_path_template(raw: &str) -> PathTemplate {
             '{' => {
                 if let Some((end, name, constraint)) = parse_braced(raw, i) {
                     let form = &raw[i..=end];
-                    if name.starts_with('*') {
+                    if name == "$" {
+                        template.unsupported.push(PathTemplateIssue {
+                            form: form.to_owned(),
+                            reason: REASON_INVALID_PARAMETER,
+                        });
+                        template.path.push_str(form);
+                    } else if name.starts_with('*') || name.ends_with("...") {
                         template.unsupported.push(PathTemplateIssue {
                             form: form.to_owned(),
                             reason: REASON_WILDCARD,
@@ -775,5 +785,45 @@ mod tests {
         ] {
             assert!(!is_plausible_regex(invalid), "{invalid}");
         }
+    }
+}
+
+#[cfg(test)]
+mod go_wildcard_tests {
+    use super::*;
+
+    #[test]
+    fn go_122_wildcards_are_reported() {
+        for raw in ["/files/{path...}", "/files/{path...}/x"] {
+            let template = normalize_path_template(raw);
+            assert!(!template.is_expressible(), "{raw}");
+            assert!(
+                template
+                    .unsupported
+                    .iter()
+                    .any(|issue| issue.reason == REASON_WILDCARD),
+                "{raw}: {:?}",
+                template.unsupported
+            );
+            assert_eq!(template.path, raw);
+        }
+        // A plain braced parameter still normalizes.
+        let template = normalize_path_template("/users/{id}");
+        assert!(template.is_expressible());
+        assert_eq!(template.path, "/users/{id}");
+        assert_eq!(template.parameters, ["id"]);
+    }
+
+    #[test]
+    fn go_end_of_path_marker_is_reported() {
+        let template = normalize_path_template("/files/{$}");
+        assert!(!template.is_expressible());
+        assert!(
+            template
+                .unsupported
+                .iter()
+                .any(|issue| issue.reason == REASON_INVALID_PARAMETER)
+        );
+        assert!(template.parameters.is_empty());
     }
 }
