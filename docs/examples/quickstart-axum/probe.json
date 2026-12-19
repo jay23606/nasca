@@ -1,0 +1,29 @@
+{
+  "probe_run_id": 2,
+  "steps": [
+    {
+      "name": "get-api-runs",
+      "method": "GET",
+      "path_template": "/api/runs",
+      "status": 200,
+      "status_matched": true,
+      "expected_status": [
+        200
+      ],
+      "unauthenticated_status": null,
+      "saved_variables": [
+        "run_id"
+      ],
+      "response_json_present": true,
+      "response_content_type": "application/json",
+      "error": null
+    }
+  ],
+  "confirmed": 3,
+  "mismatched": 0,
+  "skipped": 0,
+  "updates_applied": 3,
+  "updates_skipped": 0,
+  "requeues_enqueued": 0,
+  "base_url": "http://127.0.0.1:18080"
+}

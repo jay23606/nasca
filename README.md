@@ -281,6 +281,25 @@ server-configured binary. Capability is probed at runtime
 If no compatible binary is found, `check` exits successfully with a degraded
 warning and zero requeues.
 
+## Downloadable example outputs
+
+Real output from three runs, captured with `nasca 0.1.1`, is committed under
+[`docs/examples/`](docs/examples/README.md) and served at
+`https://vimanam.dev/nasca/examples/`:
+
+- [quickstart axum fixture](docs/examples/quickstart-axum/) -
+  `openapi.yaml`, `evidence.json`, `report.json`, `explain.json`, probe
+  results, and the executed probe plan;
+- [`nasca demo`](docs/examples/demo/) - the bundled users API run, with the
+  kept workspace's assembled contract, evidence, report, explain, and probe
+  summary;
+- [Express walkthrough](docs/examples/walkthrough-express/) - the
+  `demo-shop-api` run from the five-minute walkthrough.
+
+Every file is real terminal output, and each directory records the exact
+commands, Nasca version and commit, capture date, and source commit in its
+`provenance.json`.
+
 ## MCP for Nexus agents
 
 Serve the same operations over newline-delimited JSON-RPC 2.0 on stdio

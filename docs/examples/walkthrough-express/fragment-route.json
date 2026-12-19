@@ -1,0 +1,44 @@
+{
+  "kind": "route",
+  "task_id": "route:GET /products/:id",
+  "method": "GET",
+  "path": "/products/:id",
+  "transport": "http",
+  "operation_citation": {
+    "file": "src/products/product.routes.ts",
+    "start_line": 14,
+    "end_line": 14,
+    "snippet": "  router.get(\"/:id\", (req, res) => {"
+  },
+  "handler_citation": {
+    "file": "src/products/product.routes.ts",
+    "start_line": 14,
+    "end_line": 14,
+    "snippet": "  router.get(\"/:id\", (req, res) => {"
+  },
+  "summary": "Get one product by id.",
+  "parameters": [
+    {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema_type": "string",
+      "citation": {
+        "file": "src/products/product.routes.ts",
+        "start_line": 15,
+        "end_line": 15,
+        "snippet": "    res.json(products.get(req.params.id));"
+      }
+    }
+  ],
+  "responses": {
+    "200": {
+      "citation": {
+        "file": "src/products/product.routes.ts",
+        "start_line": 15,
+        "end_line": 15,
+        "snippet": "    res.json(products.get(req.params.id));"
+      }
+    }
+  }
+}

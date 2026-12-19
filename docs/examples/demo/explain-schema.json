@@ -1,0 +1,122 @@
+{
+  "target": "User",
+  "resolved": true,
+  "task": {
+    "task_id": "schema:User",
+    "kind": "schema",
+    "target_key": "User",
+    "status": "done",
+    "lease_ttl_secs": 300,
+    "discovery_source": "adapter_static",
+    "payload_kind": "schema",
+    "source_kind": "deterministic_static",
+    "verified_at": "2026-12-19T03:19:45Z",
+    "verified_commit": "308fc3db6c241361a99055074b516edd692123e4",
+    "nasca_version": "0.1.1",
+    "verification": "fresh",
+    "kept_elements": 4
+  },
+  "evidence": [
+    {
+      "task_id": "schema:User",
+      "pointer": "/components/schemas/User",
+      "element_kind": "requestField",
+      "grade": "static",
+      "citation": {
+        "file": "src/models.rs",
+        "start_line": 6,
+        "end_line": 7,
+        "snippet": "#[derive(Debug, Clone, Serialize)]\npub struct User {"
+      },
+      "source_stage": "adapter",
+      "observed_runs": [],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "schema:User",
+      "pointer": "/components/schemas/User/properties/email",
+      "element_kind": "requestField",
+      "grade": "observed:1",
+      "citation": {
+        "file": "src/models.rs",
+        "start_line": 10,
+        "end_line": 10,
+        "snippet": "    pub email: String,"
+      },
+      "source_stage": "probe",
+      "observed_runs": [
+        {
+          "probe_run_id": 1,
+          "base_url": "http://127.0.0.1:46369",
+          "started_at": "2026-12-19T03:19:45Z",
+          "finished_at": "2026-12-19T03:19:45Z",
+          "steps": [
+            "get-user"
+          ]
+        }
+      ],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "schema:User",
+      "pointer": "/components/schemas/User/properties/id",
+      "element_kind": "requestField",
+      "grade": "observed:1",
+      "citation": {
+        "file": "src/models.rs",
+        "start_line": 8,
+        "end_line": 8,
+        "snippet": "    pub id: u64,"
+      },
+      "source_stage": "probe",
+      "observed_runs": [
+        {
+          "probe_run_id": 1,
+          "base_url": "http://127.0.0.1:46369",
+          "started_at": "2026-12-19T03:19:45Z",
+          "finished_at": "2026-12-19T03:19:45Z",
+          "steps": [
+            "get-user"
+          ]
+        }
+      ],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "schema:User",
+      "pointer": "/components/schemas/User/properties/name",
+      "element_kind": "requestField",
+      "grade": "observed:1",
+      "citation": {
+        "file": "src/models.rs",
+        "start_line": 9,
+        "end_line": 9,
+        "snippet": "    pub name: String,"
+      },
+      "source_stage": "probe",
+      "observed_runs": [
+        {
+          "probe_run_id": 1,
+          "base_url": "http://127.0.0.1:46369",
+          "started_at": "2026-12-19T03:19:45Z",
+          "finished_at": "2026-12-19T03:19:45Z",
+          "steps": [
+            "get-user"
+          ]
+        }
+      ],
+      "verification": "fresh"
+    }
+  ],
+  "drops": [],
+  "findings": [],
+  "completeness": {
+    "subject": "schema:User",
+    "capability": "fields",
+    "status": "known",
+    "pointer": "/components/schemas/User/properties"
+  },
+  "notes": [
+    "3 completeness rows match; showing schema:User fields"
+  ]
+}

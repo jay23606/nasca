@@ -1,0 +1,42 @@
+{
+  "example": "demo",
+  "title": "Bundled `nasca demo` run",
+  "description": "The offline bundled axum users API run by `nasca demo --keep`, with the resulting workspace inspected through report, explain, and verify.",
+  "generated_at": "2026-12-19T03:19:45Z",
+  "nasca": {
+    "version": "0.1.1",
+    "binary": "target/debug/nasca",
+    "repo_commit": "308fc3db6c241361a99055074b516edd692123e4"
+  },
+  "source": {
+    "kind": "bundled demo fixture",
+    "path": "src/demo/fixture/repo",
+    "commit": "308fc3db6c241361a99055074b516edd692123e4"
+  },
+  "commands": [
+    "TMPDIR=.scratch/examples/work/demo/tmp nasca demo --keep",
+    "cd <kept workspace>/repo",
+    "nasca report",
+    "nasca report --json",
+    "nasca explain 'GET /users/{id}' --json",
+    "nasca explain User --json",
+    "nasca verify --json"
+  ],
+  "notes": [
+    "demo.txt is the full human narration of the `--keep` run; it ends with the absolute scratch workspace path that the run printed.",
+    "probe-summary.txt is the [5/10] probe stage sliced verbatim from demo.txt.",
+    "The evidence sidecar's provenance.commit is this repository's commit because TMPDIR was inside the nasca worktree during the run.",
+    "tests/demo.rs already snapshot-checks the narration of a fresh `nasca demo` run."
+  ],
+  "files": {
+    "demo.txt": "ef480c3a3ad8876418a179d14040400274a3024c8d11a6c69e2849139df604d9",
+    "evidence.json": "8ecebd06fc91c00c1f4e99bf5ab8498dc465334142f3e1c4a0035afc2db0c742",
+    "explain-route.json": "a6a9469673d43cc79cef84a5f83795f0d780cf228e4d313e5dded926e5fed6f1",
+    "explain-schema.json": "042f13753d02cda57f11f4496df89b5112f2c37f10931c9fabf4428cf00b59be",
+    "openapi.yaml": "142fa7ccd84af2b4090295438c8b14064327eadb43206d87638a0359e480b1b9",
+    "probe-summary.txt": "db40c511a25ee39a6d6384a5c912566b029437a09ff7ba89395de1af7d3f7d65",
+    "report.json": "ca9db22e4b9ec43b2fc4d968f4f3e1937fbc0be301f67950b48ff8069d4a828b",
+    "report.txt": "3496c8470539c7975944c4d90d50e4c48631ff34c7b01399ee309ce96375c2c4",
+    "verify.json": "357e3862b4644a33954662c7a90cb81d9511a13103b996fb7e349de9159f0bf6"
+  }
+}

@@ -1,0 +1,5 @@
+  a local fixture server answers GET /users/{id} with a live User body
+  probe steps: 1 confirmed: 4 mismatched: 0 skipped: 0
+  evidence updates applied: 4 skipped: 0 requeues: 0
+  elements now at observed:N: 4
+

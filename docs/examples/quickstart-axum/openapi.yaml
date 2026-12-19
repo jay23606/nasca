@@ -1,0 +1,28 @@
+openapi: "3.1.0"
+info:
+  title: "fixture"
+  version: "0.1.0"
+paths:
+  "/api/runs":
+    get:
+      summary: "List simulation runs."
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/RunSummary"
+components:
+  schemas:
+    RunSummary:
+      type: "object"
+      description: "Summary metadata for a run."
+      required:
+        - "id"
+        - "seed"
+      properties:
+        id:
+          type: "string"
+        seed:
+          type: "integer"

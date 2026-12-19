@@ -1,0 +1,942 @@
+{
+  "schema_coverage": {
+    "total": 9,
+    "done": 1,
+    "pending": 8,
+    "claimed": 0,
+    "excluded": 0,
+    "reachable": 9,
+    "parked": 0,
+    "excluded_reasons": {}
+  },
+  "route_coverage": {
+    "total": 9,
+    "done": 1,
+    "pending": 8,
+    "claimed": 0,
+    "excluded": 0,
+    "excluded_reasons": {}
+  },
+  "drop_rate": {
+    "dropped": 0,
+    "kept": 7,
+    "proposed": 7,
+    "rate": {
+      "numerator": 0,
+      "denominator": 7,
+      "basis_points": 0
+    },
+    "by_element_kind": {},
+    "by_drop_reason": {}
+  },
+  "evidence_mix": {
+    "total": 7,
+    "static": 3,
+    "cited": 2,
+    "inferred": 1,
+    "observed": 1
+  },
+  "hygiene": {
+    "requeue_tasks": 1,
+    "pending": 1,
+    "claimed": 0,
+    "done": 0,
+    "excluded": 0,
+    "by_reason": {
+      "undocumentedField": 1
+    },
+    "hygiene_findings": 0,
+    "by_hygiene_finding": {}
+  },
+  "type_mismatches": {
+    "total": 0,
+    "by_schema": {},
+    "by_kind": {},
+    "examples": []
+  },
+  "semantic_findings": {
+    "total": 1,
+    "by_kind": {
+      "status-code-mismatch": 1
+    },
+    "by_task": {
+      "route:GET /products/:id": 1
+    },
+    "examples": [
+      {
+        "kind": "status-code-mismatch",
+        "confidence": "review",
+        "task_id": "route:GET /products/:id",
+        "target_key": "GET /products/:id",
+        "pointer": "/paths/GET ~1products~1:id/responses/200",
+        "element_kind": "statusCode",
+        "detail": "status 200 is documented with no schema, media type, headers, or content note",
+        "expected": "a schema or a content note",
+        "observed": "empty response"
+      }
+    ]
+  },
+  "completeness": {
+    "rows": [
+      {
+        "subject": "route:DELETE /products/:id",
+        "capability": "handler_schema",
+        "status": "unknown",
+        "reason": "handler schema seeds unknown",
+        "pointer": "/paths/DELETE ~1products~1:id"
+      },
+      {
+        "subject": "route:DELETE /products/:id",
+        "capability": "live_verification",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/DELETE ~1products~1:id"
+      },
+      {
+        "subject": "route:DELETE /products/:id",
+        "capability": "operation",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/paths/DELETE ~1products~1:id"
+      },
+      {
+        "subject": "route:DELETE /products/:id",
+        "capability": "path_parameters",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/DELETE ~1products~1:id/parameters"
+      },
+      {
+        "subject": "route:DELETE /products/:id",
+        "capability": "request_body",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/DELETE ~1products~1:id/requestBody"
+      },
+      {
+        "subject": "route:DELETE /products/:id",
+        "capability": "response_schema",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/DELETE ~1products~1:id/responses"
+      },
+      {
+        "subject": "route:DELETE /products/:id",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/DELETE ~1products~1:id/security"
+      },
+      {
+        "subject": "route:GET /health",
+        "capability": "handler_schema",
+        "status": "unknown",
+        "reason": "handler schema seeds unknown",
+        "pointer": "/paths/GET ~1health"
+      },
+      {
+        "subject": "route:GET /health",
+        "capability": "live_verification",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/GET ~1health"
+      },
+      {
+        "subject": "route:GET /health",
+        "capability": "operation",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/paths/GET ~1health"
+      },
+      {
+        "subject": "route:GET /health",
+        "capability": "path_parameters",
+        "status": "not_applicable",
+        "reason": "no path parameters",
+        "pointer": "/paths/GET ~1health/parameters"
+      },
+      {
+        "subject": "route:GET /health",
+        "capability": "request_body",
+        "status": "not_applicable",
+        "reason": "GET has no request body",
+        "pointer": "/paths/GET ~1health/requestBody"
+      },
+      {
+        "subject": "route:GET /health",
+        "capability": "response_schema",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/GET ~1health/responses"
+      },
+      {
+        "subject": "route:GET /health",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/GET ~1health/security"
+      },
+      {
+        "subject": "route:GET /orders/:id",
+        "capability": "handler_schema",
+        "status": "unknown",
+        "reason": "handler schema seeds unknown",
+        "pointer": "/paths/GET ~1orders~1:id"
+      },
+      {
+        "subject": "route:GET /orders/:id",
+        "capability": "live_verification",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/GET ~1orders~1:id"
+      },
+      {
+        "subject": "route:GET /orders/:id",
+        "capability": "operation",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/paths/GET ~1orders~1:id"
+      },
+      {
+        "subject": "route:GET /orders/:id",
+        "capability": "path_parameters",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/GET ~1orders~1:id/parameters"
+      },
+      {
+        "subject": "route:GET /orders/:id",
+        "capability": "request_body",
+        "status": "not_applicable",
+        "reason": "GET has no request body",
+        "pointer": "/paths/GET ~1orders~1:id/requestBody"
+      },
+      {
+        "subject": "route:GET /orders/:id",
+        "capability": "response_schema",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/GET ~1orders~1:id/responses"
+      },
+      {
+        "subject": "route:GET /orders/:id",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/GET ~1orders~1:id/security"
+      },
+      {
+        "subject": "route:GET /products/",
+        "capability": "handler_schema",
+        "status": "unknown",
+        "reason": "handler schema seeds unknown",
+        "pointer": "/paths/GET ~1products~1"
+      },
+      {
+        "subject": "route:GET /products/",
+        "capability": "live_verification",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/GET ~1products~1"
+      },
+      {
+        "subject": "route:GET /products/",
+        "capability": "operation",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/paths/GET ~1products~1"
+      },
+      {
+        "subject": "route:GET /products/",
+        "capability": "path_parameters",
+        "status": "not_applicable",
+        "reason": "no path parameters",
+        "pointer": "/paths/GET ~1products~1/parameters"
+      },
+      {
+        "subject": "route:GET /products/",
+        "capability": "request_body",
+        "status": "not_applicable",
+        "reason": "GET has no request body",
+        "pointer": "/paths/GET ~1products~1/requestBody"
+      },
+      {
+        "subject": "route:GET /products/",
+        "capability": "response_schema",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/GET ~1products~1/responses"
+      },
+      {
+        "subject": "route:GET /products/",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/GET ~1products~1/security"
+      },
+      {
+        "subject": "route:GET /products/:id",
+        "capability": "handler_schema",
+        "status": "unknown",
+        "reason": "handler schema seeds unknown",
+        "pointer": "/paths/GET ~1products~1:id"
+      },
+      {
+        "subject": "route:GET /products/:id",
+        "capability": "live_verification",
+        "status": "known",
+        "reason": "observed:1",
+        "pointer": "/paths/GET ~1products~1:id"
+      },
+      {
+        "subject": "route:GET /products/:id",
+        "capability": "operation",
+        "status": "known",
+        "pointer": "/paths/GET ~1products~1:id"
+      },
+      {
+        "subject": "route:GET /products/:id",
+        "capability": "path_parameters",
+        "status": "known",
+        "pointer": "/paths/GET ~1products~1:id/parameters"
+      },
+      {
+        "subject": "route:GET /products/:id",
+        "capability": "request_body",
+        "status": "not_applicable",
+        "reason": "GET has no request body",
+        "pointer": "/paths/GET ~1products~1:id/requestBody"
+      },
+      {
+        "subject": "route:GET /products/:id",
+        "capability": "response_schema",
+        "status": "unknown",
+        "reason": "response issues: 200 without a body schema",
+        "pointer": "/paths/GET ~1products~1:id/responses"
+      },
+      {
+        "subject": "route:GET /products/:id",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no security hint or requirement",
+        "pointer": "/paths/GET ~1products~1:id/security"
+      },
+      {
+        "subject": "route:PATCH /products/:id",
+        "capability": "handler_schema",
+        "status": "unknown",
+        "reason": "handler schema seeds unknown",
+        "pointer": "/paths/PATCH ~1products~1:id"
+      },
+      {
+        "subject": "route:PATCH /products/:id",
+        "capability": "live_verification",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/PATCH ~1products~1:id"
+      },
+      {
+        "subject": "route:PATCH /products/:id",
+        "capability": "operation",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/paths/PATCH ~1products~1:id"
+      },
+      {
+        "subject": "route:PATCH /products/:id",
+        "capability": "path_parameters",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/PATCH ~1products~1:id/parameters"
+      },
+      {
+        "subject": "route:PATCH /products/:id",
+        "capability": "request_body",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/PATCH ~1products~1:id/requestBody"
+      },
+      {
+        "subject": "route:PATCH /products/:id",
+        "capability": "response_schema",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/PATCH ~1products~1:id/responses"
+      },
+      {
+        "subject": "route:PATCH /products/:id",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/PATCH ~1products~1:id/security"
+      },
+      {
+        "subject": "route:POST /orders/",
+        "capability": "handler_schema",
+        "status": "unknown",
+        "reason": "handler schema seeds unknown",
+        "pointer": "/paths/POST ~1orders~1"
+      },
+      {
+        "subject": "route:POST /orders/",
+        "capability": "live_verification",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1orders~1"
+      },
+      {
+        "subject": "route:POST /orders/",
+        "capability": "operation",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/paths/POST ~1orders~1"
+      },
+      {
+        "subject": "route:POST /orders/",
+        "capability": "path_parameters",
+        "status": "not_applicable",
+        "reason": "no path parameters",
+        "pointer": "/paths/POST ~1orders~1/parameters"
+      },
+      {
+        "subject": "route:POST /orders/",
+        "capability": "request_body",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1orders~1/requestBody"
+      },
+      {
+        "subject": "route:POST /orders/",
+        "capability": "response_schema",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1orders~1/responses"
+      },
+      {
+        "subject": "route:POST /orders/",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1orders~1/security"
+      },
+      {
+        "subject": "route:POST /orders/:id/cancel",
+        "capability": "handler_schema",
+        "status": "unknown",
+        "reason": "handler schema seeds unknown",
+        "pointer": "/paths/POST ~1orders~1:id~1cancel"
+      },
+      {
+        "subject": "route:POST /orders/:id/cancel",
+        "capability": "live_verification",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1orders~1:id~1cancel"
+      },
+      {
+        "subject": "route:POST /orders/:id/cancel",
+        "capability": "operation",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/paths/POST ~1orders~1:id~1cancel"
+      },
+      {
+        "subject": "route:POST /orders/:id/cancel",
+        "capability": "path_parameters",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1orders~1:id~1cancel/parameters"
+      },
+      {
+        "subject": "route:POST /orders/:id/cancel",
+        "capability": "request_body",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1orders~1:id~1cancel/requestBody"
+      },
+      {
+        "subject": "route:POST /orders/:id/cancel",
+        "capability": "response_schema",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1orders~1:id~1cancel/responses"
+      },
+      {
+        "subject": "route:POST /orders/:id/cancel",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1orders~1:id~1cancel/security"
+      },
+      {
+        "subject": "route:POST /products/",
+        "capability": "handler_schema",
+        "status": "unknown",
+        "reason": "handler schema seeds unknown",
+        "pointer": "/paths/POST ~1products~1"
+      },
+      {
+        "subject": "route:POST /products/",
+        "capability": "live_verification",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1products~1"
+      },
+      {
+        "subject": "route:POST /products/",
+        "capability": "operation",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/paths/POST ~1products~1"
+      },
+      {
+        "subject": "route:POST /products/",
+        "capability": "path_parameters",
+        "status": "not_applicable",
+        "reason": "no path parameters",
+        "pointer": "/paths/POST ~1products~1/parameters"
+      },
+      {
+        "subject": "route:POST /products/",
+        "capability": "request_body",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1products~1/requestBody"
+      },
+      {
+        "subject": "route:POST /products/",
+        "capability": "response_schema",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1products~1/responses"
+      },
+      {
+        "subject": "route:POST /products/",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no verified fragment",
+        "pointer": "/paths/POST ~1products~1/security"
+      },
+      {
+        "subject": "schema:AppDependencies",
+        "capability": "fields",
+        "status": "known",
+        "pointer": "/components/schemas/AppDependencies/properties"
+      },
+      {
+        "subject": "schema:AppDependencies",
+        "capability": "referenced_by_routes",
+        "status": "unknown",
+        "reason": "route tasks still pending",
+        "pointer": "/components/schemas/AppDependencies"
+      },
+      {
+        "subject": "schema:AppDependencies",
+        "capability": "schema",
+        "status": "known",
+        "pointer": "/components/schemas/AppDependencies"
+      },
+      {
+        "subject": "schema:Coupon",
+        "capability": "fields",
+        "status": "unknown",
+        "reason": "schema not documented",
+        "pointer": "/components/schemas/Coupon/properties"
+      },
+      {
+        "subject": "schema:Coupon",
+        "capability": "referenced_by_routes",
+        "status": "unknown",
+        "reason": "route tasks still pending",
+        "pointer": "/components/schemas/Coupon"
+      },
+      {
+        "subject": "schema:Coupon",
+        "capability": "schema",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/components/schemas/Coupon"
+      },
+      {
+        "subject": "schema:Order",
+        "capability": "fields",
+        "status": "unknown",
+        "reason": "schema not documented",
+        "pointer": "/components/schemas/Order/properties"
+      },
+      {
+        "subject": "schema:Order",
+        "capability": "referenced_by_routes",
+        "status": "unknown",
+        "reason": "route tasks still pending",
+        "pointer": "/components/schemas/Order"
+      },
+      {
+        "subject": "schema:Order",
+        "capability": "schema",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/components/schemas/Order"
+      },
+      {
+        "subject": "schema:OrderInput",
+        "capability": "fields",
+        "status": "unknown",
+        "reason": "schema not documented",
+        "pointer": "/components/schemas/OrderInput/properties"
+      },
+      {
+        "subject": "schema:OrderInput",
+        "capability": "referenced_by_routes",
+        "status": "unknown",
+        "reason": "route tasks still pending",
+        "pointer": "/components/schemas/OrderInput"
+      },
+      {
+        "subject": "schema:OrderInput",
+        "capability": "schema",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/components/schemas/OrderInput"
+      },
+      {
+        "subject": "schema:OrderItemInput",
+        "capability": "fields",
+        "status": "unknown",
+        "reason": "schema not documented",
+        "pointer": "/components/schemas/OrderItemInput/properties"
+      },
+      {
+        "subject": "schema:OrderItemInput",
+        "capability": "referenced_by_routes",
+        "status": "unknown",
+        "reason": "route tasks still pending",
+        "pointer": "/components/schemas/OrderItemInput"
+      },
+      {
+        "subject": "schema:OrderItemInput",
+        "capability": "schema",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/components/schemas/OrderItemInput"
+      },
+      {
+        "subject": "schema:OrderLine",
+        "capability": "fields",
+        "status": "unknown",
+        "reason": "schema not documented",
+        "pointer": "/components/schemas/OrderLine/properties"
+      },
+      {
+        "subject": "schema:OrderLine",
+        "capability": "referenced_by_routes",
+        "status": "unknown",
+        "reason": "route tasks still pending",
+        "pointer": "/components/schemas/OrderLine"
+      },
+      {
+        "subject": "schema:OrderLine",
+        "capability": "schema",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/components/schemas/OrderLine"
+      },
+      {
+        "subject": "schema:OrderTotals",
+        "capability": "fields",
+        "status": "unknown",
+        "reason": "schema not documented",
+        "pointer": "/components/schemas/OrderTotals/properties"
+      },
+      {
+        "subject": "schema:OrderTotals",
+        "capability": "referenced_by_routes",
+        "status": "unknown",
+        "reason": "route tasks still pending",
+        "pointer": "/components/schemas/OrderTotals"
+      },
+      {
+        "subject": "schema:OrderTotals",
+        "capability": "schema",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/components/schemas/OrderTotals"
+      },
+      {
+        "subject": "schema:PriceLine",
+        "capability": "fields",
+        "status": "unknown",
+        "reason": "schema not documented",
+        "pointer": "/components/schemas/PriceLine/properties"
+      },
+      {
+        "subject": "schema:PriceLine",
+        "capability": "referenced_by_routes",
+        "status": "unknown",
+        "reason": "route tasks still pending",
+        "pointer": "/components/schemas/PriceLine"
+      },
+      {
+        "subject": "schema:PriceLine",
+        "capability": "schema",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/components/schemas/PriceLine"
+      },
+      {
+        "subject": "schema:Product",
+        "capability": "fields",
+        "status": "unknown",
+        "reason": "schema not documented",
+        "pointer": "/components/schemas/Product/properties"
+      },
+      {
+        "subject": "schema:Product",
+        "capability": "referenced_by_routes",
+        "status": "unknown",
+        "reason": "route tasks still pending",
+        "pointer": "/components/schemas/Product"
+      },
+      {
+        "subject": "schema:Product",
+        "capability": "schema",
+        "status": "unknown",
+        "reason": "task pending",
+        "pointer": "/components/schemas/Product"
+      },
+      {
+        "subject": "workspace",
+        "capability": "adapter",
+        "status": "known",
+        "reason": "adapters: express"
+      }
+    ],
+    "by_status": {
+      "absent": 0,
+      "known": 6,
+      "not_applicable": 8,
+      "unknown": 77
+    },
+    "by_capability": {
+      "adapter": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "unspecified": 1
+        },
+        "by_reason": {}
+      },
+      "fields": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 8,
+        "not_applicable": 0,
+        "denominator": 9,
+        "documented_basis_points": 1111,
+        "by_grade": {
+          "static": 1
+        },
+        "by_reason": {
+          "schema not documented": 8
+        }
+      },
+      "handler_schema": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 9,
+        "not_applicable": 0,
+        "denominator": 9,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {
+          "handler schema seeds unknown": 9
+        }
+      },
+      "live_verification": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 8,
+        "not_applicable": 0,
+        "denominator": 9,
+        "documented_basis_points": 1111,
+        "by_grade": {
+          "unspecified": 1
+        },
+        "by_reason": {
+          "no verified fragment": 8
+        }
+      },
+      "operation": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 8,
+        "not_applicable": 0,
+        "denominator": 9,
+        "documented_basis_points": 1111,
+        "by_grade": {
+          "cited": 1
+        },
+        "by_reason": {
+          "task pending": 8
+        }
+      },
+      "path_parameters": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 4,
+        "not_applicable": 4,
+        "denominator": 5,
+        "documented_basis_points": 2000,
+        "by_grade": {
+          "cited": 1
+        },
+        "by_reason": {
+          "no verified fragment": 4
+        }
+      },
+      "referenced_by_routes": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 9,
+        "not_applicable": 0,
+        "denominator": 9,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {
+          "route tasks still pending": 9
+        }
+      },
+      "request_body": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 5,
+        "not_applicable": 4,
+        "denominator": 5,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {
+          "no verified fragment": 5
+        }
+      },
+      "response_schema": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 9,
+        "not_applicable": 0,
+        "denominator": 9,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {
+          "no verified fragment": 8,
+          "response issues: 200 without a body schema": 1
+        }
+      },
+      "schema": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 8,
+        "not_applicable": 0,
+        "denominator": 9,
+        "documented_basis_points": 1111,
+        "by_grade": {
+          "static": 1
+        },
+        "by_reason": {
+          "task pending": 8
+        }
+      },
+      "security": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 9,
+        "not_applicable": 0,
+        "denominator": 9,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {
+          "no security hint or requirement": 1,
+          "no verified fragment": 8
+        }
+      }
+    },
+    "totals": {
+      "known": 6,
+      "absent": 0,
+      "unknown": 77,
+      "not_applicable": 8,
+      "denominator": 83,
+      "documented_basis_points": 723,
+      "by_grade": {
+        "cited": 2,
+        "static": 2,
+        "unspecified": 2
+      },
+      "by_reason": {
+        "handler schema seeds unknown": 9,
+        "no security hint or requirement": 1,
+        "no verified fragment": 33,
+        "response issues: 200 without a body schema": 1,
+        "route tasks still pending": 9,
+        "schema not documented": 8,
+        "task pending": 16
+      }
+    }
+  },
+  "probes": {
+    "runs": 1,
+    "finished": 1,
+    "unfinished": 0,
+    "entries": [
+      {
+        "id": 1,
+        "base_url": "http://127.0.0.1:18082",
+        "started_at": "2026-12-19T03:21:00Z",
+        "finished_at": "2026-12-19T03:21:00Z",
+        "summary": {
+          "all_statuses_matched": true,
+          "auth_configured": false,
+          "base_url": "http://127.0.0.1:18082",
+          "has_errors": false,
+          "steps": [
+            {
+              "error": null,
+              "expected_status": [
+                201
+              ],
+              "method": "POST",
+              "name": "seed-product",
+              "path_template": "/products",
+              "response_content_type": "application/json; charset=utf-8",
+              "response_json_present": true,
+              "saved_variables": [
+                "product_id"
+              ],
+              "status": 201,
+              "status_matched": true,
+              "unauthenticated_status": null
+            },
+            {
+              "error": null,
+              "expected_status": [
+                200
+              ],
+              "method": "GET",
+              "name": "get-product",
+              "path_template": "/products/{{product_id}}",
+              "response_content_type": "application/json; charset=utf-8",
+              "response_json_present": true,
+              "saved_variables": [],
+              "status": 200,
+              "status_matched": true,
+              "unauthenticated_status": null
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

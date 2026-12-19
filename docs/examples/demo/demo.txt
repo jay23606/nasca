@@ -1,0 +1,154 @@
+nasca demo - a bundled axum fixture through the real pipeline
+prerecorded typed drafts, a loopback probe, no model calls
+
+[1/10] init
+  fixture: demo-users-api - a small axum router over two serde wire types
+  adapters detected: rust-axum
+  workspace: .nasca/state.db in a temporary fixture copy
+
+[2/10] discover
+  adapters used: rust-axum
+  schemas enqueued: 2 (discovered 2, parked 0)
+  routes enqueued: 2
+  tasks total: 4
+
+[3/10] schemas (shared components)
+  prerecorded draft: schema CreateUser -> kept 3 dropped 0 (task done)
+  prerecorded draft: schema User -> kept 4 dropped 0 (task done)
+
+[4/10] routes (operations)
+  prerecorded draft (deliberately invalid): route GET /users/{id}
+    gate rejected: operation /paths/GET ~1users~1{id} -> snippetMismatch
+    the task stays claimed under the same claim id; resubmitting the corrected draft
+  prerecorded draft: route GET /users/{id} -> kept 4 dropped 0 (task done)
+  prerecorded draft (deliberately invalid): route POST /users
+    gate rejected: statusCode /paths/POST ~1users/responses/201 -> anchorMismatch
+    the task stays claimed under the same claim id; resubmitting the corrected draft
+  prerecorded draft: route POST /users -> kept 3 dropped 0 (task done)
+
+[5/10] probe (loopback fixture server)
+  a local fixture server answers GET /users/{id} with a live User body
+  probe steps: 1 confirmed: 4 mismatched: 0 skipped: 0
+  evidence updates applied: 4 skipped: 0 requeues: 0
+  elements now at observed:N: 4
+
+[6/10] assemble
+  wrote openapi.yaml: 2 paths, 2 operations, 2 component schemas
+  wrote evidence.json: 14 elements
+
+  --- openapi.yaml ---
+  openapi: "3.1.0"
+  info:
+    title: "Demo Users API"
+    version: "0.1.0"
+  paths:
+    "/users":
+      post:
+        requestBody:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/CreateUser"
+        responses:
+          "201":
+            description: "Created"
+            content:
+              "application/json":
+                schema:
+                  $ref: "#/components/schemas/User"
+    "/users/{id}":
+      get:
+        parameters:
+          - name: "id"
+            in: "path"
+            required: true
+            schema:
+              type: "integer"
+        responses:
+          "200":
+            description: "OK"
+            content:
+              "application/json":
+                schema:
+                  $ref: "#/components/schemas/User"
+          "404":
+            description: "Not Found"
+  components:
+    schemas:
+      CreateUser:
+        type: "object"
+        required:
+          - "email"
+          - "name"
+        properties:
+          email:
+            type: "string"
+          name:
+            type: "string"
+      User:
+        type: "object"
+        required:
+          - "email"
+          - "id"
+          - "name"
+        properties:
+          email:
+            type: "string"
+          id:
+            type: "integer"
+          name:
+            type: "string"
+
+  --- evidence.json (elements) ---
+  /components/schemas/CreateUser [static] src/models.rs:14
+  /components/schemas/CreateUser/properties/email [static] src/models.rs:17
+  /components/schemas/CreateUser/properties/name [static] src/models.rs:16
+  /components/schemas/User [static] src/models.rs:6
+  /components/schemas/User/properties/email [observed:1] src/models.rs:10
+  /components/schemas/User/properties/id [observed:1] src/models.rs:8
+  /components/schemas/User/properties/name [observed:1] src/models.rs:9
+  /paths/GET ~1users~1{id} [cited] src/main.rs:18
+  /paths/GET ~1users~1{id}/parameters/0 [cited] src/main.rs:32
+  /paths/GET ~1users~1{id}/responses/200 [observed:1] src/main.rs:36
+  /paths/GET ~1users~1{id}/responses/404 [cited] src/main.rs:34
+  /paths/POST ~1users [cited] src/main.rs:17
+  /paths/POST ~1users/requestBody [cited] src/main.rs:22
+  /paths/POST ~1users/responses/201 [cited] src/main.rs:28
+
+[7/10] report
+  route coverage: total=2 done=2 pending=0 claimed=0 excluded=0
+  schema coverage: total=2 done=2 pending=0 claimed=0 excluded=0 parked=0
+  drop rate: dropped=2 kept=14 proposed=16 (1250 bp)
+    by drop reason: anchorMismatch=1, snippetMismatch=1
+  evidence mix: total=14 static=4 cited=6 inferred=0 observed=4
+  hygiene: requeue tasks=0 pending=0 findings=0
+  completeness: known=15 absent=0 unknown=4 n/a=2 documented=15/19 (7895 bp)
+  probes: runs=1 finished=1
+
+[8/10] source drift (re-verification)
+  edited the fixture copy: src/models.rs `pub email: String,` -> `pub email: u32,`
+  verify: checked 14 elements, 12 still valid, 2 stale, 0 observed resets
+    stale: schema:CreateUser requestField /components/schemas/CreateUser/properties/email: snippetMismatch
+    stale: schema:User requestField /components/schemas/User/properties/email: snippetMismatch
+    would requeue: schema:CreateUser, schema:User (requeue:CreateUser, requeue:User)
+  source restored: the assembled openapi.yaml/evidence.json still match the working tree
+
+[9/10] explain GET /users/{id}
+  target: GET /users/{id} (resolved: yes)
+  task: route:GET /users/{id} (route) GET /users/{id} - status done
+  evidence: 4 elements
+    /paths/GET ~1users~1{id} [operation] cited (draft) src/main.rs:18
+    /paths/GET ~1users~1{id}/parameters/0 [param] cited (draft) src/main.rs:32
+    /paths/GET ~1users~1{id}/responses/200 [statusCode] observed:1 (probe) src/main.rs:36
+    /paths/GET ~1users~1{id}/responses/404 [statusCode] cited (draft) src/main.rs:34
+  drops: 1
+    /paths/GET ~1users~1{id} operation snippetMismatch
+
+[10/10] next steps
+  nasca demo --keep              keep the workspace and print its path
+  nasca explain GET /users/{id}  stored provenance for the demo route
+                                 (run it inside the kept workspace)
+  output files (inside the demo workspace): openapi.yaml, evidence.json
+  workspace kept at: /home/nryn/work/nasca/.scratch/examples/work/demo/tmp/nasca-demo-1481052-0
+    cd /home/nryn/work/nasca/.scratch/examples/work/demo/tmp/nasca-demo-1481052-0/repo && nasca explain GET /users/{id}
+

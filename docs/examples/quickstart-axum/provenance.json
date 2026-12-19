@@ -1,0 +1,63 @@
+{
+  "example": "quickstart-axum",
+  "title": "Quickstart / README axum fixture",
+  "description": "The tiny axum RunSummary fixture from README.md and docs/quickstart.mdx, driven through init, discover, one schema claim, one route claim, assemble, report, explain, a loopback probe, verify, and a stale-citation edit.",
+  "generated_at": "2026-12-19T03:19:21Z",
+  "nasca": {
+    "version": "0.1.1",
+    "binary": "target/debug/nasca",
+    "repo_commit": "308fc3db6c241361a99055074b516edd692123e4"
+  },
+  "source": {
+    "kind": "reproduced fixture",
+    "description": "README/quickstart axum fixture (Cargo.toml + src/server.rs) copied into a scratch git repository",
+    "commit": "5b435d331dd17962809fa2987b55edaa5bc6b458"
+  },
+  "commands": [
+    "nasca init",
+    "nasca discover",
+    "nasca next --kind schema --batch 1 --json",
+    "nasca submit fragment-schema.json --claim-id \"$CLAIM_ID\"",
+    "nasca next --kind route --batch 1 --json",
+    "nasca submit fragment-route.json --claim-id \"$CLAIM_ID\"",
+    "nasca assemble --title fixture --api-version 0.1.0",
+    "nasca report",
+    "nasca report --json",
+    "nasca verify --json",
+    "nasca probe --plan-from-spec",
+    "nasca probe --config nasca.probe.toml",
+    "nasca probe --config nasca.probe.toml --json",
+    "nasca assemble --title fixture --api-version 0.1.0",
+    "nasca report",
+    "nasca report --json",
+    "nasca explain 'GET /api/runs' --json",
+    "nasca explain RunSummary --json",
+    "sed -i 's/pub seed: u64,/pub seed: u32,/' src/server.rs",
+    "nasca verify",
+    "nasca verify --json",
+    "sed -i 's/pub seed: u32,/pub seed: u64,/' src/server.rs",
+    "nasca verify --json"
+  ],
+  "notes": [
+    "The executed probe plan was written from the `--plan-from-spec` skeleton, with base_url changed from 8080 to 18080 because 8080 was already in use on this machine.",
+    "A local Python fixture answered GET /api/runs with {\"id\":\"run\",\"seed\":7}.",
+    "The probe was captured twice (text, then JSON), so evidence elements show observed:2; the README's grade table uses the same twice-probed example.",
+    "explain-route.json and explain-schema.json were captured after the probe and the second assemble.",
+    "The stale-citation verify ran against a temporary `pub seed: u32` edit; the source was restored before verify.json was captured."
+  ],
+  "files": {
+    "evidence.json": "a732357b691f596b4029ef0c98fe8cc8ee141ea05a3b6ed1d1984eea958c456b",
+    "explain-route.json": "d2b67e1e1da1ca122d909f063745a67ed841aa0ff268f204e828a8650e181693",
+    "explain-schema.json": "d409e6590964326749f4e94c2042bfd6f2a248df705da49562db86b138f02ac1",
+    "fragment-route.json": "983d9b0e8e11d1bfaf8db859d78714ebfc926dd90f747b13a38d5d2d296f0c77",
+    "fragment-schema.json": "81893a72c7cf238f03ba748b7f0954f87703b227b16b143d5c07f5ed8bbc9524",
+    "nasca.probe.toml": "fb8facd34b6c495ceb6ac460cfbbcb6ac9ae3a0b290fa19c6238c2c9439483bf",
+    "openapi.yaml": "c5e030e2fcdaa45ade659e043ee2f7ce5e86f023bced8bd6d162291bc465591a",
+    "probe.json": "b26da88ff24fc434505e10654d5127ab692d91f2f0bdd0fa32ff7b0a63ab48d3",
+    "probe.txt": "81b6ab7790fe95793f297e074b30e30a8043dc99da25f0f383b8659fbfe6fdf6",
+    "report.json": "040041478b3e120a170defc9d3687da2f72f7dca3d4d9949c872e78a949e2430",
+    "report.txt": "0289398c01a86a6cc8f7e6053512576e0e65e0a52c3ac983864e9730ea36cfd5",
+    "verify-stale.txt": "409b00b55c4afd089c61a27c2177e1eabaa2c6e6cb4aba0f312ea704c02c3397",
+    "verify.json": "2f078d8c48d0c01336353d42552fba064d5e8005a6a5a800fdd67ec56301b3b2"
+  }
+}

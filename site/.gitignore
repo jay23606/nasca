@@ -6,6 +6,7 @@ src/content/docs/*.mdx
 !src/content/docs/index.mdx
 src/content/docs/benchmarks/
 src/content/docs/release-notes/
-# Synced from repo-root schemas/ by `npm run sync-docs`.
+# Synced from repo-root schemas/ and docs/examples/ by `npm run sync-docs`.
 public/schemas/
+public/examples/
 .wrangler/

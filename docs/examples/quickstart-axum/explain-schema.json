@@ -1,0 +1,124 @@
+{
+  "target": "RunSummary",
+  "resolved": true,
+  "task": {
+    "task_id": "schema:RunSummary",
+    "kind": "schema",
+    "target_key": "RunSummary",
+    "status": "done",
+    "lease_ttl_secs": 300,
+    "discovery_source": "adapter_static",
+    "payload_kind": "schema",
+    "source_kind": "deterministic_static",
+    "verified_at": "2026-12-19T03:19:20Z",
+    "verified_commit": "5b435d331dd17962809fa2987b55edaa5bc6b458",
+    "nasca_version": "0.1.1",
+    "verification": "fresh",
+    "kept_elements": 4
+  },
+  "evidence": [
+    {
+      "task_id": "schema:RunSummary",
+      "pointer": "/components/schemas/RunSummary",
+      "element_kind": "requestField",
+      "grade": "static",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 5,
+        "end_line": 5,
+        "snippet": "pub struct RunSummary {"
+      },
+      "source_stage": "adapter",
+      "observed_runs": [],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "schema:RunSummary",
+      "pointer": "/components/schemas/RunSummary/description",
+      "element_kind": "description",
+      "grade": "inferred",
+      "source_stage": "inferred",
+      "observed_runs": [],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "schema:RunSummary",
+      "pointer": "/components/schemas/RunSummary/properties/id",
+      "element_kind": "requestField",
+      "grade": "observed:2",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 6,
+        "end_line": 6,
+        "snippet": "    pub id: String,"
+      },
+      "source_stage": "probe",
+      "observed_runs": [
+        {
+          "probe_run_id": 1,
+          "base_url": "http://127.0.0.1:18080",
+          "started_at": "2026-12-19T03:19:20Z",
+          "finished_at": "2026-12-19T03:19:20Z",
+          "steps": [
+            "get-api-runs"
+          ]
+        },
+        {
+          "probe_run_id": 2,
+          "base_url": "http://127.0.0.1:18080",
+          "started_at": "2026-12-19T03:19:20Z",
+          "finished_at": "2026-12-19T03:19:20Z",
+          "steps": [
+            "get-api-runs"
+          ]
+        }
+      ],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "schema:RunSummary",
+      "pointer": "/components/schemas/RunSummary/properties/seed",
+      "element_kind": "requestField",
+      "grade": "observed:2",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 7,
+        "end_line": 7,
+        "snippet": "    pub seed: u64,"
+      },
+      "source_stage": "probe",
+      "observed_runs": [
+        {
+          "probe_run_id": 1,
+          "base_url": "http://127.0.0.1:18080",
+          "started_at": "2026-12-19T03:19:20Z",
+          "finished_at": "2026-12-19T03:19:20Z",
+          "steps": [
+            "get-api-runs"
+          ]
+        },
+        {
+          "probe_run_id": 2,
+          "base_url": "http://127.0.0.1:18080",
+          "started_at": "2026-12-19T03:19:20Z",
+          "finished_at": "2026-12-19T03:19:20Z",
+          "steps": [
+            "get-api-runs"
+          ]
+        }
+      ],
+      "verification": "fresh"
+    }
+  ],
+  "drops": [],
+  "findings": [],
+  "completeness": {
+    "subject": "schema:RunSummary",
+    "capability": "fields",
+    "status": "known",
+    "pointer": "/components/schemas/RunSummary/properties"
+  },
+  "notes": [
+    "3 completeness rows match; showing schema:RunSummary fields"
+  ]
+}

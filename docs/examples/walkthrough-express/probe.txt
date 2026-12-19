@@ -1,0 +1,10 @@
+probe run: 1
+base url: http://127.0.0.1:18082
+steps: 2
+  - seed-product: POST /products -> status 201 (matched)
+  - get-product: GET /products/{{product_id}} -> status 200 (matched)
+confirmed: 1
+mismatched: 7
+skipped: 1
+updates: applied=1 skipped=0
+requeues enqueued: 1

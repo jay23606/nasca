@@ -1,0 +1,8 @@
+base_url = "http://127.0.0.1:18080"
+
+[[steps]]
+name = "get-api-runs"
+method = "GET"
+path = "/api/runs"
+expect_status = [200]
+save = { run_id = "$.id" }

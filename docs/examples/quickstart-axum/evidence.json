@@ -1,0 +1,58 @@
+{
+  "openapi": "3.1.0",
+  "format_version": "1.0",
+  "$schema": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
+  "provenance": {
+    "commit": "5b435d331dd17962809fa2987b55edaa5bc6b458",
+    "nasca_version": "0.1.1",
+    "generated_at": "2026-12-19T03:19:21Z"
+  },
+  "elements": {
+    "/components/schemas/RunSummary": {
+      "evidence": "static",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 5,
+        "end_line": 5
+      }
+    },
+    "/components/schemas/RunSummary/description": {
+      "evidence": "inferred"
+    },
+    "/components/schemas/RunSummary/properties/id": {
+      "evidence": "observed:2",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 6,
+        "end_line": 6
+      }
+    },
+    "/components/schemas/RunSummary/properties/seed": {
+      "evidence": "observed:2",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 7,
+        "end_line": 7
+      }
+    },
+    "/paths/GET ~1api~1runs": {
+      "evidence": "cited",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 12,
+        "end_line": 12
+      }
+    },
+    "/paths/GET ~1api~1runs/responses/200": {
+      "evidence": "observed:2",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 18,
+        "end_line": 18
+      }
+    },
+    "/paths/GET ~1api~1runs/summary": {
+      "evidence": "inferred"
+    }
+  }
+}

@@ -1,0 +1,119 @@
+{
+  "target": "GET /users/{id}",
+  "resolved": true,
+  "task": {
+    "task_id": "route:GET /users/{id}",
+    "kind": "route",
+    "target_key": "GET /users/{id}",
+    "status": "done",
+    "lease_ttl_secs": 300,
+    "discovery_source": "adapter_static",
+    "transport": "http",
+    "payload_kind": "route",
+    "verified_at": "2026-12-19T03:19:45Z",
+    "verified_commit": "308fc3db6c241361a99055074b516edd692123e4",
+    "nasca_version": "0.1.1",
+    "verification": "fresh",
+    "kept_elements": 4
+  },
+  "evidence": [
+    {
+      "task_id": "route:GET /users/{id}",
+      "pointer": "/paths/GET ~1users~1{id}",
+      "element_kind": "operation",
+      "grade": "cited",
+      "citation": {
+        "file": "src/main.rs",
+        "start_line": 18,
+        "end_line": 18,
+        "snippet": "        .route(\"/users/{id}\", get(get_user))"
+      },
+      "source_stage": "draft",
+      "observed_runs": [],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "route:GET /users/{id}",
+      "pointer": "/paths/GET ~1users~1{id}/parameters/0",
+      "element_kind": "param",
+      "grade": "cited",
+      "citation": {
+        "file": "src/main.rs",
+        "start_line": 32,
+        "end_line": 32,
+        "snippet": "async fn get_user(Path(id): Path<u64>) -> Result<Json<User>, StatusCode> {"
+      },
+      "source_stage": "draft",
+      "observed_runs": [],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "route:GET /users/{id}",
+      "pointer": "/paths/GET ~1users~1{id}/responses/200",
+      "element_kind": "statusCode",
+      "grade": "observed:1",
+      "citation": {
+        "file": "src/main.rs",
+        "start_line": 36,
+        "end_line": 36,
+        "snippet": "    Ok(Json(User {"
+      },
+      "source_stage": "probe",
+      "observed_runs": [
+        {
+          "probe_run_id": 1,
+          "base_url": "http://127.0.0.1:46369",
+          "started_at": "2026-12-19T03:19:45Z",
+          "finished_at": "2026-12-19T03:19:45Z",
+          "steps": [
+            "get-user"
+          ]
+        }
+      ],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "route:GET /users/{id}",
+      "pointer": "/paths/GET ~1users~1{id}/responses/404",
+      "element_kind": "statusCode",
+      "grade": "cited",
+      "citation": {
+        "file": "src/main.rs",
+        "start_line": 34,
+        "end_line": 34,
+        "snippet": "        return Err(StatusCode::NOT_FOUND);"
+      },
+      "source_stage": "draft",
+      "observed_runs": [],
+      "verification": "fresh"
+    }
+  ],
+  "drops": [
+    {
+      "task_id": "route:GET /users/{id}",
+      "drop_id": 1,
+      "pointer": "/paths/GET ~1users~1{id}",
+      "element_kind": "operation",
+      "drop_reason": "snippetMismatch",
+      "citation": {
+        "file": "src/main.rs",
+        "start_line": 18,
+        "end_line": 18,
+        "snippet": "        .route(\"/users/{id}\", get(get_users))"
+      },
+      "created_at": "2026-12-19T03:19:45Z"
+    }
+  ],
+  "findings": [],
+  "completeness": {
+    "subject": "route:GET /users/{id}",
+    "capability": "handler_schema",
+    "status": "known",
+    "reason": "handler schema seeds recorded: 1",
+    "pointer": "/paths/GET ~1users~1{id}"
+  },
+  "notes": [
+    "7 completeness rows match; showing route:GET /users/{id} handler_schema",
+    "dropped elements are not assembled: fix the citation against real source and resubmit under the same claim id"
+  ]
+}

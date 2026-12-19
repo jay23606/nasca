@@ -1,0 +1,60 @@
+{
+  "example": "walkthrough-express",
+  "title": "Five-minute walkthrough on demo-shop-api",
+  "description": "The Express 5 + TypeScript demo-shop-api walkthrough from docs/walkthrough.mdx: one schema claim, one route claim, assemble, report, explain, a live two-step probe, Vimanam surface hygiene, and a stale-citation verify.",
+  "generated_at": "2026-12-19T03:21:00Z",
+  "nasca": {
+    "version": "0.1.1",
+    "binary": "target/debug/nasca",
+    "repo_commit": "308fc3db6c241361a99055074b516edd692123e4"
+  },
+  "source": {
+    "kind": "real repository",
+    "repository": "https://github.com/janikdotzel/demo-shop-api",
+    "commit": "657d83ba73e735e0abe7e417da1580fc66fd2e8f"
+  },
+  "commands": [
+    "nasca init",
+    "nasca discover",
+    "nasca next --kind schema --batch 1 --json",
+    "nasca submit fragment-schema.json --claim-id \"$CLAIM_ID\"",
+    "nasca next --kind route --batch 1 --json",
+    "nasca submit fragment-route.json --claim-id \"$CLAIM_ID\"",
+    "nasca assemble --title \"Demo Shop API\"",
+    "nasca report",
+    "nasca report --json",
+    "nasca explain 'GET /products/:id' --json",
+    "PORT=18082 ./node_modules/.bin/tsx src/server.ts",
+    "nasca probe --config nasca.probe.toml",
+    "nasca assemble --title \"Demo Shop API\"",
+    "nasca report",
+    "nasca report --json",
+    "nasca explain 'GET /products/:id' --json",
+    "nasca check --vimanam $(command -v vimanam)",
+    "sed -i 's/  products: ProductRepository;/  products: ProductRepository | null;/' src/app.ts",
+    "nasca verify",
+    "nasca verify --json",
+    "git checkout -- src/app.ts",
+    "nasca verify --json"
+  ],
+  "notes": [
+    "The repository was cloned from a local checkout at the pinned commit; node_modules was symlinked from that checkout.",
+    "The probe ran once: seed-product POST /products -> 201, get-product GET /products/{{product_id}} -> 200, confirmed 1, mismatched 7, skipped 1, one requeue.",
+    "check.txt was produced with vimanam 2.7.1.",
+    "openapi.yaml and evidence.json were copied after the post-probe assemble; report.json and explain-route.json were captured in the same final state.",
+    "verify-stale.txt shows the two stale citations from the temporary src/app.ts edit; verify.json is the clean state after `git checkout -- src/app.ts`."
+  ],
+  "files": {
+    "check.txt": "e6ab980700996b3206bd3dcbe3903ce9c6b6bc1a8e8cb73be19d333e08f4adbd",
+    "evidence.json": "2686b523137bc0c3d7210ac7806ed5cccefa6c1504e0625cd1f94b6b3f22bfb8",
+    "explain-route.json": "8af056a068fc74665502e3e31af68cbc497a4b8ac1f860875d735b9f66d59bda",
+    "fragment-route.json": "7a7aab5c3b55695ce8601f31970eefa2e124a0ca4686473ee784935d9a17eeb4",
+    "fragment-schema.json": "956cf0e74aef81784d1c9604a48119bc93343e0fd09caa8b5ff4346fda74422d",
+    "nasca.probe.toml": "d7509c5d0d8502822cede64002e015bc65df13c096c953ae9a6f36b53e6e0d95",
+    "openapi.yaml": "69df98b32d806926c260b487f6d03608198925187d66b0a1a70cfe266b747ee8",
+    "probe.txt": "073211e42384d7c8ff6630e9d61855f247258fc91c7bded2063d312e447b30da",
+    "report.json": "1a219b413d597202f641d7c9dadf485eb1a07500ec553db4b1a6ae6d6aabba1f",
+    "verify-stale.txt": "4e7ddda4dc8dd131422075ba85ae68eaa57cdb1f4a9fd5e8b13c956d03a3df5b",
+    "verify.json": "2f078d8c48d0c01336353d42552fba064d5e8005a6a5a800fdd67ec56301b3b2"
+  }
+}

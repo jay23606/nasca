@@ -1,0 +1,9 @@
+vimanam: 2.7.1
+status: ready
+spec: /home/nryn/work/nasca/.scratch/examples/work/express/repo/openapi.yaml
+file sha256: 69df98b32d806926c260b487f6d03608198925187d66b0a1a70cfe266b747ee8
+findings: 3
+  missing-response-schema: 1
+  status-code-mismatch: 1
+  unused-component-schema: 1
+requeues enqueued: 2

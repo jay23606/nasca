@@ -1,0 +1,91 @@
+{
+  "target": "GET /api/runs",
+  "resolved": true,
+  "task": {
+    "task_id": "route:GET /api/runs",
+    "kind": "route",
+    "target_key": "GET /api/runs",
+    "status": "done",
+    "lease_ttl_secs": 300,
+    "discovery_source": "adapter_static",
+    "transport": "http",
+    "payload_kind": "route",
+    "verified_at": "2026-12-19T03:19:20Z",
+    "verified_commit": "5b435d331dd17962809fa2987b55edaa5bc6b458",
+    "nasca_version": "0.1.1",
+    "verification": "fresh",
+    "kept_elements": 3
+  },
+  "evidence": [
+    {
+      "task_id": "route:GET /api/runs",
+      "pointer": "/paths/GET ~1api~1runs",
+      "element_kind": "operation",
+      "grade": "cited",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 12,
+        "end_line": 12,
+        "snippet": "        .route(\"/api/runs\", get(get_runs))"
+      },
+      "source_stage": "draft",
+      "observed_runs": [],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "route:GET /api/runs",
+      "pointer": "/paths/GET ~1api~1runs/responses/200",
+      "element_kind": "statusCode",
+      "grade": "observed:2",
+      "citation": {
+        "file": "src/server.rs",
+        "start_line": 18,
+        "end_line": 18,
+        "snippet": "    Json(summary)"
+      },
+      "source_stage": "probe",
+      "observed_runs": [
+        {
+          "probe_run_id": 1,
+          "base_url": "http://127.0.0.1:18080",
+          "started_at": "2026-12-19T03:19:20Z",
+          "finished_at": "2026-12-19T03:19:20Z",
+          "steps": [
+            "get-api-runs"
+          ]
+        },
+        {
+          "probe_run_id": 2,
+          "base_url": "http://127.0.0.1:18080",
+          "started_at": "2026-12-19T03:19:20Z",
+          "finished_at": "2026-12-19T03:19:20Z",
+          "steps": [
+            "get-api-runs"
+          ]
+        }
+      ],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "route:GET /api/runs",
+      "pointer": "/paths/GET ~1api~1runs/summary",
+      "element_kind": "description",
+      "grade": "inferred",
+      "source_stage": "inferred",
+      "observed_runs": [],
+      "verification": "fresh"
+    }
+  ],
+  "drops": [],
+  "findings": [],
+  "completeness": {
+    "subject": "route:GET /api/runs",
+    "capability": "handler_schema",
+    "status": "known",
+    "reason": "handler schema seeds recorded: 1",
+    "pointer": "/paths/GET ~1api~1runs"
+  },
+  "notes": [
+    "7 completeness rows match; showing route:GET /api/runs handler_schema"
+  ]
+}

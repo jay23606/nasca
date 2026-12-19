@@ -1,0 +1,368 @@
+{
+  "schema_coverage": {
+    "total": 1,
+    "done": 1,
+    "pending": 0,
+    "claimed": 0,
+    "excluded": 0,
+    "reachable": 1,
+    "parked": 0,
+    "excluded_reasons": {}
+  },
+  "route_coverage": {
+    "total": 2,
+    "done": 1,
+    "pending": 0,
+    "claimed": 0,
+    "excluded": 1,
+    "excluded_reasons": {
+      "route_service": 1
+    }
+  },
+  "drop_rate": {
+    "dropped": 0,
+    "kept": 7,
+    "proposed": 7,
+    "rate": {
+      "numerator": 0,
+      "denominator": 7,
+      "basis_points": 0
+    },
+    "by_element_kind": {},
+    "by_drop_reason": {}
+  },
+  "evidence_mix": {
+    "total": 7,
+    "static": 1,
+    "cited": 1,
+    "inferred": 2,
+    "observed": 3
+  },
+  "hygiene": {
+    "requeue_tasks": 0,
+    "pending": 0,
+    "claimed": 0,
+    "done": 0,
+    "excluded": 0,
+    "by_reason": {},
+    "hygiene_findings": 0,
+    "by_hygiene_finding": {}
+  },
+  "type_mismatches": {
+    "total": 0,
+    "by_schema": {},
+    "by_kind": {},
+    "examples": []
+  },
+  "semantic_findings": {
+    "total": 0,
+    "by_kind": {},
+    "by_task": {},
+    "examples": []
+  },
+  "completeness": {
+    "rows": [
+      {
+        "subject": "exclude:GET /operator",
+        "capability": "operation",
+        "status": "not_applicable",
+        "reason": "non-API route (route_service)",
+        "pointer": "/paths/GET ~1operator"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "handler_schema",
+        "status": "known",
+        "reason": "handler schema seeds recorded: 1",
+        "pointer": "/paths/GET ~1api~1runs"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "live_verification",
+        "status": "known",
+        "reason": "observed:2",
+        "pointer": "/paths/GET ~1api~1runs"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "operation",
+        "status": "known",
+        "pointer": "/paths/GET ~1api~1runs"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "path_parameters",
+        "status": "not_applicable",
+        "reason": "no path parameters",
+        "pointer": "/paths/GET ~1api~1runs/parameters"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "request_body",
+        "status": "not_applicable",
+        "reason": "GET has no request body",
+        "pointer": "/paths/GET ~1api~1runs/requestBody"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "response_schema",
+        "status": "known",
+        "pointer": "/paths/GET ~1api~1runs/responses"
+      },
+      {
+        "subject": "route:GET /api/runs",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no security hint or requirement",
+        "pointer": "/paths/GET ~1api~1runs/security"
+      },
+      {
+        "subject": "schema:RunSummary",
+        "capability": "fields",
+        "status": "known",
+        "pointer": "/components/schemas/RunSummary/properties"
+      },
+      {
+        "subject": "schema:RunSummary",
+        "capability": "referenced_by_routes",
+        "status": "known",
+        "reason": "referenced by a route",
+        "pointer": "/components/schemas/RunSummary"
+      },
+      {
+        "subject": "schema:RunSummary",
+        "capability": "schema",
+        "status": "known",
+        "pointer": "/components/schemas/RunSummary"
+      },
+      {
+        "subject": "workspace",
+        "capability": "adapter",
+        "status": "known",
+        "reason": "adapters: rust-axum"
+      }
+    ],
+    "by_status": {
+      "absent": 0,
+      "known": 8,
+      "not_applicable": 3,
+      "unknown": 1
+    },
+    "by_capability": {
+      "adapter": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "unspecified": 1
+        },
+        "by_reason": {}
+      },
+      "fields": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "observed": 1
+        },
+        "by_reason": {}
+      },
+      "handler_schema": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "unspecified": 1
+        },
+        "by_reason": {}
+      },
+      "live_verification": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "unspecified": 1
+        },
+        "by_reason": {}
+      },
+      "operation": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 1,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "cited": 1
+        },
+        "by_reason": {}
+      },
+      "path_parameters": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 1,
+        "denominator": 0,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {}
+      },
+      "referenced_by_routes": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "unspecified": 1
+        },
+        "by_reason": {}
+      },
+      "request_body": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 1,
+        "denominator": 0,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {}
+      },
+      "response_schema": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "observed": 1
+        },
+        "by_reason": {}
+      },
+      "schema": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "static": 1
+        },
+        "by_reason": {}
+      },
+      "security": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 1,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {
+          "no security hint or requirement": 1
+        }
+      }
+    },
+    "totals": {
+      "known": 8,
+      "absent": 0,
+      "unknown": 1,
+      "not_applicable": 3,
+      "denominator": 9,
+      "documented_basis_points": 8889,
+      "by_grade": {
+        "cited": 1,
+        "observed": 2,
+        "static": 1,
+        "unspecified": 4
+      },
+      "by_reason": {
+        "no security hint or requirement": 1
+      }
+    }
+  },
+  "probes": {
+    "runs": 2,
+    "finished": 2,
+    "unfinished": 0,
+    "entries": [
+      {
+        "id": 1,
+        "base_url": "http://127.0.0.1:18080",
+        "started_at": "2026-12-19T03:19:20Z",
+        "finished_at": "2026-12-19T03:19:20Z",
+        "summary": {
+          "all_statuses_matched": true,
+          "auth_configured": false,
+          "base_url": "http://127.0.0.1:18080",
+          "has_errors": false,
+          "steps": [
+            {
+              "error": null,
+              "expected_status": [
+                200
+              ],
+              "method": "GET",
+              "name": "get-api-runs",
+              "path_template": "/api/runs",
+              "response_content_type": "application/json",
+              "response_json_present": true,
+              "saved_variables": [
+                "run_id"
+              ],
+              "status": 200,
+              "status_matched": true,
+              "unauthenticated_status": null
+            }
+          ]
+        }
+      },
+      {
+        "id": 2,
+        "base_url": "http://127.0.0.1:18080",
+        "started_at": "2026-12-19T03:19:20Z",
+        "finished_at": "2026-12-19T03:19:20Z",
+        "summary": {
+          "all_statuses_matched": true,
+          "auth_configured": false,
+          "base_url": "http://127.0.0.1:18080",
+          "has_errors": false,
+          "steps": [
+            {
+              "error": null,
+              "expected_status": [
+                200
+              ],
+              "method": "GET",
+              "name": "get-api-runs",
+              "path_template": "/api/runs",
+              "response_content_type": "application/json",
+              "response_json_present": true,
+              "saved_variables": [
+                "run_id"
+              ],
+              "status": 200,
+              "status_matched": true,
+              "unauthenticated_status": null
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

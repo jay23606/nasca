@@ -1,0 +1,408 @@
+{
+  "schema_coverage": {
+    "total": 2,
+    "done": 2,
+    "pending": 0,
+    "claimed": 0,
+    "excluded": 0,
+    "reachable": 2,
+    "parked": 0,
+    "excluded_reasons": {}
+  },
+  "route_coverage": {
+    "total": 2,
+    "done": 2,
+    "pending": 0,
+    "claimed": 0,
+    "excluded": 0,
+    "excluded_reasons": {}
+  },
+  "drop_rate": {
+    "dropped": 2,
+    "kept": 14,
+    "proposed": 16,
+    "rate": {
+      "numerator": 2,
+      "denominator": 16,
+      "basis_points": 1250
+    },
+    "by_element_kind": {
+      "operation": 1,
+      "statusCode": 1
+    },
+    "by_drop_reason": {
+      "anchorMismatch": 1,
+      "snippetMismatch": 1
+    }
+  },
+  "evidence_mix": {
+    "total": 14,
+    "static": 4,
+    "cited": 6,
+    "inferred": 0,
+    "observed": 4
+  },
+  "hygiene": {
+    "requeue_tasks": 0,
+    "pending": 0,
+    "claimed": 0,
+    "done": 0,
+    "excluded": 0,
+    "by_reason": {},
+    "hygiene_findings": 0,
+    "by_hygiene_finding": {}
+  },
+  "type_mismatches": {
+    "total": 0,
+    "by_schema": {},
+    "by_kind": {},
+    "examples": []
+  },
+  "semantic_findings": {
+    "total": 0,
+    "by_kind": {},
+    "by_task": {},
+    "examples": []
+  },
+  "completeness": {
+    "rows": [
+      {
+        "subject": "route:GET /users/{id}",
+        "capability": "handler_schema",
+        "status": "known",
+        "reason": "handler schema seeds recorded: 1",
+        "pointer": "/paths/GET ~1users~1{id}"
+      },
+      {
+        "subject": "route:GET /users/{id}",
+        "capability": "live_verification",
+        "status": "known",
+        "reason": "observed:1",
+        "pointer": "/paths/GET ~1users~1{id}"
+      },
+      {
+        "subject": "route:GET /users/{id}",
+        "capability": "operation",
+        "status": "known",
+        "pointer": "/paths/GET ~1users~1{id}"
+      },
+      {
+        "subject": "route:GET /users/{id}",
+        "capability": "path_parameters",
+        "status": "known",
+        "pointer": "/paths/GET ~1users~1{id}/parameters"
+      },
+      {
+        "subject": "route:GET /users/{id}",
+        "capability": "request_body",
+        "status": "not_applicable",
+        "reason": "GET has no request body",
+        "pointer": "/paths/GET ~1users~1{id}/requestBody"
+      },
+      {
+        "subject": "route:GET /users/{id}",
+        "capability": "response_schema",
+        "status": "unknown",
+        "reason": "response issues: 404 without a body schema",
+        "pointer": "/paths/GET ~1users~1{id}/responses"
+      },
+      {
+        "subject": "route:GET /users/{id}",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no security hint or requirement",
+        "pointer": "/paths/GET ~1users~1{id}/security"
+      },
+      {
+        "subject": "route:POST /users",
+        "capability": "handler_schema",
+        "status": "known",
+        "reason": "handler schema seeds recorded: 2",
+        "pointer": "/paths/POST ~1users"
+      },
+      {
+        "subject": "route:POST /users",
+        "capability": "live_verification",
+        "status": "unknown",
+        "reason": "not covered by any probe run",
+        "pointer": "/paths/POST ~1users"
+      },
+      {
+        "subject": "route:POST /users",
+        "capability": "operation",
+        "status": "known",
+        "pointer": "/paths/POST ~1users"
+      },
+      {
+        "subject": "route:POST /users",
+        "capability": "path_parameters",
+        "status": "not_applicable",
+        "reason": "no path parameters",
+        "pointer": "/paths/POST ~1users/parameters"
+      },
+      {
+        "subject": "route:POST /users",
+        "capability": "request_body",
+        "status": "known",
+        "pointer": "/paths/POST ~1users/requestBody"
+      },
+      {
+        "subject": "route:POST /users",
+        "capability": "response_schema",
+        "status": "known",
+        "pointer": "/paths/POST ~1users/responses"
+      },
+      {
+        "subject": "route:POST /users",
+        "capability": "security",
+        "status": "unknown",
+        "reason": "no security hint or requirement",
+        "pointer": "/paths/POST ~1users/security"
+      },
+      {
+        "subject": "schema:CreateUser",
+        "capability": "fields",
+        "status": "known",
+        "pointer": "/components/schemas/CreateUser/properties"
+      },
+      {
+        "subject": "schema:CreateUser",
+        "capability": "referenced_by_routes",
+        "status": "known",
+        "reason": "referenced by a route",
+        "pointer": "/components/schemas/CreateUser"
+      },
+      {
+        "subject": "schema:CreateUser",
+        "capability": "schema",
+        "status": "known",
+        "pointer": "/components/schemas/CreateUser"
+      },
+      {
+        "subject": "schema:User",
+        "capability": "fields",
+        "status": "known",
+        "pointer": "/components/schemas/User/properties"
+      },
+      {
+        "subject": "schema:User",
+        "capability": "referenced_by_routes",
+        "status": "known",
+        "reason": "referenced by a route",
+        "pointer": "/components/schemas/User"
+      },
+      {
+        "subject": "schema:User",
+        "capability": "schema",
+        "status": "known",
+        "pointer": "/components/schemas/User"
+      },
+      {
+        "subject": "workspace",
+        "capability": "adapter",
+        "status": "known",
+        "reason": "adapters: rust-axum"
+      }
+    ],
+    "by_status": {
+      "absent": 0,
+      "known": 15,
+      "not_applicable": 2,
+      "unknown": 4
+    },
+    "by_capability": {
+      "adapter": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "unspecified": 1
+        },
+        "by_reason": {}
+      },
+      "fields": {
+        "known": 2,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 2,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "observed": 1,
+          "static": 1
+        },
+        "by_reason": {}
+      },
+      "handler_schema": {
+        "known": 2,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 2,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "unspecified": 2
+        },
+        "by_reason": {}
+      },
+      "live_verification": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 1,
+        "not_applicable": 0,
+        "denominator": 2,
+        "documented_basis_points": 5000,
+        "by_grade": {
+          "unspecified": 1
+        },
+        "by_reason": {
+          "not covered by any probe run": 1
+        }
+      },
+      "operation": {
+        "known": 2,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 2,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "cited": 2
+        },
+        "by_reason": {}
+      },
+      "path_parameters": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 1,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "cited": 1
+        },
+        "by_reason": {}
+      },
+      "referenced_by_routes": {
+        "known": 2,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 2,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "unspecified": 2
+        },
+        "by_reason": {}
+      },
+      "request_body": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 1,
+        "denominator": 1,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "cited": 1
+        },
+        "by_reason": {}
+      },
+      "response_schema": {
+        "known": 1,
+        "absent": 0,
+        "unknown": 1,
+        "not_applicable": 0,
+        "denominator": 2,
+        "documented_basis_points": 5000,
+        "by_grade": {
+          "cited": 1
+        },
+        "by_reason": {
+          "response issues: 404 without a body schema": 1
+        }
+      },
+      "schema": {
+        "known": 2,
+        "absent": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+        "denominator": 2,
+        "documented_basis_points": 10000,
+        "by_grade": {
+          "static": 2
+        },
+        "by_reason": {}
+      },
+      "security": {
+        "known": 0,
+        "absent": 0,
+        "unknown": 2,
+        "not_applicable": 0,
+        "denominator": 2,
+        "documented_basis_points": 0,
+        "by_grade": {},
+        "by_reason": {
+          "no security hint or requirement": 2
+        }
+      }
+    },
+    "totals": {
+      "known": 15,
+      "absent": 0,
+      "unknown": 4,
+      "not_applicable": 2,
+      "denominator": 19,
+      "documented_basis_points": 7895,
+      "by_grade": {
+        "cited": 5,
+        "observed": 1,
+        "static": 3,
+        "unspecified": 6
+      },
+      "by_reason": {
+        "no security hint or requirement": 2,
+        "not covered by any probe run": 1,
+        "response issues: 404 without a body schema": 1
+      }
+    }
+  },
+  "probes": {
+    "runs": 1,
+    "finished": 1,
+    "unfinished": 0,
+    "entries": [
+      {
+        "id": 1,
+        "base_url": "http://127.0.0.1:46369",
+        "started_at": "2026-12-19T03:19:45Z",
+        "finished_at": "2026-12-19T03:19:45Z",
+        "summary": {
+          "all_statuses_matched": true,
+          "auth_configured": false,
+          "base_url": "http://127.0.0.1:46369",
+          "has_errors": false,
+          "steps": [
+            {
+              "error": null,
+              "expected_status": [
+                200
+              ],
+              "method": "GET",
+              "name": "get-user",
+              "path_template": "/users/{id}",
+              "response_content_type": "application/json",
+              "response_json_present": true,
+              "saved_variables": [],
+              "status": 200,
+              "status_matched": true,
+              "unauthenticated_status": null
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

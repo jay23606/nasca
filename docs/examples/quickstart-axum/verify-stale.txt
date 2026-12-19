@@ -1,0 +1,7 @@
+checked elements: 7
+valid elements: 6
+stale citations: 1
+  schema:RunSummary requestField /components/schemas/RunSummary/properties/seed: snippetMismatch
+observed resets: 0
+requeued tasks: schema:RunSummary
+requeue tasks: requeue:RunSummary

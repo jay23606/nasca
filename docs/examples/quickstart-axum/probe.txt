@@ -1,0 +1,9 @@
+probe run: 1
+base url: http://127.0.0.1:18080
+steps: 1
+  - get-api-runs: GET /api/runs -> status 200 (matched)
+confirmed: 3
+mismatched: 0
+skipped: 0
+updates: applied=3 skipped=0
+requeues enqueued: 0

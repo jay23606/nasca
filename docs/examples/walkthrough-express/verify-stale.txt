@@ -1,0 +1,8 @@
+checked elements: 7
+valid elements: 5
+stale citations: 2
+  schema:AppDependencies requestField /components/schemas/AppDependencies: snippetMismatch
+  schema:AppDependencies requestField /components/schemas/AppDependencies/properties/products: snippetMismatch
+observed resets: 0
+requeued tasks: schema:AppDependencies
+requeue tasks: requeue:AppDependencies

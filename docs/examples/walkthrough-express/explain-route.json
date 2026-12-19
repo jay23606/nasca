@@ -1,0 +1,103 @@
+{
+  "target": "GET /products/:id",
+  "resolved": true,
+  "task": {
+    "task_id": "route:GET /products/:id",
+    "kind": "route",
+    "target_key": "GET /products/:id",
+    "status": "done",
+    "lease_ttl_secs": 300,
+    "discovery_source": "adapter_static",
+    "transport": "http",
+    "payload_kind": "route",
+    "verified_at": "2026-12-19T03:21:00Z",
+    "verified_commit": "657d83ba73e735e0abe7e417da1580fc66fd2e8f",
+    "nasca_version": "0.1.1",
+    "verification": "fresh",
+    "kept_elements": 4
+  },
+  "evidence": [
+    {
+      "task_id": "route:GET /products/:id",
+      "pointer": "/paths/GET ~1products~1:id",
+      "element_kind": "operation",
+      "grade": "cited",
+      "citation": {
+        "file": "src/products/product.routes.ts",
+        "start_line": 14,
+        "end_line": 14,
+        "snippet": "  router.get(\"/:id\", (req, res) => {"
+      },
+      "source_stage": "draft",
+      "observed_runs": [],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "route:GET /products/:id",
+      "pointer": "/paths/GET ~1products~1:id/parameters/0",
+      "element_kind": "param",
+      "grade": "cited",
+      "citation": {
+        "file": "src/products/product.routes.ts",
+        "start_line": 15,
+        "end_line": 15,
+        "snippet": "    res.json(products.get(req.params.id));"
+      },
+      "source_stage": "draft",
+      "observed_runs": [],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "route:GET /products/:id",
+      "pointer": "/paths/GET ~1products~1:id/responses/200",
+      "element_kind": "statusCode",
+      "grade": "observed:1",
+      "citation": {
+        "file": "src/products/product.routes.ts",
+        "start_line": 15,
+        "end_line": 15,
+        "snippet": "    res.json(products.get(req.params.id));"
+      },
+      "source_stage": "probe",
+      "observed_runs": [],
+      "verification": "fresh"
+    },
+    {
+      "task_id": "route:GET /products/:id",
+      "pointer": "/paths/GET ~1products~1:id/summary",
+      "element_kind": "description",
+      "grade": "inferred",
+      "source_stage": "inferred",
+      "observed_runs": [],
+      "verification": "fresh"
+    }
+  ],
+  "drops": [],
+  "findings": [],
+  "completeness": {
+    "subject": "route:GET /products/:id",
+    "capability": "handler_schema",
+    "status": "unknown",
+    "reason": "handler schema seeds unknown",
+    "pointer": "/paths/GET ~1products~1:id"
+  },
+  "requeue": {
+    "task_id": "requeue:GET /products/:id",
+    "status": "pending",
+    "reason": "undocumentedField",
+    "canonical_task_id": "route:GET /products/:id",
+    "pointer": "/paths/GET ~1products~1:id/responses/200/properties/createdAt",
+    "element_kind": "responseField",
+    "observed": "string",
+    "http_status": 200,
+    "chain": [
+      "requeue:GET /products/:id",
+      "route:GET /products/:id"
+    ]
+  },
+  "notes": [
+    "observed evidence for route:GET /products/:id cannot be attributed to a stored probe run",
+    "7 completeness rows match; showing route:GET /products/:id handler_schema",
+    "requeue requeue:GET /products/:id reopens route:GET /products/:id: claim it with `nasca next --kind requeue`"
+  ]
+}

@@ -12,6 +12,8 @@ const docsSource = join(repoRoot, 'docs');
 const contentDocs = join(siteRoot, 'src/content/docs');
 const schemasSource = join(repoRoot, 'schemas');
 const publicSchemas = join(siteRoot, 'public/schemas');
+const examplesSource = join(repoRoot, 'docs/examples');
+const publicExamples = join(siteRoot, 'public/examples');
 
 const pages = [
   'installation.mdx',
@@ -66,6 +68,12 @@ for (const name of schemas) {
   await cp(join(schemasSource, name), join(publicSchemas, name));
 }
 
+// Publish the captured example outputs at stable download URLs under
+// https://vimanam.dev/nasca/examples/ (site public assets keep the /nasca
+// base). docs/examples/ stays the single committed source.
+await rm(publicExamples, { recursive: true, force: true });
+await cp(examplesSource, publicExamples, { recursive: true });
+
 console.log(
-  `synced ${pages.length} docs pages, ${benchmarks.length} benchmark pages, ${releaseNotes.length} release notes, and ${schemas.length} schema documents`,
+  `synced ${pages.length} docs pages, ${benchmarks.length} benchmark pages, ${releaseNotes.length} release notes, ${schemas.length} schema documents, and docs/examples/`,
 );
