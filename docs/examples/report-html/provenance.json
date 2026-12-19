@@ -1,0 +1,30 @@
+{
+  "example": "report-html",
+  "title": "Self-contained HTML evidence explorer",
+  "description": "The issue #116 HTML explorer rendered from the bundled `nasca demo` workspace: summary dashboard, endpoint tree, filterable evidence table, completeness, findings, and requeues, with all CSS and JavaScript inlined and no network requests.",
+  "generated_at": "2026-12-19T17:49:19Z",
+  "nasca": {
+    "version": "0.3.0",
+    "binary": "target/debug/nasca",
+    "repo_commit": "bf407f6256531aefbfb86488efbfe39c30da8aeb"
+  },
+  "source": {
+    "kind": "bundled demo fixture workspace",
+    "path": "src/demo/fixture/repo",
+    "commit": "bf407f6256531aefbfb86488efbfe39c30da8aeb"
+  },
+  "commands": [
+    "TMPDIR=.scratch/tmp nasca demo --keep",
+    "cd <kept workspace>/repo",
+    "nasca report --html report.html"
+  ],
+  "notes": [
+    "report.html is one self-contained offline document: inline CSS and vanilla JavaScript, JSON data embedded in a script element, and no external assets or network requests.",
+    "The workspace pin shown in the explorer is this repository's commit because the demo workspace was created inside the nasca work tree.",
+    "Probe base URLs and timestamps are the demo's real loopback run values.",
+    "The example is the bundled demo workspace; the Kindread benchmark workspace with its submitted drafts was not retained, so its full report cannot be reproduced."
+  ],
+  "files": {
+    "report.html": "2cf3ebf288036fe88d6481b9086581eacfe58189e84df9fbffc11094db1a8470"
+  }
+}

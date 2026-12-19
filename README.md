@@ -257,6 +257,7 @@ nasca next --kind schema --batch 1   # prints a claim_id and self-contained sour
 nasca submit - --claim-id "$CLAIM_ID" < fragment.json
 nasca assemble                  # writes openapi.yaml + evidence.json
 nasca report                    # coverage, drop rate, evidence mix, hygiene, completeness, probes
+nasca report --html report.html # self-contained offline HTML evidence explorer
 nasca report --sarif report.sarif    # SARIF 2.1.0 findings for GitHub code scanning
 nasca policy check --policy nasca.toml   # gate CI on thresholds + a recorded baseline
 nasca changes --from origin/main --to HEAD   # evidence-aware contract diff between two revisions

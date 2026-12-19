@@ -1311,7 +1311,7 @@ fn route_identities_for_task(
 }
 
 /// Probe runs whose matched steps exercised one of `identities`.
-fn matching_probe_runs(
+pub(crate) fn matching_probe_runs(
     probe_runs: &[ProbeRun],
     identities: &[(String, String)],
 ) -> Vec<ObservedRun> {

@@ -1114,7 +1114,7 @@ Fields: `task_id`, uppercase `method`, `path`, `transport`,
 `discovery_source` (always `agent_registered`), and `status` (always
 `pending` on success).
 
-### `nasca report [--write-baseline [--policy PATH] [--baseline PATH]] [--sarif [PATH]]`
+### `nasca report [--write-baseline [--policy PATH] [--baseline PATH]] [--sarif [PATH]] [--html [PATH]]`
 
 Print the deterministic workspace scorecard from `.nasca/state.db`. With no
 flags it reads the store only. `--write-baseline` (issue #106) additionally
@@ -1122,6 +1122,27 @@ records the current metrics as the policy baseline after printing the report;
 the output payload is unchanged (the ordinary `Report`, also with `--json`),
 and the baseline path comes from `--baseline`, then `[policy].baseline` in the
 policy file (`--policy`, default `nasca.toml`), then `.nasca/baseline.json`.
+
+`--html [PATH]` (issue #116) writes the scorecard as one self-contained HTML
+evidence explorer to `PATH` (default `nasca-report.html`; `-` = stdout, which
+suppresses the ordinary report on stdout). The document inlines its CSS and
+vanilla JavaScript, embeds its data as JSON in a
+`<script type="application/json">` element (with `<`, `>`, and `&` escaped so
+no stored string can close the tag), and contains no external scripts,
+stylesheets, fonts, images, or network requests. It renders the summary
+dashboard, route/schema coverage, drop rate, evidence mix, dependencies, an
+endpoint tree, a filterable and sortable evidence table (by grade, element
+kind, task, status, and free-text path/pointer search) with per-element
+explain-style detail panels (task status and lease, stored citations and
+snippets, drops, findings, requeue chain, completeness row, probe runs, and
+`$ref` navigation), the completeness section, type/semantic findings,
+hygiene requeues, and probe runs. Every workspace string is treated as
+untrusted and escaped; the detail panel builds text nodes only. Output is
+deterministic for the same workspace (no generation timestamp or absolute
+path is embedded), so two runs are byte-identical. `--html -` cannot be
+combined with `--json` or `--sarif -`. A rendered example from the bundled
+demo workspace is published at
+[`examples/report-html/report.html`](https://vimanam.dev/nasca/examples/report-html/report.html).
 
 **Human output:**
 

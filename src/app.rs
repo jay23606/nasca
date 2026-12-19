@@ -50,6 +50,7 @@ use crate::core::path_template::{
     ConstraintKind, PathTemplate, is_plausible_regex, normalize_path_template,
 };
 use crate::explain::{ExplainInputs, ExplainQuery, Explanation};
+use crate::explorer::ExplorerData;
 use crate::io::citation_reader::{
     AnchorRules, AnchorTarget, CitationError, CitationReader, DependencyOutcome,
     DependencyStaleReason, DroppedElement, ElementRequest, ElementResult, VerifiedElement,
@@ -4725,6 +4726,29 @@ impl App {
             completeness,
             probes,
         })
+    }
+
+    /// Build the self-contained HTML evidence explorer data (issue #116).
+    ///
+    /// Reads `state.db` only: the stored tasks, verified fragments and their
+    /// kept-element evidence, the append-only drops log, probe runs, and
+    /// workspace metadata. The result is deterministic for identical stored
+    /// state: no timestamp or absolute path is added.
+    pub fn evidence_explorer(&self, report: &Report) -> Result<ExplorerData, AppError> {
+        let store = self.require_store()?;
+        let tasks = store.list_tasks(None, None)?;
+        let drops = store.list_drops()?;
+        let fragments = store.list_verified_fragments()?;
+        let probe_runs = store.list_probe_runs()?;
+        let meta = store.get_meta()?;
+        Ok(crate::explorer::build(
+            report,
+            &tasks,
+            &drops,
+            &fragments,
+            &probe_runs,
+            meta.as_ref(),
+        ))
     }
 
     /// Build the SARIF findings for the workspace report (issue #111).

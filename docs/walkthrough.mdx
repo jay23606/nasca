@@ -422,8 +422,14 @@ hygiene: requeue=1 pending=1 claimed=0 done=0 excluded=0 findings=1
 ...
 ```
 
-There is no separate HTML report artifact in the current binary: the text
-report (or its `--json` form) is the report. The documentation site's
+There is no separate HTML report artifact in the current binary's default
+output: the text report (or its `--json` form) is the report. `nasca report
+--html report.html` (issue #116) additionally writes one self-contained HTML
+evidence explorer: the same scorecard plus a filterable evidence table,
+endpoint tree, completeness, findings, requeues, probes, and explain-style
+detail panels, with all CSS and JavaScript inlined and no network requests.
+Only `nasca report --html -` suppresses the ordinary report, because the HTML
+then owns stdout. The documentation site's
 [benchmark dashboard](./benchmarks/index.mdx) is the HTML rendering of the
 published benchmark reports.
 

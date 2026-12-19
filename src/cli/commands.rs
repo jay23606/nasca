@@ -20,7 +20,7 @@
 //! - `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]`
 //! - `nasca check [--spec PATH] [--vimanam PATH] [--sarif [PATH]]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
-//! - `nasca report [--write-baseline] [--policy PATH] [--baseline PATH] [--sarif [PATH]]`
+//! - `nasca report [--write-baseline] [--policy PATH] [--baseline PATH] [--sarif [PATH]] [--html [PATH]]`
 //! - `nasca policy check|show|baseline` (`check`/`baseline` take
 //!   `[--policy PATH] [--baseline PATH]`; `check` also takes `[--sarif [PATH]]`;
 //!   `show` takes `[--policy PATH]`)
@@ -563,7 +563,7 @@ pub struct RegisterRouteArgs {
     pub transport: TransportArg,
 }
 
-/// Arguments for `nasca report [--write-baseline] [--policy PATH] [--baseline PATH]`.
+/// Arguments for `nasca report [--write-baseline] [--policy PATH] [--baseline PATH] [--sarif [PATH]] [--html [PATH]]`.
 #[derive(Debug, Args)]
 pub struct ReportArgs {
     /// Record the current metrics as the policy baseline after printing the
@@ -593,6 +593,19 @@ pub struct ReportArgs {
         default_missing_value = "-"
     )]
     pub sarif: Option<PathBuf>,
+
+    /// Write the self-contained HTML evidence explorer to PATH (default:
+    /// `nasca-report.html`; `-` = stdout, which suppresses the ordinary
+    /// report on stdout). The file inlines all CSS and JavaScript, embeds its
+    /// data as JSON, and makes no network requests. `-` cannot be combined
+    /// with `--json` or `--sarif -`.
+    #[arg(
+        long = "html",
+        value_name = "PATH",
+        num_args = 0..=1,
+        default_missing_value = "nasca-report.html"
+    )]
+    pub html: Option<PathBuf>,
 }
 
 /// Arguments for `nasca policy <check|show|baseline>`.
@@ -1180,10 +1193,12 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
         Command::Report(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
             validate_sarif_stdout(args.sarif.as_deref(), json)?;
+            validate_html_stdout(args.html.as_deref(), args.sarif.as_deref(), json)?;
             let app = App::open(&repo)?;
             let report = app.report()?;
             let sarif_stdout = sarif_writes_stdout(args.sarif.as_deref());
-            if !sarif_stdout {
+            let html_stdout = html_writes_stdout(args.html.as_deref());
+            if !sarif_stdout && !html_stdout {
                 if json {
                     print_json(&report)?;
                 } else {
@@ -1228,6 +1243,16 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 );
                 write_sarif(&findings, &repo, sarif, json)?;
             }
+            if let Some(html) = &args.html {
+                let explorer = app.evidence_explorer(&report)?;
+                let rendered = crate::explorer::render_html(&explorer, &report).map_err(|err| {
+                    CliError::new(
+                        "internal_error",
+                        format!("failed to render HTML report: {err}"),
+                    )
+                })?;
+                write_html(&rendered, &repo, html)?;
+            }
             if args.write_baseline {
                 let (policy, _) = PolicyConfig::load_optional(&repo, args.policy.as_deref())
                     .map_err(policy_cli_error)?;
@@ -1243,7 +1268,7 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     metrics,
                 );
                 baseline.write(&location.path).map_err(policy_cli_error)?;
-                if !json && !sarif_stdout {
+                if !json && !sarif_stdout && !html_stdout {
                     write_stdout(&format!("baseline written: {}\n", location.path.display()))?;
                 }
             }
@@ -1646,6 +1671,34 @@ fn sarif_writes_stdout(path: Option<&Path>) -> bool {
     path == Some(Path::new("-"))
 }
 
+fn html_writes_stdout(path: Option<&Path>) -> bool {
+    path == Some(Path::new("-"))
+}
+
+/// Reject `--html -` combined with another stdout owner.
+fn validate_html_stdout(
+    html: Option<&Path>,
+    sarif: Option<&Path>,
+    json: bool,
+) -> Result<(), CliError> {
+    if !html_writes_stdout(html) {
+        return Ok(());
+    }
+    if json {
+        return Err(CliError::new(
+            "invalid_arguments",
+            "--json and --html - both write to stdout; pass an HTML file path instead",
+        ));
+    }
+    if sarif_writes_stdout(sarif) {
+        return Err(CliError::new(
+            "invalid_arguments",
+            "--sarif - and --html - both write to stdout; pass one of them a file path",
+        ));
+    }
+    Ok(())
+}
+
 /// Reject `--sarif -` combined with `--json`: both would own stdout.
 fn validate_sarif_stdout(path: Option<&Path>, json: bool) -> Result<(), CliError> {
     if sarif_writes_stdout(path) && json {
@@ -1671,6 +1724,29 @@ fn write_sarif(
     let rendered = log.to_json_pretty()?;
     if path == Path::new("-") {
         return write_stdout(&rendered);
+    }
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        repo.join(path)
+    };
+    if let Some(parent) = resolved.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&resolved, rendered).map_err(|err| {
+        CliError::new(
+            "io_error",
+            format!("failed to write {}: {err}", resolved.display()),
+        )
+    })
+}
+
+/// Write the rendered explorer to `path` (`-` = stdout).
+///
+/// Relative paths resolve against the repository root, matching `--sarif`.
+fn write_html(rendered: &str, repo: &Path, path: &Path) -> Result<(), CliError> {
+    if html_writes_stdout(Some(path)) {
+        return write_stdout(rendered);
     }
     let resolved = if path.is_absolute() {
         path.to_path_buf()

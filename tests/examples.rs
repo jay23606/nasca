@@ -209,6 +209,20 @@ fn examples_parse_and_provenance_matches() {
                         .unwrap_or_else(|error| panic!("{name}: {relative} is not TOML: {error}"));
                 }
                 Some("md") | Some("txt") => {}
+                Some("html") => {
+                    let text = std::str::from_utf8(&bytes)
+                        .unwrap_or_else(|error| panic!("{name}: {relative} is not UTF-8: {error}"));
+                    assert!(
+                        text.starts_with("<!DOCTYPE html>"),
+                        "{name}: {relative} is not an HTML document"
+                    );
+                    for forbidden in ["<script src", "<link ", "@import", "url(http"] {
+                        assert!(
+                            !text.contains(forbidden),
+                            "{name}: {relative} is not self-contained ({forbidden:?})"
+                        );
+                    }
+                }
                 other => panic!("{name}: unclassified artifact {relative} ({other:?})"),
             }
             on_disk.insert(relative, sha256_hex(&bytes));

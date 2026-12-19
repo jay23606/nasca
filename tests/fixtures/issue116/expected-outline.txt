@@ -1,0 +1,18 @@
+sections:summary,coverage,evidence,detail,tree,completeness,findings,hygiene,probes
+columns:Pointer,Grade,Kind,Citation,Task,Status,Details
+row:kept|cited|/paths/GET ~1api~1runs|operation|route:GET /api/runs|claimed|src/server.rs:11-11
+row:kept|observed:2|/paths/GET ~1api~1runs/responses/200|statusCode|route:GET /api/runs|claimed|src/server.rs:19-19
+row:kept|cited|/paths/GET ~1api~1runs/responses/400|statusCode|route:GET /api/runs|claimed|src/server.rs:16-16
+row:dropped|dropped|/paths/GET ~1api~1runs/responses/400/properties/ghost|responseField|route:GET /api/runs|dropped|src/server.rs:18-18
+row:kept|static|/components/schemas/RunSummary|requestField|schema:RunSummary|claimed|src/server.rs:5-5
+row:kept|inferred|/components/schemas/RunSummary/description|description|schema:RunSummary|claimed|-
+row:dropped|dropped|/components/schemas/RunSummary/properties/evil<img src=x onerror=alert(1)>|requestField|schema:RunSummary|dropped|src/server.rs:6-6
+row:dropped|dropped|/components/schemas/RunSummary/properties/ghost|requestField|schema:RunSummary|dropped|src/<script>alert(1)</script>.rs:1-1
+row:kept|observed:1|/components/schemas/RunSummary/properties/id|requestField|schema:RunSummary|claimed|src/server.rs:6-6
+row:kept|static|/components/schemas/RunSummary/properties/seed|requestField|schema:RunSummary|claimed|src/server.rs:7-7
+facet.grades:cited=2,dropped=3,inferred=1,observed=2,static=2
+facet.kinds:description=1,operation=1,requestField=5,responseField=1,statusCode=2
+facet.statuses:claimed=7,dropped=3
+task:schema:RunSummary|schema|claimed|kept=4|dropped=2|grades=inferred=1,observed=1,static=2
+task:route:GET /api/runs|route|claimed|kept=3|dropped=1|grades=cited=2,observed=1
+task:requeue:RunSummary|requeue|pending|kept=0|dropped=0|grades=

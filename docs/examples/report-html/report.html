@@ -1,0 +1,1009 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Nasca evidence explorer</title>
+<style>
+
+:root {
+  color-scheme: light dark;
+  --bg: #fbfbf8;
+  --surface: #ffffff;
+  --surface-2: #f1f0ea;
+  --fg: #1d1d1b;
+  --muted: #65655d;
+  --border: #d8d6cc;
+  --accent: #2f6f4f;
+  --accent-2: #1f5d8a;
+  --radius: 10px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --ok-bg: #e5f3eb; --ok-fg: #1d5535; --ok-border: #8dbfa3;
+  --info-bg: #e6eff8; --info-fg: #1b4a72; --info-border: #92b6d8;
+  --warn-bg: #fbf0d9; --warn-fg: #6b4a05; --warn-border: #d6b36a;
+  --note-bg: #efe9f7; --note-fg: #4a3268; --note-border: #b6a3d4;
+  --bad-bg: #fbe7e7; --bad-fg: #7c2222; --bad-border: #d69b9b;
+  --neutral-bg: #eeeeea; --neutral-fg: #4c4c45; --neutral-border: #bdbcb2;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141412;
+    --surface: #1c1c19;
+    --surface-2: #262622;
+    --fg: #ecebe3;
+    --muted: #a5a49b;
+    --border: #3a3a33;
+    --accent: #7cc39d;
+    --accent-2: #8fc0e4;
+    --ok-bg: #173226; --ok-fg: #a9e2c1; --ok-border: #356b4d;
+    --info-bg: #172b3d; --info-fg: #a9cbe8; --info-border: #335673;
+    --warn-bg: #33270f; --warn-fg: #e9c684; --warn-border: #6f5726;
+    --note-bg: #271f33; --note-fg: #cdb9e8; --note-border: #55406f;
+    --bad-bg: #351a1a; --bad-fg: #eda2a2; --bad-border: #713838;
+    --neutral-bg: #2a2a25; --neutral-fg: #c9c8bf; --neutral-border: #4c4b42;
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  line-height: 1.5;
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+a { color: var(--accent-2); }
+code, .mono, pre { font-family: var(--mono); }
+code { font-size: .88em; overflow-wrap: anywhere; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+[hidden] { display: none !important; }
+.skip-link {
+  position: absolute; left: -999px; top: 0; padding: .5rem .8rem;
+  background: var(--surface); border: 1px solid var(--accent); z-index: 10;
+}
+.skip-link:focus { left: .5rem; top: .5rem; }
+.wrap { max-width: 118ch; margin: 0 auto; padding: 0 1rem; }
+header {
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(180deg, var(--surface-2), var(--bg));
+  padding: 1.2rem 0 .8rem;
+}
+.brand h1 { margin: .15rem 0 .3rem; font-size: clamp(1.7rem, 4vw, 2.5rem); letter-spacing: -.02em; }
+.eyebrow { margin: 0; text-transform: uppercase; letter-spacing: .14em; font-size: .72rem; color: var(--muted); }
+.lede { max-width: 78ch; color: var(--muted); margin: .2rem 0 .8rem; }
+.workspace {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: .4rem .9rem; margin: .6rem 0; padding: .6rem 0;
+  border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+}
+.workspace div { min-width: 0; }
+.workspace dt { font-size: .72rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.workspace dd { margin: 0; overflow-wrap: anywhere; }
+nav[aria-label="Report sections"] ul { display: flex; flex-wrap: wrap; gap: .35rem; list-style: none; padding: 0; margin: .5rem 0 0; }
+nav[aria-label="Report sections"] a {
+  display: inline-block; padding: .15rem .55rem; border: 1px solid var(--border);
+  border-radius: 999px; text-decoration: none; font-size: .82rem; color: var(--fg);
+}
+nav[aria-label="Report sections"] a:hover { border-color: var(--accent); }
+main { max-width: 118ch; margin: 0 auto; padding: 1rem; }
+.panel { margin: 2rem 0; }
+h2 { font-size: 1.35rem; margin: 0 0 .6rem; padding-bottom: .3rem; border-bottom: 1px solid var(--border); }
+h3 { font-size: 1rem; margin: .2rem 0 .5rem; }
+.cards {
+  list-style: none; padding: 0; margin: 1rem 0;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .7rem;
+}
+.card a {
+  display: flex; flex-direction: column; gap: .15rem; height: 100%;
+  padding: .75rem .9rem; text-decoration: none; color: inherit;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.card a:hover { border-color: var(--accent); }
+.card-label { font-size: .72rem; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.card-value { font-size: 1.5rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.card-detail { font-size: .8rem; color: var(--muted); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); gap: .8rem; }
+.subpanel {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: .7rem .9rem; min-width: 0;
+}
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); margin: .4rem 0; }
+table { border-collapse: collapse; width: 100%; font-size: .87rem; }
+caption { text-align: left; padding: .55rem .7rem; color: var(--muted); }
+th, td { padding: .38rem .55rem; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+thead th { position: sticky; top: 0; background: var(--surface-2); z-index: 1; white-space: nowrap; }
+tbody tr:last-child th, tbody tr:last-child td { border-bottom: 0; }
+tbody tr:nth-child(even) { background: color-mix(in srgb, var(--surface-2) 55%, transparent); }
+table.kv th[scope="row"] { font-weight: 500; }
+th button { all: unset; cursor: pointer; font-weight: 650; }
+th button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+th[aria-sort="ascending"] button::after { content: " \25B2"; font-size: .68em; }
+th[aria-sort="descending"] button::after { content: " \25BC"; font-size: .68em; }
+.badge {
+  display: inline-block; padding: .02rem .45rem; border-radius: 999px;
+  border: 1px solid var(--neutral-border); background: var(--neutral-bg); color: var(--neutral-fg);
+  font-size: .74rem; font-weight: 600; white-space: nowrap;
+}
+.grade-static { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-border); }
+.grade-cited { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-border); }
+.grade-inferred { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-border); }
+.grade-observed { background: var(--note-bg); color: var(--note-fg); border-color: var(--note-border); }
+.grade-dropped, .status-dropped { background: var(--bad-bg); color: var(--bad-fg); border-color: var(--bad-border); }
+.grade-unknown { background: var(--neutral-bg); color: var(--neutral-fg); }
+.status-done, .status-known { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-border); }
+.status-claimed, .status-unknown { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-border); }
+.status-pending, .status-absent { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-border); }
+.status-excluded, .status-not-applicable { background: var(--neutral-bg); color: var(--neutral-fg); }
+.toolbar {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: .55rem; align-items: end; margin: 1rem 0 .4rem;
+}
+.field { display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
+.field label, .field .label { font-size: .76rem; color: var(--muted); }
+input, select, button { font: inherit; }
+input, select {
+  width: 100%; padding: .38rem .5rem; color: var(--fg);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+}
+button { cursor: pointer; }
+button.secondary {
+  padding: .4rem .65rem; color: var(--fg); background: var(--surface-2);
+  border: 1px solid var(--border); border-radius: 6px;
+}
+button.secondary:hover { border-color: var(--accent); }
+button.linkish {
+  all: unset; color: var(--accent-2); text-decoration: underline;
+  cursor: pointer; font-size: .84rem;
+}
+button.linkish:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.detail {
+  margin-top: 1rem; padding: 1rem; background: var(--surface);
+  border: 1px solid var(--accent); border-radius: var(--radius);
+}
+.detail-head { display: flex; justify-content: space-between; align-items: start; gap: 1rem; }
+.detail h2 { border: 0; margin: 0; font-size: 1.1rem; overflow-wrap: anywhere; }
+.detail h3 { margin: 1rem 0 .3rem; font-size: .95rem; }
+.detail dl { display: grid; grid-template-columns: max-content 1fr; gap: .15rem .8rem; margin: .3rem 0; }
+.detail dt { color: var(--muted); font-size: .8rem; }
+.detail dd { margin: 0; overflow-wrap: anywhere; }
+.detail details { border-left: 2px solid var(--border); padding-left: .6rem; margin: .4rem 0; }
+.detail summary { cursor: pointer; }
+.detail-item > summary { display: flex; flex-wrap: wrap; gap: .3rem; align-items: center; }
+pre {
+  margin: .3rem 0; padding: .5rem .65rem; overflow: auto;
+  background: var(--surface-2); border-radius: 6px; font-size: .8rem;
+}
+.muted { color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: .3rem; list-style: none; padding: 0; margin: .3rem 0; }
+.tree { padding-left: .75rem; }
+.tree-kind, .tree-task { margin: .25rem 0; }
+.tree summary { padding: .15rem 0; }
+.tree-kind > summary { font-weight: 650; }
+.tree-kind { border-left: 3px solid var(--accent); padding-left: .6rem; }
+.tree-task { border-left: 2px solid var(--border); padding-left: .6rem; }
+.task-id { font-family: var(--mono); font-size: .86rem; overflow-wrap: anywhere; }
+.tree-body { padding: .2rem 0 .4rem .8rem; }
+footer { border-top: 1px solid var(--border); margin-top: 2rem; padding: 1rem 0 2rem; color: var(--muted); font-size: .86rem; }
+@media (max-width: 700px) {
+  .toolbar { grid-template-columns: 1fr; }
+  .detail dl { grid-template-columns: 1fr; }
+  th, td { padding: .32rem .4rem; }
+  main { padding: .6rem; }
+}
+@media print {
+  .toolbar, .skip-link, .detail button, nav[aria-label="Report sections"] { display: none; }
+  body { background: #fff; color: #000; }
+  .table-wrap { overflow: visible; }
+  details { display: block; }
+  .card a, .subpanel, .detail { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header>
+<div class="wrap">
+<div class="brand">
+<p class="eyebrow">nasca report</p>
+<h1>Evidence explorer</h1>
+<p class="lede">A self-contained, offline view of the workspace scorecard, kept and dropped evidence, `$ref` edges, completeness, findings, requeues, and probe runs. Nothing here is fetched from the network.</p>
+</div>
+<dl class="workspace">
+<div><dt>Git pin</dt><dd><code>bf407f6256531aefbfb86488efbfe39c30da8aeb</code></dd></div>
+<div><dt>Adapters</dt><dd>rust-axum</dd></div>
+<div><dt>Evidence rows</dt><dd>16</dd></div>
+<div><dt>Tasks</dt><dd>4</dd></div>
+</dl>
+<nav aria-label="Report sections"><ul><li><a href="#summary">Summary</a></li><li><a href="#coverage">Coverage</a></li><li><a href="#evidence">Evidence</a></li><li><a href="#tree">Endpoint tree</a></li><li><a href="#completeness">Completeness</a></li><li><a href="#findings">Findings</a></li><li><a href="#hygiene">Hygiene</a></li><li><a href="#probes">Probes</a></li></ul></nav>
+</div>
+</header>
+<main id="main">
+<section id="summary" class="panel" aria-labelledby="summary-title">
+<h2 id="summary-title">Summary</h2>
+<ul class="cards">
+<li class="card"><a href="#coverage"><span class="card-label">Route coverage</span><span class="card-value">2/2</span><span class="card-detail">100.00% documented · 0 pending · 0 claimed · 0 excluded</span></a></li>
+<li class="card"><a href="#coverage"><span class="card-label">Schema coverage</span><span class="card-value">2/2</span><span class="card-detail">100.00% documented · 2 reachable · 0 parked</span></a></li>
+<li class="card"><a href="#coverage"><span class="card-label">Drop rate</span><span class="card-value">2/16</span><span class="card-detail">12.50% dropped · 14 kept</span></a></li>
+<li class="card"><a href="#coverage"><span class="card-label">Evidence mix</span><span class="card-value">14</span><span class="card-detail">static 4 · cited 6 · inferred 0 · observed 4</span></a></li>
+<li class="card"><a href="#completeness"><span class="card-label">Completeness</span><span class="card-value">15/19</span><span class="card-detail">78.95% documented · 4 unknown · 0 absent · 2 n/a</span></a></li>
+<li class="card"><a href="#findings"><span class="card-label">Findings</span><span class="card-value">0</span><span class="card-detail">0 type mismatch · 0 semantic</span></a></li>
+<li class="card"><a href="#hygiene"><span class="card-label">Hygiene requeues</span><span class="card-value">0</span><span class="card-detail">0 pending · 0 claimed · 0 findings</span></a></li>
+<li class="card"><a href="#probes"><span class="card-label">Probe runs</span><span class="card-value">1</span><span class="card-detail">1 finished · 0 unfinished</span></a></li>
+<li class="card"><a href="#coverage"><span class="card-label">Dependency elements</span><span class="card-value">14</span><span class="card-detail">5 with · 7 none · 2 unknown · 31 dependencies</span></a></li>
+</ul>
+<p class="muted">14 kept and 2 dropped elements are listed in the <a href="#evidence">evidence table</a>; 4 tasks are grouped in the <a href="#tree">endpoint tree</a>.</p>
+</section>
+<section id="coverage" class="panel" aria-labelledby="coverage-title">
+<h2 id="coverage-title">Coverage and evidence mix</h2>
+<div class="grid">
+<div class="subpanel"><h3>Route coverage</h3><table class="kv"><caption>Route tasks by lifecycle status</caption><thead><tr><th scope="col">Metric</th><th scope="col">Value</th></tr></thead><tbody><tr><th scope="row">Total</th><td>2</td></tr><tr><th scope="row">Done</th><td>2</td></tr><tr><th scope="row">Pending</th><td>0</td></tr><tr><th scope="row">Claimed</th><td>0</td></tr><tr><th scope="row">Excluded</th><td>0</td></tr></tbody></table><table class="kv"><caption>Excluded by reason</caption><thead><tr><th scope="col">Value</th><th scope="col">Count</th></tr></thead><tbody><tr><td colspan="2" class="muted">(none)</td></tr></tbody></table></div>
+<div class="subpanel"><h3>Schema coverage</h3><table class="kv"><caption>Schema tasks by lifecycle status</caption><thead><tr><th scope="col">Metric</th><th scope="col">Value</th></tr></thead><tbody><tr><th scope="row">Total</th><td>2</td></tr><tr><th scope="row">Done</th><td>2</td></tr><tr><th scope="row">Pending</th><td>0</td></tr><tr><th scope="row">Claimed</th><td>0</td></tr><tr><th scope="row">Excluded</th><td>0</td></tr><tr><th scope="row">Reachable</th><td>2</td></tr><tr><th scope="row">Parked</th><td>0</td></tr></tbody></table><table class="kv"><caption>Excluded by reason</caption><thead><tr><th scope="col">Value</th><th scope="col">Count</th></tr></thead><tbody><tr><td colspan="2" class="muted">(none)</td></tr></tbody></table></div>
+<div class="subpanel"><h3>Drop rate</h3><table class="kv"><caption>Citation-gate drops</caption><thead><tr><th scope="col">Metric</th><th scope="col">Value</th></tr></thead><tbody><tr><th scope="row">Dropped</th><td>2</td></tr><tr><th scope="row">Kept</th><td>14</td></tr><tr><th scope="row">Proposed</th><td>16</td></tr><tr><th scope="row">Rate</th><td>2/16 (1250 basis points, 12.50%)</td></tr></tbody></table><table class="kv"><caption>By element kind</caption><thead><tr><th scope="col">Value</th><th scope="col">Count</th></tr></thead><tbody><tr><th scope="row">operation</th><td>1</td></tr><tr><th scope="row">statusCode</th><td>1</td></tr></tbody></table><table class="kv"><caption>By drop reason</caption><thead><tr><th scope="col">Value</th><th scope="col">Count</th></tr></thead><tbody><tr><th scope="row">anchorMismatch</th><td>1</td></tr><tr><th scope="row">snippetMismatch</th><td>1</td></tr></tbody></table></div>
+<div class="subpanel"><h3>Evidence mix</h3><table class="kv"><caption>Kept elements by evidence grade</caption><thead><tr><th scope="col">Grade</th><th scope="col">Count</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row">static</th><td>4</td><td>28.57%</td></tr><tr><th scope="row">cited</th><td>6</td><td>42.86%</td></tr><tr><th scope="row">inferred</th><td>0</td><td>0.00%</td></tr><tr><th scope="row">observed</th><td>4</td><td>28.57%</td></tr><tr><th scope="row">total</th><td>14</td><td>100.00%</td></tr></tbody></table></div>
+<div class="subpanel"><h3>Dependencies</h3><table class="kv"><caption>Declared dependency evidence (issue #103)</caption><thead><tr><th scope="col">Metric</th><th scope="col">Value</th></tr></thead><tbody><tr><th scope="row">Elements</th><td>14</td></tr><tr><th scope="row">With dependencies</th><td>5</td></tr><tr><th scope="row">Without dependencies</th><td>7</td></tr><tr><th scope="row">Unknown (empty is not proof of none)</th><td>2</td></tr><tr><th scope="row">Partial (status unknown)</th><td>0</td></tr><tr><th scope="row">Total dependencies</th><td>31</td></tr></tbody></table><table class="kv"><caption>By kind</caption><thead><tr><th scope="col">Value</th><th scope="col">Count</th></tr></thead><tbody><tr><th scope="row">helper</th><td>2</td></tr><tr><th scope="row">schema_ref</th><td>8</td></tr><tr><th scope="row">type_definition</th><td>21</td></tr></tbody></table></div>
+</div>
+</section>
+<section id="evidence" class="panel" aria-labelledby="evidence-title">
+<h2 id="evidence-title">Evidence</h2>
+<p>One row per kept or dropped element. Filters and column sorting are progressive enhancements; the table is complete without JavaScript.</p>
+<noscript><p class="muted">JavaScript is disabled: filters, sorting, and the detail panel are unavailable, but every row is still listed below.</p></noscript>
+<div class="toolbar">
+<div class="field"><label for="filter-search">Search</label><input id="filter-search" type="search" placeholder="pointer, file, task, reason"></div>
+<div class="field"><label for="filter-path">Path</label><input id="filter-path" type="search" placeholder="pointer or cited file path"></div>
+<div class="field"><label for="filter-grade">Grade</label><select id="filter-grade"><option value="">All grades</option><option value="static">static (4)</option><option value="cited">cited (6)</option><option value="inferred">inferred (0)</option><option value="observed">observed (4)</option><option value="dropped">dropped (2)</option></select></div>
+<div class="field"><label for="filter-kind">Kind</label><select id="filter-kind"><option value="">All kinds</option><option value="operation">operation (3)</option><option value="param">param (1)</option><option value="requestField">requestField (8)</option><option value="statusCode">statusCode (4)</option></select></div>
+<div class="field"><label for="filter-task">Task</label><select id="filter-task"><option value="">All tasks</option><option value="route:GET /users/{id}">route:GET /users/{id} (5)</option><option value="route:POST /users">route:POST /users (4)</option><option value="schema:CreateUser">schema:CreateUser (3)</option><option value="schema:User">schema:User (4)</option></select></div>
+<div class="field"><label for="filter-status">Status</label><select id="filter-status"><option value="">All statuses</option><option value="done">done (14)</option><option value="claimed">claimed (0)</option><option value="pending">pending (0)</option><option value="excluded">excluded (0)</option><option value="dropped">dropped (2)</option></select></div>
+<div class="field"><span class="label">&nbsp;</span><button type="button" id="filter-reset" class="secondary">Reset filters</button></div>
+</div>
+<p id="evidence-count" role="status" aria-live="polite">16 of 16 evidence rows shown</p>
+<div class="table-wrap">
+<table id="evidence-table" class="evidence">
+<caption>Evidence elements: 14 kept, 2 dropped. Select a column header to sort, or use the filters above.</caption>
+<thead><tr><th scope="col" data-sort="pointer" aria-sort="none"><button type="button">Pointer</button></th><th scope="col" data-sort="grade" aria-sort="none"><button type="button">Grade</button></th><th scope="col" data-sort="kind" aria-sort="none"><button type="button">Kind</button></th><th scope="col" data-sort="citation" aria-sort="none"><button type="button">Citation</button></th><th scope="col" data-sort="task" aria-sort="none"><button type="button">Task</button></th><th scope="col" data-sort="status" aria-sort="none"><button type="button">Status</button></th><th scope="col"><span class="muted">Details</span></th></tr></thead>
+<tbody>
+<tr id="row-r0" data-row="r0" data-task="route:GET /users/{id}" data-pointer="/paths/GET ~1users~1{id}" data-grade="dropped" data-evidence="dropped" data-kind="operation" data-status="dropped" data-citation="src/main.rs:18-18" data-drop-reason="snippetMismatch" data-search="/paths/get ~1users~1{id} route:get /users/{id} get /users/{id} operation dropped dropped snippetmismatch src/main.rs " data-sort-pointer="/paths/get ~1users~1{id}" data-sort-grade="4-dropped" data-sort-kind="operation" data-sort-citation="src/main.rs-0000000018" data-sort-task="route:get /users/{id}" data-sort-status="4-dropped" data-order="0">
+<td><code>/paths/GET ~1users~1{id}</code></td>
+<td><span class="badge grade-dropped">dropped</span></td>
+<td>operation</td>
+<td><span class="mono">src/main.rs:18-18</span></td>
+<td><code>route:GET /users/{id}</code></td>
+<td><span class="badge status-dropped">dropped</span> <span class="muted">snippetMismatch</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r0" aria-label="Show details for /paths/GET ~1users~1{id}">Details</button></td>
+</tr>
+<tr id="row-r1" data-row="r1" data-task="route:GET /users/{id}" data-pointer="/paths/GET ~1users~1{id}" data-grade="cited" data-evidence="cited" data-kind="operation" data-status="done" data-citation="src/main.rs:18-18" data-drop-reason="" data-search="/paths/get ~1users~1{id} route:get /users/{id} get /users/{id} operation cited done  src/main.rs " data-sort-pointer="/paths/get ~1users~1{id}" data-sort-grade="1-cited" data-sort-kind="operation" data-sort-citation="src/main.rs-0000000018" data-sort-task="route:get /users/{id}" data-sort-status="0-done" data-order="1">
+<td><code>/paths/GET ~1users~1{id}</code></td>
+<td><span class="badge grade-cited">cited</span></td>
+<td>operation</td>
+<td><span class="mono">src/main.rs:18-18</span></td>
+<td><code>route:GET /users/{id}</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r1" aria-label="Show details for /paths/GET ~1users~1{id}">Details</button></td>
+</tr>
+<tr id="row-r2" data-row="r2" data-task="route:GET /users/{id}" data-pointer="/paths/GET ~1users~1{id}/parameters/0" data-grade="cited" data-evidence="cited" data-kind="param" data-status="done" data-citation="src/main.rs:32-32" data-drop-reason="" data-search="/paths/get ~1users~1{id}/parameters/0 route:get /users/{id} get /users/{id} param cited done  src/main.rs " data-sort-pointer="/paths/get ~1users~1{id}/parameters/0" data-sort-grade="1-cited" data-sort-kind="param" data-sort-citation="src/main.rs-0000000032" data-sort-task="route:get /users/{id}" data-sort-status="0-done" data-order="2">
+<td><code>/paths/GET ~1users~1{id}/parameters/0</code></td>
+<td><span class="badge grade-cited">cited</span></td>
+<td>param</td>
+<td><span class="mono">src/main.rs:32-32</span></td>
+<td><code>route:GET /users/{id}</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r2" aria-label="Show details for /paths/GET ~1users~1{id}/parameters/0">Details</button></td>
+</tr>
+<tr id="row-r3" data-row="r3" data-task="route:GET /users/{id}" data-pointer="/paths/GET ~1users~1{id}/responses/200" data-grade="observed" data-evidence="observed:1" data-kind="statusCode" data-status="done" data-citation="src/main.rs:36-36" data-drop-reason="" data-search="/paths/get ~1users~1{id}/responses/200 route:get /users/{id} get /users/{id} statuscode observed:1 done  src/main.rs " data-sort-pointer="/paths/get ~1users~1{id}/responses/200" data-sort-grade="3-observed-0000000001" data-sort-kind="statuscode" data-sort-citation="src/main.rs-0000000036" data-sort-task="route:get /users/{id}" data-sort-status="0-done" data-order="3">
+<td><code>/paths/GET ~1users~1{id}/responses/200</code></td>
+<td><span class="badge grade-observed">observed:1</span></td>
+<td>statusCode</td>
+<td><span class="mono">src/main.rs:36-36</span></td>
+<td><code>route:GET /users/{id}</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r3" aria-label="Show details for /paths/GET ~1users~1{id}/responses/200">Details</button></td>
+</tr>
+<tr id="row-r4" data-row="r4" data-task="route:GET /users/{id}" data-pointer="/paths/GET ~1users~1{id}/responses/404" data-grade="cited" data-evidence="cited" data-kind="statusCode" data-status="done" data-citation="src/main.rs:34-34" data-drop-reason="" data-search="/paths/get ~1users~1{id}/responses/404 route:get /users/{id} get /users/{id} statuscode cited done  src/main.rs " data-sort-pointer="/paths/get ~1users~1{id}/responses/404" data-sort-grade="1-cited" data-sort-kind="statuscode" data-sort-citation="src/main.rs-0000000034" data-sort-task="route:get /users/{id}" data-sort-status="0-done" data-order="4">
+<td><code>/paths/GET ~1users~1{id}/responses/404</code></td>
+<td><span class="badge grade-cited">cited</span></td>
+<td>statusCode</td>
+<td><span class="mono">src/main.rs:34-34</span></td>
+<td><code>route:GET /users/{id}</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r4" aria-label="Show details for /paths/GET ~1users~1{id}/responses/404">Details</button></td>
+</tr>
+<tr id="row-r5" data-row="r5" data-task="route:POST /users" data-pointer="/paths/POST ~1users" data-grade="cited" data-evidence="cited" data-kind="operation" data-status="done" data-citation="src/main.rs:17-17" data-drop-reason="" data-search="/paths/post ~1users route:post /users post /users operation cited done  src/main.rs " data-sort-pointer="/paths/post ~1users" data-sort-grade="1-cited" data-sort-kind="operation" data-sort-citation="src/main.rs-0000000017" data-sort-task="route:post /users" data-sort-status="0-done" data-order="5">
+<td><code>/paths/POST ~1users</code></td>
+<td><span class="badge grade-cited">cited</span></td>
+<td>operation</td>
+<td><span class="mono">src/main.rs:17-17</span></td>
+<td><code>route:POST /users</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r5" aria-label="Show details for /paths/POST ~1users">Details</button></td>
+</tr>
+<tr id="row-r6" data-row="r6" data-task="route:POST /users" data-pointer="/paths/POST ~1users/requestBody" data-grade="cited" data-evidence="cited" data-kind="requestField" data-status="done" data-citation="src/main.rs:22-22" data-drop-reason="" data-search="/paths/post ~1users/requestbody route:post /users post /users requestfield cited done  src/main.rs " data-sort-pointer="/paths/post ~1users/requestbody" data-sort-grade="1-cited" data-sort-kind="requestfield" data-sort-citation="src/main.rs-0000000022" data-sort-task="route:post /users" data-sort-status="0-done" data-order="6">
+<td><code>/paths/POST ~1users/requestBody</code></td>
+<td><span class="badge grade-cited">cited</span></td>
+<td>requestField</td>
+<td><span class="mono">src/main.rs:22-22</span></td>
+<td><code>route:POST /users</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r6" aria-label="Show details for /paths/POST ~1users/requestBody">Details</button></td>
+</tr>
+<tr id="row-r7" data-row="r7" data-task="route:POST /users" data-pointer="/paths/POST ~1users/responses/201" data-grade="dropped" data-evidence="dropped" data-kind="statusCode" data-status="dropped" data-citation="src/main.rs:22-22" data-drop-reason="anchorMismatch" data-search="/paths/post ~1users/responses/201 route:post /users post /users statuscode dropped dropped anchormismatch src/main.rs " data-sort-pointer="/paths/post ~1users/responses/201" data-sort-grade="4-dropped" data-sort-kind="statuscode" data-sort-citation="src/main.rs-0000000022" data-sort-task="route:post /users" data-sort-status="4-dropped" data-order="7">
+<td><code>/paths/POST ~1users/responses/201</code></td>
+<td><span class="badge grade-dropped">dropped</span></td>
+<td>statusCode</td>
+<td><span class="mono">src/main.rs:22-22</span></td>
+<td><code>route:POST /users</code></td>
+<td><span class="badge status-dropped">dropped</span> <span class="muted">anchorMismatch</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r7" aria-label="Show details for /paths/POST ~1users/responses/201">Details</button></td>
+</tr>
+<tr id="row-r8" data-row="r8" data-task="route:POST /users" data-pointer="/paths/POST ~1users/responses/201" data-grade="cited" data-evidence="cited" data-kind="statusCode" data-status="done" data-citation="src/main.rs:28-28" data-drop-reason="" data-search="/paths/post ~1users/responses/201 route:post /users post /users statuscode cited done  src/main.rs " data-sort-pointer="/paths/post ~1users/responses/201" data-sort-grade="1-cited" data-sort-kind="statuscode" data-sort-citation="src/main.rs-0000000028" data-sort-task="route:post /users" data-sort-status="0-done" data-order="8">
+<td><code>/paths/POST ~1users/responses/201</code></td>
+<td><span class="badge grade-cited">cited</span></td>
+<td>statusCode</td>
+<td><span class="mono">src/main.rs:28-28</span></td>
+<td><code>route:POST /users</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r8" aria-label="Show details for /paths/POST ~1users/responses/201">Details</button></td>
+</tr>
+<tr id="row-r9" data-row="r9" data-task="schema:CreateUser" data-pointer="/components/schemas/CreateUser" data-grade="static" data-evidence="static" data-kind="requestField" data-status="done" data-citation="src/models.rs:14-15" data-drop-reason="" data-search="/components/schemas/createuser schema:createuser createuser requestfield static done  src/models.rs " data-sort-pointer="/components/schemas/createuser" data-sort-grade="2-static" data-sort-kind="requestfield" data-sort-citation="src/models.rs-0000000014" data-sort-task="schema:createuser" data-sort-status="0-done" data-order="9">
+<td><code>/components/schemas/CreateUser</code></td>
+<td><span class="badge grade-static">static</span></td>
+<td>requestField</td>
+<td><span class="mono">src/models.rs:14-15</span></td>
+<td><code>schema:CreateUser</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r9" aria-label="Show details for /components/schemas/CreateUser">Details</button></td>
+</tr>
+<tr id="row-r10" data-row="r10" data-task="schema:CreateUser" data-pointer="/components/schemas/CreateUser/properties/email" data-grade="static" data-evidence="static" data-kind="requestField" data-status="done" data-citation="src/models.rs:17-17" data-drop-reason="" data-search="/components/schemas/createuser/properties/email schema:createuser createuser requestfield static done  src/models.rs " data-sort-pointer="/components/schemas/createuser/properties/email" data-sort-grade="2-static" data-sort-kind="requestfield" data-sort-citation="src/models.rs-0000000017" data-sort-task="schema:createuser" data-sort-status="0-done" data-order="10">
+<td><code>/components/schemas/CreateUser/properties/email</code></td>
+<td><span class="badge grade-static">static</span></td>
+<td>requestField</td>
+<td><span class="mono">src/models.rs:17-17</span></td>
+<td><code>schema:CreateUser</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r10" aria-label="Show details for /components/schemas/CreateUser/properties/email">Details</button></td>
+</tr>
+<tr id="row-r11" data-row="r11" data-task="schema:CreateUser" data-pointer="/components/schemas/CreateUser/properties/name" data-grade="static" data-evidence="static" data-kind="requestField" data-status="done" data-citation="src/models.rs:16-16" data-drop-reason="" data-search="/components/schemas/createuser/properties/name schema:createuser createuser requestfield static done  src/models.rs " data-sort-pointer="/components/schemas/createuser/properties/name" data-sort-grade="2-static" data-sort-kind="requestfield" data-sort-citation="src/models.rs-0000000016" data-sort-task="schema:createuser" data-sort-status="0-done" data-order="11">
+<td><code>/components/schemas/CreateUser/properties/name</code></td>
+<td><span class="badge grade-static">static</span></td>
+<td>requestField</td>
+<td><span class="mono">src/models.rs:16-16</span></td>
+<td><code>schema:CreateUser</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r11" aria-label="Show details for /components/schemas/CreateUser/properties/name">Details</button></td>
+</tr>
+<tr id="row-r12" data-row="r12" data-task="schema:User" data-pointer="/components/schemas/User" data-grade="static" data-evidence="static" data-kind="requestField" data-status="done" data-citation="src/models.rs:6-7" data-drop-reason="" data-search="/components/schemas/user schema:user user requestfield static done  src/models.rs " data-sort-pointer="/components/schemas/user" data-sort-grade="2-static" data-sort-kind="requestfield" data-sort-citation="src/models.rs-0000000006" data-sort-task="schema:user" data-sort-status="0-done" data-order="12">
+<td><code>/components/schemas/User</code></td>
+<td><span class="badge grade-static">static</span></td>
+<td>requestField</td>
+<td><span class="mono">src/models.rs:6-7</span></td>
+<td><code>schema:User</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r12" aria-label="Show details for /components/schemas/User">Details</button></td>
+</tr>
+<tr id="row-r13" data-row="r13" data-task="schema:User" data-pointer="/components/schemas/User/properties/email" data-grade="observed" data-evidence="observed:1" data-kind="requestField" data-status="done" data-citation="src/models.rs:10-10" data-drop-reason="" data-search="/components/schemas/user/properties/email schema:user user requestfield observed:1 done  src/models.rs " data-sort-pointer="/components/schemas/user/properties/email" data-sort-grade="3-observed-0000000001" data-sort-kind="requestfield" data-sort-citation="src/models.rs-0000000010" data-sort-task="schema:user" data-sort-status="0-done" data-order="13">
+<td><code>/components/schemas/User/properties/email</code></td>
+<td><span class="badge grade-observed">observed:1</span></td>
+<td>requestField</td>
+<td><span class="mono">src/models.rs:10-10</span></td>
+<td><code>schema:User</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r13" aria-label="Show details for /components/schemas/User/properties/email">Details</button></td>
+</tr>
+<tr id="row-r14" data-row="r14" data-task="schema:User" data-pointer="/components/schemas/User/properties/id" data-grade="observed" data-evidence="observed:1" data-kind="requestField" data-status="done" data-citation="src/models.rs:8-8" data-drop-reason="" data-search="/components/schemas/user/properties/id schema:user user requestfield observed:1 done  src/models.rs " data-sort-pointer="/components/schemas/user/properties/id" data-sort-grade="3-observed-0000000001" data-sort-kind="requestfield" data-sort-citation="src/models.rs-0000000008" data-sort-task="schema:user" data-sort-status="0-done" data-order="14">
+<td><code>/components/schemas/User/properties/id</code></td>
+<td><span class="badge grade-observed">observed:1</span></td>
+<td>requestField</td>
+<td><span class="mono">src/models.rs:8-8</span></td>
+<td><code>schema:User</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r14" aria-label="Show details for /components/schemas/User/properties/id">Details</button></td>
+</tr>
+<tr id="row-r15" data-row="r15" data-task="schema:User" data-pointer="/components/schemas/User/properties/name" data-grade="observed" data-evidence="observed:1" data-kind="requestField" data-status="done" data-citation="src/models.rs:9-9" data-drop-reason="" data-search="/components/schemas/user/properties/name schema:user user requestfield observed:1 done  src/models.rs " data-sort-pointer="/components/schemas/user/properties/name" data-sort-grade="3-observed-0000000001" data-sort-kind="requestfield" data-sort-citation="src/models.rs-0000000009" data-sort-task="schema:user" data-sort-status="0-done" data-order="15">
+<td><code>/components/schemas/User/properties/name</code></td>
+<td><span class="badge grade-observed">observed:1</span></td>
+<td>requestField</td>
+<td><span class="mono">src/models.rs:9-9</span></td>
+<td><code>schema:User</code></td>
+<td><span class="badge status-done">done</span></td>
+<td><button type="button" class="secondary detail-button" data-detail="r15" aria-label="Show details for /components/schemas/User/properties/name">Details</button></td>
+</tr>
+</tbody>
+</table>
+</div>
+<section id="detail" class="detail" aria-labelledby="detail-title" hidden>
+<div class="detail-head"><h2 id="detail-title" tabindex="-1">Element details</h2><button type="button" id="detail-close" class="secondary">Close</button></div>
+<div id="detail-body"></div>
+</section>
+</section>
+<section id="tree" class="panel" aria-labelledby="tree-title">
+<h2 id="tree-title">Endpoint tree</h2>
+<p>Tasks grouped by kind. Expand a task to filter the evidence table to it; the tree is native <code>details</code>/<code>summary</code>, so it works without JavaScript.</p>
+<div class="tree">
+<details class="tree-kind" open><summary>route (2)</summary>
+<ul class="tree">
+<li><details class="tree-task"><summary><span class="task-id">GET /users/{id}</span> <span class="badge status-done">done</span> <span class="muted">4 kept · 1 dropped</span></summary>
+<div class="tree-body">
+<p class="mono">route:GET /users/{id}</p>
+<p class="muted">transport http, discovery adapter_static</p>
+<p><button type="button" class="secondary" data-filter-task="route:GET /users/{id}">Filter evidence</button></p>
+<ul class="chips">
+<li><span class="badge grade-cited">cited ×3</span></li>
+<li><span class="badge grade-observed">observed ×1</span></li>
+</ul>
+</div></details></li>
+<li><details class="tree-task"><summary><span class="task-id">POST /users</span> <span class="badge status-done">done</span> <span class="muted">3 kept · 1 dropped</span></summary>
+<div class="tree-body">
+<p class="mono">route:POST /users</p>
+<p class="muted">transport http, discovery adapter_static</p>
+<p><button type="button" class="secondary" data-filter-task="route:POST /users">Filter evidence</button></p>
+<ul class="chips">
+<li><span class="badge grade-cited">cited ×3</span></li>
+</ul>
+</div></details></li>
+</ul></details>
+<details class="tree-kind"><summary>schema (2)</summary>
+<ul class="tree">
+<li><details class="tree-task"><summary><span class="task-id">CreateUser</span> <span class="badge status-done">done</span> <span class="muted">3 kept</span></summary>
+<div class="tree-body">
+<p class="mono">schema:CreateUser</p>
+<p class="muted">discovery adapter_static</p>
+<p><button type="button" class="secondary" data-filter-task="schema:CreateUser">Filter evidence</button></p>
+<ul class="chips">
+<li><span class="badge grade-static">static ×3</span></li>
+</ul>
+</div></details></li>
+<li><details class="tree-task"><summary><span class="task-id">User</span> <span class="badge status-done">done</span> <span class="muted">4 kept</span></summary>
+<div class="tree-body">
+<p class="mono">schema:User</p>
+<p class="muted">discovery adapter_static</p>
+<p><button type="button" class="secondary" data-filter-task="schema:User">Filter evidence</button></p>
+<ul class="chips">
+<li><span class="badge grade-observed">observed ×3</span></li>
+<li><span class="badge grade-static">static ×1</span></li>
+</ul>
+</div></details></li>
+</ul></details>
+</div>
+</section>
+<section id="completeness" class="panel" aria-labelledby="completeness-title">
+<h2 id="completeness-title">Contract completeness</h2>
+<p>Read-only classification of stored contract elements (issue #102): <strong>known</strong> evidence exists, <strong>absent</strong> was positively established, <strong>unknown</strong> cannot be determined from stored state, and <strong>not applicable</strong> means the capability cannot apply. The denominator is <code>known + unknown</code>.</p>
+<div class="subpanel"><h3>Totals</h3><table class="kv"><caption>Completeness tally</caption><thead><tr><th scope="col">Metric</th><th scope="col">Value</th></tr></thead><tbody><tr><th scope="row">Known</th><td>15</td></tr><tr><th scope="row">Absent</th><td>0</td></tr><tr><th scope="row">Unknown</th><td>4</td></tr><tr><th scope="row">Not applicable</th><td>2</td></tr><tr><th scope="row">Denominator</th><td>19</td></tr><tr><th scope="row">Documented</th><td>7895 basis points (78.95%)</td></tr><tr><th scope="row">By grade</th><td>cited=5, observed=1, static=3, unspecified=6</td></tr><tr><th scope="row">By reason</th><td>no security hint or requirement=2, not covered by any probe run=1, response issues: 404 without a body schema=1</td></tr></tbody></table></div>
+<div class="subpanel"><h3>By status</h3><table class="kv"><caption>Rows by status</caption><thead><tr><th scope="col">Value</th><th scope="col">Count</th></tr></thead><tbody><tr><th scope="row">absent</th><td>0</td></tr><tr><th scope="row">known</th><td>15</td></tr><tr><th scope="row">not_applicable</th><td>2</td></tr><tr><th scope="row">unknown</th><td>4</td></tr></tbody></table></div>
+<div class="subpanel"><h3>By capability</h3><table class="kv"><caption>Per-capability classification</caption><thead><tr><th scope="col">Capability</th><th scope="col">Known</th><th scope="col">Absent</th><th scope="col">Unknown</th><th scope="col">N/A</th><th scope="col">Denominator</th><th scope="col">Documented</th><th scope="col">Grades</th><th scope="col">Reasons</th></tr></thead><tbody><tr><th scope="row">adapter</th><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td><td>10000 (100.00%)</td><td>unspecified=1</td><td>(none)</td></tr><tr><th scope="row">fields</th><td>2</td><td>0</td><td>0</td><td>0</td><td>2</td><td>10000 (100.00%)</td><td>observed=1, static=1</td><td>(none)</td></tr><tr><th scope="row">handler_schema</th><td>2</td><td>0</td><td>0</td><td>0</td><td>2</td><td>10000 (100.00%)</td><td>unspecified=2</td><td>(none)</td></tr><tr><th scope="row">live_verification</th><td>1</td><td>0</td><td>1</td><td>0</td><td>2</td><td>5000 (50.00%)</td><td>unspecified=1</td><td>not covered by any probe run=1</td></tr><tr><th scope="row">operation</th><td>2</td><td>0</td><td>0</td><td>0</td><td>2</td><td>10000 (100.00%)</td><td>cited=2</td><td>(none)</td></tr><tr><th scope="row">path_parameters</th><td>1</td><td>0</td><td>0</td><td>1</td><td>1</td><td>10000 (100.00%)</td><td>cited=1</td><td>(none)</td></tr><tr><th scope="row">referenced_by_routes</th><td>2</td><td>0</td><td>0</td><td>0</td><td>2</td><td>10000 (100.00%)</td><td>unspecified=2</td><td>(none)</td></tr><tr><th scope="row">request_body</th><td>1</td><td>0</td><td>0</td><td>1</td><td>1</td><td>10000 (100.00%)</td><td>cited=1</td><td>(none)</td></tr><tr><th scope="row">response_schema</th><td>1</td><td>0</td><td>1</td><td>0</td><td>2</td><td>5000 (50.00%)</td><td>cited=1</td><td>response issues: 404 without a body schema=1</td></tr><tr><th scope="row">schema</th><td>2</td><td>0</td><td>0</td><td>0</td><td>2</td><td>10000 (100.00%)</td><td>static=2</td><td>(none)</td></tr><tr><th scope="row">security</th><td>0</td><td>0</td><td>2</td><td>0</td><td>2</td><td>0 (0.00%)</td><td>(none)</td><td>no security hint or requirement=2</td></tr></tbody></table></div>
+<div class="subpanel"><h3>Rows</h3><div class="table-wrap"><table class="kv"><caption>Every classified element</caption><thead><tr><th scope="col">Subject</th><th scope="col">Capability</th><th scope="col">Status</th><th scope="col">Reason</th><th scope="col">Pointer</th></tr></thead><tbody><tr><td><code>route:GET /users/{id}</code></td><td>handler_schema</td><td><span class="badge status-known">known</span></td><td>handler schema seeds recorded: 1</td><td><code>/paths/GET ~1users~1{id}</code></td></tr><tr><td><code>route:GET /users/{id}</code></td><td>live_verification</td><td><span class="badge status-known">known</span></td><td>observed:1</td><td><code>/paths/GET ~1users~1{id}</code></td></tr><tr><td><code>route:GET /users/{id}</code></td><td>operation</td><td><span class="badge status-known">known</span></td><td><span class="muted">-</span></td><td><code>/paths/GET ~1users~1{id}</code></td></tr><tr><td><code>route:GET /users/{id}</code></td><td>path_parameters</td><td><span class="badge status-known">known</span></td><td><span class="muted">-</span></td><td><code>/paths/GET ~1users~1{id}/parameters</code></td></tr><tr><td><code>route:GET /users/{id}</code></td><td>request_body</td><td><span class="badge status-not-applicable">not_applicable</span></td><td>GET has no request body</td><td><code>/paths/GET ~1users~1{id}/requestBody</code></td></tr><tr><td><code>route:GET /users/{id}</code></td><td>response_schema</td><td><span class="badge status-unknown">unknown</span></td><td>response issues: 404 without a body schema</td><td><code>/paths/GET ~1users~1{id}/responses</code></td></tr><tr><td><code>route:GET /users/{id}</code></td><td>security</td><td><span class="badge status-unknown">unknown</span></td><td>no security hint or requirement</td><td><code>/paths/GET ~1users~1{id}/security</code></td></tr><tr><td><code>route:POST /users</code></td><td>handler_schema</td><td><span class="badge status-known">known</span></td><td>handler schema seeds recorded: 2</td><td><code>/paths/POST ~1users</code></td></tr><tr><td><code>route:POST /users</code></td><td>live_verification</td><td><span class="badge status-unknown">unknown</span></td><td>not covered by any probe run</td><td><code>/paths/POST ~1users</code></td></tr><tr><td><code>route:POST /users</code></td><td>operation</td><td><span class="badge status-known">known</span></td><td><span class="muted">-</span></td><td><code>/paths/POST ~1users</code></td></tr><tr><td><code>route:POST /users</code></td><td>path_parameters</td><td><span class="badge status-not-applicable">not_applicable</span></td><td>no path parameters</td><td><code>/paths/POST ~1users/parameters</code></td></tr><tr><td><code>route:POST /users</code></td><td>request_body</td><td><span class="badge status-known">known</span></td><td><span class="muted">-</span></td><td><code>/paths/POST ~1users/requestBody</code></td></tr><tr><td><code>route:POST /users</code></td><td>response_schema</td><td><span class="badge status-known">known</span></td><td><span class="muted">-</span></td><td><code>/paths/POST ~1users/responses</code></td></tr><tr><td><code>route:POST /users</code></td><td>security</td><td><span class="badge status-unknown">unknown</span></td><td>no security hint or requirement</td><td><code>/paths/POST ~1users/security</code></td></tr><tr><td><code>schema:CreateUser</code></td><td>fields</td><td><span class="badge status-known">known</span></td><td><span class="muted">-</span></td><td><code>/components/schemas/CreateUser/properties</code></td></tr><tr><td><code>schema:CreateUser</code></td><td>referenced_by_routes</td><td><span class="badge status-known">known</span></td><td>referenced by a route</td><td><code>/components/schemas/CreateUser</code></td></tr><tr><td><code>schema:CreateUser</code></td><td>schema</td><td><span class="badge status-known">known</span></td><td><span class="muted">-</span></td><td><code>/components/schemas/CreateUser</code></td></tr><tr><td><code>schema:User</code></td><td>fields</td><td><span class="badge status-known">known</span></td><td><span class="muted">-</span></td><td><code>/components/schemas/User/properties</code></td></tr><tr><td><code>schema:User</code></td><td>referenced_by_routes</td><td><span class="badge status-known">known</span></td><td>referenced by a route</td><td><code>/components/schemas/User</code></td></tr><tr><td><code>schema:User</code></td><td>schema</td><td><span class="badge status-known">known</span></td><td><span class="muted">-</span></td><td><code>/components/schemas/User</code></td></tr><tr><td><code>workspace</code></td><td>adapter</td><td><span class="badge status-known">known</span></td><td>adapters: rust-axum</td><td><code><span class="muted">-</span></code></td></tr></tbody></table></div>
+</div>
+</section>
+<section id="findings" class="panel" aria-labelledby="findings-title">
+<h2 id="findings-title">Findings</h2>
+<div class="subpanel"><h3>Type mismatches (0)</h3>
+<p class="muted">No stored type mismatches.</p>
+</div>
+<div class="subpanel"><h3>Semantic findings (0)</h3>
+<p class="muted">No stored semantic findings.</p>
+</div>
+</section>
+<section id="hygiene" class="panel" aria-labelledby="hygiene-title">
+<h2 id="hygiene-title">Hygiene and requeue tasks</h2>
+<p class="muted">No requeue tasks are stored.</p>
+</section>
+<section id="probes" class="panel" aria-labelledby="probes-title">
+<h2 id="probes-title">Probe runs</h2>
+<table class="kv"><caption>Probe-run totals</caption><thead><tr><th scope="col">Metric</th><th scope="col">Value</th></tr></thead><tbody><tr><th scope="row">Runs</th><td>1</td></tr><tr><th scope="row">Finished</th><td>1</td></tr><tr><th scope="row">Unfinished</th><td>0</td></tr></tbody></table><div class="table-wrap"><table class="kv"><caption>Probe runs in store order</caption><thead><tr><th scope="col">Id</th><th scope="col">Base URL</th><th scope="col">Started</th><th scope="col">Finished</th><th scope="col">Summary</th></tr></thead><tbody><tr><td>1</td><td><code>http://127.0.0.1:45101</code></td><td>2026-12-19T17:32:12Z</td><td>2026-12-19T17:32:12Z</td><td><details><summary>summary</summary><pre><code>{
+  &quot;all_statuses_matched&quot;: true,
+  &quot;auth_configured&quot;: false,
+  &quot;base_url&quot;: &quot;http://127.0.0.1:45101&quot;,
+  &quot;has_errors&quot;: false,
+  &quot;steps&quot;: [
+    {
+      &quot;error&quot;: null,
+      &quot;expected_status&quot;: [
+        200
+      ],
+      &quot;method&quot;: &quot;GET&quot;,
+      &quot;name&quot;: &quot;get-user&quot;,
+      &quot;path_template&quot;: &quot;/users/{id}&quot;,
+      &quot;response_content_type&quot;: &quot;application/json&quot;,
+      &quot;response_json_present&quot;: true,
+      &quot;saved_variables&quot;: [],
+      &quot;status&quot;: 200,
+      &quot;status_matched&quot;: true,
+      &quot;unauthenticated_status&quot;: null
+    }
+  ]
+}</code></pre></details></td></tr></tbody></table></div>
+</section>
+</main>
+<footer>
+<div class="wrap">
+<p>Generated by <strong>nasca 0.3.0</strong> from <code>.nasca/state.db</code>. No generation timestamp is embedded, so the same workspace renders byte-identical HTML.</p>
+<p class="muted">Citations, file names, pointers, and descriptions are workspace strings and are treated as untrusted: they are escaped in the document and in the embedded JSON, and the detail panel renders them as text.</p>
+</div>
+</footer>
+<script type="application/json" id="nasca-data">{"nasca_version":"0.3.0","workspace":{"git_commit":"bf407f6256531aefbfb86488efbfe39c30da8aeb","adapters":["rust-axum"]},"summary":{"schema_coverage":{"total":2,"done":2,"pending":0,"claimed":0,"excluded":0,"reachable":2,"parked":0,"excluded_reasons":{}},"route_coverage":{"total":2,"done":2,"pending":0,"claimed":0,"excluded":0,"excluded_reasons":{}},"drop_rate":{"dropped":2,"kept":14,"proposed":16,"rate":{"numerator":2,"denominator":16,"basis_points":1250},"by_element_kind":{"operation":1,"statusCode":1},"by_drop_reason":{"anchorMismatch":1,"snippetMismatch":1}},"evidence_mix":{"total":14,"static":4,"cited":6,"inferred":0,"observed":4},"dependencies":{"elements":14,"with_dependencies":5,"without_dependencies":7,"unknown":2,"partial":0,"total":31,"by_kind":{"helper":2,"schema_ref":8,"type_definition":21}},"hygiene":{"requeue_tasks":0,"pending":0,"claimed":0,"done":0,"excluded":0,"by_reason":{},"hygiene_findings":0,"by_hygiene_finding":{}},"type_mismatches":{"total":0,"by_schema":{},"by_kind":{},"examples":[]},"semantic_findings":{"total":0,"by_kind":{},"by_task":{},"examples":[]},"completeness":{"rows":[{"subject":"route:GET /users/{id}","capability":"handler_schema","status":"known","reason":"handler schema seeds recorded: 1","pointer":"/paths/GET ~1users~1{id}"},{"subject":"route:GET /users/{id}","capability":"live_verification","status":"known","reason":"observed:1","pointer":"/paths/GET ~1users~1{id}"},{"subject":"route:GET /users/{id}","capability":"operation","status":"known","pointer":"/paths/GET ~1users~1{id}"},{"subject":"route:GET /users/{id}","capability":"path_parameters","status":"known","pointer":"/paths/GET ~1users~1{id}/parameters"},{"subject":"route:GET /users/{id}","capability":"request_body","status":"not_applicable","reason":"GET has no request body","pointer":"/paths/GET ~1users~1{id}/requestBody"},{"subject":"route:GET /users/{id}","capability":"response_schema","status":"unknown","reason":"response issues: 404 without a body schema","pointer":"/paths/GET ~1users~1{id}/responses"},{"subject":"route:GET /users/{id}","capability":"security","status":"unknown","reason":"no security hint or requirement","pointer":"/paths/GET ~1users~1{id}/security"},{"subject":"route:POST /users","capability":"handler_schema","status":"known","reason":"handler schema seeds recorded: 2","pointer":"/paths/POST ~1users"},{"subject":"route:POST /users","capability":"live_verification","status":"unknown","reason":"not covered by any probe run","pointer":"/paths/POST ~1users"},{"subject":"route:POST /users","capability":"operation","status":"known","pointer":"/paths/POST ~1users"},{"subject":"route:POST /users","capability":"path_parameters","status":"not_applicable","reason":"no path parameters","pointer":"/paths/POST ~1users/parameters"},{"subject":"route:POST /users","capability":"request_body","status":"known","pointer":"/paths/POST ~1users/requestBody"},{"subject":"route:POST /users","capability":"response_schema","status":"known","pointer":"/paths/POST ~1users/responses"},{"subject":"route:POST /users","capability":"security","status":"unknown","reason":"no security hint or requirement","pointer":"/paths/POST ~1users/security"},{"subject":"schema:CreateUser","capability":"fields","status":"known","pointer":"/components/schemas/CreateUser/properties"},{"subject":"schema:CreateUser","capability":"referenced_by_routes","status":"known","reason":"referenced by a route","pointer":"/components/schemas/CreateUser"},{"subject":"schema:CreateUser","capability":"schema","status":"known","pointer":"/components/schemas/CreateUser"},{"subject":"schema:User","capability":"fields","status":"known","pointer":"/components/schemas/User/properties"},{"subject":"schema:User","capability":"referenced_by_routes","status":"known","reason":"referenced by a route","pointer":"/components/schemas/User"},{"subject":"schema:User","capability":"schema","status":"known","pointer":"/components/schemas/User"},{"subject":"workspace","capability":"adapter","status":"known","reason":"adapters: rust-axum"}],"by_status":{"absent":0,"known":15,"not_applicable":2,"unknown":4},"by_capability":{"adapter":{"known":1,"absent":0,"unknown":0,"not_applicable":0,"denominator":1,"documented_basis_points":10000,"by_grade":{"unspecified":1},"by_reason":{}},"fields":{"known":2,"absent":0,"unknown":0,"not_applicable":0,"denominator":2,"documented_basis_points":10000,"by_grade":{"observed":1,"static":1},"by_reason":{}},"handler_schema":{"known":2,"absent":0,"unknown":0,"not_applicable":0,"denominator":2,"documented_basis_points":10000,"by_grade":{"unspecified":2},"by_reason":{}},"live_verification":{"known":1,"absent":0,"unknown":1,"not_applicable":0,"denominator":2,"documented_basis_points":5000,"by_grade":{"unspecified":1},"by_reason":{"not covered by any probe run":1}},"operation":{"known":2,"absent":0,"unknown":0,"not_applicable":0,"denominator":2,"documented_basis_points":10000,"by_grade":{"cited":2},"by_reason":{}},"path_parameters":{"known":1,"absent":0,"unknown":0,"not_applicable":1,"denominator":1,"documented_basis_points":10000,"by_grade":{"cited":1},"by_reason":{}},"referenced_by_routes":{"known":2,"absent":0,"unknown":0,"not_applicable":0,"denominator":2,"documented_basis_points":10000,"by_grade":{"unspecified":2},"by_reason":{}},"request_body":{"known":1,"absent":0,"unknown":0,"not_applicable":1,"denominator":1,"documented_basis_points":10000,"by_grade":{"cited":1},"by_reason":{}},"response_schema":{"known":1,"absent":0,"unknown":1,"not_applicable":0,"denominator":2,"documented_basis_points":5000,"by_grade":{"cited":1},"by_reason":{"response issues: 404 without a body schema":1}},"schema":{"known":2,"absent":0,"unknown":0,"not_applicable":0,"denominator":2,"documented_basis_points":10000,"by_grade":{"static":2},"by_reason":{}},"security":{"known":0,"absent":0,"unknown":2,"not_applicable":0,"denominator":2,"documented_basis_points":0,"by_grade":{},"by_reason":{"no security hint or requirement":2}}},"totals":{"known":15,"absent":0,"unknown":4,"not_applicable":2,"denominator":19,"documented_basis_points":7895,"by_grade":{"cited":5,"observed":1,"static":3,"unspecified":6},"by_reason":{"no security hint or requirement":2,"not covered by any probe run":1,"response issues: 404 without a body schema":1}}},"probes":{"runs":1,"finished":1,"unfinished":0,"entries":[{"id":1,"base_url":"http://127.0.0.1:45101","started_at":"2026-12-19T17:32:12Z","finished_at":"2026-12-19T17:32:12Z","summary":{"all_statuses_matched":true,"auth_configured":false,"base_url":"http://127.0.0.1:45101","has_errors":false,"steps":[{"error":null,"expected_status":[200],"method":"GET","name":"get-user","path_template":"/users/{id}","response_content_type":"application/json","response_json_present":true,"saved_variables":[],"status":200,"status_matched":true,"unauthenticated_status":null}]}}]}},"rows":[{"id":"r0","source":"dropped","task_id":"route:GET /users/{id}","task_kind":"route","target_key":"GET /users/{id}","pointer":"/paths/GET ~1users~1{id}","element_kind":"operation","grade":"dropped","grade_family":"dropped","status":"dropped","drop_reason":"snippetMismatch","file":"src/main.rs","start_line":18,"end_line":18,"snippet":"        .route(\"/users/{id}\", get(get_users))"},{"id":"r1","source":"kept","task_id":"route:GET /users/{id}","task_kind":"route","target_key":"GET /users/{id}","pointer":"/paths/GET ~1users~1{id}","element_kind":"operation","grade":"cited","grade_family":"cited","stage":"draft","status":"done","file":"src/main.rs","start_line":18,"end_line":18,"snippet":"        .route(\"/users/{id}\", get(get_user))","verification":"fresh","depends_on":[{"file":"src/main.rs","start_line":32,"end_line":32,"kind":"helper","name":"get_user","snippet":"async fn get_user(Path(id): Path\u003cu64\u003e) -\u003e Result\u003cJson\u003cUser\u003e, StatusCode\u003e {"},{"file":"src/models.rs","start_line":6,"end_line":7,"kind":"schema_ref","name":"User","snippet":"#[derive(Debug, Clone, Serialize)]\npub struct User {"},{"file":"src/models.rs","start_line":8,"end_line":8,"kind":"type_definition","name":"User.id","snippet":"    pub id: u64,"},{"file":"src/models.rs","start_line":9,"end_line":9,"kind":"type_definition","name":"User.name","snippet":"    pub name: String,"},{"file":"src/models.rs","start_line":10,"end_line":10,"kind":"type_definition","name":"User.email","snippet":"    pub email: String,"}],"dependency_status":"known"},{"id":"r2","source":"kept","task_id":"route:GET /users/{id}","task_kind":"route","target_key":"GET /users/{id}","pointer":"/paths/GET ~1users~1{id}/parameters/0","element_kind":"param","grade":"cited","grade_family":"cited","stage":"draft","status":"done","file":"src/main.rs","start_line":32,"end_line":32,"snippet":"async fn get_user(Path(id): Path\u003cu64\u003e) -\u003e Result\u003cJson\u003cUser\u003e, StatusCode\u003e {","verification":"fresh","dependency_status":"unknown"},{"id":"r3","source":"kept","task_id":"route:GET /users/{id}","task_kind":"route","target_key":"GET /users/{id}","pointer":"/paths/GET ~1users~1{id}/responses/200","element_kind":"statusCode","grade":"observed:1","grade_family":"observed","stage":"probe","status":"done","file":"src/main.rs","start_line":36,"end_line":36,"snippet":"    Ok(Json(User {","verification":"fresh","depends_on":[{"file":"src/models.rs","start_line":6,"end_line":7,"kind":"schema_ref","name":"User","snippet":"#[derive(Debug, Clone, Serialize)]\npub struct User {"},{"file":"src/models.rs","start_line":8,"end_line":8,"kind":"type_definition","name":"User.id","snippet":"    pub id: u64,"},{"file":"src/models.rs","start_line":9,"end_line":9,"kind":"type_definition","name":"User.name","snippet":"    pub name: String,"},{"file":"src/models.rs","start_line":10,"end_line":10,"kind":"type_definition","name":"User.email","snippet":"    pub email: String,"}],"dependency_status":"known","observed_runs":[{"probe_run_id":1,"base_url":"http://127.0.0.1:45101","started_at":"2026-12-19T17:32:12Z","finished_at":"2026-12-19T17:32:12Z","steps":["get-user"]}]},{"id":"r4","source":"kept","task_id":"route:GET /users/{id}","task_kind":"route","target_key":"GET /users/{id}","pointer":"/paths/GET ~1users~1{id}/responses/404","element_kind":"statusCode","grade":"cited","grade_family":"cited","stage":"draft","status":"done","file":"src/main.rs","start_line":34,"end_line":34,"snippet":"        return Err(StatusCode::NOT_FOUND);","verification":"fresh","dependency_status":"unknown"},{"id":"r5","source":"kept","task_id":"route:POST /users","task_kind":"route","target_key":"POST /users","pointer":"/paths/POST ~1users","element_kind":"operation","grade":"cited","grade_family":"cited","stage":"draft","status":"done","file":"src/main.rs","start_line":17,"end_line":17,"snippet":"        .route(\"/users\", post(create_user))","verification":"fresh","depends_on":[{"file":"src/main.rs","start_line":22,"end_line":22,"kind":"helper","name":"create_user","snippet":"async fn create_user(Json(body): Json\u003cCreateUser\u003e) -\u003e (StatusCode, Json\u003cUser\u003e) {"},{"file":"src/models.rs","start_line":6,"end_line":7,"kind":"schema_ref","name":"User","snippet":"#[derive(Debug, Clone, Serialize)]\npub struct User {"},{"file":"src/models.rs","start_line":8,"end_line":8,"kind":"type_definition","name":"User.id","snippet":"    pub id: u64,"},{"file":"src/models.rs","start_line":9,"end_line":9,"kind":"type_definition","name":"User.name","snippet":"    pub name: String,"},{"file":"src/models.rs","start_line":10,"end_line":10,"kind":"type_definition","name":"User.email","snippet":"    pub email: String,"},{"file":"src/models.rs","start_line":14,"end_line":15,"kind":"schema_ref","name":"CreateUser","snippet":"#[derive(Debug, Deserialize)]\npub struct CreateUser {"},{"file":"src/models.rs","start_line":16,"end_line":16,"kind":"type_definition","name":"CreateUser.name","snippet":"    pub name: String,"},{"file":"src/models.rs","start_line":17,"end_line":17,"kind":"type_definition","name":"CreateUser.email","snippet":"    pub email: String,"}],"dependency_status":"known"},{"id":"r6","source":"kept","task_id":"route:POST /users","task_kind":"route","target_key":"POST /users","pointer":"/paths/POST ~1users/requestBody","element_kind":"requestField","grade":"cited","grade_family":"cited","stage":"draft","status":"done","file":"src/main.rs","start_line":22,"end_line":22,"snippet":"async fn create_user(Json(body): Json\u003cCreateUser\u003e) -\u003e (StatusCode, Json\u003cUser\u003e) {","verification":"fresh","depends_on":[{"file":"src/models.rs","start_line":6,"end_line":7,"kind":"schema_ref","name":"User","snippet":"#[derive(Debug, Clone, Serialize)]\npub struct User {"},{"file":"src/models.rs","start_line":8,"end_line":8,"kind":"type_definition","name":"User.id","snippet":"    pub id: u64,"},{"file":"src/models.rs","start_line":9,"end_line":9,"kind":"type_definition","name":"User.name","snippet":"    pub name: String,"},{"file":"src/models.rs","start_line":10,"end_line":10,"kind":"type_definition","name":"User.email","snippet":"    pub email: String,"},{"file":"src/models.rs","start_line":14,"end_line":15,"kind":"schema_ref","name":"CreateUser","snippet":"#[derive(Debug, Deserialize)]\npub struct CreateUser {"},{"file":"src/models.rs","start_line":16,"end_line":16,"kind":"type_definition","name":"CreateUser.name","snippet":"    pub name: String,"},{"file":"src/models.rs","start_line":17,"end_line":17,"kind":"type_definition","name":"CreateUser.email","snippet":"    pub email: String,"}],"dependency_status":"known"},{"id":"r7","source":"dropped","task_id":"route:POST /users","task_kind":"route","target_key":"POST /users","pointer":"/paths/POST ~1users/responses/201","element_kind":"statusCode","grade":"dropped","grade_family":"dropped","status":"dropped","drop_reason":"anchorMismatch","file":"src/main.rs","start_line":22,"end_line":22,"snippet":"async fn create_user(Json(body): Json\u003cCreateUser\u003e) -\u003e (StatusCode, Json\u003cUser\u003e) {"},{"id":"r8","source":"kept","task_id":"route:POST /users","task_kind":"route","target_key":"POST /users","pointer":"/paths/POST ~1users/responses/201","element_kind":"statusCode","grade":"cited","grade_family":"cited","stage":"draft","status":"done","file":"src/main.rs","start_line":28,"end_line":28,"snippet":"    (StatusCode::CREATED, Json::\u003cUser\u003e(user))","verification":"fresh","depends_on":[{"file":"src/models.rs","start_line":6,"end_line":7,"kind":"schema_ref","name":"User","snippet":"#[derive(Debug, Clone, Serialize)]\npub struct User {"},{"file":"src/models.rs","start_line":8,"end_line":8,"kind":"type_definition","name":"User.id","snippet":"    pub id: u64,"},{"file":"src/models.rs","start_line":9,"end_line":9,"kind":"type_definition","name":"User.name","snippet":"    pub name: String,"},{"file":"src/models.rs","start_line":10,"end_line":10,"kind":"type_definition","name":"User.email","snippet":"    pub email: String,"},{"file":"src/models.rs","start_line":14,"end_line":15,"kind":"schema_ref","name":"CreateUser","snippet":"#[derive(Debug, Deserialize)]\npub struct CreateUser {"},{"file":"src/models.rs","start_line":16,"end_line":16,"kind":"type_definition","name":"CreateUser.name","snippet":"    pub name: String,"},{"file":"src/models.rs","start_line":17,"end_line":17,"kind":"type_definition","name":"CreateUser.email","snippet":"    pub email: String,"}],"dependency_status":"known"},{"id":"r9","source":"kept","task_id":"schema:CreateUser","task_kind":"schema","target_key":"CreateUser","pointer":"/components/schemas/CreateUser","element_kind":"requestField","grade":"static","grade_family":"static","stage":"adapter","status":"done","file":"src/models.rs","start_line":14,"end_line":15,"snippet":"#[derive(Debug, Deserialize)]\npub struct CreateUser {","verification":"fresh","dependency_status":"known"},{"id":"r10","source":"kept","task_id":"schema:CreateUser","task_kind":"schema","target_key":"CreateUser","pointer":"/components/schemas/CreateUser/properties/email","element_kind":"requestField","grade":"static","grade_family":"static","stage":"adapter","status":"done","file":"src/models.rs","start_line":17,"end_line":17,"snippet":"    pub email: String,","verification":"fresh","dependency_status":"known"},{"id":"r11","source":"kept","task_id":"schema:CreateUser","task_kind":"schema","target_key":"CreateUser","pointer":"/components/schemas/CreateUser/properties/name","element_kind":"requestField","grade":"static","grade_family":"static","stage":"adapter","status":"done","file":"src/models.rs","start_line":16,"end_line":16,"snippet":"    pub name: String,","verification":"fresh","dependency_status":"known"},{"id":"r12","source":"kept","task_id":"schema:User","task_kind":"schema","target_key":"User","pointer":"/components/schemas/User","element_kind":"requestField","grade":"static","grade_family":"static","stage":"adapter","status":"done","file":"src/models.rs","start_line":6,"end_line":7,"snippet":"#[derive(Debug, Clone, Serialize)]\npub struct User {","verification":"fresh","dependency_status":"known"},{"id":"r13","source":"kept","task_id":"schema:User","task_kind":"schema","target_key":"User","pointer":"/components/schemas/User/properties/email","element_kind":"requestField","grade":"observed:1","grade_family":"observed","stage":"probe","status":"done","file":"src/models.rs","start_line":10,"end_line":10,"snippet":"    pub email: String,","verification":"fresh","dependency_status":"known","observed_runs":[{"probe_run_id":1,"base_url":"http://127.0.0.1:45101","started_at":"2026-12-19T17:32:12Z","finished_at":"2026-12-19T17:32:12Z","steps":["get-user"]}]},{"id":"r14","source":"kept","task_id":"schema:User","task_kind":"schema","target_key":"User","pointer":"/components/schemas/User/properties/id","element_kind":"requestField","grade":"observed:1","grade_family":"observed","stage":"probe","status":"done","file":"src/models.rs","start_line":8,"end_line":8,"snippet":"    pub id: u64,","verification":"fresh","dependency_status":"known","observed_runs":[{"probe_run_id":1,"base_url":"http://127.0.0.1:45101","started_at":"2026-12-19T17:32:12Z","finished_at":"2026-12-19T17:32:12Z","steps":["get-user"]}]},{"id":"r15","source":"kept","task_id":"schema:User","task_kind":"schema","target_key":"User","pointer":"/components/schemas/User/properties/name","element_kind":"requestField","grade":"observed:1","grade_family":"observed","stage":"probe","status":"done","file":"src/models.rs","start_line":9,"end_line":9,"snippet":"    pub name: String,","verification":"fresh","dependency_status":"known","observed_runs":[{"probe_run_id":1,"base_url":"http://127.0.0.1:45101","started_at":"2026-12-19T17:32:12Z","finished_at":"2026-12-19T17:32:12Z","steps":["get-user"]}]}],"facets":{"grades":{"cited":6,"dropped":2,"observed":4,"static":4},"kinds":{"operation":3,"param":1,"requestField":8,"statusCode":4},"tasks":{"route:GET /users/{id}":5,"route:POST /users":4,"schema:CreateUser":3,"schema:User":4},"statuses":{"done":14,"dropped":2}},"refs":[{"from":"/paths/GET ~1users~1{id}/responses/200","to":"/components/schemas/User","label":"response 200"},{"from":"/paths/POST ~1users/requestBody","to":"/components/schemas/CreateUser","label":"request body"},{"from":"/paths/POST ~1users/responses/201","to":"/components/schemas/User","label":"response 201"}],"tasks":[{"id":"schema:CreateUser","kind":"schema","target_key":"CreateUser","status":"done","discovery_source":"adapter_static","lease_secs":300,"kept":3,"dropped":0,"grades":{"static":3}},{"id":"schema:User","kind":"schema","target_key":"User","status":"done","discovery_source":"adapter_static","lease_secs":300,"kept":4,"dropped":0,"grades":{"observed":3,"static":1}},{"id":"route:GET /users/{id}","kind":"route","target_key":"GET /users/{id}","status":"done","transport":"http","discovery_source":"adapter_static","lease_secs":300,"kept":4,"dropped":1,"grades":{"cited":3,"observed":1}},{"id":"route:POST /users","kind":"route","target_key":"POST /users","status":"done","transport":"http","discovery_source":"adapter_static","lease_secs":300,"kept":3,"dropped":1,"grades":{"cited":3}}],"requeues":[],"descriptions":{}}</script>
+<script>
+
+(() => {
+  'use strict';
+  const dataNode = document.getElementById('nasca-data');
+  if (!dataNode) return;
+  let DATA;
+  try { DATA = JSON.parse(dataNode.textContent); } catch (error) { return; }
+  const table = document.getElementById('evidence-table');
+  if (!table) return;
+  const tbody = table.tBodies[0];
+  const rows = Array.prototype.slice.call(tbody.rows);
+  const search = document.getElementById('filter-search');
+  const pathFilter = document.getElementById('filter-path');
+  const grade = document.getElementById('filter-grade');
+  const kind = document.getElementById('filter-kind');
+  const task = document.getElementById('filter-task');
+  const status = document.getElementById('filter-status');
+  const reset = document.getElementById('filter-reset');
+  const count = document.getElementById('evidence-count');
+  const detail = document.getElementById('detail');
+  const detailTitle = document.getElementById('detail-title');
+  const detailBody = document.getElementById('detail-body');
+  const detailClose = document.getElementById('detail-close');
+  const headers = Array.prototype.slice.call(table.querySelectorAll('th[data-sort]'));
+  let lastTrigger = null;
+
+  function text(value) { return value == null ? '' : String(value); }
+
+  function el(tag, className, content) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (content != null) node.textContent = text(content);
+    return node;
+  }
+
+  function add(parent, tag, className, content) {
+    const node = el(tag, className, content);
+    parent.appendChild(node);
+    return node;
+  }
+
+  function slug(value) {
+    return text(value).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  }
+
+  function matches(row, key, value) {
+    if (!value) return true;
+    return (row.getAttribute('data-' + key) || '') === value;
+  }
+
+  function applyFilters() {
+    const query = search ? search.value.trim().toLowerCase() : '';
+    const pathQuery = pathFilter ? pathFilter.value.trim().toLowerCase() : '';
+    const gradeValue = grade ? grade.value : '';
+    const kindValue = kind ? kind.value : '';
+    const taskValue = task ? task.value : '';
+    const statusValue = status ? status.value : '';
+    let visible = 0;
+    rows.forEach((row) => {
+      const haystack = (row.getAttribute('data-search') || '').toLowerCase();
+      const pathHaystack = (
+        (row.getAttribute('data-pointer') || '') + ' ' +
+        (row.getAttribute('data-citation') || '')
+      ).toLowerCase();
+      const show =
+        (!query || haystack.indexOf(query) !== -1) &&
+        (!pathQuery || pathHaystack.indexOf(pathQuery) !== -1) &&
+        matches(row, 'grade', gradeValue) &&
+        matches(row, 'kind', kindValue) &&
+        matches(row, 'task', taskValue) &&
+        matches(row, 'status', statusValue);
+      row.hidden = !show;
+      if (show) visible += 1;
+    });
+    if (count) count.textContent = visible + ' of ' + rows.length + ' evidence rows shown';
+  }
+
+  [search, pathFilter, grade, kind, task, status].forEach((control) => {
+    if (control) control.addEventListener('input', applyFilters);
+  });
+  if (reset) {
+    reset.addEventListener('click', () => {
+      [search, pathFilter, grade, kind, task, status].forEach((control) => {
+        if (control) control.value = '';
+      });
+      applyFilters();
+      if (search) search.focus();
+    });
+  }
+
+  function sortBy(header) {
+    const key = header.getAttribute('data-sort');
+    const descending = header.getAttribute('aria-sort') === 'ascending';
+    headers.forEach((other) => other.setAttribute('aria-sort', 'none'));
+    header.setAttribute('aria-sort', descending ? 'descending' : 'ascending');
+    const attribute = 'data-sort-' + key;
+    const sorted = rows.slice().sort((left, right) => {
+      const a = left.getAttribute(attribute) || '';
+      const b = right.getAttribute(attribute) || '';
+      if (a < b) return descending ? 1 : -1;
+      if (a > b) return descending ? -1 : 1;
+      return Number(left.getAttribute('data-order') || 0) - Number(right.getAttribute('data-order') || 0);
+    });
+    sorted.forEach((row) => tbody.appendChild(row));
+  }
+
+  headers.forEach((header) => {
+    const button = header.querySelector('button');
+    if (button) button.addEventListener('click', () => sortBy(header));
+  });
+
+  function definitionList(entries) {
+    const list = document.createElement('dl');
+    entries.forEach((entry) => {
+      if (entry[1] == null || entry[1] === '') return;
+      list.appendChild(el('dt', null, entry[0]));
+      list.appendChild(el('dd', null, entry[1]));
+    });
+    return list;
+  }
+
+  function chip(label, className) {
+    return el('span', 'badge ' + (className || ''), label);
+  }
+
+  function section(title) {
+    const node = document.createElement('section');
+    add(node, 'h3', null, title);
+    return node;
+  }
+
+  function detailsFor(pointer, summaryContent) {
+    const wrapper = document.createElement('details');
+    wrapper.className = 'detail-item';
+    const summary = document.createElement('summary');
+    summary.appendChild(el('span', 'mono', pointer));
+    (summaryContent || []).forEach((node) => summary.appendChild(node));
+    wrapper.appendChild(summary);
+    return wrapper;
+  }
+
+  function navigateTo(pointer) {
+    if (!search) return;
+    search.value = pointer;
+    [pathFilter, grade, kind, task, status].forEach((control) => {
+      if (control) control.value = '';
+    });
+    applyFilters();
+    let row = rows.find((candidate) => !candidate.hidden && candidate.getAttribute('data-pointer') === pointer);
+    if (!row) row = rows.find((candidate) => !candidate.hidden);
+    if (row) openDetail(row, null);
+    const evidence = document.getElementById('evidence');
+    if (evidence) evidence.scrollIntoView({ block: 'start' });
+  }
+
+  function refLinks(pointer) {
+    const wrapper = document.createElement('div');
+    const edges = (DATA.refs || []).filter((edge) =>
+      edge.from === pointer ||
+      edge.to === pointer ||
+      (pointer && edge.from.indexOf(pointer + '/') === 0)
+    );
+    if (edges.length === 0) return wrapper;
+    add(wrapper, 'h3', null, '$ref navigation');
+    const list = document.createElement('ul');
+    list.className = 'chips';
+    edges.forEach((edge) => {
+      const outgoing = edge.from === pointer || (pointer && edge.from.indexOf(pointer + '/') === 0);
+      const target = outgoing ? edge.to : edge.from;
+      const item = document.createElement('li');
+      const button = el('button', 'linkish', (outgoing ? 'to ' : 'from ') + target + ' (' + edge.label + ')');
+      button.type = 'button';
+      button.addEventListener('click', () => navigateTo(target));
+      item.appendChild(button);
+      list.appendChild(item);
+    });
+    wrapper.appendChild(list);
+    return wrapper;
+  }
+
+  function taskById(id) {
+    return (DATA.tasks || []).find((candidate) => candidate.id === id) || null;
+  }
+
+  function rowRecord(row) {
+    const id = row.getAttribute('data-row');
+    return (DATA.rows || []).find((candidate) => candidate.id === id) || null;
+  }
+
+  function renderTask(task) {
+    const wrapper = section('Task');
+    wrapper.appendChild(definitionList([
+      ['Task id', task.id],
+      ['Kind', task.kind],
+      ['Target', task.target_key],
+      ['Status', task.status],
+      ['Claim', task.claim_id],
+      ['Claimed at', task.claimed_at],
+      ['Lease TTL (s)', task.lease_secs],
+      ['Lease expires', task.lease_expires_at],
+      ['Transport', task.transport],
+      ['Discovery', task.discovery_source],
+      ['Reason', task.reason],
+      ['Kept elements', task.kept],
+      ['Dropped elements', task.dropped],
+      ['Grades', Object.keys(task.grades || {}).map((key) => key + ' \u00d7' + task.grades[key]).join(', ')]
+    ]));
+    return wrapper;
+  }
+
+  function renderRequeue(requeue) {
+    const wrapper = section('Requeue chain');
+    wrapper.appendChild(definitionList([
+      ['Task id', requeue.task_id],
+      ['Status', requeue.status],
+      ['Reason', requeue.reason],
+      ['Canonical task', requeue.canonical_task_id],
+      ['Pointer', requeue.pointer],
+      ['Element kind', requeue.element_kind],
+      ['Expected', requeue.expected],
+      ['Observed', requeue.observed],
+      ['HTTP status', requeue.http_status],
+      ['Hygiene finding', requeue.hygiene_finding],
+      ['Dependency reason', requeue.dependency_reason],
+      ['Chain', (requeue.chain || []).join(' -> ')]
+    ]));
+    return wrapper;
+  }
+
+  function appendCitation(parent, record) {
+    if (!record.file) return;
+    add(parent, 'p', 'mono', record.file + ':' + record.start_line + '-' + record.end_line);
+    if (record.snippet) {
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = record.snippet;
+      pre.appendChild(code);
+      parent.appendChild(pre);
+    }
+  }
+
+  function renderCitation(record) {
+    if (!record.file) return null;
+    const wrapper = section('Citation');
+    appendCitation(wrapper, record);
+    return wrapper;
+  }
+
+  function renderDependencies(record) {
+    if ((!record.depends_on || !record.depends_on.length) && record.dependency_status !== 'unknown') {
+      return null;
+    }
+    const wrapper = section('Dependencies');
+    (record.depends_on || []).forEach((dependency) => {
+      const span = dependency.start_line ? ':' + dependency.start_line + '-' + dependency.end_line : '';
+      const item = detailsFor(dependency.file + span, [
+        chip(dependency.kind, ''),
+        chip(dependency.name || '-', '')
+      ]);
+      if (dependency.snippet) {
+        const pre = document.createElement('pre');
+        const code = document.createElement('code');
+        code.textContent = dependency.snippet;
+        pre.appendChild(code);
+        item.appendChild(pre);
+      }
+      wrapper.appendChild(item);
+    });
+    if (record.dependency_status === 'unknown') {
+      add(wrapper, 'p', 'muted', 'Dependency set unknown (task metadata was incomplete; an empty set is not proof of none).');
+    }
+    return wrapper;
+  }
+
+  function renderObservedRuns(record) {
+    if (!record.observed_runs || !record.observed_runs.length) return null;
+    const wrapper = section('Probe runs');
+    record.observed_runs.forEach((run) => {
+      const item = detailsFor(run.base_url, [
+        chip('run ' + (run.probe_run_id == null ? '-' : run.probe_run_id), ''),
+        chip(run.started_at, ''),
+        chip(run.finished_at || 'unfinished', '')
+      ]);
+      const list = document.createElement('ul');
+      (run.steps || []).forEach((step) => list.appendChild(el('li', 'muted', step)));
+      item.appendChild(list);
+      wrapper.appendChild(item);
+    });
+    return wrapper;
+  }
+
+  function renderDrops(pointer) {
+    const drops = (DATA.rows || []).filter((row) =>
+      row.source === 'dropped' && row.pointer === pointer
+    );
+    if (!drops.length) return null;
+    const wrapper = section('Drops');
+    drops.forEach((drop) => {
+      const item = detailsFor(drop.pointer, [
+        chip(drop.drop_reason || 'dropped', 'grade-dropped'),
+        chip(drop.element_kind, ''),
+        chip(drop.task_id, '')
+      ]);
+      item.open = true;
+      appendCitation(item, drop);
+      wrapper.appendChild(item);
+    });
+    return wrapper;
+  }
+
+  function renderFindings(taskId, pointer) {
+    const semantic = (((DATA.summary || {}).semantic_findings || {}).examples) || [];
+    const mismatches = (((DATA.summary || {}).type_mismatches || {}).examples) || [];
+    const findings = [];
+    semantic.forEach((finding) => {
+      if (finding.pointer === pointer || finding.task_id === taskId) {
+        findings.push({
+          source: 'semantic',
+          kind: finding.kind,
+          pointer: finding.pointer,
+          detail: finding.detail,
+          expected: finding.expected,
+          observed: finding.observed
+        });
+      }
+    });
+    mismatches.forEach((mismatch) => {
+      if (mismatch.pointer === pointer || (mismatch.schema && taskId === 'schema:' + mismatch.schema)) {
+        findings.push({
+          source: 'type-mismatch',
+          kind: 'type/required',
+          pointer: mismatch.pointer,
+          detail: 'source ' + (mismatch.source_type || '-') + ' / drafted ' + (mismatch.drafted_type || '-'),
+          expected: mismatch.source_type,
+          observed: mismatch.drafted_type
+        });
+      }
+    });
+    if (!findings.length) return null;
+    const wrapper = section('Findings');
+    findings.forEach((finding) => {
+      const item = detailsFor(finding.pointer, [
+        chip(finding.source, ''),
+        chip(finding.kind, '')
+      ]);
+      item.open = finding.pointer === pointer;
+      add(item, 'p', 'muted', finding.detail);
+      if (finding.expected || finding.observed) {
+        add(item, 'p', 'muted', 'expected: ' + (finding.expected || '-') + ' observed: ' + (finding.observed || '-'));
+      }
+      wrapper.appendChild(item);
+    });
+    return wrapper;
+  }
+
+  function renderRequeues(taskId, pointer) {
+    const matches = (DATA.requeues || []).filter((requeue) =>
+      requeue.canonical_task_id === taskId ||
+      requeue.task_id === taskId ||
+      (pointer && requeue.pointer === pointer)
+    );
+    if (!matches.length) return null;
+    const wrapper = section('Requeue provenance');
+    matches.forEach((requeue) => {
+      const item = detailsFor(requeue.task_id, [
+        chip(requeue.reason, ''),
+        chip(requeue.status, 'status-' + slug(requeue.status))
+      ]);
+      item.open = true;
+      item.appendChild(renderRequeue(requeue));
+      wrapper.appendChild(item);
+    });
+    return wrapper;
+  }
+
+  function renderCompleteness(taskId, pointer) {
+    const rows = (((DATA.summary || {}).completeness || {}).rows) || [];
+    const matches = rows.filter((row) =>
+      row.subject === taskId || (pointer && row.pointer === pointer)
+    );
+    if (!matches.length) return null;
+    const wrapper = section('Completeness');
+    matches.forEach((row) => {
+      const item = detailsFor(row.capability, [
+        chip(row.status, 'status-' + slug(row.status))
+      ]);
+      if (row.pointer === pointer) item.open = true;
+      if (row.reason) add(item, 'p', 'muted', row.reason);
+      if (row.pointer) add(item, 'p', 'mono', row.pointer);
+      wrapper.appendChild(item);
+    });
+    return wrapper;
+  }
+
+  function renderDescription(pointer) {
+    const description = (DATA.descriptions || {})[pointer];
+    if (!description) return null;
+    const wrapper = section('Description');
+    add(wrapper, 'p', null, description);
+    return wrapper;
+  }
+
+  function openDetail(row, trigger) {
+    if (!detail) return;
+    lastTrigger = trigger || null;
+    const record = rowRecord(row) || {};
+    const pointer = row.getAttribute('data-pointer') || '';
+    const taskId = row.getAttribute('data-task') || '';
+    detail.hidden = false;
+    if (detailTitle) {
+      detailTitle.textContent = pointer || 'Element details';
+      detailTitle.focus();
+    }
+    if (!detailBody) return;
+    while (detailBody.firstChild) detailBody.removeChild(detailBody.firstChild);
+    detailBody.appendChild(definitionList([
+      ['Task', taskId],
+      ['Pointer', pointer],
+      ['Element kind', record.element_kind],
+      ['Grade', record.grade],
+      ['Stage', record.stage],
+      ['Status', record.status],
+      ['Verification', record.verification],
+      ['Drop reason', record.drop_reason]
+    ]));
+    const task = taskById(taskId);
+    if (task) detailBody.appendChild(renderTask(task));
+    [
+      renderDescription(pointer),
+      record.source === 'dropped' ? null : renderCitation(record),
+      renderDependencies(record),
+      renderObservedRuns(record),
+      refLinks(pointer),
+      renderDrops(pointer),
+      renderFindings(taskId, pointer),
+      renderRequeues(taskId, pointer),
+      renderCompleteness(taskId, pointer)
+    ].forEach((node) => {
+      if (node) detailBody.appendChild(node);
+    });
+  }
+
+  Array.prototype.slice.call(document.querySelectorAll('[data-detail]')).forEach((button) => {
+    button.addEventListener('click', () => {
+      const id = button.getAttribute('data-detail');
+      const row = rows.find((candidate) => candidate.getAttribute('data-row') === id);
+      if (row) openDetail(row, button);
+    });
+  });
+
+  function closeDetail() {
+    if (detail) detail.hidden = true;
+    if (lastTrigger) lastTrigger.focus();
+    else if (search) search.focus();
+  }
+
+  if (detailClose) {
+    detailClose.addEventListener('click', closeDetail);
+  }
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && detail && !detail.hidden) closeDetail();
+  });
+
+  Array.prototype.slice.call(document.querySelectorAll('[data-filter-task]')).forEach((button) => {
+    button.addEventListener('click', () => {
+      if (!task) return;
+      task.value = button.getAttribute('data-filter-task');
+      [search, pathFilter, grade, kind, status].forEach((control) => { if (control) control.value = ''; });
+      applyFilters();
+      const evidence = document.getElementById('evidence');
+      if (evidence) evidence.scrollIntoView({ block: 'start' });
+    });
+  });
+
+  Array.prototype.slice.call(document.querySelectorAll('[data-filter-pointer]')).forEach((button) => {
+    button.addEventListener('click', () => navigateTo(button.getAttribute('data-filter-pointer')));
+  });
+
+  applyFilters();
+})();
+</script>
+</body>
+</html>

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Self-contained HTML evidence explorer (issue #116): `nasca report --html
+  [PATH]` writes one offline HTML file (default `nasca-report.html`, `-` for
+  stdout) with all CSS and vanilla JavaScript inlined and its data embedded as
+  escaped JSON - no external assets, fonts, or network requests. It shows the
+  scorecard summary, coverage and evidence mix, dependencies, an endpoint
+  tree, a filterable/sortable evidence table (kept and dropped rows by grade,
+  kind, task, status, and path search) with per-element explain-style detail
+  panels (citations and snippets, drops, findings, requeue chain, completeness
+  row, probe runs, `$ref` navigation), contract completeness, type/semantic
+  findings, hygiene requeues, and probe runs. Output is deterministic for the
+  same workspace, and every workspace string is escaped.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added
