@@ -500,10 +500,10 @@ The documentation pages below are published at **[vimanam.dev/nasca](https://vim
 - **[CLI and MCP reference](https://vimanam.dev/nasca/cli-and-mcp/)** — every subcommand, global flag, JSON payload shape, exit code, MCP tool and prompt, and workspace lifecycle rule.
 - **[Evidence and citations](https://vimanam.dev/nasca/evidence-and-citations/)** — evidence grades, the `DraftFragment` contract, citation gate rules 1-5, drop accounting, and the `evidence.json` sidecar.
 - **[Trust model and guarantees](https://vimanam.dev/nasca/trust-model/)** — what each layer (citations, semantic checks, probing, re-verification, Lean models) guarantees and does not, with every guarantee linked to a test or proof, plus the known limitations.
-- **[Framework adapters](https://vimanam.dev/nasca/adapters/)** — the adapter contract, `rust-axum`, `python-ha`, and `express`, includes and exclusions, and the `register-route` fallback.
+- **[Framework adapters](https://vimanam.dev/nasca/adapters/)** — the adapter contract, `rust-axum`, `python-ha`, `express`, and `fastapi`, includes and exclusions, and the `register-route` fallback.
 - **[Framework support matrix](https://vimanam.dev/nasca/framework-support/)** — what each adapter discovers, normalizes and excludes, with every cell linked to a test or a documented limit.
 - **[Live probing](https://vimanam.dev/nasca/probing/)** — probe plan TOML, the localhost lock, reconciliation, sanitization, and persistence.
-- **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — the generated benchmark dashboard (repo and Nasca commits, run dates, completeness, known limitations, and reproduce commands) plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)**, **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)**, **[Express](https://vimanam.dev/nasca/benchmarks/express/)**, **[Accuracy](https://vimanam.dev/nasca/benchmarks/accuracy/)**, and **[Adversarial draft scorecard](https://vimanam.dev/nasca/benchmarks/bad-drafts/)** reports.
+- **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — the generated benchmark dashboard (repo and Nasca commits, run dates, completeness, known limitations, and reproduce commands) plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)**, **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)**, **[Express](https://vimanam.dev/nasca/benchmarks/express/)**, **[FastAPI](https://vimanam.dev/nasca/benchmarks/fastapi/)**, **[Accuracy](https://vimanam.dev/nasca/benchmarks/accuracy/)**, and **[Adversarial draft scorecard](https://vimanam.dev/nasca/benchmarks/bad-drafts/)** reports.
 - **[Nasca ❤️ Lean](https://vimanam.dev/nasca/nasca-hearts-lean/)** — Lean 4 models, the differential oracle, drift and axiom checks, and the theorem table.
 - **[Release notes](https://vimanam.dev/nasca/release-notes/v0-3-0/)** — what shipped in each release; see also [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -630,7 +630,7 @@ Full report: [Adversarial draft scorecard](https://vimanam.dev/nasca/benchmarks/
 
 1. **Init** — `nasca init` creates `.nasca/state.db` (SQLite WAL) and pins
    repo root, git SHA, and detected adapters.
-2. **Discover** — adapters (`rust-axum`, `python-ha`, `express`) enqueue shared schema
+2. **Discover** — adapters (`rust-axum`, `python-ha`, `express`, `fastapi`) enqueue shared schema
    tasks, route tasks, and exclusions; `--include` globs scope large repos and
    test code is excluded by default (`--include-tests` opts in).
 3. **Next** — claims a batch with a configurable lease (`--lease-secs`,
@@ -659,7 +659,7 @@ Full report: [Adversarial draft scorecard](https://vimanam.dev/nasca/benchmarks/
 ## Framework support
 
 Built-in discovery covers **Rust `axum`**, **Home Assistant (`aiohttp`
-views)** and **Express**; FastAPI and other frameworks use the citation-gated
+views)**, **Express** and **FastAPI**; other frameworks use the citation-gated
 `register-route` fallback. The
 [framework support matrix](https://vimanam.dev/nasca/framework-support/) links
 every cell to the test or documented limit behind it.
@@ -671,19 +671,19 @@ Summary only: the [full matrix](https://vimanam.dev/nasca/framework-support/) li
 | Rust `axum` | ✅ | ✅ `serde` | ⚠️ `.merge` only | ✅ | ✅ [Kindread](https://vimanam.dev/nasca/benchmarks/kindread/) |
 | Home Assistant (`aiohttp`) | ✅ | ✅ `TypedDict` / dataclass / `vol.Schema` | ⚠️ cross-file inheritance | ✅ | ✅ [Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/) |
 | Express | ✅ | ✅ TypeScript interfaces | ✅ cross-file mounts | ✅ | ✅ [Express](https://vimanam.dev/nasca/benchmarks/express/) |
-| FastAPI / other | ⚠️ `register-route` only | ❌ no Pydantic extraction | ❌ | ❌ | ❌ ([#117](https://github.com/noemaforge/nasca/issues/117)) |
+| FastAPI | ✅ | ✅ Pydantic / `SQLModel` / `Enum` | ✅ cross-file `include_router` | ✅ | ✅ [FastAPI](https://vimanam.dev/nasca/benchmarks/fastapi/) |
+| Other frameworks | ⚠️ `register-route` | ❌ | ❌ | ❌ | ❌ |
 
-Path template normalization (#99) is covered for all three built-in adapters;
-source type checks (#89) are tested for Rust and Python, while Express
-TypeScript metadata is not yet covered by an Express-specific test. Live
-probing is framework-independent. Details and links: [framework support
+Path template normalization (#99) is covered for all four built-in adapters;
+source type checks (#89) are tested for Rust, Python, Express TypeScript
+metadata and FastAPI Pydantic metadata. Live probing is framework-independent. Details and links: [framework support
 matrix](https://vimanam.dev/nasca/framework-support/).
 
 ## Honest limits
 
 - **Early development.** Built-in discovery covers Rust `axum`, Python Home
-  Assistant views, and Express; other frameworks need the citation-gated
-  `register-route` fallback and agent drafting.
+  Assistant views, Express, and FastAPI; other frameworks need the
+  citation-gated `register-route` fallback and agent drafting.
 - **The binary never drafts text itself.** You need an MCP-capable agent (or
   hand-written fragments) to fill tasks; Nasca verifies and emits.
 - **Discovery is heuristic.** Some registrations are excluded (for example

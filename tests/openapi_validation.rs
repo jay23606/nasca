@@ -218,6 +218,7 @@ fn scratch_benchmark_specs() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for candidate in [
         ".scratch/express-bench/openapi.yaml",
+        ".scratch/fastapi-bench/openapi.yaml",
         ".scratch/kindread-plan-check/openapi.yaml",
         ".scratch/home-assistant/openapi.yaml",
     ] {

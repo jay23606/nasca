@@ -25,6 +25,7 @@ node scripts/bench/generate-benchmark-index.mjs
 | [Kindread](./kindread.mdx) | `ai-ville` @ `b289573` | 2026-12-17 | nasca 0.1.0 @ `ae98d2c` | 6 / 1,976 dropped (0.30%) | 62.02% | 25/28 route tasks covered · 6/1,976 elements dropped (0.30%) |
 | [Home Assistant](./home-assistant.mdx) | `home-assistant/core` @ `974e452` | 2026-12-17 | nasca 0.1.0 @ `219806a` | 7 / 185 dropped (3.78%) | not measured | 12/22 route tasks covered · 7/185 elements dropped (3.78%) |
 | [Express](./express.mdx) | `janikdotzel/demo-shop-api` @ `657d83b` | 2026-12-18 | nasca 0.1.0 working tree (based on @ `cf51d49`) | 0 / 63 dropped (0.00%) | 45.21% | 9/9 route tasks covered · 0/63 elements dropped (0.00%) |
+| [FastAPI](./fastapi.mdx) | `fastapi/full-stack-fastapi-template` @ `1924503` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `ca0ba69`) | 0 / 159 dropped (0.00%) | 73.30% | 23/23 route tasks covered · 0/159 elements dropped (0.00%) |
 | [Accuracy](./accuracy.mdx) | `nasca (in-repo fixtures)` | 2026-12-18 | nasca 0.1.1 working tree (commit not recorded) | 0 / 96 dropped (0.00%) | 68.25% | Mean F1 0.973 (operations 1.000, schemas 0.909, security 0.750) |
 | [Adversarial drafts](./bad-drafts.mdx) | `nasca (in-repo fixtures)` | not recorded | not recorded | not recorded | not measured | 23/26 bad drafts caught, 3 known misses, 5/5 valid kept |
 
@@ -40,6 +41,7 @@ automatically once a report records them.
 | Kindread | Kindread (`ai-ville`) at commit `b2895739f575935fedf0779d819f536673036874` (bench copy at `/tmp/opencode/kindread-bench`) | 2026-12-17 | nasca 0.1.0 @ `ae98d2c` | vimanam 2.7.1 @ `b0cab19` | [Read](./kindread.mdx) |
 | Home Assistant | `home-assistant/core` at commit `974e452dfbf6fea1a497b79173a9abb4c988dcf7`, scoped to the eight component directories (bench copy at `/tmp/opencode/home-assistant-core`) | 2026-12-17 | nasca 0.1.0 @ `219806a` | vimanam 2.7.1 @ `b0cab19` | [Read](./home-assistant.mdx) |
 | Express | `janikdotzel/demo-shop-api` at commit `657d83ba73e735e0abe7e417da1580fc66fd2e8f` (isolated clone; the workspace was not retained after the run) | 2026-12-18 | nasca 0.1.0 working tree (based on @ `cf51d49`) | not used | [Read](./express.mdx) |
+| FastAPI | `fastapi/full-stack-fastapi-template` at commit `19245037d83a87900fa78a23940a315cc98c8cc4` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `ca0ba69`) | not used | [Read](./fastapi.mdx) |
 | Accuracy | `tests/fixtures/accuracy/<case>/` | 2026-12-18 | nasca 0.1.1 working tree (commit not recorded) | not used | [Read](./accuracy.mdx) |
 | Adversarial drafts | `tests/fixtures/bad-drafts/` | not recorded | not recorded | not used | [Read](./bad-drafts.mdx) |
 
@@ -102,6 +104,7 @@ denominator is `known + unknown`.
 | Kindread | 2026-12-19 | 289 | 147 | 177 | 26 | 466 | 62.02% |
 | Home Assistant | not measured | — | — | — | — | — | — |
 | Express | 2026-12-19 | 33 | 9 | 40 | 9 | 73 | 45.21% |
+| FastAPI | 2026-12-20 | 140 | 10 | 51 | 21 | 191 | 73.30% |
 | Accuracy | 2026-12-19 | 86 | 4 | 40 | 20 | 126 | 68.25% |
 | Adversarial drafts | not measured | — | — | — | — | — | — |
 
@@ -209,6 +212,34 @@ $NASCA --repo . verify --json
 $NASCA --repo . report --json
 ```
 
+### FastAPI
+
+The full recorded recipe:
+
+```sh
+# isolated public clone pinned to the measured commit (the remote is untouched)
+mkdir -p .scratch/fastapi-bench
+git -C .scratch/fastapi-bench init -q
+git -C .scratch/fastapi-bench fetch --depth 1 \
+  https://github.com/fastapi/full-stack-fastapi-template.git \
+  19245037d83a87900fa78a23940a315cc98c8cc4
+git -C .scratch/fastapi-bench checkout -q FETCH_HEAD
+git -C .scratch/fastapi-bench rev-parse HEAD   # 19245037d83a87900fa78a23940a315cc98c8cc4
+# build the issue #117 working tree binary and run discovery on the backend
+cargo build --locked --manifest-path /path/to/nasca/Cargo.toml
+NASCA=/path/to/nasca/target/debug/nasca
+cd .scratch/fastapi-bench
+$NASCA --repo . init --json
+$NASCA --repo . discover --json
+# claim schema/route batches, draft fragments from source_spans, and submit:
+# $NASCA --repo . next --kind schema --batch 200 --json
+# $NASCA --repo . submit fragment.json --claim-id "$CLAIM_ID" --json
+# (repeat for route tasks; retry under the same claim id on any drop)
+$NASCA --repo . assemble --json --title "FastAPI Full Stack Template"
+$NASCA --repo . verify --json
+$NASCA --repo . report --json
+```
+
 ### Accuracy
 
 One-line entry point: `scripts/bench/score`. The full recorded recipe:
@@ -270,6 +301,16 @@ measured detail and caveats.
 - Minimal route drafts.
 - No runtime or live checks.
 - Type completeness.
+
+### FastAPI
+
+[5 documented limits](./fastapi.mdx#honest-limits-and-caveats) in the report:
+
+- Static prefix resolution only.
+- No parameter or response drafting by the adapter.
+- Schema model coverage.
+- Security is a heuristic hint.
+- No runtime or live checks.
 
 ### Accuracy
 
@@ -334,6 +375,7 @@ report totals and exclude the extra cited security-scheme element that
 - [Kindread Benchmark](./kindread.mdx) - Measured Nasca discovery, MCP drafting, citation-gate, assembly, live probing, structural-hygiene, and two-commit breaking-change drift results against Kindread (ai-ville).
 - [Home Assistant Benchmark](./home-assistant.mdx) - Measured Nasca scoped discovery, MCP drafting, citation-gate, assembly, live-probe, and skill-tree results against the Home Assistant core REST API (HomeAssistantView components).
 - [Express Benchmark](./express.mdx) - Measured Nasca Express-adapter discovery, schema and route drafting, citation-gate, and assembly results against the public Express TypeScript API demo-shop-api, before and after cross-file router-mount resolution.
+- [FastAPI Benchmark](./fastapi.mdx) - Measured Nasca FastAPI-adapter discovery, Pydantic schema and route drafting, citation-gate, assembly, verification and completeness results against the public FastAPI full-stack template.
 - [Accuracy Benchmark](./accuracy.mdx) - Measured precision and recall of assembled Nasca contracts against hand-written expected contracts for axum, Express, Home Assistant, and an edge case, with the misses documented.
 - [Adversarial Draft Scorecard](./bad-drafts.mdx) - Deliberately bad drafts run through Nasca's real citation, submission, assembly, re-verification and probe-reconciliation stages, with the measured caught/missed outcome for each case - including the cases Nasca does not catch.
 

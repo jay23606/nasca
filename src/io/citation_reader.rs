@@ -689,6 +689,9 @@ pub fn operation_anchor_matches_in(
     {
         return true;
     }
+    if language == AnchorLanguage::Python && fastapi_operation_anchor_matches(text, method, path) {
+        return true;
+    }
     let declarations = route_declaration_slices(text, language);
     if !declarations.is_empty() {
         return declarations.iter().any(|declaration| {
@@ -1308,12 +1311,28 @@ pub fn status_code_anchor_matches_in(
     }
     if code == 200 {
         for marker in rules.implicit_ok_markers() {
-            if contains_bounded_token(text, marker, language) {
+            if implicit_ok_marker_applies(marker, language)
+                && contains_bounded_token(text, marker, language)
+            {
                 return true;
             }
         }
     }
     false
+}
+
+/// The bare `return ` statement is Python return-position evidence
+/// (FastAPI's default 200 success response); it is not a response-body marker
+/// in Rust or JavaScript, where `return` appears in unrelated handlers.
+pub const PYTHON_RETURN_MARKER: &str = "return ";
+
+/// Whether an adapter-declared implicit-OK marker applies to `language`.
+///
+/// Call and shape markers (`Json(`, `res.json(`, `JSONResponse(`, ...) apply in
+/// every language; the bare [`PYTHON_RETURN_MARKER`] applies only to Python.
+#[must_use]
+pub fn implicit_ok_marker_applies(marker: &str, language: AnchorLanguage) -> bool {
+    marker != PYTHON_RETURN_MARKER || language == AnchorLanguage::Python
 }
 
 /// Rule-5 anchor for [`ElementKind::Security`]: token presence of an auth
@@ -1348,6 +1367,25 @@ pub fn security_anchor_matches_in(text: &str, language: AnchorLanguage) -> bool 
             "verifyToken",
             "isAuthenticated",
             "passport",
+        ] {
+            if contains_bounded_token(text, token, language) {
+                return true;
+            }
+        }
+    }
+    if language == AnchorLanguage::Python {
+        for token in [
+            "get_current_user",
+            "get_current_active_user",
+            "get_current_active_superuser",
+            "current_user",
+            "OAuth2PasswordBearer",
+            "HTTPBearer",
+            "HTTPBasic",
+            "APIKeyHeader",
+            "APIKeyQuery",
+            "APIKeyCookie",
+            "oauth2_scheme",
         ] {
             if contains_bounded_token(text, token, language) {
                 return true;
@@ -2597,6 +2635,222 @@ fn express_path_matches(expected: &str, declared: &str) -> bool {
 
 fn express_method_name_matches(declared: &str, expected: &str) -> bool {
     declared == "all" || declared.eq_ignore_ascii_case(expected)
+}
+
+/// Whether `text` (comment-stripped) contains a FastAPI route decorator
+/// (`@app.get("/x")`, `@router.post(...)`, `@router.api_route("/x",
+/// methods=[...])`) with the expected method and path.
+///
+/// Decorator paths are matched exactly or as a non-root suffix of `path`, so a
+/// router mounted under a prefix (`include_router(router, prefix="/api")`)
+/// anchors on its local decorator path. Only `@` at the start of a line counts
+/// (a real decorator), and string literals are skipped by the Python scanner.
+fn fastapi_operation_anchor_matches(text: &str, method: &str, path: &str) -> bool {
+    if method.is_empty() || path.is_empty() {
+        return false;
+    }
+    let spans = find_string_spans(text, AnchorLanguage::Python);
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'@' || occurrence_in_string(&spans, i, i + 1) {
+            i = next_char_boundary(text, i);
+            continue;
+        }
+        let line_start = text[..i].rfind('\n').map_or(0, |pos| pos + 1);
+        if !text[line_start..i].trim().is_empty() {
+            i = next_char_boundary(text, i);
+            continue;
+        }
+        let callee_start = i + 1;
+        let mut p = callee_start;
+        // Advance by whole characters: a non-ASCII identifier character
+        // (for example `@ràuter.get`) is multi-byte, and slicing at one of its
+        // inner bytes would panic.
+        for (offset, ch) in text[callee_start..].char_indices() {
+            if is_ident_char_in(ch, AnchorLanguage::Python) || ch == '.' {
+                p = callee_start + offset + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let callee = text[callee_start..p].trim();
+        if callee.is_empty() || !callee.contains('.') {
+            i = next_char_boundary(text, i);
+            continue;
+        }
+        let open = skip_py_ws(text, p);
+        if bytes.get(open) != Some(&b'(') {
+            i = next_char_boundary(text, i);
+            continue;
+        }
+        let Some(close) = matching_paren(text, open, AnchorLanguage::Python) else {
+            break;
+        };
+        let last = callee.rsplit('.').next().unwrap_or(callee);
+        let method_matches = if last.eq_ignore_ascii_case(method) {
+            true
+        } else if last == "api_route" {
+            fastapi_api_route_methods(text, open, close)
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(method))
+        } else {
+            false
+        };
+        if method_matches
+            && let Some((start, end)) = fastapi_path_argument(text, open, close)
+            && let Some((declared, after)) = string_literal_at(text, start, AnchorLanguage::Python)
+            && after == end
+            && fastapi_path_matches(path, declared)
+        {
+            return true;
+        }
+        i = close + 1;
+    }
+    false
+}
+
+fn skip_py_ws(text: &str, mut pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+/// Top-level comma-separated argument ranges between `open` and `close`.
+fn fastapi_call_args(text: &str, open: usize, close: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut depth = 0usize;
+    let mut start = open + 1;
+    let mut i = open + 1;
+    while i < close {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            match string_literal_at(text, i, AnchorLanguage::Python) {
+                Some((_, after)) => {
+                    i = after;
+                    continue;
+                }
+                None => {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                ranges.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    ranges.push((start, close));
+    ranges
+}
+
+/// The range of the decorator's `path` argument: the first positional
+/// argument, or `path=...`.
+fn fastapi_path_argument(text: &str, open: usize, close: usize) -> Option<(usize, usize)> {
+    let mut positional: Option<(usize, usize)> = None;
+    for (start, end) in fastapi_call_args(text, open, close) {
+        let trimmed_start = skip_py_ws(text, start);
+        let trimmed_end = trim_end_ws(text, trimmed_start, end);
+        if trimmed_start >= trimmed_end {
+            continue;
+        }
+        let arg = &text[trimmed_start..trimmed_end];
+        if arg.starts_with("path") && arg["path".len()..].trim_start().starts_with('=') {
+            let eq = trimmed_start + arg.find('=')?;
+            let value_start = skip_py_ws(text, eq + 1);
+            return Some((value_start, trimmed_end));
+        }
+        if positional.is_none() && !arg.contains('=') {
+            positional = Some((trimmed_start, trimmed_end));
+        }
+    }
+    positional
+}
+
+fn trim_end_ws(text: &str, start: usize, mut end: usize) -> usize {
+    let bytes = text.as_bytes();
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    end
+}
+
+/// HTTP methods listed in an `api_route(..., methods=[...])` decorator.
+fn fastapi_api_route_methods(text: &str, open: usize, close: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for (start, end) in fastapi_call_args(text, open, close) {
+        let start = skip_py_ws(text, start);
+        let end = trim_end_ws(text, start, end);
+        let arg = &text[start..end];
+        let Some(rest) = arg.strip_prefix("methods") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let bracket = skip_py_ws(rest, 0);
+        let Some(rest) = rest[bracket..].strip_prefix('[') else {
+            continue;
+        };
+        for entry in rest.split(',') {
+            let entry = entry.trim().trim_end_matches(']').trim();
+            if let Some((value, after)) = string_literal_at(
+                entry,
+                entry.find(['\'', '"']).unwrap_or(0),
+                AnchorLanguage::Python,
+            ) && after <= entry.len()
+            {
+                out.push(value.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Whether a decorator path anchors the emitted (possibly prefixed) path.
+fn fastapi_path_matches(expected: &str, declared: &str) -> bool {
+    let expected_trimmed = trim_trailing_slash(expected);
+    let declared_trimmed = trim_trailing_slash(declared);
+    if expected_trimmed == declared_trimmed {
+        return true;
+    }
+    if declared.is_empty() {
+        return !expected_trimmed.is_empty();
+    }
+    if declared == "/" {
+        return expected.ends_with('/') || expected_trimmed.is_empty();
+    }
+    if expected_trimmed.ends_with(declared_trimmed) {
+        let cut = expected_trimmed.len() - declared_trimmed.len();
+        if cut == 0
+            || declared_trimmed.starts_with('/')
+            || expected_trimmed.as_bytes().get(cut - 1) == Some(&b'/')
+        {
+            return true;
+        }
+    }
+    let expected_norm = normalize_path_template(expected).path;
+    let declared_norm = normalize_path_template(declared).path;
+    expected_norm == declared_norm
+        || (!declared_norm.is_empty() && expected_norm.ends_with(&declared_norm))
+}
+
+fn trim_trailing_slash(path: &str) -> &str {
+    if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    }
 }
 
 /// Whether `text` (comment-stripped) contains an Express route declaration
@@ -7125,6 +7379,153 @@ class UsersView(HomeAssistantView):
                 "cross-class {method} {path} must fail"
             );
         }
+    }
+
+    #[test]
+    fn operation_anchor_matches_fastapi_decorators() {
+        let python = "\
+@router.get(\"/items\", response_model=ItemsPublic)
+async def read_items() -> ItemsPublic:
+    return ItemsPublic(data=[], count=0)
+
+@router.post(\"/items\", status_code=status.HTTP_201_CREATED)
+def create_item(item: ItemCreate) -> ItemPublic:
+    return ItemPublic(id=1, title=item.title)
+";
+        let (_dir, reader) = repo_with_file("routes.py", python);
+        let rules = AnchorRules::empty();
+        let span = cite("routes.py", 1, 7, python.trim_end());
+        let verify = |method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        assert!(verify("GET", "/items").is_kept());
+        assert!(verify("POST", "/items").is_kept());
+        // A prefix from another file is a suffix of the emitted path.
+        assert!(verify("GET", "/api/v1/items").is_kept());
+        for (method, path) in [
+            ("DELETE", "/items"),
+            ("GET", "/other"),
+            ("GET", "/item"),
+            ("POST", "/api/v1/users"),
+        ] {
+            let result = verify(method, path);
+            assert_eq!(
+                result.drop_record().map(|drop| drop.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "{method} {path} must not anchor"
+            );
+        }
+
+        // The decorator inside a string literal never anchors.
+        let quoted = "DOC = '@app.get(\"/fake\")'\n";
+        let (_dir, reader) = repo_with_file("quoted.py", quoted);
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Operation,
+                "/paths",
+                cite("quoted.py", 1, 1, quoted.trim_end()),
+                AnchorTarget::operation("GET", "/fake"),
+            ),
+            &rules,
+        );
+        assert_eq!(
+            result.drop_record().map(|drop| drop.drop_reason),
+            Some(DropReason::AnchorMismatch)
+        );
+    }
+
+    #[test]
+    fn operation_anchor_matches_fastapi_non_ascii_callee_without_panicking() {
+        // `ràuter` contains a multi-byte identifier character; scanning it by
+        // bytes would slice inside `à` and panic.
+        let python = "@ràuter.get(\"/café\")\nasync def café() -> dict:\n    return {}\n";
+        let (_dir, reader) = repo_with_file("routes.py", python);
+        let rules = AnchorRules::empty();
+        let span = cite("routes.py", 1, 3, python.trim_end());
+        for (method, path) in [("GET", "/café"), ("GET", "/api/café")] {
+            let result = reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span.clone(),
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            );
+            assert!(result.is_kept(), "{method} {path}: {result:?}");
+        }
+        let result = reader.verify_element_citation(
+            &request(
+                "route",
+                ElementKind::Operation,
+                "/paths",
+                span,
+                AnchorTarget::operation("POST", "/café"),
+            ),
+            &rules,
+        );
+        assert!(result.drop_record().is_some());
+    }
+
+    #[test]
+    fn operation_anchor_matches_fastapi_api_route_and_multiline_decorator() {
+        let python = "\
+@app.api_route(
+    \"/runs\",
+    methods=[\"GET\", \"POST\"],
+)
+async def runs() -> dict:
+    return {}
+
+@router.get(
+    path=\"/root\",
+)
+async def root() -> dict:
+    return {}
+";
+        let (_dir, reader) = repo_with_file("routes.py", python);
+        let rules = AnchorRules::empty();
+        let verify = |span: Citation, method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span,
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        let first = cite(
+            "routes.py",
+            1,
+            5,
+            "@app.api_route(\n    \"/runs\",\n    methods=[\"GET\", \"POST\"],\n)\nasync def runs() -> dict:",
+        );
+        assert!(verify(first.clone(), "GET", "/runs").is_kept());
+        assert!(verify(first.clone(), "POST", "/runs").is_kept());
+        assert!(verify(first, "DELETE", "/runs").drop_record().is_some());
+
+        let second = cite(
+            "routes.py",
+            8,
+            11,
+            "@router.get(\n    path=\"/root\",\n)\nasync def root() -> dict:",
+        );
+        assert!(verify(second.clone(), "GET", "/root").is_kept());
+        assert!(verify(second, "POST", "/root").drop_record().is_some());
     }
 
     #[test]

@@ -850,10 +850,8 @@ fn format_task_counts(counts: &BTreeMap<String, usize>) -> String {
 const UNSUPPORTED_FRAMEWORK_MARKERS: &[(&str, &str, &str)] = &[
     ("requirements.txt", "django", "Django (Python)"),
     ("requirements.txt", "flask", "Flask (Python)"),
-    ("requirements.txt", "fastapi", "FastAPI (Python)"),
     ("pyproject.toml", "django", "Django (Python)"),
     ("pyproject.toml", "flask", "Flask (Python)"),
-    ("pyproject.toml", "fastapi", "FastAPI (Python)"),
     ("Pipfile", "django", "Django (Python)"),
     ("Pipfile", "flask", "Flask (Python)"),
     ("setup.py", "django", "Django (Python)"),

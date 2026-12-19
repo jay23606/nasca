@@ -1,6 +1,6 @@
 ---
 title: "Framework Adapters"
-description: "The FrameworkAdapter trait, registry and detection, glob includes, discovery merge semantics, the built-in rust-axum, python-ha, and express adapters, fallback register-route, and how to write a new adapter."
+description: "The FrameworkAdapter trait, registry and detection, glob includes, discovery merge semantics, the built-in rust-axum, python-ha, express, and fastapi adapters, fallback register-route, and how to write a new adapter."
 ---
 
 Nasca separates framework-specific static scanning (`src/adapters/`) from the
@@ -10,7 +10,7 @@ They never verify evidence and never emit `observed` evidence; trust isolation
 is enforced by construction and proved in `formal/NascaProofs/Discovery.lean`.
 
 This page covers the adapter contract, glob scoping, registry merge semantics,
-the three built-in adapters, the citation-gated fallback route, and how to add
+the four built-in adapters, the citation-gated fallback route, and how to add
 a new adapter. For evidence grades and the citation gate, see
 [Evidence and Citations](./evidence-and-citations.mdx).
 
@@ -18,7 +18,8 @@ a new adapter. For evidence grades and the citation gate, see
 
 ```rust
 pub trait FrameworkAdapter: Send + Sync {
-    /// Stable adapter identifier (e.g. "rust-axum", "python-ha", "express").
+    /// Stable adapter identifier (e.g. "rust-axum", "python-ha", "express",
+    /// "fastapi").
     fn id(&self) -> &'static str;
 
     /// Cheap auto-detection on a target repository.
@@ -111,6 +112,7 @@ in deterministic order:
 1. `rust-axum` (`RustAxumAdapter`)
 2. `python-ha` (`PythonHaAdapter`)
 3. `express` (`ExpressAdapter`)
+4. `fastapi` (`FastApiAdapter`)
 
 `register` rejects a duplicate adapter id. `adapter_ids` and `detect_all(repo)`
 return ids in registration order; `detect_all` is what `nasca init` records as
@@ -767,11 +769,145 @@ literals in JavaScript.
 `implicit_ok_markers()` returns `res.json(`, `res.send(`,
 `res.status(200)`, `res.end(`, and `res.sendStatus(200)`.
 
+## `fastapi` adapter
+
+`FastApiAdapter` (`src/adapters/fastapi.rs`) scans FastAPI applications
+(`.py`) token-aware: comments, string contents, and docstrings are masked
+before any structural match, so a decorator inside a docstring or comment never
+becomes a route.
+
+### Detection
+
+`detect` returns true when a bounded walk finds either:
+
+- a hint file (`pyproject.toml`, `setup.py`, `setup.cfg`, `Pipfile`,
+  `poetry.lock`, or `requirements*.txt`) whose content mentions `fastapi`, or
+- a `.py` file that imports `fastapi`, declares `APIRouter(` /
+  `include_router(`, or has `@app.get(`-style route decorators.
+
+The walk uses the same bounds (256 files, depth 8, 1 MB per file) and skips
+hidden names plus `target`, `node_modules`, `vendor`, `__pycache__`, `.venv`,
+`venv`, `.tox`, `.mypy_cache`, `.pytest_cache`, `dist`, `build`, and
+`site-packages`.
+
+### Route discovery
+
+- **Decorators:** `@<owner>.get`, `.post`, `.put`, `.patch`, `.delete`,
+  `.head`, `.options` (the owner can be dotted, e.g. `@app.api.v1.get`), and
+  `@<owner>.api_route(path, methods=[...])` when the methods list is static
+  string literals. `@<owner>.websocket(...)` is reported as a `websocket_route`
+  exclusion (not an HTTP operation); `api_route` without a static methods list
+  is `dynamic_methods`.
+- **Routers:** `app = FastAPI(...)` and `router = APIRouter(...)` assignments
+  (a `prefix=` keyword is read; `dependencies=[Depends(...)]` is kept for the
+  security hint).
+- **Prefix composition:** `router.include_router(child, prefix=...)` edges are
+  followed transitively, and each router's own prefix plus every include
+  prefix up the chain is prepended to the decorator path, in FastAPI's order
+  (decorator path, own prefix, include prefix, parent prefix, ...). Imported
+  routers resolve across files through static `import x.y as z` /
+  `from .mod import router as r` bindings (relative imports included, with a
+  unique path-suffix fallback for `src/` layouts), including routers re-exported
+  by a package `__init__.py` (resolution follows the target module's own import
+  bindings, depth-bounded and cycle-safe). When `foo.py` and `foo/__init__.py`
+  share a module name, the package wins.
+- **Static prefixes:** a prefix expression resolves when it is a string
+  literal, `None`, or a dotted name bound to exactly one string literal in the
+  scanned tree (a module constant or a settings/class attribute such as
+  `API_V1_STR: str = "/api/v1"`). Anything else is dynamic and fails closed.
+- **Routers with no mount:** a router that is never included is never served
+  at the root; its routes are `router_prefix_unresolved` exclusions instead of
+  unprefixed routes.
+- **Path spellings:** decorator paths are kept raw; the shared normalizer
+  ([Path templates](#path-templates-issue-99)) classifies the decorator path
+  (`{id}`, `{path:path}`, `{value:\d+}`), and wildcard/optional forms become
+  `unsupported_path_template` exclusions. Mount and router prefixes join
+  afterwards.
+- **Citations:** the operation citation is a window around the decorator and
+  handler that passes the Python operation anchor; candidate windows are tried
+  widest first (decorator through the end of the handler signature) and
+  narrowed only when the anchor or the 16-line cap rejects them. The FastAPI
+  decorator (`@router.get("/x")`) is accepted by the anchor even when the
+  router prefix makes the emitted path longer. The handler citation is the
+  `def`/`async def` line through the end of its signature.
+- **Exclusions:** `dynamic_url` (computed decorator path), `invalid_url`,
+  `unsupported_path_template`, `router_unresolved`, `router_prefix_unresolved`
+  (known prefix plus a `<router-prefix-unresolved>` segment), `websocket_route`,
+  `dynamic_methods`, and the citation span-cap/anchor reasons.
+
+### Handler facts
+
+Handler signatures are parsed for annotations and defaults. The adapter cannot
+draft parameters or responses itself (the task payload carries no parameter
+field), so those facts feed the fields it can carry:
+
+- **`schema_seeds`:** every named model referenced by a parameter annotation
+  (including a `Depends`-free body model, a query model, `Query`/`Path`/
+  `Header`/`Cookie`/`Body` wrappers), by the return annotation, or by the
+  decorator's `response_model=`/`responses={...}` models. A handler with no
+  annotation at all sets `schema_seed_unknown` so reachable selection fails
+  open. Module-level `Annotated[...]` aliases (for example
+  `CurrentUser = Annotated[User, Depends(get_current_user)]`) are expanded,
+  across files when the alias is defined identically everywhere.
+- **`nearby_schema_spans`:** the declaration citation of every discovered
+  Pydantic model the handler references, so a drafter can `$ref` it from the
+  claim.
+- **`security` (`SecurityHint`):** `requires_auth` when a `Depends(...)` /
+  `Security(...)` dependency looks like an auth guard: a known security-scheme
+  constructor (`HTTPBearer`, `OAuth2PasswordBearer`, `APIKeyHeader`, ...), a
+  variable bound to one, or a conventional name (`get_current_user`,
+  `get_current_active_superuser`, `verify_token`, ...). Dependencies are
+  inherited along the mount graph, so a `FastAPI(dependencies=[...])`, a
+  parent `APIRouter(dependencies=[...])`, or an
+  `include_router(..., dependencies=[...])` applies to every route below it.
+  It is a hint, not a proof; the `SecurityDraft` is still drafted and gated.
+- **`path_constraints`:** a `Path(..., pattern="...")` on a path parameter.
+- **`view_name`:** the decorator `name=` or the handler function name.
+- **Statuses:** `status_symbols(code)` returns the `status.HTTP_...`
+  spellings; `implicit_ok_markers()` includes `JSONResponse(`,
+  `ORJSONResponse(`, `PlainTextResponse(`, `Response(`, `return {`,
+  `return [`, and `return ` (trailing space, Python only). `status_code=`,
+  `responses={...}` and
+  `HTTPException` statuses are visible to the agent through the cited spans.
+
+### Pydantic schema discovery
+
+`class X(BaseModel):` and `class X(SQLModel):` become shared schemas, including
+classes that inherit `BaseModel` indirectly through another model. Each field
+exposes `AdapterProperty` metadata keyed by wire name:
+
+- `rust_name` is the declaration name and `wire_name` is the
+  `Field(alias=...)` alias when present, from an `= Field(...)` default or
+  from `Annotated[T, Field(...)]` metadata;
+- `schema_type` comes from the annotation (`str`, `int`, `float`, `bool`,
+  `list`/`tuple`, `dict`, `Optional`/unions, `Annotated`, common scalar types
+  such as `EmailStr`, `UUID`, `datetime`, `Decimal` and `HttpUrl`, named models
+  as `object`);
+- `required` is false for an `Optional` annotation or any default
+  (`Field(default=...)`, `Field(default_factory=...)`, a plain default, or the
+  same keywords inside `Annotated[T, Field(...)]`); `Field(...)` (Ellipsis)
+  stays required;
+- `nullable` is true for `Optional[T]` / `T | None`;
+- `item_type` is the array element type and `type_name`/`type_refs` carry
+  nested model references.
+
+Inherited fields are merged from discovered base models (own fields win).
+`str` `Enum` classes are projected as object schemas with one property per
+member (`rust_name` = member, `wire_name` = its string value). Schemas are
+deduplicated by name and sorted by name.
+
+Not interpreted: `Config`/`model_config` `alias_generator`, validators,
+computed fields, discriminated unions, and Pydantic generic specialization.
+Such a field keeps its declaration name and mapped annotation type.
+Requiredness follows Pydantic v1 semantics (`Optional[T]` without a default is
+not required); Pydantic v2's stricter rule for that spelling is not
+distinguished.
+
 ## Fallback `register-route`
 
 The citation-gated fallback (`nasca register-route` or MCP
-`nasca_register_route`) is always available for unsupported frameworks
-(Next.js, FastAPI, Django, Spring, Rails, Go, and others) and dynamically computed
+`nasca_register_route`) is always available for frameworks without a built-in
+adapter (Next.js, Django, Flask, Spring, Rails, Go, and others) and dynamically computed
 routes. It does not use a framework adapter; it registers one route after the
 citation gate and conflict checks pass. See the
 [CLI and MCP reference](./cli-and-mcp.mdx) for flags and payloads.

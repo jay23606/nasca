@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::adapters::CombinedAnchorRules;
 use crate::core::fragment::{Citation, RouteFragment};
-use crate::io::citation_reader::{AnchorLanguage, strip_comments_in};
+use crate::io::citation_reader::{AnchorLanguage, implicit_ok_marker_applies, strip_comments_in};
 use crate::io::pointer::{append_token, route_fragment_pointer};
 
 use super::{Confidence, SemanticCheckKind, SemanticFinding};
@@ -273,10 +273,9 @@ pub fn handler_status_evidence(
     let mut evidence = StatusEvidence::default();
     let carries_body = |masked: &str| {
         masked.contains("Json")
-            || rules
-                .implicit_ok_markers()
-                .iter()
-                .any(|m| masked.contains(m))
+            || rules.implicit_ok_markers().iter().any(|marker| {
+                implicit_ok_marker_applies(marker, language) && masked.contains(marker)
+            })
     };
     for code in 100..=599u16 {
         let symbols = rules.status_symbols(code);
@@ -314,6 +313,9 @@ pub fn handler_status_evidence(
         }
     }
     for marker in rules.implicit_ok_markers() {
+        if !implicit_ok_marker_applies(marker, language) {
+            continue;
+        }
         if let Some((original, _)) = lines.iter().find(|(_, masked)| masked.contains(marker)) {
             evidence.implicit_200.push(bounded_line(original));
         }
@@ -773,6 +775,30 @@ mod tests {
         );
         assert!(evidence.has_explicit(404));
         assert!(!evidence.explicit_with_body.contains(&404), "{evidence:?}");
+    }
+
+    #[test]
+    fn python_return_marker_does_not_leak_into_rust_or_javascript() {
+        // A Rust/JS `return` statement is not implicit-200 body evidence, even
+        // though the FastAPI adapter declares the Python `return ` marker.
+        for (language, body) in [
+            (
+                AnchorLanguage::Rust,
+                "return Err((StatusCode::NOT_FOUND, \"x\"));\n",
+            ),
+            (
+                AnchorLanguage::JavaScript,
+                "return res.status(404).send('x');\n",
+            ),
+        ] {
+            let evidence = handler_status_evidence(body, language, &rules());
+            assert!(
+                evidence.implicit_200.is_empty(),
+                "{language:?}: {evidence:?}"
+            );
+        }
+        let python = handler_status_evidence("    return item\n", AnchorLanguage::Python, &rules());
+        assert_eq!(python.implicit_200.len(), 1, "{python:?}");
     }
 
     #[test]

@@ -369,8 +369,8 @@ emission, and the CLI/MCP surfaces. See the model boundaries in
 ### Framework coverage and adapters
 
 Built-in discovery covers Rust `axum`, Python Home Assistant views/`aiohttp`,
-and Express. Other frameworks and dynamically computed routes need the
-citation-gated `register-route` fallback. Adapters are deterministic lexical
+Express, and FastAPI. Other frameworks and dynamically computed routes need
+the citation-gated `register-route` fallback. Adapters are deterministic lexical
 scanners with bounded detection walks (256 files, depth 8, 1 MB per file), not
 full language front ends. Unsupported forms are excluded with a stable reason
 rather than guessed - for example `route_service`, `method_router_variable`,
@@ -385,7 +385,8 @@ Test code is excluded by default (#86) and each skipped source is recorded as
 a `test_code` exclusion; `--include-tests` opts back in. The classification is
 heuristic ([`excludes_test_directories_and_cfg_test_items_by_default`](https://github.com/noemaforge/nasca/blob/main/src/adapters/rust_axum.rs#L7780),
 [`excludes_python_test_paths_by_default`](https://github.com/noemaforge/nasca/blob/main/src/adapters/python_ha.rs#L5807),
-[`test_code_is_excluded_by_default_and_included_on_option`](https://github.com/noemaforge/nasca/blob/main/src/adapters/express.rs#L6450)),
+[`test_code_is_excluded_by_default_and_included_on_option`](https://github.com/noemaforge/nasca/blob/main/src/adapters/express.rs#L6450),
+[`test_code_excluded_by_default_and_included_on_request`](https://github.com/noemaforge/nasca/blob/main/src/adapters/fastapi.rs#L5352)),
 so a mis-classified file can be hidden from discovery or a test fixture can still slip in under `--include-tests`.
 
 Reachable-schema selection (#90) is also a heuristic: it follows handler seeds
@@ -406,6 +407,11 @@ unknown. Parked schemas are excluded rows, not deleted ones.
 - **Python HA:** when the path and handler are inherited from different files,
   no single citation span can anchor both, so the view is excluded as
   `operation_anchor_unavailable`.
+- **FastAPI:** `include_router` chains resolve across files through static
+  import bindings and unique string constants; dynamic or ambiguous prefixes,
+  and routers that cannot be imported or are never mounted, fail closed as
+  `router_prefix_unresolved`/`router_unresolved` exclusions at the known
+  prefix instead of being emitted at the root.
 
 ### What is not detected
 
@@ -465,6 +471,7 @@ The measured scorecard, including its known misses, is published in
 - [Benchmarks](./benchmarks/index.mdx): [Kindread](./benchmarks/kindread.mdx),
   [Home Assistant](./benchmarks/home-assistant.mdx),
   [Express](./benchmarks/express.mdx),
+  [FastAPI](./benchmarks/fastapi.mdx),
   [Accuracy](./benchmarks/accuracy.mdx),
   [Adversarial draft scorecard](./benchmarks/bad-drafts.mdx)
 - [README](../README.md)

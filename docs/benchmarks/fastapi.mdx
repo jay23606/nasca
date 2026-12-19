@@ -1,0 +1,389 @@
+---
+title: "FastAPI Benchmark"
+description: "Measured Nasca FastAPI-adapter discovery, Pydantic schema and route drafting, citation-gate, assembly, verification and completeness results against the public FastAPI full-stack template."
+---
+
+Measured end-to-end run of Nasca's fourth built-in adapter (`fastapi`) against a
+public FastAPI repository (`fastapi/full-stack-fastapi-template`):
+`init -> discover -> next -> draft/submit schema and route fragments -> assemble -> verify -> report`.
+Every number on this page comes from the isolated run described below;
+nothing is estimated. The run covers discovery, drafting, citation-gate
+accounting, assembly, verification, and contract completeness; it does
+**not** run live probing, `vimanam check`, or a multi-commit drift diff.
+
+The application is a `FastAPI` app whose routers are imported across files and
+mounted through two include levels
+(`app.include_router(api_router, prefix=settings.API_V1_STR)` →
+`api_router.include_router(items.router)` → `APIRouter(prefix="/items")`), so
+every discovered path is the composition of a route path, a router prefix and
+two include prefixes resolved through static imports. What these numbers do and
+do not guarantee is stated in the [trust model](../trust-model.mdx).
+
+## TL;DR scorecard
+
+| Metric | Result |
+|---|---|
+| Target | `fastapi/full-stack-fastapi-template` at commit `19245037d83a87900fa78a23940a315cc98c8cc4` |
+| Adapter | `adapters_used: ["fastapi"]` |
+| Route tasks | `routes_enqueued: 23`, `exclusions: 0`, `exclusions_by_reason.test_code: 15`; report `route_coverage`: 23 done / 23 total, 0 excluded, 0 pending, 0 claimed |
+| Schema tasks | Pydantic/SQLModel schemas: 20 discovered (`schemas_discovered: 20`, `schemas_enqueued: 17`, `schemas_parked: 3`); `schema_fallback_all: false` with 0 unknown-seed routes |
+| Citation-gate drops | proposed 159; kept 159; dropped 0 (0 basis points); 40 submission attempts (17 schema + 23 route), no retries needed |
+| Evidence mix | 79 `static`, 80 `cited`, 0 `inferred`, 0 `observed` (159 report elements) |
+| Assembly | `paths: 15`, `operations: 23`, `schemas: 17`, `evidence_elements: 160`; `openapi.yaml` 10,361 bytes (473 lines), `evidence.json` 69,916 bytes (2,641 lines) |
+| Verification | `nasca verify --json`: 159 checked, 159 valid, 0 stale, 0 observed resets, 0 requeued |
+| Honest caveats | Route fragments are scripted and minimal: path parameters only (query/header parameters are not drafted), one response per operation, and no inline response properties. The 12 `status-code-mismatch` semantic findings the run reports are exactly that minimality (a handler's other documented statuses or an empty success body are not in the draft), not adapter errors. `response_model` is seeded into schema reachability but only referenced from a response when the return line names the model. |
+
+## Method
+
+- **Date:** 2026-12-20 (local; the generated evidence provenance timestamp is
+  `2026-12-19T20:27:43Z` UTC).
+- **Nasca binary:** `nasca 0.3.0` built from the issue #117 working tree with
+  `cargo build --locked` (`./target/debug/nasca`). The working tree is based on
+  commit `ca0ba69`; the FastAPI adapter was measured uncommitted (this task does
+  not commit or push).
+- **Source under test:** `fastapi/full-stack-fastapi-template` at commit
+  `19245037d83a87900fa78a23940a315cc98c8cc4` (shallow clone under
+  `.scratch/fastapi-bench`, pinned to that commit; the real GitHub repository
+  was never modified). The workspace root is the repository root and every
+  `.py` file is in scope; the frontend has no Python, so all discovered code is
+  the `backend/` application.
+- **Pipeline surface:** CLI JSON commands (`nasca --json init`, `discover`,
+  `next --kind schema`, `next --kind route`, `submit`, `assemble`, `verify`,
+  `report`) in the isolated copy. All workspace state (`.nasca/state.db`,
+  `openapi.yaml`, `evidence.json`) lives only in `.scratch/fastapi-bench`.
+- **Drafting approach:** a scratch Python script (not part of the repository)
+  answers each claim from its `source_spans` only. Schema fragments are built
+  from `declaration_span`, `property_spans`, and `property_metadata`
+  (`source_kind: deterministic_static`). Route fragments are built from
+  `route_span`/`handler_span`: the operation and handler citations are the claim
+  spans, path parameters come from the path template (cited from the handler
+  signature, typed by a small Python-annotation mapping), a request body is
+  emitted when a handler parameter is annotated with a discovered schema, one
+  response is emitted from the decorator's `status_code=` (or the first
+  `HTTPException` status in the body, or the first `return` line), and security
+  is emitted when the claim's `SecurityHint` says auth is required and a cited
+  line carries an auth marker. Every submission used the same claim id; nothing
+  was dropped, so no retry was needed.
+- **Install/dependencies:** the benchmark did not create a virtualenv or run the
+  FastAPI app; Nasca is a static scanner and needs no Python runtime.
+
+## Discovery
+
+Verbatim `nasca discover --json`:
+
+```json
+{
+  "adapters_used": [
+    "fastapi"
+  ],
+  "schemas_enqueued": 17,
+  "schemas_discovered": 20,
+  "schemas_reachable": 17,
+  "schemas_parked": 3,
+  "schema_selection": "reachable",
+  "schema_fallback_all": false,
+  "unknown_seed_routes": [],
+  "routes_enqueued": 23,
+  "exclusions": 0,
+  "exclusions_by_reason": {
+    "test_code": 15
+  },
+  "tasks_total": 43
+}
+```
+
+### Route coverage
+
+The backend declares 23 HTTP operations across five router modules
+(`app/api/routes/{items,login,private,users,utils}.py`), all mounted through
+`app/api/main.py` into `app/main.py`. The adapter follows
+`app.include_router(api_router, prefix=settings.API_V1_STR)` (the prefix is a
+settings attribute with exactly one string assignment in the tree,
+`API_V1_STR: str = "/api/v1"`), then each `api_router.include_router(...)`, then
+each router's own `APIRouter(prefix=...)`, so all **23 declarations become 23
+canonical route tasks** under `/api/v1`:
+
+| Method + path | Route module |
+|---|---|
+| `GET /api/v1/items/`, `POST /api/v1/items/` | `app/api/routes/items.py` |
+| `GET /api/v1/items/{id}`, `PUT /api/v1/items/{id}`, `DELETE /api/v1/items/{id}` | `app/api/routes/items.py` |
+| `POST /api/v1/login/access-token`, `POST /api/v1/login/test-token` | `app/api/routes/login.py` |
+| `POST /api/v1/password-recovery/{email}`, `POST /api/v1/password-recovery-html-content/{email}`, `POST /api/v1/reset-password/` | `app/api/routes/login.py` |
+| `POST /api/v1/private/users/` | `app/api/routes/private.py` |
+| `GET /api/v1/users/`, `POST /api/v1/users/`, `GET /api/v1/users/me`, `PATCH /api/v1/users/me`, `DELETE /api/v1/users/me`, `PATCH /api/v1/users/me/password`, `POST /api/v1/users/signup`, `GET /api/v1/users/{user_id}`, `PATCH /api/v1/users/{user_id}`, `DELETE /api/v1/users/{user_id}` | `app/api/routes/users.py` |
+| `GET /api/v1/utils/health-check/`, `POST /api/v1/utils/test-email/` | `app/api/routes/utils.py` |
+
+All 23 routes have transport `http`. The 23 operation citations verified through
+the citation gate, each anchored on the FastAPI decorator
+(`@router.get("/me", ...)`) in a span that also contains the handler
+definition; the handler citation is carried as the `def`/`async def` signature
+span (not a separately gated element).
+
+### Exclusions
+
+There are no route exclusions in this run
+(`route_coverage.excluded_reasons: {}`). Skipped test code (reported in
+`exclusions_by_reason.test_code`, creating no task rows) is the 15 `.py` files
+under `backend/tests/` (including `conftest.py`).
+
+### Schema coverage
+
+20 Pydantic/SQLModel classes were discovered as `deterministic_static` schemas
+with per-property citations and metadata; 17 are reachable from route handler
+seeds and 3 are parked as `unreachable_schema` (`ItemBase`, `UserBase`,
+`TokenPayload` - base/helper models no route references directly). Discovery
+reports:
+
+| Schema group | Examples |
+|---|---|
+| Request models | `ItemCreate`, `ItemUpdate`, `UserCreate`, `UserUpdate`, `UpdatePassword`, `NewPassword` |
+| Response models | `ItemPublic`, `ItemsPublic`, `UserPublic`, `UsersPublic`, `Token` |
+| Shared bases (inherited) | `ItemBase`, `UserBase` |
+| Auth payload | `TokenPayload` |
+
+The 17 schema declarations plus 62 property elements (59 properties and 3
+array item schemas) yield **79 static elements**. Handler seeds come from parameter annotations, return annotations,
+`response_model=`, and `responses={...}` models, so no route has
+`schema_seed_unknown: true` and reachable selection does not fail open.
+
+## Drafting and citation-gate drops
+
+Across 40 submissions (17 schemas, 23 routes), the gate proposed **159**
+elements, kept **159**, and dropped **0** - drop rate **0 / 159 = 0 basis
+points**. There were no `anchorMismatch`, `fileMissing`, `rangeInvalid`,
+`spanTooWide`, or `snippetMismatch` drops. Every schema declaration and property
+citation and every route operation, parameter, request body, response and
+security citation matched source verbatim within the 16-line cap.
+
+| Task group | Tasks | Proposed | Kept | Dropped |
+|---|---:|---:|---:|---:|
+| Schemas | 17 | 79 | 79 | 0 |
+| Routes | 23 | 80 | 80 | 0 |
+| Total | 40 | 159 | 159 | 0 |
+
+### Verbatim report
+
+Verbatim `nasca report --json` excerpt for the benchmark copy (the full output
+is 48 KB; the `completeness.rows` detail is summarized in
+[Contract completeness](#contract-completeness-issue-102)):
+
+```json
+{
+  "schema_coverage": {
+    "total": 20,
+    "done": 17,
+    "pending": 0,
+    "claimed": 0,
+    "excluded": 3,
+    "reachable": 17,
+    "parked": 3,
+    "excluded_reasons": {
+      "unreachable_schema": 3
+    }
+  },
+  "route_coverage": {
+    "total": 23,
+    "done": 23,
+    "pending": 0,
+    "claimed": 0,
+    "excluded": 0,
+    "excluded_reasons": {}
+  },
+  "drop_rate": {
+    "dropped": 0,
+    "kept": 159,
+    "proposed": 159,
+    "rate": {
+      "numerator": 0,
+      "denominator": 159,
+      "basis_points": 0
+    },
+    "by_element_kind": {},
+    "by_drop_reason": {}
+  },
+  "evidence_mix": {
+    "total": 159,
+    "static": 79,
+    "cited": 80,
+    "inferred": 0,
+    "observed": 0
+  },
+  "hygiene": {
+    "requeue_tasks": 12,
+    "pending": 12,
+    "claimed": 0,
+    "done": 0,
+    "excluded": 0,
+    "by_reason": {
+      "status-code-mismatch": 12
+    },
+    "hygiene_findings": 12,
+    "by_hygiene_finding": {
+      "status-code-mismatch": 12
+    }
+  }
+}
+```
+
+The 12 `status-code-mismatch` findings are the semantic check (issue #101)
+comparing each operation's documented responses with the handler body: the
+scripted draft documents one response per operation, so a second status the
+handler returns or raises (`403` from a guard, `404`/`409` from an
+`HTTPException`) is undocumented, or a documented `200`/`201` carries no body
+schema. They are pending requeue tasks for an agent to complete; none is a
+citation failure.
+
+## Assembly
+
+`nasca assemble --json --title "FastAPI Full Stack Template"` succeeded:
+
+- `paths: 15`, `operations: 23`, `schemas: 17`, `evidence_elements: 160`.
+- `openapi.yaml`: **10,361 bytes** (473 lines); OpenAPI `"3.1.0"`.
+- `evidence.json`: **69,916 bytes** (2,641 lines), 160 map elements; the
+  160th is the cited `bearerAuth` security scheme, which `report` totals
+  exclude (159 report elements).
+- `evidence.json` provenance: commit
+  `19245037d83a87900fa78a23940a315cc98c8cc4`, `nasca_version: "0.3.0"`,
+  `generated_at: "2026-12-19T20:27:43Z"`.
+- `nasca verify --json`: `{"checked_elements":159,"valid_elements":159,"stale":[],"observed_resets":[],"requeued_tasks":[],"requeue_task_ids":[]}`.
+
+The assembled document groups the 23 operations under 15 paths (for example
+`/api/v1/items/` carries `GET` and `POST`, `/api/v1/items/{id}` carries `GET`,
+`PUT` and `DELETE`).
+
+### Independent OpenAPI 3.1 validation
+
+The retained `openapi.yaml` was validated against the official OpenAPI 3.1 JSON
+Schema (`spec.openapis.org/oas/3.1/schema/2025-09-15`, vendored under
+`tests/fixtures/openapi/`) with the ignored `scratch_benchmark_specs` test in
+`tests/openapi_validation.rs`:
+
+- **The assembled `openapi.yaml`: 0 schema errors** - structurally valid
+  OpenAPI 3.1.
+- Every path template variable (`{id}`, `{user_id}`, `{email}`) has a matching
+  `in: path` parameter in the assembled operations, because assembly enforces
+  it (issue #99) and the drafts declared them.
+
+### Evidence mix
+
+| Grade | Elements | Share of total (159) |
+|---|---:|---:|
+| `static` | 79 | 49.69% |
+| `cited` | 80 | 50.31% |
+| `inferred` | 0 | 0.00% |
+| `observed` | 0 | 0.00% |
+
+```text
+static     79 ████████████████████████        49.69%
+cited      80 ████████████████████████▉       50.31%
+inferred    0                                  0.00%
+observed    0                                  0.00%
+```
+
+## Contract completeness (issue #102)
+
+Measured 2026-12-20 on the same run, from `App::report().completeness` after
+`App::assemble`.
+
+Totals (222 rows; 191 is the denominator):
+
+| Known | Absent | Unknown | Not applicable | Denominator | Documented (bp) |
+|---|---|---|---|---|---|
+| 140 | 10 | 51 | 21 | 191 | 7330 |
+
+Per capability:
+
+| Capability | Known | Absent | Unknown | Not applicable | Denominator | Documented (bp) |
+|---|---|---|---|---|---|---|
+| `adapter` | 1 | 0 | 0 | 0 | 1 | 10000 |
+| `fields` | 17 | 3 | 0 | 0 | 17 | 10000 |
+| `handler_schema` | 23 | 0 | 0 | 0 | 23 | 10000 |
+| `live_verification` | 0 | 0 | 23 | 0 | 23 | 0 |
+| `operation` | 23 | 0 | 0 | 0 | 23 | 10000 |
+| `path_parameters` | 8 | 0 | 0 | 15 | 8 | 10000 |
+| `referenced_by_routes` | 16 | 4 | 0 | 0 | 16 | 10000 |
+| `request_body` | 9 | 0 | 8 | 6 | 17 | 5294 |
+| `response_schema` | 3 | 0 | 20 | 0 | 23 | 1304 |
+| `schema` | 17 | 3 | 0 | 0 | 17 | 10000 |
+| `security` | 23 | 0 | 0 | 0 | 23 | 10000 |
+
+The denominator is `known + unknown`; `absent` and `not applicable` are
+excluded. Grades of known rows: 60 `cited`, 34 `static`, 46 unspecified.
+
+Honest caveats:
+
+- **Scripted drafter, not a model.** Request bodies exist only where the
+  handler signature names a discovered schema; query and header parameters are
+  not drafted; responses are one per operation with no inline properties. So
+  `response_schema` is mostly unknown (20 of 23), `request_body` unknown for 8
+  of 17 applicable operations, and `live_verification` unknown for all 23 (no
+  probe run).
+- **Adapter-seeded capabilities are all known.** `handler_schema` (23/23,
+  seeds recorded for every route), `operation` (23/23), `path_parameters`
+  (8/8, plus 15 operations with no path parameters), `security` (23/23, 17
+  cited and 6 with no requirement), `schema`/`fields` (17/17 each) come from
+  the adapter's deterministic seeds and citations.
+
+## Cross-check: nested cross-file routers on a second app
+
+Discovery was also run (2026-12-20, same binary, no drafting) on
+`nsidnev/fastapi-realworld-example-app` at commit
+`029eb7781c60d5f563ee8990a0cbfb79b244538c`, an app whose routers are mounted
+three levels deep across files (`app/main.py` → `app/api/routes/api.py` →
+`app/api/routes/articles/api.py` → `articles_common.py`/`articles_resource.py`)
+with the app prefix coming from a settings object. Result:
+`["fastapi"]`, **19 route tasks, 28 schemas discovered (20 reachable), 0 route
+exclusions**, plus 23 `test_code` exclusions. The settings prefix
+`api_prefix: str = "/api"` resolves because it is the only assignment of that
+name in the tree, and every nested include composes to paths such as
+`/api/articles/{slug}/comments`.
+
+## Honest limits and caveats
+
+- **Static prefix resolution only.** Prefixes resolve through static import bindings, `APIRouter(prefix=...)`, `include_router(..., prefix=...)`, and a dotted constant bound to exactly one string literal. A computed prefix, an ambiguous constant, or a router that cannot be imported stays fail-closed: the route is excluded as `router_prefix_unresolved` (at the known prefix, with a `<router-prefix-unresolved>` segment) or `router_unresolved`, never emitted at the root.
+- **No parameter or response drafting by the adapter.** The task payload has no parameter field, so handler parameters (query, header, cookie, body models), `response_model`, `responses={...}` and `status_code=` reach the agent only through the cited spans, `schema_seeds`/`nearby_schema_spans`, and the adapter's `status_symbols` anchor table. The benchmark's scripted drafts are correspondingly thin.
+- **Schema model coverage.** Pydantic `BaseModel`/`SQLModel` classes (including inherited fields) and `str` `Enum` members are extracted. `alias_generator`, validators, computed fields, discriminated unions, and generic model specialization are not interpreted; arrays keep only their element type (`item_type`), not a `$ref` to the element model.
+- **Security is a heuristic hint.** `requires_auth` is set from auth-looking dependency names and known security-scheme constructors (`HTTPBearer`, `OAuth2PasswordBearer`, ...). It is metadata for a drafted, citation-gated `SecurityDraft`, not a proof: a custom guard function with an unrecognized name is not detected.
+- **No runtime or live checks.** This benchmark did not start the FastAPI app, run live probes, run `nasca check`/Vimanam hygiene, or compare commits with `vimanam diff`. It measures the adapter's discovery, citation gate, assembly, verification, and completeness path only.
+
+## Reproduction
+
+```bash
+# isolated public clone pinned to the measured commit (the remote is untouched)
+mkdir -p .scratch/fastapi-bench
+git -C .scratch/fastapi-bench init -q
+git -C .scratch/fastapi-bench fetch --depth 1 \
+  https://github.com/fastapi/full-stack-fastapi-template.git \
+  19245037d83a87900fa78a23940a315cc98c8cc4
+git -C .scratch/fastapi-bench checkout -q FETCH_HEAD
+git -C .scratch/fastapi-bench rev-parse HEAD   # 19245037d83a87900fa78a23940a315cc98c8cc4
+
+# build the issue #117 working tree binary and run discovery on the backend
+cargo build --locked --manifest-path /path/to/nasca/Cargo.toml
+NASCA=/path/to/nasca/target/debug/nasca
+cd .scratch/fastapi-bench
+$NASCA --repo . init --json
+$NASCA --repo . discover --json
+# claim schema/route batches, draft fragments from source_spans, and submit:
+# $NASCA --repo . next --kind schema --batch 200 --json
+# $NASCA --repo . submit fragment.json --claim-id "$CLAIM_ID" --json
+# (repeat for route tasks; retry under the same claim id on any drop)
+$NASCA --repo . assemble --json --title "FastAPI Full Stack Template"
+$NASCA --repo . verify --json
+$NASCA --repo . report --json
+```
+
+The retained `openapi.yaml` was then validated against the official OpenAPI 3.1
+JSON Schema with the ignored test in `tests/openapi_validation.rs`:
+
+```sh
+cargo test --locked --test openapi_validation scratch_benchmark_specs -- --ignored --nocapture
+```
+
+The drafting loop was a scratch script (`draft.py` in `.scratch/fastapi-bench`,
+not part of the repository): it builds each fragment strictly from the claim's
+`source_spans`, submits it with `submit - --claim-id ...`, and retries under the
+same claim id if the gate drops an element.
+
+`proposed = kept + dropped` holds in every run (159 = 159 + 0), and the scorecard
+above is quoted from the command output.

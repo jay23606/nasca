@@ -3,6 +3,7 @@
     "docs/benchmarks/kindread.mdx",
     "docs/benchmarks/home-assistant.mdx",
     "docs/benchmarks/express.mdx",
+    "docs/benchmarks/fastapi.mdx",
     "docs/benchmarks/accuracy.mdx",
     "docs/benchmarks/bad-drafts.mdx"
   ],
@@ -474,6 +475,149 @@
         "short": null
       },
       "headline": "9/9 route tasks covered · 0/63 elements dropped (0.00%)"
+    },
+    {
+      "id": "fastapi",
+      "source": "docs/benchmarks/fastapi.mdx",
+      "title": "FastAPI Benchmark",
+      "description": "Measured Nasca FastAPI-adapter discovery, Pydantic schema and route drafting, citation-gate, assembly, verification and completeness results against the public FastAPI full-stack template.",
+      "target": {
+        "repo": "fastapi/full-stack-fastapi-template",
+        "detail": "`fastapi/full-stack-fastapi-template` at commit `19245037d83a87900fa78a23940a315cc98c8cc4`",
+        "commit": "19245037d83a87900fa78a23940a315cc98c8cc4"
+      },
+      "runDate": "2026-12-20",
+      "nasca": {
+        "version": "0.3.0",
+        "commit": "ca0ba69",
+        "workingTree": true,
+        "detail": "nasca 0.3.0 built from the issue #117 working tree with cargo build --locked (./target/debug/nasca). The working tree is based on commit ca0ba69; the FastAPI adapter was measured uncommitted (this task does not commit or push)."
+      },
+      "vimanam": null,
+      "scorecard": [
+        {
+          "metric": "Target",
+          "result": "`fastapi/full-stack-fastapi-template` at commit `19245037d83a87900fa78a23940a315cc98c8cc4`"
+        },
+        {
+          "metric": "Adapter",
+          "result": "`adapters_used: [\"fastapi\"]`"
+        },
+        {
+          "metric": "Route tasks",
+          "result": "`routes_enqueued: 23`, `exclusions: 0`, `exclusions_by_reason.test_code: 15`; report `route_coverage`: 23 done / 23 total, 0 excluded, 0 pending, 0 claimed"
+        },
+        {
+          "metric": "Schema tasks",
+          "result": "Pydantic/SQLModel schemas: 20 discovered (`schemas_discovered: 20`, `schemas_enqueued: 17`, `schemas_parked: 3`); `schema_fallback_all: false` with 0 unknown-seed routes"
+        },
+        {
+          "metric": "Citation-gate drops",
+          "result": "proposed 159; kept 159; dropped 0 (0 basis points); 40 submission attempts (17 schema + 23 route), no retries needed"
+        },
+        {
+          "metric": "Evidence mix",
+          "result": "79 `static`, 80 `cited`, 0 `inferred`, 0 `observed` (159 report elements)"
+        },
+        {
+          "metric": "Assembly",
+          "result": "`paths: 15`, `operations: 23`, `schemas: 17`, `evidence_elements: 160`; `openapi.yaml` 10,361 bytes (473 lines), `evidence.json` 69,916 bytes (2,641 lines)"
+        },
+        {
+          "metric": "Verification",
+          "result": "`nasca verify --json`: 159 checked, 159 valid, 0 stale, 0 observed resets, 0 requeued"
+        },
+        {
+          "metric": "Honest caveats",
+          "result": "Route fragments are scripted and minimal: path parameters only (query/header parameters are not drafted), one response per operation, and no inline response properties. The 12 `status-code-mismatch` semantic findings the run reports are exactly that minimality (a handler's other documented statuses or an empty success body are not in the draft), not adapter errors. `response_model` is seeded into schema reachability but only referenced from a response when the return line names the model."
+        }
+      ],
+      "routes": {
+        "covered": 23,
+        "total": 23,
+        "excluded": 0,
+        "metric": "Route tasks",
+        "result": "`routes_enqueued: 23`, `exclusions: 0`, `exclusions_by_reason.test_code: 15`; report `route_coverage`: 23 done / 23 total, 0 excluded, 0 pending, 0 claimed"
+      },
+      "schemas": {
+        "discovered": 20,
+        "drafted": null,
+        "result": "Pydantic/SQLModel schemas: 20 discovered (`schemas_discovered: 20`, `schemas_enqueued: 17`, `schemas_parked: 3`); `schema_fallback_all: false` with 0 unknown-seed routes"
+      },
+      "gate": {
+        "proposed": 159,
+        "kept": 159,
+        "dropped": 0,
+        "percent": 0
+      },
+      "observed": null,
+      "completeness": {
+        "known": 140,
+        "absent": 10,
+        "unknown": 51,
+        "notApplicable": 21,
+        "denominator": 191,
+        "documented": 73.3,
+        "date": "2026-12-20"
+      },
+      "accuracy": null,
+      "adversarial": null,
+      "cost": {
+        "recorded": false,
+        "note": "not recorded yet (issue #120)"
+      },
+      "headlineCaveat": "Route fragments are scripted and minimal: path parameters only (query/header parameters are not drafted), one response per operation, and no inline response properties. The 12 `status-code-mismatch` semantic findings the run reports are exactly that minimality (a handler's other documented statuses or an empty success body are not in the draft), not adapter errors. `response_model` is seeded into schema reachability but only referenced from a response when the return line names the model.",
+      "limitations": [
+        {
+          "title": "Static prefix resolution only.",
+          "detail": "Prefixes resolve through static import bindings, APIRouter(prefix=...), includerouter(..., prefix=...), and a dotted constant bound to exactly one string literal. A computed prefix, an ambiguous constant, or a router that cannot be imported stays fail-closed: the route is excluded as routerprefixunresolved (at the known prefix, with a <router-prefix-unresolved> segment) or routerunresolved, never emitted at the root."
+        },
+        {
+          "title": "No parameter or response drafting by the adapter.",
+          "detail": "The task payload has no parameter field, so handler parameters (query, header, cookie, body models), responsemodel, responses={...} and statuscode= reach the agent only through the cited spans, schemaseeds/nearbyschemaspans, and the adapter's statussymbols anchor table. The benchmark's scripted drafts are correspondingly thin."
+        },
+        {
+          "title": "Schema model coverage.",
+          "detail": "Pydantic BaseModel/SQLModel classes (including inherited fields) and str Enum members are extracted. aliasgenerator, validators, computed fields, discriminated unions, and generic model specialization are not interpreted; arrays keep only their element type (itemtype), not a $ref to the element model."
+        },
+        {
+          "title": "Security is a heuristic hint.",
+          "detail": "requiresauth is set from auth-looking dependency names and known security-scheme constructors (HTTPBearer, OAuth2PasswordBearer, ...). It is metadata for a drafted, citation-gated SecurityDraft, not a proof: a custom guard function with an unrecognized name is not detected."
+        },
+        {
+          "title": "No runtime or live checks.",
+          "detail": "This benchmark did not start the FastAPI app, run live probes, run nasca check/Vimanam hygiene, or compare commits with vimanam diff. It measures the adapter's discovery, citation gate, assembly, verification, and completeness path only."
+        }
+      ],
+      "limitationsAnchor": "honest-limits-and-caveats",
+      "limitationsHeading": "Honest limits and caveats",
+      "reproduce": {
+        "lines": [
+          "# isolated public clone pinned to the measured commit (the remote is untouched)",
+          "mkdir -p .scratch/fastapi-bench",
+          "git -C .scratch/fastapi-bench init -q",
+          "git -C .scratch/fastapi-bench fetch --depth 1 \\",
+          "  https://github.com/fastapi/full-stack-fastapi-template.git \\",
+          "  19245037d83a87900fa78a23940a315cc98c8cc4",
+          "git -C .scratch/fastapi-bench checkout -q FETCH_HEAD",
+          "git -C .scratch/fastapi-bench rev-parse HEAD   # 19245037d83a87900fa78a23940a315cc98c8cc4",
+          "# build the issue #117 working tree binary and run discovery on the backend",
+          "cargo build --locked --manifest-path /path/to/nasca/Cargo.toml",
+          "NASCA=/path/to/nasca/target/debug/nasca",
+          "cd .scratch/fastapi-bench",
+          "$NASCA --repo . init --json",
+          "$NASCA --repo . discover --json",
+          "# claim schema/route batches, draft fragments from source_spans, and submit:",
+          "# $NASCA --repo . next --kind schema --batch 200 --json",
+          "# $NASCA --repo . submit fragment.json --claim-id \"$CLAIM_ID\" --json",
+          "# (repeat for route tasks; retry under the same claim id on any drop)",
+          "$NASCA --repo . assemble --json --title \"FastAPI Full Stack Template\"",
+          "$NASCA --repo . verify --json",
+          "$NASCA --repo . report --json"
+        ],
+        "short": null
+      },
+      "headline": "23/23 route tasks covered · 0/159 elements dropped (0.00%)"
     },
     {
       "id": "accuracy",
