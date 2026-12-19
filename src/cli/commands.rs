@@ -9,6 +9,8 @@
 //!
 //! - `nasca init [REPO] [--repin]`
 //! - `nasca discover [REPO] [--include GLOB]... [--include-tests]`
+//! - `nasca refresh [--since REF] ...`
+//! - `nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]`
 //! - `nasca next [--kind schema|route|requeue] [--batch N] [--lease-secs N]`
 //! - `nasca submit <FILE|-> --claim-id ID`
 //! - `nasca renew --claim-id ID [--lease-secs N]`
@@ -113,6 +115,8 @@ pub enum Command {
     Discover(DiscoverArgs),
     /// Reconcile the workspace with source changes since a git ref.
     Refresh(RefreshArgs),
+    /// Report contract changes (with evidence) between two git revisions.
+    Changes(ChangesArgs),
     /// Lease the next batch of tasks with source spans and verified `$ref` index.
     Next(NextArgs),
     /// Verify citations for a DraftFragment JSON payload and store kept elements.
@@ -248,6 +252,32 @@ pub struct RefreshArgs {
     /// refresh (without it the pin is left unchanged, like `init` drift).
     #[arg(long = "repin")]
     pub repin: bool,
+}
+
+/// Arguments for `nasca changes --from REF [--to REF] [--spec PATH]
+/// [--vimanam PATH]`.
+#[derive(Debug, Args)]
+pub struct ChangesArgs {
+    /// Older git revision (commit, branch, tag, or remote ref).
+    #[arg(long = "from", value_name = "REF")]
+    pub from: String,
+
+    /// Newer git revision (default: HEAD). Only committed revisions are
+    /// compared; uncommitted working-tree changes are ignored with a warning.
+    #[arg(long = "to", value_name = "REF", default_value = crate::changes::DEFAULT_TO_REF)]
+    pub to: String,
+
+    /// Committed spec path read at both revisions (its sibling
+    /// `evidence.json` is read alongside it) instead of assembling the
+    /// workspace into throwaway worktrees.
+    #[arg(long = "spec", value_name = "PATH")]
+    pub spec: Option<PathBuf>,
+
+    /// Path or name of the `vimanam` CLI binary for the structural diff
+    /// (default: `NASCA_VIMANAM_BIN`, then `vimanam` on `PATH`). Degrades to
+    /// Nasca's own diff when the binary or its `diff` subcommand is missing.
+    #[arg(long = "vimanam", value_name = "PATH")]
+    pub vimanam: Option<PathBuf>,
 }
 
 /// Task-kind filter accepted by `nasca next --kind`.
@@ -884,6 +914,23 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 print_json(&summary)?;
             } else {
                 print_refresh_human(&summary)?;
+            }
+        }
+        Command::Changes(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let mut options = crate::changes::ChangesOptions::new(&args.from, &args.to);
+            if let Some(spec) = args.spec {
+                options = options.with_spec(spec);
+            }
+            if let Some(vimanam) = args.vimanam {
+                options = options.with_vimanam(vimanam);
+            }
+            let report = crate::changes::run(&repo, &options)
+                .map_err(|err| CliError::new(err.code(), err.to_string()))?;
+            if json {
+                print_json(&report)?;
+            } else {
+                write_stdout(&report.render_markdown())?;
             }
         }
         Command::Next(args) => {

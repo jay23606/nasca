@@ -252,6 +252,7 @@ nasca submit - --claim-id "$CLAIM_ID" < fragment.json
 nasca assemble                  # writes openapi.yaml + evidence.json
 nasca report                    # coverage, drop rate, evidence mix, hygiene, completeness, probes
 nasca policy check --policy nasca.toml   # gate CI on thresholds + a recorded baseline
+nasca changes --from origin/main --to HEAD   # evidence-aware contract diff between two revisions
 ```
 
 If `submit` reports drops, the task stays claimed under the same `claim_id`:
@@ -560,7 +561,10 @@ vimanam history --from-ref OLD --to-ref NEW --spec openapi.yaml
 
 The last two are the Git-ref forms of `diff` and `history`;
 `--fail-on-breaking` exits 3 on breaking changes, and `--refs commits` walks
-commits touching the spec. The
+commits touching the spec. `nasca changes --from OLD --to NEW` produces the
+same comparison with Nasca's evidence attached to each change (using
+`vimanam diff` when the configured binary provides it, and its own diff
+otherwise). The
 [Nasca + Vimanam workflow](https://vimanam.dev/nasca/nasca-and-vimanam/) page
 walks the combined loop end to end, including the accept file and the CI gate.
 

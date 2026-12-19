@@ -9233,7 +9233,9 @@ fn build_refresh_schema_tasks(
 
 /// Resolve a git reference to a commit, rejecting empty or option-looking
 /// references and reporting git's own failure detail.
-fn resolve_git_commit(repo_root: &Path, reference: &str) -> Result<String, AppError> {
+///
+/// Shared by `refresh` and `changes`; both compare committed revisions only.
+pub(crate) fn resolve_git_commit(repo_root: &Path, reference: &str) -> Result<String, AppError> {
     let invalid = |detail: String| AppError::InvalidGitRef {
         reference: reference.to_owned(),
         detail,

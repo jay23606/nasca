@@ -703,6 +703,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Init workspace | `nasca init [REPO] [--repin]` | `nasca_init` | Initialize `.nasca/state.db`, pin repo root + git SHA; report drift and keep the old pin unless `--repin`/`repin: true` |
 | Discover | `nasca discover [REPO] [--include GLOB...] [--include-tests] [--schemas reachable\|all]` | `nasca_discover` (`include`, `include_tests`, `schemas`) | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + route exclusions; schemas reachable by default (unreachable parked as excluded `unreachable_schema`; `all` restores every schema); test code excluded by default with `exclusions_by_reason.test_code` |
 | Refresh | `nasca refresh [--since REF] [--include GLOB...] [--include-tests] [--schemas reachable\|all] [--dry-run] [--repin]` | `nasca_refresh` (`since`, `include`, `include_tests`, `schemas`, `dry_run`, `repin`) | Reconcile after source changes (issue #105): diff `since` (default: pin) against the working tree, re-discover, retire removed routes/schemas as excluded `removed_since`, enqueue new work, re-verify affected fragments (relocate or requeue), fan changed schemas out to dependent routes, respect active leases, optionally re-pin; `dry_run` mutates nothing |
+| Change report | `nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]` | — | Evidence-aware contract diff between two committed revisions (issue #107): classify operations/parameters/schemas/responses as breaking, review, or non-breaking and join each change to the `evidence.json` element and `file:line` citation on both sides; `--spec` reads a committed contract (with sibling evidence), otherwise each revision is assembled in a throwaway worktree from the workspace; uses `vimanam diff` when configured and falls back to the built-in diff; Markdown by default, `ChangeReport` JSON with `--json` |
 | Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N] [--lease-secs N]` | `nasca_next` (`kind`, `batch`, `lease_secs`) | Lease next batch with source spans, `$ref` schema index, and `lease_ttl_secs`/`lease_expires_at`; `--lease-secs`/`lease_secs` bounded to `1..=86400` (default 300) |
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, refresh `claimed_at` with the task's lease, return counts + `task_status` + `lease_expires_at` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
@@ -1058,6 +1059,59 @@ allow_regressions_vs_baseline = false
   compare against it; note `.nasca/` is usually gitignored, so point
   `baseline` at a tracked path for shared baselines.
 
+### Evidence-aware change report (issue #107)
+
+`nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]`
+(CLI-only, no MCP tool) reports the contract difference between two committed
+revisions, joined to the evidence recorded for each element:
+
+- **Revisions.** `--from` is required, `--to` defaults to `HEAD`; both accept
+  any commit/branch/tag/remote ref and resolve to a commit through the same
+  hardened `git` path as `refresh` (empty, option-looking, whitespace, or
+  unresolvable refs are `invalid_git_ref`). Only committed revisions are
+  compared: a dirty working tree produces a warning in the report and its
+  uncommitted files are never read.
+- **Contract sources.** With `--spec PATH`, each side is
+  `git show <rev>:PATH` (parsed as YAML/JSON) plus the sibling
+  `evidence.json`; a spec missing at one revision is an empty contract with a
+  warning, and missing at both is `invalid_spec_path`. `--spec` mode writes
+  nothing into the repository (Vimanam staging goes to the system temp
+  directory), so it works in a read-only checkout. Without `--spec`, each
+  revision is materialized as a detached `git worktree` under `.scratch/`, the
+  workspace database is copied in with a read-only SQLite `VACUUM INTO` backup
+  (the source is never opened read-write or migrated), and `assemble`
+  re-verifies stored fragments against that revision's tree. Assembly drops
+  stale elements (and requeues their tasks) only in the throwaway copy; the
+  real workspace is untouched. `--spec` paths are confined: absolute paths
+  and `..` are `invalid_spec_path`.
+- **Structural diff.** When the configured `vimanam` binary (explicit
+  `--vimanam`, else `NASCA_VIMANAM_BIN`, else `PATH`) answers `diff --help`,
+  `vimanam diff <old> <new> --format json` is the engine; its change records
+  are mapped to Nasca pointers and deduplicated by `same_edit_as`. A missing
+  or incompatible binary degrades with a warning to Nasca's built-in diff of
+  the two parsed documents (operations, parameters, request bodies, responses,
+  component schemas, media types, enums, items, requiredness, `$ref` targets),
+  so the command works standalone.
+- **Evidence join.** Each [`Change`] carries a canonical pointer. The lookup
+  tries the exact pointer, then the pointer with trailing schema keywords
+  stripped (`type`, `required`, `format`, ...), and records the matched
+  element's pointer, grade, and `file:line` citation from `evidence.json` on
+  the older (`evidence_before`) and newer (`evidence_after`) side. A missing
+  element stays `None`; affected operations for schema changes come from the
+  `$ref` graph of both documents.
+- **Classification.** Breaking: removed operations/responses/media types,
+  required request parameters added, requiredness or types narrowed, response
+  property removal, enum values removed, incompatible `$ref` retargets, path
+  moves. Review: same-shape schema/property renames, equivalent `$ref`
+  retargets, enum additions, security changes. Non-breaking: added operations,
+  optional parameters, added responses, optional properties, widened types.
+- **Report.** `ChangeReport { from, to, spec_path?, engine, vimanam_version?,
+  summary { breaking, non_breaking, review, operations_added/removed/changed },
+  sides { from, to }, changes[], warnings? }`, sorted deterministically by
+  `(severity, pointer, kind, ...)` and de-duplicated; `--json` prints it, the
+  default output is a Markdown PR comment. Exit `0` even with breaking
+  changes (a report, not a gate), `1` for runtime errors, `2` for usage.
+
 ### Why Stdio Is Default (and How HTTP Remains Additive)
 
 - **Zero daemon lifecycle:** Nexus spawns `nasca mcp --repo .` on session start and closes it on exit — no background processes or port collisions across repos.
@@ -1094,6 +1148,8 @@ Nasca integrates with the external **Vimanam** CLI through runtime capability pr
 4. **Downstream deliverables (external `vimanam` CLI commands, not Nasca tools):**
    - **Agent skill tree (`#239`):** `vimanam openapi.yaml --output-mode skill -o ./<skill-out>` writes an agent-navigable `SKILL.md` tree into that output directory from Nasca's verified spec (for example `-o ./ha-skill` for the Home Assistant skill). It uses the same configured `vimanam` binary as `nasca check` (explicit `--vimanam` / MCP `vimanam` argument > `NASCA_VIMANAM_BIN` > `PATH`); Nasca does not hardcode its path or version.
    - **Breaking-change diff (`#246` + `#209`):** `vimanam diff <old> <new>` compares two spec files and classifies changes as breaking, non-breaking, or needing review; `--fail-on-breaking` exits 3 when non-accepted breaking changes exist, and `--accept <FILE>` (or `.vimanam/accept.toml`) accepts known changes. In vimanam 2.7.x the Git-ref form is `vimanam diff --from-ref <old-ref> --to-ref <new-ref> --spec <path>`. For a dated timeline across refs with per-step changes and first-seen refs, use `vimanam history --from-ref <ref> --to-ref <ref> --spec <path>` (JSON contract 2 in 2.7.x; `--refs commits` walks commits touching the spec, `--refs tags` is the default), not `vimanam diff`. Run Nasca on two historical commits (for example via `git worktree`) and feed the two `openapi.yaml` files or refs to these commands.
+
+5. **Evidence-aware change report (`nasca changes`, issue #107):** The Nasca command in §7 compares two committed revisions and joins every structural change to the `evidence.json` element and citation on both sides. It uses the same configurable `vimanam` binary for the structural diff when the binary provides `diff` (`vimanam diff <old> <new> --format json`; capability probed behaviorally, version reported only), and always has the built-in Nasca diff as a clean fallback. Without `--spec` it materializes each revision in a scratch worktree and assembles the stored workspace fragments there, so the evidence is Nasca's own verified provenance at each revision rather than a claim from the working tree.
 
 ---
 
@@ -1261,6 +1317,7 @@ and `--timeout-secs` conflict with `--plan-from-spec` (CLI exit `2`; MCP
   - `typeMismatch` / `missingRequired` / `undocumentedField` / `unexpectedStatus` → never sets `observed`; creates a `requeue` task containing the real HTTP status and sanitized response JSON so the Nexus agent can fix the draft with real code + live evidence.
   - Body-level mismatches that requeue the `/responses/{status}` pointer — invalid/empty JSON when a body is expected, non-object JSON bodies, and dangling `$ref` responses — emit **no** status `EvidenceUpdate` for that pointer (a mismatch never also confirms it).
 - **Non-JSON routes:** `sse` (`text/event-stream`) and binary responses (e.g. `image/jpeg`) are verified on status code + `Content-Type` header only, without attempting JSON parsing.
+- **Consumed by change reports:** `nasca changes` (§7) reads the evidence sidecar, so a probe-confirmed element appears in a contract change report with its upgraded `observed:N` grade and the original `file:line` citation preserved by reconciliation.
 
 ---
 

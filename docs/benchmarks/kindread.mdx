@@ -792,6 +792,11 @@ no duplicate requeue rows), and `openapi.yaml` was unchanged.
 The [Nasca + Vimanam workflow](../nasca-and-vimanam.mdx) page walks a small
 repository through this whole loop, including the accept file and the CI gate.
 
+> This section records the original Vimanam-only drift measurement. For the
+> same two-commit comparison with per-element Nasca evidence attached, use
+> `nasca changes --from <old> --to <new>`
+> ([CLI and MCP](../cli-and-mcp.mdx#nasca-changes---from-ref---to-ref---spec-path---vimanam-path)).
+
 **Baseline measurement (pre-#86; not re-run).** Both specs in this drift demo
 were generated with the pre-#86 baseline behavior (including the test-fixture
 `POST /chat/completions` operation and `paths["/*"]` fallback). The numbers and

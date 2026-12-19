@@ -360,6 +360,150 @@ means a source file of the schema changed and it still exists),
 details: task id, target key, pointer, element kind, drop reason, old/new
 bounded snippets).
 
+### `nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]`
+
+Report what changed in the OpenAPI contract between two git revisions, with
+the Nasca evidence that supported each changed element on both sides
+(issue #107). This is the evidence-aware companion to a plain structural
+diff: a reviewer sees *what* changed, whether it is breaking, and *which
+source line* backed the old and new shape.
+
+```bash
+nasca changes --from origin/main --to HEAD
+nasca changes --from v0.1.0 --to v0.2.0 --json
+nasca changes --from HEAD~1 --spec openapi.yaml --vimanam /path/to/vimanam
+```
+
+Only **committed** revisions are compared. `--from` is required and `--to`
+defaults to `HEAD`. Both accept any commit, branch, tag, or remote ref. An
+empty, option-looking, whitespace-containing, or unresolvable ref fails with
+`invalid_git_ref`. If the working tree has uncommitted changes, the report
+carries a warning and those changes are ignored - the command never reads
+uncommitted files.
+
+**Where each contract comes from:**
+
+| Mode | Flags | How each revision is read |
+| --- | --- | --- |
+| Committed spec | `--spec PATH` | `git show <rev>:PATH` plus the sibling `evidence.json` (same directory). Fully read-only (no workspace and no scratch directory; it works in a read-only checkout). A spec missing at one revision is treated as an empty contract with a warning; missing at both revisions is `invalid_spec_path`. |
+| Workspace assembly | no `--spec` | Each revision is materialized in a throwaway `git worktree` under `.scratch/`, and the workspace database is copied in with a read-only SQLite `VACUUM INTO` backup (the source is never opened read-write or migrated). `assemble` then re-verifies the stored fragments against that revision's source tree. Requires an existing `.nasca/state.db` (`workspace_missing` otherwise). |
+
+In assembly mode a fragment whose citation no longer verifies at a revision is
+dropped there exactly as a normal assembly would drop it (and its task is
+requeued in the throwaway copy only). The report's `sides.from` / `sides.to`
+record the paths, operations, schemas, evidence elements, stale drops, and
+requeues for each side, so a shrunken old contract is visible rather than
+silent. The real workspace is never mutated.
+
+**Flags:**
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--from REF` | required | Older revision. |
+| `--to REF` | `HEAD` | Newer revision. |
+| `--spec PATH` | none | Repository-relative spec path read at both revisions (with sibling `evidence.json`) instead of assembling. Absolute paths and `..` are rejected with `invalid_spec_path`. |
+| `--vimanam PATH` | `NASCA_VIMANAM_BIN`, then `vimanam` on `PATH` | Binary used for the structural diff when it provides `diff`. Missing or incompatible binaries degrade to Nasca's built-in diff with a warning; they are never an error. |
+
+**Classification.** Every change is `breaking`, `review`, or `non_breaking`.
+Examples from the built-in engine:
+
+| Change | Severity |
+| --- | --- |
+| Operation removed, response status removed, media type removed | `breaking` |
+| Required request parameter added, parameter became required, parameter type changed | `breaking` |
+| Schema property type changed, enum value removed, response property removed, required response property removed | `breaking` |
+| Operation moved to another path | `breaking` |
+| Operation added, optional parameter added, response status added, optional schema property added | `non_breaking` |
+| Schema renamed (same shape), property renamed (same shape), `$ref` target changed to an equivalent shape, enum value added, `security` changed | `review` |
+
+The engine is reported as `nasca` or `vimanam`. When Vimanam is ready its
+structural change records drive the list; otherwise Nasca compares the two
+parsed OpenAPI documents itself. Either way the evidence join is the same.
+
+**Evidence join.** Each change carries a canonical RFC 6901 `pointer`. The
+report looks it up in `evidence.json` on both sides: exact pointer first, then
+after stripping trailing schema keywords (`type`, `required`, `format`, ...),
+so `/components/schemas/User/properties/id/type` still finds the evidence
+stored for the property. Each match records the element pointer, grade
+(`static`, `cited`, `observed:N`, `inferred`), and `file:line` citation. When
+no element matches, the field is omitted - nothing is invented. For component
+changes, `affected_operations` lists every operation that reaches the schema
+on either side.
+
+**Human output** is Markdown suitable for a PR comment:
+
+```markdown
+# Contract change report
+
+main (1a2b3c4) → HEAD (5d6e7f8) · engine `nasca`
+
+**Summary:** 2 breaking · 1 non-breaking · 1 review · operations +1 / -1 / ~2
+
+## Breaking (2)
+
+- **BREAKING** schema_property_removed at `/components/schemas/User/properties/email`
+  - before: `email: type=string`
+  - previous evidence: `observed:12` at `src/users.rs:18` (`/components/schemas/User/properties/email`)
+  - current evidence: none stored
+  - affected operations: `GET /users`, `GET /users/{id}`
+```
+
+No differences prints `No contract changes between ...`.
+
+**`--json` payload (`ChangeReport`):**
+
+```json
+{
+  "from": { "reference": "origin/main", "commit": "0f1e2d..." },
+  "to": { "reference": "HEAD", "commit": "9a8b7c..." },
+  "spec_path": "openapi.yaml",
+  "engine": "nasca",
+  "vimanam_version": null,
+  "summary": {
+    "breaking": 2,
+    "non_breaking": 1,
+    "review": 1,
+    "operations_added": 1,
+    "operations_removed": 1,
+    "operations_changed": 2
+  },
+  "sides": {
+    "from": { "source": "git", "spec_path": "openapi.yaml", "paths": 3, "operations": 5, "schemas": 4, "evidence_elements": 21, "stale_dropped": 0, "requeued_tasks": 0 },
+    "to": { "source": "git", "spec_path": "openapi.yaml", "paths": 4, "operations": 6, "schemas": 5, "evidence_elements": 26, "stale_dropped": 0, "requeued_tasks": 0 }
+  },
+  "changes": [
+    {
+      "kind": "schema_property_removed",
+      "severity": "breaking",
+      "pointer": "/components/schemas/User/properties/email",
+      "before": "email: type=string",
+      "evidence_before": {
+        "pointer": "/components/schemas/User/properties/email",
+        "evidence": "observed:12",
+        "citation": { "file": "src/users.rs", "start_line": 18, "end_line": 18 }
+      },
+      "affected_operations": ["GET /users", "GET /users/{id}"]
+    }
+  ],
+  "warnings": []
+}
+```
+
+`changes` is sorted deterministically (severity, pointer, kind, then the
+remaining fields) and de-duplicated. `warnings` is omitted when empty;
+`spec_path`, `vimanam_version`, `method`/`path`, `before`/`after`,
+`evidence_before`/`evidence_after`, and `affected_operations` are omitted when
+absent.
+
+**Exit codes:** `0` for a completed report, including one full of breaking
+changes (the report is the product, not a gate; use
+`nasca policy check` or Vimanam `--fail-on-breaking` to gate CI). `1` for
+runtime errors (`invalid_git_ref`, `invalid_spec_path`, `workspace_missing`,
+`assembly_error`, `yaml_error`, `evidence_error`, `git_error`, `io_error`,
+`json_error`), `2` for clap usage errors.
+
+`changes` is CLI-only; there is no MCP tool for it.
+
 ### `nasca next [--kind schema|route|requeue] [--batch N] [--lease-secs N]`
 
 Lease the next batch of pending tasks with self-contained source spans and the

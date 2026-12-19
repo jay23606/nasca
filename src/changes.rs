@@ -1,0 +1,3833 @@
+//! Evidence-aware contract change report between two git revisions
+//! (issue #107).
+//!
+//! `nasca changes --from <ref> [--to <ref>]` compares the OpenAPI contract at
+//! two committed revisions and classifies every difference as **breaking**,
+//! **review**, or **non-breaking**. Unlike a plain structural diff, every
+//! change is joined to the Nasca evidence recorded for the affected element on
+//! both sides (`evidence.json`), so a reviewer sees the grade and the
+//! `file:line` citation that supported the element before, and the source
+//! location that supports it now.
+//!
+//! # Where the two contracts come from
+//!
+//! - **Committed spec (`--spec PATH`):** the spec at `PATH` and its sibling
+//!   `evidence.json` are read from each revision with `git show`. This is
+//!   read-only, needs no workspace, and is the mode a CI job uses when the
+//!   assembled contract is committed.
+//! - **Workspace assembly (default):** each revision is materialized into a
+//!   throwaway `git worktree` under `.scratch/`, the workspace database is
+//!   copied in with a transactionally consistent SQLite `VACUUM INTO` backup,
+//!   and `assemble` re-verifies the stored fragments against that revision's
+//!   source tree. Fragments whose citations cannot be verified at a revision
+//!   are dropped there exactly as a normal assembly would drop them, and the
+//!   report records the drop/requeue counts per side.
+//!
+//! Only committed revisions are compared. A dirty working tree is reported as
+//! a warning and never read.
+//!
+//! # Structural diff
+//!
+//! When the configured `vimanam` binary provides `diff`, its JSON change
+//! records are used for the structural comparison (the same configurable
+//! binary selection as `nasca check`: explicit `--vimanam`, then
+//! `NASCA_VIMANAM_BIN`, then `PATH`). Vimanam is external and optional, so the
+//! command always has a built-in Nasca diff to fall back to; a missing or
+//! incompatible binary is a warning, never an error. Both engines operate on
+//! the same two contract documents, so the evidence join is identical.
+//!
+//! # Evidence join
+//!
+//! Each change carries a canonical RFC 6901 pointer (the spelling defined in
+//! [`crate::io::pointer`]). The evidence lookup tries the exact pointer, then
+//! the pointer with trailing schema keywords stripped (`type`, `required`,
+//! `format`, ...), so a changed property type still finds the property's
+//! evidence. Nothing is invented: when no element matches, the report says so
+//! by omitting the field.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::app::{App, AppError, AssembleOptions};
+use crate::io::pointer::{append_token, route_pointer, schema_pointer, unescape_token};
+use crate::io::store::backup_workspace_read_only;
+use crate::io::vimanam::{VimanamOptions, detect_diff, diff_json};
+
+/// Default newer revision for `nasca changes` (`HEAD`).
+pub const DEFAULT_TO_REF: &str = "HEAD";
+
+/// Evidence sidecar filename emitted next to `openapi.yaml`.
+pub const EVIDENCE_FILENAME: &str = "evidence.json";
+
+/// Structural diff engine backed by Nasca's own OpenAPI comparison.
+pub const ENGINE_NASCA: &str = "nasca";
+
+/// Structural diff engine backed by the external `vimanam diff`.
+pub const ENGINE_VIMANAM: &str = "vimanam";
+
+/// Scratch directory (relative to the repository root) for throwaway
+/// worktrees.
+const SCRATCH_DIR: &str = ".scratch";
+
+/// Maximum structural nesting followed by the diff and reference walks before
+/// degrading to a review-level notice.
+const MAX_SCHEMA_DEPTH: usize = 32;
+
+/// HTTP method keys recognized in an OpenAPI `paths` object, in canonical
+/// order.
+const HTTP_METHODS: [&str; 8] = [
+    "get", "put", "post", "delete", "options", "head", "patch", "trace",
+];
+
+/// Options for one `nasca changes` run.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangesOptions {
+    /// Older revision (commit, branch, tag, or remote ref).
+    pub from: String,
+    /// Newer revision; defaults to [`DEFAULT_TO_REF`].
+    pub to: String,
+    /// Committed spec path to read at both revisions instead of assembling
+    /// the workspace. Its sibling `evidence.json` is read alongside it.
+    pub spec: Option<PathBuf>,
+    /// `vimanam` binary override for the structural diff.
+    pub vimanam: Option<PathBuf>,
+}
+
+impl ChangesOptions {
+    /// Options comparing `from` with `to`.
+    #[must_use]
+    pub fn new(from: impl Into<String>, to: impl Into<String>) -> Self {
+        Self {
+            from: from.into(),
+            to: to.into(),
+            spec: None,
+            vimanam: None,
+        }
+    }
+
+    /// Read a committed spec (and sibling evidence) instead of assembling.
+    #[must_use]
+    pub fn with_spec(mut self, spec: impl Into<PathBuf>) -> Self {
+        self.spec = Some(spec.into());
+        self
+    }
+
+    /// Override the `vimanam` binary used for the structural diff.
+    #[must_use]
+    pub fn with_vimanam(mut self, vimanam: impl Into<PathBuf>) -> Self {
+        self.vimanam = Some(vimanam.into());
+        self
+    }
+}
+
+/// Failure of a change report.
+#[derive(Debug)]
+pub enum ChangesError {
+    /// A revision string is empty, option-looking, or does not name a commit.
+    InvalidGitRef {
+        /// Rejected reference.
+        reference: String,
+        /// Why it was rejected.
+        detail: String,
+    },
+    /// A git subprocess failed.
+    Git {
+        /// What was being run.
+        operation: &'static str,
+        /// Bounded stderr/message.
+        message: String,
+    },
+    /// Filesystem failure.
+    Io(std::io::Error),
+    /// JSON serialization/deserialization failure.
+    Json(serde_json::Error),
+    /// A spec at a revision is not valid YAML/JSON.
+    Yaml {
+        /// Revision and path label.
+        source: String,
+        /// Parser message.
+        message: String,
+    },
+    /// An evidence sidecar cannot be parsed.
+    Evidence {
+        /// Revision and path label.
+        source: String,
+        /// Parser message.
+        message: String,
+    },
+    /// No workspace database exists for assembly mode.
+    WorkspaceMissing {
+        /// Repository root searched.
+        repo_root: PathBuf,
+    },
+    /// Assembly failed for one revision.
+    Assembly {
+        /// Revision label.
+        revision: String,
+        /// Underlying error.
+        message: String,
+    },
+    /// `--spec` is not a confined repository-relative path.
+    SpecPath {
+        /// Rejected path.
+        path: PathBuf,
+        /// Why it was rejected.
+        detail: String,
+    },
+}
+
+impl ChangesError {
+    /// Stable snake_case error code for `--json` stderr payloads.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidGitRef { .. } => "invalid_git_ref",
+            Self::Git { .. } => "git_error",
+            Self::Io(_) => "io_error",
+            Self::Json(_) => "json_error",
+            Self::Yaml { .. } => "yaml_error",
+            Self::Evidence { .. } => "evidence_error",
+            Self::WorkspaceMissing { .. } => "workspace_missing",
+            Self::Assembly { .. } => "assembly_error",
+            Self::SpecPath { .. } => "invalid_spec_path",
+        }
+    }
+}
+
+impl fmt::Display for ChangesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidGitRef { reference, detail } => {
+                write!(f, "invalid git reference {reference:?}: {detail}")
+            }
+            Self::Git { operation, message } => {
+                write!(f, "git {operation} failed: {message}")
+            }
+            Self::Io(err) => write!(f, "{err}"),
+            Self::Json(err) => write!(f, "JSON error: {err}"),
+            Self::Yaml { source, message } => {
+                write!(f, "invalid spec YAML at {source}: {message}")
+            }
+            Self::Evidence { source, message } => {
+                write!(f, "invalid evidence.json at {source}: {message}")
+            }
+            Self::WorkspaceMissing { repo_root } => write!(
+                f,
+                "no workspace at {}: run `nasca init` and `nasca discover` first, or pass --spec PATH",
+                repo_root.display()
+            ),
+            Self::Assembly { revision, message } => {
+                write!(f, "could not assemble revision {revision}: {message}")
+            }
+            Self::SpecPath { path, detail } => {
+                write!(f, "invalid --spec path {}: {detail}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ChangesError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Json(err) => Some(err),
+            Self::InvalidGitRef { .. }
+            | Self::Git { .. }
+            | Self::Yaml { .. }
+            | Self::Evidence { .. }
+            | Self::WorkspaceMissing { .. }
+            | Self::Assembly { .. }
+            | Self::SpecPath { .. } => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for ChangesError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<serde_json::Error> for ChangesError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err)
+    }
+}
+
+/// One resolved git revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionInfo {
+    /// Reference as given on the command line.
+    pub reference: String,
+    /// Resolved commit SHA.
+    pub commit: String,
+}
+
+impl RevisionInfo {
+    /// Short display form (`ref (abcdef1)`).
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!("{} ({})", self.reference, short_commit(&self.commit))
+    }
+}
+
+/// How the contract for one side was obtained.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SideInfo {
+    /// `git` for a committed spec, `workspace` for assembly.
+    pub source: String,
+    /// Spec path read or assembled, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_path: Option<String>,
+    /// Distinct OpenAPI path keys.
+    #[serde(default)]
+    pub paths: usize,
+    /// Operations (method + path).
+    #[serde(default)]
+    pub operations: usize,
+    /// Component schemas.
+    #[serde(default)]
+    pub schemas: usize,
+    /// Element count in the evidence sidecar.
+    #[serde(default)]
+    pub evidence_elements: usize,
+    /// Stale elements dropped while assembling this side.
+    #[serde(default)]
+    pub stale_dropped: usize,
+    /// Requeue task ids written while assembling this side.
+    #[serde(default)]
+    pub requeued_tasks: usize,
+}
+
+/// Per-side provenance in a [`ChangeReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Sides {
+    /// Older revision.
+    pub from: SideInfo,
+    /// Newer revision.
+    pub to: SideInfo,
+}
+
+/// Aggregated change counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ChangeSummary {
+    /// Changes classified as breaking.
+    pub breaking: usize,
+    /// Changes classified as non-breaking.
+    pub non_breaking: usize,
+    /// Changes that need a human decision.
+    pub review: usize,
+    /// Operations only in the newer contract.
+    pub operations_added: usize,
+    /// Operations only in the older contract.
+    pub operations_removed: usize,
+    /// Operations present on both sides with any difference.
+    pub operations_changed: usize,
+}
+
+impl ChangeSummary {
+    /// Total classified changes.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.breaking + self.non_breaking + self.review
+    }
+}
+
+/// Classification of one change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// Existing clients can break.
+    Breaking,
+    /// A human must decide.
+    Review,
+    /// Additive or backward compatible.
+    NonBreaking,
+}
+
+impl Severity {
+    /// Stable lowercase spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Breaking => "breaking",
+            Self::Review => "review",
+            Self::NonBreaking => "non_breaking",
+        }
+    }
+
+    /// Bold label used in the Markdown report.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Breaking => "BREAKING",
+            Self::Review => "REVIEW",
+            Self::NonBreaking => "NON-BREAKING",
+        }
+    }
+
+    /// Markdown section heading.
+    #[must_use]
+    pub const fn heading(self) -> &'static str {
+        match self {
+            Self::Breaking => "Breaking",
+            Self::Review => "Needs review",
+            Self::NonBreaking => "Non-breaking",
+        }
+    }
+}
+
+/// Citation provenance of one evidence element.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceCitation {
+    /// Repository-relative source file.
+    pub file: String,
+    /// First cited line (1-based).
+    pub start_line: u32,
+    /// Last cited line (1-based, inclusive).
+    pub end_line: u32,
+}
+
+impl fmt::Display for EvidenceCitation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.start_line == self.end_line {
+            write!(f, "{}:{}", self.file, self.start_line)
+        } else {
+            write!(f, "{}:{}-{}", self.file, self.start_line, self.end_line)
+        }
+    }
+}
+
+/// One `evidence.json` element joined to a change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceRef {
+    /// Pointer that actually matched (may be a parent of the change pointer).
+    pub pointer: String,
+    /// Evidence grade (`static`, `cited`, `observed:N`, `inferred`).
+    pub evidence: String,
+    /// Verified citation, when the element carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation: Option<EvidenceCitation>,
+}
+
+/// One classified contract change, with evidence from both sides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    /// Stable machine-readable change kind.
+    pub kind: String,
+    /// Breaking / review / non-breaking.
+    pub severity: Severity,
+    /// Canonical RFC 6901 pointer of the changed element.
+    pub pointer: String,
+    /// HTTP method, for operation-scoped changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Route path, for operation-scoped changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// What the older contract had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// What the newer contract has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Evidence at the older revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_before: Option<EvidenceRef>,
+    /// Evidence at the newer revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_after: Option<EvidenceRef>,
+    /// Operations that reach the changed schema (or the operation itself).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_operations: Vec<String>,
+    /// Pointer to look up on the older side (differs for moves/renames).
+    #[serde(skip)]
+    pub(crate) pointer_before: Option<String>,
+    /// Pointer to look up on the newer side.
+    #[serde(skip)]
+    pub(crate) pointer_after: Option<String>,
+    /// Do not look up evidence on the older side (element was added).
+    #[serde(skip)]
+    pub(crate) skip_before: bool,
+    /// Do not look up evidence on the newer side (element was removed).
+    #[serde(skip)]
+    pub(crate) skip_after: bool,
+}
+
+impl Change {
+    /// Construct a change with no before/after or evidence yet.
+    #[must_use]
+    pub fn new(kind: impl Into<String>, severity: Severity, pointer: impl Into<String>) -> Self {
+        let kind = kind.into();
+        // An added element has no previous evidence and a removed element has
+        // no current evidence; looking up the same pointer on the other side
+        // would misattribute a sibling that now occupies that index. Members
+        // of a container that exists on both sides (enum values, media types)
+        // are the exception: the container pointer is valid on both sides.
+        let container_member = matches!(
+            kind.as_str(),
+            "schema_enum_value_added"
+                | "schema_enum_value_removed"
+                | "media_type_added"
+                | "media_type_removed"
+        );
+        let skip_before = kind.ends_with("_added") && !container_member;
+        let skip_after = kind.ends_with("_removed") && !container_member;
+        Self {
+            kind,
+            severity,
+            pointer: pointer.into(),
+            method: None,
+            path: None,
+            before: None,
+            after: None,
+            evidence_before: None,
+            evidence_after: None,
+            affected_operations: Vec::new(),
+            pointer_before: None,
+            pointer_after: None,
+            skip_before,
+            skip_after,
+        }
+    }
+
+    /// Scope the change to one operation.
+    #[must_use]
+    pub fn with_operation(mut self, method: &str, path: &str) -> Self {
+        self.method = Some(method.to_ascii_uppercase());
+        self.path = Some(path.to_owned());
+        self
+    }
+
+    /// Record the older value.
+    #[must_use]
+    pub fn with_before(mut self, before: impl Into<String>) -> Self {
+        self.before = Some(before.into());
+        self
+    }
+
+    /// Record the newer value.
+    #[must_use]
+    pub fn with_after(mut self, after: impl Into<String>) -> Self {
+        self.after = Some(after.into());
+        self
+    }
+
+    /// Look up older evidence at a different pointer (moves/renames).
+    #[must_use]
+    pub fn with_pointer_before(mut self, pointer: impl Into<String>) -> Self {
+        self.pointer_before = Some(pointer.into());
+        self
+    }
+
+    /// Look up newer evidence at a different pointer (moves/renames).
+    #[must_use]
+    pub fn with_pointer_after(mut self, pointer: impl Into<String>) -> Self {
+        self.pointer_after = Some(pointer.into());
+        self
+    }
+
+    /// Pre-fill affected operations (otherwise derived from the pointer).
+    #[must_use]
+    pub fn with_affected_operations(mut self, operations: Vec<String>) -> Self {
+        self.affected_operations = operations;
+        self
+    }
+
+    /// `METHOD /path` label when the change is operation-scoped.
+    #[must_use]
+    fn operation_label(&self) -> Option<String> {
+        self.method
+            .as_deref()
+            .zip(self.path.as_deref())
+            .map(|(method, path)| format!("{method} {path}"))
+    }
+}
+
+/// The full contract change report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeReport {
+    /// Older revision.
+    pub from: RevisionInfo,
+    /// Newer revision.
+    pub to: RevisionInfo,
+    /// Spec path compared, when a committed spec was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_path: Option<String>,
+    /// Structural diff engine actually used (`nasca` or `vimanam`).
+    pub engine: String,
+    /// Version reported by the selected Vimanam binary, when it was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vimanam_version: Option<String>,
+    /// Aggregated counts.
+    pub summary: ChangeSummary,
+    /// How each side was obtained.
+    pub sides: Sides,
+    /// Sorted, de-duplicated changes.
+    pub changes: Vec<Change>,
+    /// Non-fatal notes (degraded Vimanam, missing evidence, dirty tree, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl ChangeReport {
+    /// Sort and de-duplicate changes deterministically, then recompute the
+    /// severity summary.
+    pub fn finalize(&mut self) {
+        self.changes.sort_by(|left, right| {
+            left.severity
+                .cmp(&right.severity)
+                .then_with(|| left.pointer.cmp(&right.pointer))
+                .then_with(|| left.kind.cmp(&right.kind))
+                .then_with(|| left.method.cmp(&right.method))
+                .then_with(|| left.path.cmp(&right.path))
+                .then_with(|| left.before.cmp(&right.before))
+                .then_with(|| left.after.cmp(&right.after))
+        });
+        self.changes.dedup_by(|left, right| {
+            left.kind == right.kind
+                && left.severity == right.severity
+                && left.pointer == right.pointer
+                && left.before == right.before
+                && left.after == right.after
+        });
+        self.summary.breaking = count_severity(&self.changes, Severity::Breaking);
+        self.summary.non_breaking = count_severity(&self.changes, Severity::NonBreaking);
+        self.summary.review = count_severity(&self.changes, Severity::Review);
+    }
+
+    /// Render the report as a Markdown PR comment.
+    #[must_use]
+    pub fn render_markdown(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        out.push_str("# Contract change report\n\n");
+        let _ = writeln!(
+            out,
+            "{} → {} · engine `{}`{}",
+            self.from.label(),
+            self.to.label(),
+            self.engine,
+            self.vimanam_version
+                .as_deref()
+                .map(|version| format!(" (vimanam {version})"))
+                .unwrap_or_default()
+        );
+        if let Some(spec) = &self.spec_path {
+            let _ = writeln!(out, "\nspec: `{spec}`");
+        }
+        let _ = writeln!(
+            out,
+            "\n**Summary:** {} breaking · {} non-breaking · {} review · \
+             operations +{} / -{} / ~{}",
+            self.summary.breaking,
+            self.summary.non_breaking,
+            self.summary.review,
+            self.summary.operations_added,
+            self.summary.operations_removed,
+            self.summary.operations_changed
+        );
+        for warning in &self.warnings {
+            let _ = writeln!(out, "\n> warning: {warning}");
+        }
+        if self.changes.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nNo contract changes between `{}` and `{}`.",
+                short_commit(&self.from.commit),
+                short_commit(&self.to.commit)
+            );
+            return out;
+        }
+        for severity in [Severity::Breaking, Severity::Review, Severity::NonBreaking] {
+            let group: Vec<&Change> = self
+                .changes
+                .iter()
+                .filter(|change| change.severity == severity)
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "\n## {} ({})\n", severity.heading(), group.len());
+            for change in group {
+                render_change_markdown(&mut out, change);
+            }
+        }
+        out
+    }
+}
+
+fn count_severity(changes: &[Change], severity: Severity) -> usize {
+    changes
+        .iter()
+        .filter(|change| change.severity == severity)
+        .count()
+}
+
+fn render_change_markdown(out: &mut String, change: &Change) {
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "- **{}** {} at `{}`",
+        change.severity.label(),
+        change.kind,
+        change.pointer
+    );
+    if let Some(label) = change.operation_label() {
+        let _ = writeln!(out, "  - subject: `{label}`");
+    }
+    if let Some(before) = &change.before {
+        let _ = writeln!(out, "  - before: `{}`", one_line(before));
+    }
+    if let Some(after) = &change.after {
+        let _ = writeln!(out, "  - after: `{}`", one_line(after));
+    }
+    match &change.evidence_before {
+        Some(evidence) => {
+            let _ = writeln!(out, "  - previous evidence: {}", render_evidence(evidence));
+        }
+        None => {
+            let _ = writeln!(out, "  - previous evidence: none stored");
+        }
+    }
+    match &change.evidence_after {
+        Some(evidence) => {
+            let _ = writeln!(out, "  - current evidence: {}", render_evidence(evidence));
+        }
+        None => {
+            let _ = writeln!(out, "  - current evidence: none stored");
+        }
+    }
+    if !change.affected_operations.is_empty() {
+        let _ = writeln!(
+            out,
+            "  - affected operations: {}",
+            change
+                .affected_operations
+                .iter()
+                .map(|operation| format!("`{operation}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+}
+
+fn render_evidence(evidence: &EvidenceRef) -> String {
+    match &evidence.citation {
+        Some(citation) => format!(
+            "`{}` at `{citation}` (`{}`)",
+            evidence.evidence, evidence.pointer
+        ),
+        None => format!("`{}` (`{}`)", evidence.evidence, evidence.pointer),
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
+}
+
+fn short_commit(commit: &str) -> &str {
+    commit.get(..commit.len().min(7)).unwrap_or(commit)
+}
+
+/// Run a change report for `repo_root`.
+pub fn run(repo_root: &Path, options: &ChangesOptions) -> Result<ChangeReport, ChangesError> {
+    let repo_root = fs::canonicalize(repo_root)?;
+    let from_commit = resolve_ref(&repo_root, &options.from)?;
+    let to_commit = resolve_ref(&repo_root, &options.to)?;
+    let mut warnings = Vec::new();
+    if working_tree_dirty(&repo_root)? {
+        warnings.push(
+            "working tree has uncommitted changes; only committed revisions are compared"
+                .to_owned(),
+        );
+    }
+
+    if let Some(spec) = &options.spec {
+        validate_spec_path(spec)?;
+        let spec = normalize_relative(spec);
+        let from_present = read_blob(&repo_root, &from_commit, &spec)?.is_some();
+        let to_present = read_blob(&repo_root, &to_commit, &spec)?.is_some();
+        if !from_present && !to_present {
+            return Err(ChangesError::SpecPath {
+                path: spec,
+                detail: "does not exist at either revision".to_owned(),
+            });
+        }
+    }
+
+    // Only assembly needs scratch worktrees; --spec mode is read-only and
+    // must work in a read-only repository.
+    let mut scratch = if options.spec.is_none() {
+        Some(Scratch::new(&repo_root)?)
+    } else {
+        None
+    };
+    let from_side = load_side(
+        &repo_root,
+        scratch.as_mut(),
+        Side::From,
+        &options.from,
+        &from_commit,
+        options,
+        &mut warnings,
+    )?;
+    let to_side = load_side(
+        &repo_root,
+        scratch.as_mut(),
+        Side::To,
+        &options.to,
+        &to_commit,
+        options,
+        &mut warnings,
+    )?;
+
+    let from_view = SpecView::new(&from_side.spec);
+    let to_view = SpecView::new(&to_side.spec);
+
+    let native = native_diff(&from_view, &to_view);
+    let mut engine = ENGINE_NASCA;
+    let mut vimanam_version = None;
+    let (mut changes, operations) = match try_vimanam_diff(
+        options,
+        &from_side,
+        &to_side,
+        &from_view,
+        &to_view,
+        &mut warnings,
+    )? {
+        Some(mapped) => {
+            engine = ENGINE_VIMANAM;
+            vimanam_version = Some(mapped.version);
+            (mapped.changes, mapped.operations)
+        }
+        None => (native.changes, native.operations),
+    };
+
+    for change in &mut changes {
+        attach_evidence(
+            change,
+            &from_side.evidence,
+            &to_side.evidence,
+            &from_view,
+            &to_view,
+        );
+    }
+
+    let mut report = ChangeReport {
+        from: RevisionInfo {
+            reference: options.from.clone(),
+            commit: from_commit,
+        },
+        to: RevisionInfo {
+            reference: options.to.clone(),
+            commit: to_commit,
+        },
+        spec_path: options
+            .spec
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        engine: engine.to_owned(),
+        vimanam_version,
+        summary: ChangeSummary {
+            operations_added: operations.added,
+            operations_removed: operations.removed,
+            operations_changed: operations.changed,
+            ..ChangeSummary::default()
+        },
+        sides: Sides {
+            from: from_side.info,
+            to: to_side.info,
+        },
+        changes,
+        warnings,
+    };
+    report.finalize();
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Git, scratch worktrees, and revision materialization
+// ---------------------------------------------------------------------------
+
+/// Which side of the comparison is being loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    From,
+    To,
+}
+
+impl Side {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::From => "from",
+            Self::To => "to",
+        }
+    }
+}
+
+fn resolve_ref(repo: &Path, reference: &str) -> Result<String, ChangesError> {
+    crate::app::resolve_git_commit(repo, reference).map_err(|err| match err {
+        AppError::InvalidGitRef { reference, detail } => {
+            ChangesError::InvalidGitRef { reference, detail }
+        }
+        other => ChangesError::Git {
+            operation: "rev-parse",
+            message: other.to_string(),
+        },
+    })
+}
+
+fn git_output<I, S>(repo: &Path, args: I) -> Result<std::process::Output, ChangesError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let output = crate::app::git_command(repo)
+        .args(args)
+        .output()
+        .map_err(|err| ChangesError::Git {
+            operation: "spawn",
+            message: err.to_string(),
+        })?;
+    if !output.status.success() {
+        return Err(ChangesError::Git {
+            operation: "command",
+            message: format!(
+                "git exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        });
+    }
+    Ok(output)
+}
+
+fn working_tree_dirty(repo: &Path) -> Result<bool, ChangesError> {
+    let output = git_output(repo, ["status", "--porcelain"])?;
+    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+}
+
+/// Throwaway scratch directory and git worktrees, removed on drop.
+struct Scratch {
+    repo_root: PathBuf,
+    root: PathBuf,
+    worktrees: Vec<PathBuf>,
+}
+
+impl Scratch {
+    fn new(repo_root: &Path) -> Result<Self, ChangesError> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = repo_root
+            .join(SCRATCH_DIR)
+            .join(format!("nasca-changes-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        Ok(Self {
+            repo_root: repo_root.to_path_buf(),
+            root,
+            worktrees: Vec::new(),
+        })
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn add_worktree(&mut self, name: &str, commit: &str) -> Result<PathBuf, ChangesError> {
+        let path = self.path(name);
+        let path_text = path.to_string_lossy().into_owned();
+        git_output(
+            &self.repo_root,
+            ["worktree", "add", "--detach", &path_text, commit],
+        )?;
+        self.worktrees.push(path.clone());
+        Ok(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for worktree in &self.worktrees {
+            let path = worktree.to_string_lossy().into_owned();
+            let _ = crate::app::git_command(&self.repo_root)
+                .args(["worktree", "remove", "--force", &path])
+                .output();
+        }
+        let _ = crate::app::git_command(&self.repo_root)
+            .args(["worktree", "prune"])
+            .output();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Temporary directory outside the repository, removed on drop.
+///
+/// Used to stage documents for the external Vimanam binary, so the
+/// repository stays untouched.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self, ChangesError> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loading each side: committed spec or workspace assembly
+// ---------------------------------------------------------------------------
+
+struct LoadedSide {
+    spec: Value,
+    evidence: BTreeMap<String, EvidenceElement>,
+    info: SideInfo,
+}
+
+fn load_side(
+    repo_root: &Path,
+    scratch: Option<&mut Scratch>,
+    side: Side,
+    reference: &str,
+    commit: &str,
+    options: &ChangesOptions,
+    warnings: &mut Vec<String>,
+) -> Result<LoadedSide, ChangesError> {
+    match &options.spec {
+        Some(spec) => load_committed_side(repo_root, side, reference, commit, spec, warnings),
+        None => {
+            let Some(scratch) = scratch else {
+                return Err(ChangesError::Git {
+                    operation: "worktree",
+                    message: "assembly mode requires a scratch directory".to_owned(),
+                });
+            };
+            load_assembled_side(repo_root, scratch, side, reference, commit, warnings)
+        }
+    }
+}
+
+fn validate_spec_path(path: &Path) -> Result<(), ChangesError> {
+    let invalid = |detail: &str| ChangesError::SpecPath {
+        path: path.to_path_buf(),
+        detail: detail.to_owned(),
+    };
+    if path.as_os_str().is_empty() {
+        return Err(invalid("path is empty"));
+    }
+    if path.is_absolute() {
+        return Err(invalid("path must be relative to the repository root"));
+    }
+    for component in path.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(invalid("path must not contain `..`"));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(invalid("path must be relative to the repository root"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_relative(path: &Path) -> PathBuf {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect()
+}
+
+fn read_blob(repo_root: &Path, commit: &str, path: &Path) -> Result<Option<Vec<u8>>, ChangesError> {
+    // Git tree paths are '/'-separated on every platform; joining with the
+    // OS separator would miss nested paths on Windows.
+    let mut object = OsString::from(format!("{commit}:"));
+    let mut first = true;
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        if !first {
+            object.push("/");
+        }
+        object.push(part);
+        first = false;
+    }
+    let kind = crate::app::git_command(repo_root)
+        .args(["cat-file", "-t"])
+        .arg(&object)
+        .output()
+        .map_err(|err| ChangesError::Git {
+            operation: "cat-file",
+            message: err.to_string(),
+        })?;
+    if !kind.status.success() || String::from_utf8_lossy(&kind.stdout).trim() != "blob" {
+        return Ok(None);
+    }
+    let output = git_output(repo_root, [OsStr::new("show"), object.as_os_str()])?;
+    Ok(Some(output.stdout))
+}
+
+fn load_committed_side(
+    repo_root: &Path,
+    _side: Side,
+    reference: &str,
+    commit: &str,
+    spec_path: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<LoadedSide, ChangesError> {
+    validate_spec_path(spec_path)?;
+    let spec_path = &normalize_relative(spec_path);
+    let label = format!("{reference} ({})", short_commit(commit));
+    let spec_bytes = read_blob(repo_root, commit, spec_path)?;
+    let spec = match &spec_bytes {
+        Some(bytes) => parse_spec(bytes, &format!("{label}:{}", spec_path.display()))?,
+        None => {
+            warnings.push(format!(
+                "{} does not exist at {label}; treating it as an empty contract",
+                spec_path.display()
+            ));
+            empty_spec()
+        }
+    };
+    let evidence_path = spec_path
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(EVIDENCE_FILENAME);
+    let evidence = match read_blob(repo_root, commit, &evidence_path)? {
+        Some(bytes) => parse_evidence(&bytes, &format!("{label}:{}", evidence_path.display()))?,
+        None => {
+            warnings.push(format!(
+                "{} does not exist at {label}; changes will have no evidence on this side",
+                evidence_path.display()
+            ));
+            BTreeMap::new()
+        }
+    };
+    let view = SpecView::new(&spec);
+    Ok(LoadedSide {
+        info: SideInfo {
+            source: "git".to_owned(),
+            spec_path: Some(spec_path.to_string_lossy().into_owned()),
+            paths: view.paths,
+            operations: view.operations.len(),
+            schemas: view.schemas.len(),
+            evidence_elements: evidence.len(),
+            stale_dropped: 0,
+            requeued_tasks: 0,
+        },
+        spec,
+        evidence,
+    })
+}
+
+fn load_assembled_side(
+    repo_root: &Path,
+    scratch: &mut Scratch,
+    side: Side,
+    reference: &str,
+    commit: &str,
+    warnings: &mut Vec<String>,
+) -> Result<LoadedSide, ChangesError> {
+    if !repo_root.join(".nasca").join("state.db").is_file() {
+        return Err(ChangesError::WorkspaceMissing {
+            repo_root: repo_root.to_path_buf(),
+        });
+    }
+    let worktree = scratch.add_worktree(side.as_str(), commit)?;
+    let workspace = worktree.join(".nasca");
+    fs::create_dir_all(&workspace)?;
+    let backup_path = workspace.join("state.db");
+    backup_workspace_read_only(repo_root, &backup_path).map_err(|err| ChangesError::Assembly {
+        revision: reference.to_owned(),
+        message: format!(
+            "workspace backup to {} failed: {err}",
+            backup_path.display()
+        ),
+    })?;
+    let app = App::open(&worktree).map_err(|err| ChangesError::Assembly {
+        revision: reference.to_owned(),
+        message: err.to_string(),
+    })?;
+    let out_dir = workspace.join("changes-out");
+    let assembled = app
+        .assemble_into_with_options(&out_dir, &AssembleOptions::default())
+        .map_err(|err| ChangesError::Assembly {
+            revision: reference.to_owned(),
+            message: err.to_string(),
+        })?;
+    if !assembled.stale.is_empty() {
+        warnings.push(format!(
+            "{reference}: assembly dropped {} stale element(s) and requeued {} task(s)",
+            assembled.stale.len(),
+            assembled.requeue_task_ids.len()
+        ));
+    }
+    let spec = parse_spec(
+        assembled.yaml.as_bytes(),
+        &format!("{reference}:assembled openapi.yaml"),
+    )?;
+    let evidence = parse_evidence(
+        assembled.evidence_json.as_bytes(),
+        &format!("{reference}:assembled evidence.json"),
+    )?;
+    let view = SpecView::new(&spec);
+    Ok(LoadedSide {
+        info: SideInfo {
+            source: "workspace".to_owned(),
+            spec_path: assembled
+                .openapi_path
+                .strip_prefix(&worktree)
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned()),
+            paths: view.paths,
+            operations: view.operations.len(),
+            schemas: view.schemas.len(),
+            evidence_elements: evidence.len(),
+            stale_dropped: assembled.stale.len(),
+            requeued_tasks: assembled.requeue_task_ids.len(),
+        },
+        spec,
+        evidence,
+    })
+}
+
+fn parse_spec(bytes: &[u8], source: &str) -> Result<Value, ChangesError> {
+    let text = std::str::from_utf8(bytes).map_err(|err| ChangesError::Yaml {
+        source: source.to_owned(),
+        message: format!("not UTF-8: {err}"),
+    })?;
+    serde_yaml_ng::from_str(text).map_err(|err| ChangesError::Yaml {
+        source: source.to_owned(),
+        message: err.to_string(),
+    })
+}
+
+fn empty_spec() -> Value {
+    json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Empty contract", "version": "0.0.0" },
+        "paths": {},
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Evidence sidecar
+// ---------------------------------------------------------------------------
+
+/// One element of `evidence.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EvidenceElement {
+    /// Evidence grade (`static`, `cited`, `observed:N`, `inferred`).
+    #[serde(default)]
+    pub evidence: String,
+    /// Verified citation, when the element carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation: Option<EvidenceCitation>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EvidenceDocument {
+    #[serde(default)]
+    elements: BTreeMap<String, EvidenceElement>,
+}
+
+fn parse_evidence(
+    bytes: &[u8],
+    source: &str,
+) -> Result<BTreeMap<String, EvidenceElement>, ChangesError> {
+    let document: EvidenceDocument =
+        serde_json::from_slice(bytes).map_err(|err| ChangesError::Evidence {
+            source: source.to_owned(),
+            message: err.to_string(),
+        })?;
+    Ok(document.elements)
+}
+
+/// Look up the evidence element for `pointer`: exact, then after stripping
+/// trailing schema keywords; never a parent pointer.
+fn lookup_evidence<'a>(
+    elements: &'a BTreeMap<String, EvidenceElement>,
+    pointer: &str,
+) -> Option<(&'a str, &'a EvidenceElement)> {
+    if let Some((key, element)) = elements.get_key_value(pointer) {
+        return Some((key.as_str(), element));
+    }
+    let stripped = strip_schema_keywords(pointer);
+    if stripped != pointer
+        && let Some((key, element)) = elements.get_key_value(&stripped)
+    {
+        return Some((key.as_str(), element));
+    }
+    None
+}
+
+/// Schema keywords that may trail an element pointer in a structural diff
+/// (for example `/properties/id/type`) but are not evidence elements
+/// themselves.
+const SCHEMA_KEYWORDS: [&str; 18] = [
+    "type",
+    "required",
+    "format",
+    "enum",
+    "nullable",
+    "default",
+    "description",
+    "minimum",
+    "maximum",
+    "pattern",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "additionalProperties",
+    "$ref",
+    "properties",
+    "content",
+    "schema",
+];
+
+fn strip_schema_keywords(pointer: &str) -> String {
+    let mut current = pointer.to_owned();
+    while let Some((head, tail)) = current.rsplit_once('/') {
+        if !SCHEMA_KEYWORDS.contains(&tail) {
+            break;
+        }
+        // Never strip a property that is literally named like a keyword:
+        // `/components/schemas/User/properties/type` is the property `type`.
+        if head.ends_with("/properties") {
+            break;
+        }
+        current = head.to_owned();
+    }
+    current
+}
+
+fn evidence_ref(
+    elements: &BTreeMap<String, EvidenceElement>,
+    pointer: &str,
+) -> Option<EvidenceRef> {
+    let (matched, element) = lookup_evidence(elements, pointer)?;
+    Some(EvidenceRef {
+        pointer: matched.to_owned(),
+        evidence: element.evidence.clone(),
+        citation: element.citation.clone(),
+    })
+}
+
+fn attach_evidence(
+    change: &mut Change,
+    from_evidence: &BTreeMap<String, EvidenceElement>,
+    to_evidence: &BTreeMap<String, EvidenceElement>,
+    from_view: &SpecView,
+    to_view: &SpecView,
+) {
+    let before_pointer = change
+        .pointer_before
+        .clone()
+        .unwrap_or_else(|| change.pointer.clone());
+    let after_pointer = change
+        .pointer_after
+        .clone()
+        .unwrap_or_else(|| change.pointer.clone());
+    change.evidence_before = if change.skip_before {
+        None
+    } else {
+        evidence_ref(from_evidence, &before_pointer)
+    };
+    change.evidence_after = if change.skip_after {
+        None
+    } else {
+        evidence_ref(to_evidence, &after_pointer)
+    };
+    if change.affected_operations.is_empty() {
+        if let Some(label) = change.operation_label() {
+            change.affected_operations.push(label);
+        } else if let Some(name) = schema_name_from_pointer(&change.pointer) {
+            let mut operations = BTreeSet::new();
+            if let Some(uses) = from_view.schema_uses.get(&name) {
+                operations.extend(uses.iter().cloned());
+            }
+            if let Some(uses) = to_view.schema_uses.get(&name) {
+                operations.extend(uses.iter().cloned());
+            }
+            change.affected_operations.extend(operations);
+        }
+    }
+}
+
+fn schema_name_from_pointer(pointer: &str) -> Option<String> {
+    let rest = pointer.strip_prefix("/components/schemas/")?;
+    let token = rest.split('/').next()?;
+    unescape_token(token).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Spec view
+// ---------------------------------------------------------------------------
+
+/// One OpenAPI operation identity.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct OperationKey {
+    method: String,
+    path: String,
+}
+
+impl OperationKey {
+    fn label(&self) -> String {
+        format!("{} {}", self.method, self.path)
+    }
+}
+
+/// Indexed view of one OpenAPI document.
+struct SpecView {
+    doc: Value,
+    paths: usize,
+    operations: BTreeMap<OperationKey, Value>,
+    schemas: BTreeMap<String, Value>,
+    /// Schema name -> operations that reference it.
+    schema_uses: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl SpecView {
+    fn new(doc: &Value) -> Self {
+        let mut operations = BTreeMap::new();
+        if let Some(paths) = doc.get("paths").and_then(Value::as_object) {
+            for (path, item) in paths {
+                for method in HTTP_METHODS {
+                    if let Some(operation) = item.get(method) {
+                        operations.insert(
+                            OperationKey {
+                                method: method.to_ascii_uppercase(),
+                                path: path.clone(),
+                            },
+                            operation.clone(),
+                        );
+                    }
+                }
+            }
+        }
+        let schemas: BTreeMap<String, Value> = doc
+            .get("components")
+            .and_then(|components| components.get("schemas"))
+            .and_then(Value::as_object)
+            .map(|schemas| {
+                schemas
+                    .iter()
+                    .map(|(name, schema)| (name.clone(), schema.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut schema_uses: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (key, operation) in &operations {
+            for name in reachable_schema_refs(doc, operation) {
+                schema_uses.entry(name).or_default().insert(key.label());
+            }
+        }
+        let paths = doc
+            .get("paths")
+            .and_then(Value::as_object)
+            .map_or(0, serde_json::Map::len);
+        Self {
+            doc: doc.clone(),
+            paths,
+            operations,
+            schemas,
+            schema_uses,
+        }
+    }
+}
+
+/// Schema names reachable from `root` through local `$ref`s, following
+/// component references to a fixed point (operation -> User -> Address, and
+/// through `components.parameters` / `requestBodies` / `responses` / ...).
+///
+/// Traversal is iterative and capped at [`MAX_SCHEMA_DEPTH`] levels, so a
+/// pathological document cannot overflow the stack.
+fn reachable_schema_refs(doc: &Value, root: &Value) -> BTreeSet<String> {
+    let mut schemas = BTreeSet::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<(&Value, usize)> = vec![(root, 0)];
+    while let Some((value, depth)) = stack.pop() {
+        if depth > MAX_SCHEMA_DEPTH {
+            continue;
+        }
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if key != "$ref" {
+                        stack.push((child, depth + 1));
+                        continue;
+                    }
+                    let Some(reference) = child.as_str() else {
+                        continue;
+                    };
+                    if let Some(name) = schema_ref_name(reference) {
+                        schemas.insert(name);
+                    }
+                    let Some(pointer) = reference.strip_prefix('#') else {
+                        continue;
+                    };
+                    if visited.insert(pointer.to_owned())
+                        && let Some(resolved) = resolve_pointer(doc, pointer)
+                    {
+                        stack.push((resolved, depth + 1));
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    schemas
+}
+
+fn schema_ref_name(reference: &str) -> Option<String> {
+    let rest = reference.strip_prefix("#/components/schemas/")?;
+    let token = rest.split('/').next()?;
+    if token.is_empty() {
+        return None;
+    }
+    unescape_token(token).ok()
+}
+
+fn resolve_pointer<'a>(doc: &'a Value, pointer: &str) -> Option<&'a Value> {
+    if pointer.is_empty() {
+        return Some(doc);
+    }
+    let rest = pointer.strip_prefix('/')?;
+    let mut current = doc;
+    for token in rest.split('/') {
+        let token = unescape_token(token).ok()?;
+        current = match current {
+            Value::Object(map) => map.get(&token)?,
+            Value::Array(items) => items.get(token.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn resolve_json_ref<'a>(doc: &'a Value, value: &'a Value) -> &'a Value {
+    let Some(reference) = value.get("$ref").and_then(Value::as_str) else {
+        return value;
+    };
+    let Some(pointer) = reference.strip_prefix('#') else {
+        return value;
+    };
+    resolve_pointer(doc, pointer).unwrap_or(value)
+}
+
+// ---------------------------------------------------------------------------
+// Native structural diff
+// ---------------------------------------------------------------------------
+
+/// Operation counts for the summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Operations {
+    added: usize,
+    removed: usize,
+    changed: usize,
+}
+
+struct NativeDiff {
+    changes: Vec<Change>,
+    operations: Operations,
+}
+
+/// Where a schema is used, which decides how strict a change is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Usage {
+    Request,
+    Response,
+    Component,
+}
+
+fn native_diff(from: &SpecView, to: &SpecView) -> NativeDiff {
+    let mut changes = Vec::new();
+    let mut operations = Operations::default();
+
+    let mut removed: BTreeSet<OperationKey> = from
+        .operations
+        .keys()
+        .filter(|key| !to.operations.contains_key(*key))
+        .cloned()
+        .collect();
+    let mut added: BTreeSet<OperationKey> = to
+        .operations
+        .keys()
+        .filter(|key| !from.operations.contains_key(*key))
+        .cloned()
+        .collect();
+    operations.added = added.len();
+    operations.removed = removed.len();
+
+    // Pair path moves by operationId or a version-insensitive path before
+    // reporting removed + added.
+    let mut moved = Vec::new();
+    for old_key in removed.clone() {
+        let old_op = &from.operations[&old_key];
+        let matched = added
+            .iter()
+            .find(|new_key| {
+                operations_match_as_moved(&old_key, old_op, new_key, &to.operations[*new_key])
+            })
+            .cloned();
+        if let Some(new_key) = matched {
+            removed.remove(&old_key);
+            added.remove(&new_key);
+            moved.push((old_key, new_key));
+        }
+    }
+    operations.added = added.len();
+    operations.removed = removed.len();
+    for (old_key, new_key) in moved {
+        let before = route_pointer(&old_key.method, &old_key.path);
+        let after = route_pointer(&new_key.method, &new_key.path);
+        changes.push(
+            Change::new("operation_moved", Severity::Breaking, after.clone())
+                .with_operation(&new_key.method, &new_key.path)
+                .with_before(format!("{} {}", old_key.method, old_key.path))
+                .with_after(format!("{} {}", new_key.method, new_key.path))
+                .with_pointer_before(before.clone())
+                .with_pointer_after(after.clone())
+                .with_affected_operations(vec![old_key.label(), new_key.label()]),
+        );
+        // A moved operation is still the same operation: report its internal
+        // changes too, with old-side pointers for the before evidence.
+        operations.changed += 1;
+        diff_operation(
+            &mut changes,
+            from,
+            to,
+            &new_key,
+            &from.operations[&old_key],
+            &to.operations[&new_key],
+            &after,
+            &before,
+        );
+    }
+    for key in removed {
+        changes.push(
+            Change::new(
+                "operation_removed",
+                Severity::Breaking,
+                route_pointer(&key.method, &key.path),
+            )
+            .with_operation(&key.method, &key.path)
+            .with_before(key.label()),
+        );
+    }
+    for key in added {
+        changes.push(
+            Change::new(
+                "operation_added",
+                Severity::NonBreaking,
+                route_pointer(&key.method, &key.path),
+            )
+            .with_operation(&key.method, &key.path)
+            .with_after(key.label()),
+        );
+    }
+
+    for (key, old_op) in &from.operations {
+        let Some(new_op) = to.operations.get(key) else {
+            continue;
+        };
+        if old_op != new_op {
+            operations.changed += 1;
+        }
+        let base = route_pointer(&key.method, &key.path);
+        diff_operation(&mut changes, from, to, key, old_op, new_op, &base, &base);
+    }
+
+    diff_schemas(&mut changes, from, to);
+
+    NativeDiff {
+        changes,
+        operations,
+    }
+}
+
+/// Whether two operations on different paths are the same endpoint moved:
+/// same method (guaranteed by the key), and the same non-empty operationId or
+/// the same path ignoring whole `v<digits>` segments.
+fn operations_match_as_moved(
+    old_key: &OperationKey,
+    old: &Value,
+    new_key: &OperationKey,
+    new: &Value,
+) -> bool {
+    if old_key.method != new_key.method {
+        return false;
+    }
+    let old_id = old.get("operationId").and_then(Value::as_str);
+    let new_id = new.get("operationId").and_then(Value::as_str);
+    if let (Some(old_id), Some(new_id)) = (old_id, new_id)
+        && !old_id.is_empty()
+        && old_id == new_id
+    {
+        return true;
+    }
+    normalized_path(&old_key.path) == normalized_path(&new_key.path)
+}
+
+fn normalized_path(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            let lower = segment.to_ascii_lowercase();
+            if lower.len() > 1
+                && lower.starts_with('v')
+                && lower[1..].chars().all(|ch| ch.is_ascii_digit())
+            {
+                "v"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_operation(
+    changes: &mut Vec<Change>,
+    from: &SpecView,
+    to: &SpecView,
+    key: &OperationKey,
+    old_op: &Value,
+    new_op: &Value,
+    base: &str,
+    base_before: &str,
+) {
+    let start = changes.len();
+    // Parameters, keyed by (in, name) so list reordering is not a change.
+    let old_params = parameters(old_op);
+    let new_params = parameters(new_op);
+    let old_index: BTreeMap<String, usize> = old_params
+        .iter()
+        .enumerate()
+        .filter_map(|(index, parameter)| parameter_key(parameter).map(|key| (key, index)))
+        .collect();
+    let new_index: BTreeMap<String, usize> = new_params
+        .iter()
+        .enumerate()
+        .filter_map(|(index, parameter)| parameter_key(parameter).map(|key| (key, index)))
+        .collect();
+    for (parameter_key_value, index) in &new_index {
+        let pointer = append_token(&append_token(base, "parameters"), &index.to_string());
+        match old_index.get(parameter_key_value) {
+            None => {
+                let parameter = &new_params[*index];
+                let required = parameter
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                changes.push(
+                    Change::new(
+                        "parameter_added",
+                        if required {
+                            Severity::Breaking
+                        } else {
+                            Severity::NonBreaking
+                        },
+                        pointer,
+                    )
+                    .with_operation(&key.method, &key.path)
+                    .with_after(describe_parameter(parameter)),
+                );
+            }
+            Some(old_position) => {
+                let old_parameter = &old_params[*old_position];
+                let new_parameter = &new_params[*index];
+                diff_parameter(
+                    changes,
+                    &key.method,
+                    &key.path,
+                    &pointer,
+                    &append_token(
+                        &append_token(base_before, "parameters"),
+                        &old_position.to_string(),
+                    ),
+                    old_parameter,
+                    new_parameter,
+                );
+            }
+        }
+    }
+    for (parameter_key_value, index) in &old_index {
+        if new_index.contains_key(parameter_key_value) {
+            continue;
+        }
+        let pointer = append_token(&append_token(base_before, "parameters"), &index.to_string());
+        changes.push(
+            Change::new("parameter_removed", Severity::Breaking, pointer)
+                .with_operation(&key.method, &key.path)
+                .with_before(describe_parameter(old_params[*index])),
+        );
+    }
+
+    // Request body.
+    let old_body = old_op.get("requestBody");
+    let new_body = new_op.get("requestBody");
+    let body_pointer = append_token(base, "requestBody");
+    match (old_body, new_body) {
+        (None, Some(body)) => {
+            let required = body
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            changes.push(
+                Change::new(
+                    "request_body_added",
+                    if required {
+                        Severity::Breaking
+                    } else {
+                        Severity::NonBreaking
+                    },
+                    body_pointer,
+                )
+                .with_operation(&key.method, &key.path)
+                .with_after(describe_body(body)),
+            );
+        }
+        (Some(body), None) => {
+            changes.push(
+                Change::new("request_body_removed", Severity::Breaking, body_pointer)
+                    .with_operation(&key.method, &key.path)
+                    .with_before(describe_body(body)),
+            );
+        }
+        (Some(old_body), Some(new_body)) => {
+            let old_required = old_body
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let new_required = new_body
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if old_required != new_required {
+                changes.push(
+                    Change::new(
+                        "request_body_required_changed",
+                        if new_required {
+                            Severity::Breaking
+                        } else {
+                            Severity::NonBreaking
+                        },
+                        body_pointer.clone(),
+                    )
+                    .with_operation(&key.method, &key.path)
+                    .with_before(format!("required={old_required}"))
+                    .with_after(format!("required={new_required}")),
+                );
+            }
+            diff_content(
+                changes,
+                from,
+                to,
+                &key.method,
+                &key.path,
+                &body_pointer,
+                Usage::Request,
+                old_body.get("content"),
+                new_body.get("content"),
+            );
+        }
+        (None, None) => {}
+    }
+
+    // Responses by status key.
+    let old_responses = responses(old_op);
+    let new_responses = responses(new_op);
+    for (status, old_response) in &old_responses {
+        let pointer = append_token(&append_token(base, "responses"), status);
+        match new_responses.get(status) {
+            None => changes.push(
+                Change::new("response_removed", Severity::Breaking, pointer)
+                    .with_operation(&key.method, &key.path)
+                    .with_before(format!("status {status}"))
+                    .with_affected_operations(vec![key.label()]),
+            ),
+            Some(new_response) => {
+                diff_content(
+                    changes,
+                    from,
+                    to,
+                    &key.method,
+                    &key.path,
+                    &pointer,
+                    Usage::Response,
+                    old_response.get("content"),
+                    new_response.get("content"),
+                );
+            }
+        }
+    }
+    for status in new_responses.keys() {
+        if old_responses.contains_key(status) {
+            continue;
+        }
+        let pointer = append_token(&append_token(base, "responses"), status);
+        changes.push(
+            Change::new("response_added", Severity::NonBreaking, pointer)
+                .with_operation(&key.method, &key.path)
+                .with_after(format!("status {status}")),
+        );
+    }
+
+    // Security requirements are not structurally classified; flag changes
+    // for review.
+    if old_op.get("security") != new_op.get("security") {
+        changes.push(
+            Change::new(
+                "operation_security_changed",
+                Severity::Review,
+                base.to_owned(),
+            )
+            .with_operation(&key.method, &key.path)
+            .with_before(compact_json(old_op.get("security")))
+            .with_after(compact_json(new_op.get("security"))),
+        );
+    }
+
+    if base_before != base {
+        for change in &mut changes[start..] {
+            if change.pointer_before.is_none()
+                && let Some(rest) = change.pointer.strip_prefix(base)
+            {
+                change.pointer_before = Some(format!("{base_before}{rest}"));
+            }
+        }
+    }
+}
+
+/// Compare the `components.schemas` section, pairing structurally identical
+/// removed/added schemas as renames first.
+fn diff_schemas(changes: &mut Vec<Change>, from: &SpecView, to: &SpecView) {
+    let mut removed: BTreeSet<String> = from
+        .schemas
+        .keys()
+        .filter(|name| !to.schemas.contains_key(*name))
+        .cloned()
+        .collect();
+    let mut added: BTreeSet<String> = to
+        .schemas
+        .keys()
+        .filter(|name| !from.schemas.contains_key(*name))
+        .cloned()
+        .collect();
+
+    for old_name in removed.clone() {
+        let Some(new_name) = added.iter().find(|new_name| {
+            schemas_equivalent(
+                &from.doc,
+                &to.doc,
+                &from.schemas[&old_name],
+                &to.schemas[*new_name],
+            )
+        }) else {
+            continue;
+        };
+        let new_name = new_name.clone();
+        removed.remove(&old_name);
+        added.remove(&new_name);
+        let before_pointer = schema_pointer(&old_name);
+        let after_pointer = schema_pointer(&new_name);
+        let mut affected = BTreeSet::new();
+        if let Some(uses) = from.schema_uses.get(&old_name) {
+            affected.extend(uses.iter().cloned());
+        }
+        if let Some(uses) = to.schema_uses.get(&new_name) {
+            affected.extend(uses.iter().cloned());
+        }
+        changes.push(
+            Change::new("schema_renamed", Severity::Review, after_pointer.clone())
+                .with_before(old_name)
+                .with_after(new_name)
+                .with_pointer_before(before_pointer)
+                .with_pointer_after(after_pointer)
+                .with_affected_operations(affected.into_iter().collect()),
+        );
+    }
+
+    for name in removed {
+        let severity = if from.schema_uses.contains_key(&name) {
+            Severity::Breaking
+        } else {
+            Severity::Review
+        };
+        changes.push(
+            Change::new("schema_removed", severity, schema_pointer(&name))
+                .with_before(name.clone())
+                .with_affected_operations(
+                    from.schema_uses
+                        .get(&name)
+                        .map(|uses| uses.iter().cloned().collect())
+                        .unwrap_or_default(),
+                ),
+        );
+    }
+    for name in added {
+        changes.push(
+            Change::new("schema_added", Severity::NonBreaking, schema_pointer(&name))
+                .with_after(name),
+        );
+    }
+    for (name, old_schema) in &from.schemas {
+        let Some(new_schema) = to.schemas.get(name) else {
+            continue;
+        };
+        diff_schema_pair(
+            changes,
+            from,
+            to,
+            old_schema,
+            new_schema,
+            &schema_pointer(name),
+            Usage::Component,
+            None,
+            0,
+        );
+    }
+}
+
+fn diff_parameter(
+    changes: &mut Vec<Change>,
+    method: &str,
+    path: &str,
+    new_pointer: &str,
+    old_pointer: &str,
+    old_parameter: &Value,
+    new_parameter: &Value,
+) {
+    let old_required = old_parameter
+        .get("required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let new_required = new_parameter
+        .get("required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if old_required != new_required {
+        changes.push(
+            Change::new(
+                "parameter_required_changed",
+                if new_required {
+                    Severity::Breaking
+                } else {
+                    Severity::NonBreaking
+                },
+                new_pointer.to_owned(),
+            )
+            .with_operation(method, path)
+            .with_before(format!("required={old_required}"))
+            .with_after(format!("required={new_required}"))
+            .with_pointer_before(old_pointer.to_owned())
+            .with_pointer_after(new_pointer.to_owned()),
+        );
+    }
+    let old_schema = old_parameter.get("schema");
+    let new_schema = new_parameter.get("schema");
+    if old_schema != new_schema {
+        let old_type = schema_type(&old_schema.cloned().unwrap_or(Value::Null));
+        let new_type = schema_type(&new_schema.cloned().unwrap_or(Value::Null));
+        let severity = if old_type != new_type {
+            Severity::Breaking
+        } else {
+            Severity::Review
+        };
+        changes.push(
+            Change::new(
+                if old_type != new_type {
+                    "parameter_type_changed"
+                } else {
+                    "parameter_schema_changed"
+                },
+                severity,
+                new_pointer.to_owned(),
+            )
+            .with_operation(method, path)
+            .with_before(compact_json(old_schema))
+            .with_after(compact_json(new_schema))
+            .with_pointer_before(old_pointer.to_owned())
+            .with_pointer_after(new_pointer.to_owned()),
+        );
+    }
+}
+
+fn parameters(operation: &Value) -> Vec<&Value> {
+    operation
+        .get("parameters")
+        .and_then(Value::as_array)
+        .map(|parameters| parameters.iter().collect())
+        .unwrap_or_default()
+}
+
+fn parameter_key(parameter: &Value) -> Option<String> {
+    let name = parameter.get("name")?.as_str()?;
+    let location = parameter.get("in")?.as_str()?;
+    Some(format!("{location}:{name}"))
+}
+
+fn describe_parameter(parameter: &Value) -> String {
+    let name = parameter
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("(unnamed)");
+    let location = parameter
+        .get("in")
+        .and_then(Value::as_str)
+        .unwrap_or("(unknown)");
+    let required = parameter
+        .get("required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    format!("{name} (in {location}, required={required})")
+}
+
+fn responses(operation: &Value) -> BTreeMap<String, Value> {
+    operation
+        .get("responses")
+        .and_then(Value::as_object)
+        .map(|responses| {
+            responses
+                .iter()
+                .map(|(status, response)| (status.clone(), response.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn describe_body(body: &Value) -> String {
+    let required = body
+        .get("required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    format!("request body (required={required})")
+}
+
+fn media_schemas(content: Option<&Value>) -> BTreeMap<String, Value> {
+    content
+        .and_then(Value::as_object)
+        .map(|content| {
+            content
+                .iter()
+                .map(|(media_type, entry)| {
+                    (
+                        media_type.to_ascii_lowercase(),
+                        entry.get("schema").cloned().unwrap_or(Value::Null),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_content(
+    changes: &mut Vec<Change>,
+    from: &SpecView,
+    to: &SpecView,
+    method: &str,
+    path: &str,
+    pointer: &str,
+    usage: Usage,
+    old_content: Option<&Value>,
+    new_content: Option<&Value>,
+) {
+    let old = media_schemas(old_content);
+    let new = media_schemas(new_content);
+    for (media_type, old_schema) in &old {
+        match new.get(media_type) {
+            None => changes.push(
+                Change::new("media_type_removed", Severity::Breaking, pointer.to_owned())
+                    .with_operation(method, path)
+                    .with_before(format!("{media_type}: {}", compact_json(Some(old_schema)))),
+            ),
+            Some(new_schema) => diff_schema_pair(
+                changes,
+                from,
+                to,
+                old_schema,
+                new_schema,
+                pointer,
+                usage,
+                Some((method, path)),
+                0,
+            ),
+        }
+    }
+    for media_type in new.keys() {
+        if old.contains_key(media_type) {
+            continue;
+        }
+        changes.push(
+            Change::new(
+                "media_type_added",
+                Severity::NonBreaking,
+                pointer.to_owned(),
+            )
+            .with_operation(method, path)
+            .with_after(media_type.clone()),
+        );
+    }
+}
+
+fn schema_type(value: &Value) -> String {
+    match value.get("type") {
+        Some(Value::String(schema_type)) => schema_type.clone(),
+        Some(Value::Array(types)) => types
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("|"),
+        _ => "any".to_owned(),
+    }
+}
+
+fn schema_type_set(value: &Value) -> BTreeSet<String> {
+    match value.get("type") {
+        Some(Value::String(schema_type)) => BTreeSet::from([schema_type.clone()]),
+        Some(Value::Array(types)) => types
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+fn type_change_severity(old: &Value, new: &Value) -> Severity {
+    let old_set = schema_type_set(old);
+    let new_set = schema_type_set(new);
+    if old_set == new_set {
+        return Severity::Review;
+    }
+    // An empty set means "no type constraint" (universal).
+    let narrowed = if old_set.is_empty() {
+        !new_set.is_empty()
+    } else if new_set.is_empty() {
+        false
+    } else {
+        new_set.is_subset(&old_set)
+    };
+    if narrowed {
+        return Severity::Breaking;
+    }
+    let widened = if new_set.is_empty() {
+        true
+    } else if old_set.is_empty() {
+        false
+    } else {
+        old_set.is_subset(&new_set)
+    };
+    if widened {
+        let added: BTreeSet<&String> = new_set.difference(&old_set).collect();
+        if added.iter().all(|value| value.as_str() == "null") {
+            Severity::NonBreaking
+        } else {
+            Severity::Review
+        }
+    } else {
+        Severity::Breaking
+    }
+}
+
+fn object_properties(value: &Value) -> BTreeMap<String, Value> {
+    value
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|properties| {
+            properties
+                .iter()
+                .map(|(name, schema)| (name.clone(), schema.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn required_set(value: &Value) -> BTreeSet<String> {
+    value
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|required| {
+            required
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn enum_values(value: &Value) -> Option<BTreeSet<String>> {
+    value.get("enum").and_then(Value::as_array).map(|values| {
+        values
+            .iter()
+            .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned()))
+            .collect()
+    })
+}
+
+fn describe_schema(value: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(reference) = value.get("$ref").and_then(Value::as_str) {
+        parts.push(format!("$ref={reference}"));
+    }
+    if value.get("type").is_some() {
+        parts.push(format!("type={}", schema_type(value)));
+    }
+    if let Some(format) = value.get("format").and_then(Value::as_str) {
+        parts.push(format!("format={format}"));
+    }
+    if let Some(values) = enum_values(value) {
+        parts.push(format!(
+            "enum=[{}]",
+            values.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if parts.is_empty() {
+        bounded_json(value, 160)
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn compact_json(value: Option<&Value>) -> String {
+    value
+        .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned()))
+        .unwrap_or_else(|| "null".to_owned())
+}
+
+fn bounded_json(value: &Value, max: usize) -> String {
+    let text = compact_json(Some(value));
+    if text.chars().count() <= max {
+        text
+    } else {
+        let mut truncated: String = text.chars().take(max).collect();
+        truncated.push_str("...");
+        truncated
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_schema_pair(
+    changes: &mut Vec<Change>,
+    from: &SpecView,
+    to: &SpecView,
+    old: &Value,
+    new: &Value,
+    pointer: &str,
+    usage: Usage,
+    operation: Option<(&str, &str)>,
+    depth: usize,
+) {
+    if depth > MAX_SCHEMA_DEPTH {
+        let mut change = Change::new("schema_nesting_limit", Severity::Review, pointer.to_owned())
+            .with_before("comparison stopped at the nesting cap")
+            .with_after(format!("depth > {MAX_SCHEMA_DEPTH}"));
+        if let Some((method, path)) = operation {
+            change = change.with_operation(method, path);
+        }
+        changes.push(change);
+        return;
+    }
+    let old_ref = old.get("$ref").and_then(Value::as_str);
+    let new_ref = new.get("$ref").and_then(Value::as_str);
+    if old_ref.is_some() || new_ref.is_some() {
+        if old_ref != new_ref {
+            let equivalent = schemas_equivalent(&from.doc, &to.doc, old, new);
+            let mut change = Change::new(
+                "schema_ref_changed",
+                if equivalent {
+                    Severity::Review
+                } else {
+                    Severity::Breaking
+                },
+                pointer.to_owned(),
+            )
+            .with_before(
+                old_ref
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "(inline)".to_owned()),
+            )
+            .with_after(
+                new_ref
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "(inline)".to_owned()),
+            );
+            if let Some((method, path)) = operation {
+                change = change.with_operation(method, path);
+            }
+            changes.push(change);
+        }
+        return;
+    }
+
+    let old_type = schema_type(old);
+    let new_type = schema_type(new);
+    if old_type != new_type {
+        let mut change = Change::new(
+            "schema_type_changed",
+            type_change_severity(old, new),
+            pointer.to_owned(),
+        )
+        .with_before(old_type)
+        .with_after(new_type);
+        if let Some((method, path)) = operation {
+            change = change.with_operation(method, path);
+        }
+        changes.push(change);
+    }
+
+    let old_properties = object_properties(old);
+    let new_properties = object_properties(new);
+    let old_required = required_set(old);
+    let new_required = required_set(new);
+
+    // Pair property renames (same structure under a different name).
+    let mut removed: BTreeSet<String> = old_properties
+        .keys()
+        .filter(|name| !new_properties.contains_key(*name))
+        .cloned()
+        .collect();
+    let mut added: BTreeSet<String> = new_properties
+        .keys()
+        .filter(|name| !old_properties.contains_key(*name))
+        .cloned()
+        .collect();
+    let mut renamed: BTreeMap<String, String> = BTreeMap::new();
+    for old_name in removed.clone() {
+        let Some(new_name) = added.iter().find(|new_name| {
+            schemas_equivalent(
+                &from.doc,
+                &to.doc,
+                &old_properties[&old_name],
+                &new_properties[*new_name],
+            )
+        }) else {
+            continue;
+        };
+        let new_name = new_name.clone();
+        removed.remove(&old_name);
+        added.remove(&new_name);
+        renamed.insert(old_name.clone(), new_name.clone());
+        let old_pointer = append_token(&append_token(pointer, "properties"), &old_name);
+        let new_pointer = append_token(&append_token(pointer, "properties"), &new_name);
+        let mut change = Change::new(
+            "schema_property_renamed",
+            Severity::Review,
+            new_pointer.clone(),
+        )
+        .with_before(old_name.clone())
+        .with_after(new_name.clone())
+        .with_pointer_before(old_pointer)
+        .with_pointer_after(new_pointer);
+        if let Some((method, path)) = operation {
+            change = change.with_operation(method, path);
+        }
+        changes.push(change);
+    }
+
+    for name in &removed {
+        let property = &old_properties[name];
+        let severity = match usage {
+            Usage::Response => Severity::Breaking,
+            Usage::Request => {
+                if old_required.contains(name) {
+                    Severity::Breaking
+                } else {
+                    Severity::Review
+                }
+            }
+            Usage::Component => Severity::Breaking,
+        };
+        let pointer = append_token(&append_token(pointer, "properties"), name);
+        let mut change = Change::new("schema_property_removed", severity, pointer)
+            .with_before(format!("{name}: {}", describe_schema(property)));
+        if let Some((method, path)) = operation {
+            change = change.with_operation(method, path);
+        }
+        changes.push(change);
+    }
+    for name in &added {
+        let property = &new_properties[name];
+        let severity = match usage {
+            Usage::Request => {
+                if new_required.contains(name) {
+                    Severity::Breaking
+                } else {
+                    Severity::NonBreaking
+                }
+            }
+            Usage::Response | Usage::Component => {
+                if new_required.contains(name) {
+                    Severity::Review
+                } else {
+                    Severity::NonBreaking
+                }
+            }
+        };
+        let pointer = append_token(&append_token(pointer, "properties"), name);
+        let mut change = Change::new("schema_property_added", severity, pointer)
+            .with_after(format!("{name}: {}", describe_schema(property)));
+        if let Some((method, path)) = operation {
+            change = change.with_operation(method, path);
+        }
+        changes.push(change);
+    }
+
+    for (name, old_property) in &old_properties {
+        let Some(new_property) = new_properties.get(name) else {
+            continue;
+        };
+        if renamed.values().any(|new_name| new_name == name) {
+            continue;
+        }
+        let was_required = old_required.contains(name);
+        let is_required = new_required.contains(name);
+        if was_required != is_required {
+            let severity = match (was_required, is_required, usage) {
+                (false, true, Usage::Response) => Severity::NonBreaking,
+                (false, true, _) => Severity::Breaking,
+                (true, false, Usage::Response) => Severity::Breaking,
+                (true, false, Usage::Component) => Severity::Review,
+                (true, false, Usage::Request) => Severity::NonBreaking,
+                (true, true, _) | (false, false, _) => Severity::Review,
+            };
+            let pointer = append_token(&append_token(pointer, "properties"), name);
+            let mut change = Change::new("schema_property_required_changed", severity, pointer)
+                .with_before(format!("required={was_required}"))
+                .with_after(format!("required={is_required}"));
+            if let Some((method, path)) = operation {
+                change = change.with_operation(method, path);
+            }
+            changes.push(change);
+        }
+        let property_pointer = append_token(&append_token(pointer, "properties"), name);
+        diff_schema_pair(
+            changes,
+            from,
+            to,
+            old_property,
+            new_property,
+            &property_pointer,
+            usage,
+            operation,
+            depth + 1,
+        );
+    }
+
+    let old_enum = enum_values(old);
+    let new_enum = enum_values(new);
+    if old_enum != new_enum
+        && let (Some(old_values), Some(new_values)) = (old_enum, new_enum)
+    {
+        for removed_value in old_values.difference(&new_values) {
+            let mut change = Change::new(
+                "schema_enum_value_removed",
+                Severity::Breaking,
+                pointer.to_owned(),
+            )
+            .with_before(removed_value.clone());
+            if let Some((method, path)) = operation {
+                change = change.with_operation(method, path);
+            }
+            changes.push(change);
+        }
+        for added_value in new_values.difference(&old_values) {
+            let mut change = Change::new(
+                "schema_enum_value_added",
+                Severity::Review,
+                pointer.to_owned(),
+            )
+            .with_after(added_value.clone());
+            if let Some((method, path)) = operation {
+                change = change.with_operation(method, path);
+            }
+            changes.push(change);
+        }
+    }
+
+    if let (Some(old_items), Some(new_items)) = (old.get("items"), new.get("items")) {
+        let items_pointer = append_token(pointer, "items");
+        diff_schema_pair(
+            changes,
+            from,
+            to,
+            old_items,
+            new_items,
+            &items_pointer,
+            usage,
+            operation,
+            depth + 1,
+        );
+    }
+
+    let old_format = old.get("format").and_then(Value::as_str);
+    let new_format = new.get("format").and_then(Value::as_str);
+    if old_format != new_format {
+        let mut change = Change::new(
+            "schema_format_changed",
+            Severity::Review,
+            pointer.to_owned(),
+        )
+        .with_before(old_format.unwrap_or("(none)"))
+        .with_after(new_format.unwrap_or("(none)"));
+        if let Some((method, path)) = operation {
+            change = change.with_operation(method, path);
+        }
+        changes.push(change);
+    }
+}
+
+/// Structural equality used for rename detection, resolving local `$ref`s
+/// and ignoring annotations that do not change the payload shape.
+fn schemas_equivalent(old_doc: &Value, new_doc: &Value, old: &Value, new: &Value) -> bool {
+    let mut visited = BTreeSet::new();
+    equivalent_inner(old_doc, new_doc, old, new, &mut visited, 0)
+}
+
+fn equivalent_inner(
+    old_doc: &Value,
+    new_doc: &Value,
+    old: &Value,
+    new: &Value,
+    visited: &mut BTreeSet<(String, String)>,
+    depth: usize,
+) -> bool {
+    const IGNORED_KEYS: [&str; 6] = [
+        "description",
+        "title",
+        "example",
+        "examples",
+        "$comment",
+        "$id",
+    ];
+    if depth > 32 {
+        return false;
+    }
+    let old_resolved = resolve_json_ref(old_doc, old);
+    let new_resolved = resolve_json_ref(new_doc, new);
+    if !std::ptr::eq(old_resolved, old) || !std::ptr::eq(new_resolved, new) {
+        let old_ref = compact_json(old.get("$ref"));
+        let new_ref = compact_json(new.get("$ref"));
+        if !visited.insert((old_ref, new_ref)) {
+            return true;
+        }
+        return equivalent_inner(
+            old_doc,
+            new_doc,
+            old_resolved,
+            new_resolved,
+            visited,
+            depth + 1,
+        );
+    }
+    match (old, new) {
+        (Value::Object(old_map), Value::Object(new_map)) => {
+            let old_keys: BTreeSet<&String> = old_map
+                .keys()
+                .filter(|key| !IGNORED_KEYS.contains(&key.as_str()))
+                .collect();
+            let new_keys: BTreeSet<&String> = new_map
+                .keys()
+                .filter(|key| !IGNORED_KEYS.contains(&key.as_str()))
+                .collect();
+            if old_keys != new_keys {
+                return false;
+            }
+            old_keys.iter().all(|key| {
+                let old_value = &old_map[*key];
+                let new_value = &new_map[*key];
+                // These JSON Schema keywords are sets: order is not semantic.
+                if matches!(key.as_str(), "required" | "enum" | "type")
+                    && let (Value::Array(old_items), Value::Array(new_items)) =
+                        (old_value, new_value)
+                {
+                    return unordered_array_eq(old_items, new_items);
+                }
+                equivalent_inner(old_doc, new_doc, old_value, new_value, visited, depth + 1)
+            })
+        }
+        (Value::Array(old_items), Value::Array(new_items)) => {
+            old_items.len() == new_items.len()
+                && old_items.iter().zip(new_items).all(|(old_item, new_item)| {
+                    equivalent_inner(old_doc, new_doc, old_item, new_item, visited, depth + 1)
+                })
+        }
+        _ => old == new,
+    }
+}
+
+/// Compare two JSON arrays as multisets of their serialized values.
+fn unordered_array_eq(old: &[Value], new: &[Value]) -> bool {
+    if old.len() != new.len() {
+        return false;
+    }
+    let mut old_values: Vec<String> = old.iter().map(|value| compact_json(Some(value))).collect();
+    let mut new_values: Vec<String> = new.iter().map(|value| compact_json(Some(value))).collect();
+    old_values.sort_unstable();
+    new_values.sort_unstable();
+    old_values == new_values
+}
+
+// ---------------------------------------------------------------------------
+// Optional Vimanam diff
+// ---------------------------------------------------------------------------
+
+struct MappedVimanam {
+    version: String,
+    changes: Vec<Change>,
+    operations: Operations,
+}
+
+#[derive(Debug, Deserialize)]
+struct VimanamDiffDocument {
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
+    generator: Option<VimanamGenerator>,
+    #[serde(default)]
+    summary: Option<VimanamDiffSummary>,
+    #[serde(default)]
+    changes: Vec<VimanamDiffChange>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VimanamGenerator {
+    #[serde(default)]
+    version: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct VimanamDiffSummary {
+    #[serde(default)]
+    operations_added: usize,
+    #[serde(default)]
+    operations_removed: usize,
+    #[serde(default)]
+    operations_changed: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct VimanamDiffChange {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    severity: String,
+    #[serde(default)]
+    native: Option<VimanamNative>,
+    #[serde(default)]
+    native_kind: Option<String>,
+    #[serde(default)]
+    details: Value,
+    #[serde(default)]
+    same_edit_as: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VimanamNative {
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    parameter_in: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    pointer: Option<String>,
+}
+
+fn try_vimanam_diff(
+    options: &ChangesOptions,
+    from_side: &LoadedSide,
+    to_side: &LoadedSide,
+    from_view: &SpecView,
+    to_view: &SpecView,
+    warnings: &mut Vec<String>,
+) -> Result<Option<MappedVimanam>, ChangesError> {
+    let mut vimanam_options = VimanamOptions::default();
+    if let Some(binary) = &options.vimanam {
+        vimanam_options = vimanam_options.with_binary(binary);
+    }
+    let status = detect_diff(&vimanam_options);
+    if !status.is_ready() {
+        warnings.push(
+            status
+                .degradation_reason()
+                .unwrap_or_else(|| "vimanam diff is unavailable".to_owned()),
+        );
+        return Ok(None);
+    }
+    let version = status.version().unwrap_or("unknown").to_owned();
+    // Stage the two documents outside the repository: --spec mode must not
+    // write into the repo at all.
+    let staging = TempDir::new("nasca-changes-vimanam")?;
+    let old_path = staging.path().join("from.openapi.json");
+    let new_path = staging.path().join("to.openapi.json");
+    fs::write(&old_path, serde_json::to_vec_pretty(&from_side.spec)?)?;
+    fs::write(&new_path, serde_json::to_vec_pretty(&to_side.spec)?)?;
+    let bytes = match diff_json(&vimanam_options, &old_path, &new_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warnings.push(format!(
+                "vimanam diff failed ({err}); using Nasca's own diff"
+            ));
+            return Ok(None);
+        }
+    };
+    let document = match parse_vimanam_diff(&bytes) {
+        Ok(document) => document,
+        Err(reason) => {
+            warnings.push(format!(
+                "vimanam diff output rejected ({reason}); using Nasca's own diff"
+            ));
+            return Ok(None);
+        }
+    };
+    let changes = map_vimanam_changes(&document, from_view, to_view);
+    let operations = document
+        .summary
+        .as_ref()
+        .map_or_else(Operations::default, |summary| Operations {
+            added: summary.operations_added,
+            removed: summary.operations_removed,
+            changed: summary.operations_changed,
+        });
+    let version = document
+        .generator
+        .as_ref()
+        .filter(|generator| !generator.version.is_empty())
+        .map_or(version, |generator| generator.version.clone());
+    Ok(Some(MappedVimanam {
+        version,
+        changes,
+        operations,
+    }))
+}
+
+/// Parse Vimanam's diff JSON, accepting only Contract v2 output.
+fn parse_vimanam_diff(bytes: &[u8]) -> Result<VimanamDiffDocument, String> {
+    let document: VimanamDiffDocument =
+        serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
+    if document.schema_version != 2 {
+        return Err(format!(
+            "unsupported schema_version {} (expected 2)",
+            document.schema_version
+        ));
+    }
+    Ok(document)
+}
+
+fn map_vimanam_changes(
+    document: &VimanamDiffDocument,
+    from_view: &SpecView,
+    to_view: &SpecView,
+) -> Vec<Change> {
+    let positions: BTreeMap<&str, usize> = document
+        .changes
+        .iter()
+        .enumerate()
+        .map(|(index, change)| (change.id.as_str(), index))
+        .collect();
+    let mut changes = Vec::new();
+    for (index, change) in document.changes.iter().enumerate() {
+        // Contract v2 emits an alias for some edits (`surface_changed` with
+        // `same_edit_as`); keep the first record and drop later duplicates.
+        let is_alias = change.same_edit_as.as_ref().is_some_and(|aliases| {
+            aliases.iter().any(|alias| {
+                positions
+                    .get(alias.as_str())
+                    .is_some_and(|position| *position < index)
+            })
+        });
+        if is_alias {
+            continue;
+        }
+        let severity = match change.severity.as_str() {
+            "breaking" => Severity::Breaking,
+            "non_breaking" => Severity::NonBreaking,
+            _ => Severity::Review,
+        };
+        let pointer = vimanam_pointer(change, from_view, to_view);
+        let before = vimanam_before(change);
+        let after = vimanam_after(change);
+        let mut mapped = Change::new(
+            if change.kind.is_empty() {
+                change
+                    .native_kind
+                    .clone()
+                    .unwrap_or_else(|| "vimanam_change".to_owned())
+            } else {
+                change.kind.clone()
+            },
+            severity,
+            pointer.clone(),
+        );
+        if let Some(before) = before {
+            mapped = mapped.with_before(before);
+        }
+        if let Some(after) = after {
+            mapped = mapped.with_after(after);
+        }
+        if let Some(native) = &change.native
+            && let (Some(method), Some(path)) = (&native.method, &native.path)
+        {
+            mapped = mapped.with_operation(method, path);
+        }
+        let (before_pointer, after_pointer) =
+            vimanam_evidence_pointers(change, &pointer, from_view, to_view);
+        mapped = mapped
+            .with_pointer_before(before_pointer)
+            .with_pointer_after(after_pointer);
+        if change.kind == "operation_moved" {
+            let old = change
+                .details
+                .get("old_method")
+                .and_then(Value::as_str)
+                .zip(change.details.get("old_path").and_then(Value::as_str))
+                .map(|(method, path)| format!("{method} {path}"));
+            let new = mapped.operation_label();
+            let mut affected: Vec<String> = old.into_iter().chain(new).collect();
+            affected.sort();
+            affected.dedup();
+            mapped = mapped.with_affected_operations(affected);
+        }
+        changes.push(mapped);
+    }
+    changes
+}
+
+fn vimanam_pointer(change: &VimanamDiffChange, from_view: &SpecView, to_view: &SpecView) -> String {
+    if let Some(native) = &change.native {
+        if let Some(pointer) = native
+            .pointer
+            .as_deref()
+            .filter(|pointer| !pointer.is_empty())
+        {
+            if let Some(rest) = pointer.strip_prefix("/types/") {
+                let mut parts = rest.splitn(2, '/');
+                let name = parts.next().unwrap_or("");
+                let tail = parts
+                    .next()
+                    .map(|tail| format!("/{tail}"))
+                    .unwrap_or_default();
+                return strip_schema_keywords(&format!("{}{}", schema_pointer(name), tail));
+            }
+            return strip_schema_keywords(pointer);
+        }
+        if let (Some(method), Some(path)) = (&native.method, &native.path) {
+            let base = route_pointer(method, path);
+            if let Some(status) = &native.status {
+                return append_token(&append_token(&base, "responses"), status);
+            }
+            if native.parameter_in.as_deref() == Some("body") {
+                return append_token(&base, "requestBody");
+            }
+            if let Some(location) = &native.parameter_in
+                && let Some(name) = change.details.get("name").and_then(Value::as_str)
+            {
+                if let Some(index) = parameter_index(to_view, method, path, name, location)
+                    .or_else(|| parameter_index(from_view, method, path, name, location))
+                {
+                    return append_token(&append_token(&base, "parameters"), &index.to_string());
+                }
+                return append_token(&base, "parameters");
+            }
+            return base;
+        }
+    }
+    if let Some(component) = change.details.get("component").and_then(Value::as_str) {
+        let base = schema_pointer(component);
+        if let Some(pointer) = change
+            .details
+            .get("schema_change")
+            .and_then(|schema_change| schema_change.get("pointer"))
+            .and_then(Value::as_str)
+        {
+            return strip_schema_keywords(&format!("{base}{pointer}"));
+        }
+        return base;
+    }
+    String::new()
+}
+
+fn parameter_index(
+    view: &SpecView,
+    method: &str,
+    path: &str,
+    name: &str,
+    location: &str,
+) -> Option<usize> {
+    let key = OperationKey {
+        method: method.to_ascii_uppercase(),
+        path: path.to_owned(),
+    };
+    let operation = view.operations.get(&key)?;
+    operation
+        .get("parameters")
+        .and_then(Value::as_array)?
+        .iter()
+        .position(|parameter| {
+            parameter.get("name").and_then(Value::as_str) == Some(name)
+                && parameter.get("in").and_then(Value::as_str) == Some(location)
+        })
+}
+
+fn vimanam_evidence_pointers(
+    change: &VimanamDiffChange,
+    pointer: &str,
+    from_view: &SpecView,
+    to_view: &SpecView,
+) -> (String, String) {
+    if change.kind == "operation_moved"
+        && let Some(native) = &change.native
+        && let (Some(method), Some(path)) = (&native.method, &native.path)
+    {
+        let after = route_pointer(method, path);
+        let before = change
+            .details
+            .get("old_method")
+            .and_then(Value::as_str)
+            .zip(change.details.get("old_path").and_then(Value::as_str))
+            .map(|(method, path)| route_pointer(method, path))
+            .unwrap_or_else(|| after.clone());
+        return (before, after);
+    }
+    // Parameter list indices can shift between revisions; look each side up
+    // by name and location instead of reusing one index pointer.
+    if let Some(native) = &change.native
+        && let (Some(method), Some(path)) = (&native.method, &native.path)
+        && let Some(location) = native.parameter_in.as_deref()
+        && location != "body"
+        && let Some(name) = change.details.get("name").and_then(Value::as_str)
+    {
+        let base = route_pointer(method, path);
+        let side_pointer = |view: &SpecView| {
+            parameter_index(view, method, path, name, location)
+                .map(|index| append_token(&append_token(&base, "parameters"), &index.to_string()))
+                .unwrap_or_else(|| pointer.to_owned())
+        };
+        return (side_pointer(from_view), side_pointer(to_view));
+    }
+    (pointer.to_owned(), pointer.to_owned())
+}
+
+fn vimanam_before(change: &VimanamDiffChange) -> Option<String> {
+    present_value(
+        change
+            .details
+            .get("schema_change")
+            .and_then(|value| value.get("before")),
+    )
+    .or_else(|| present_value(change.details.get("before")))
+    .or_else(|| {
+        change
+            .kind
+            .ends_with("_removed")
+            .then(|| vimanam_entity_label(change))
+            .flatten()
+    })
+}
+
+fn vimanam_after(change: &VimanamDiffChange) -> Option<String> {
+    present_value(
+        change
+            .details
+            .get("schema_change")
+            .and_then(|value| value.get("after")),
+    )
+    .or_else(|| present_value(change.details.get("after")))
+    .or_else(|| {
+        change
+            .kind
+            .ends_with("_added")
+            .then(|| vimanam_entity_label(change))
+            .flatten()
+    })
+    .or_else(|| {
+        change
+            .kind
+            .ends_with("_changed")
+            .then(|| vimanam_entity_label(change))
+            .flatten()
+    })
+}
+
+/// `status 404` or `verbose (in query, required=true)` for a Vimanam record.
+fn vimanam_entity_label(change: &VimanamDiffChange) -> Option<String> {
+    if let Some(status) = change.details.get("status").and_then(Value::as_str) {
+        return Some(format!("status {status}"));
+    }
+    let name = change.details.get("name").and_then(Value::as_str)?;
+    let location = change
+        .details
+        .get("location")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let required = change
+        .details
+        .get("required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(format!("{name} (in {location}, required={required})"))
+}
+
+fn present_value(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if let Some(present) = value.get("present").and_then(Value::as_bool) {
+        if !present {
+            return Some("(absent)".to_owned());
+        }
+        return value.get("value").map(|value| compact_json(Some(value)));
+    }
+    Some(compact_json(Some(value)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(value: Value) -> SpecView {
+        SpecView::new(&value)
+    }
+
+    fn base_spec() -> Value {
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "T", "version": "1" },
+            "paths": {
+                "/users/{id}": {
+                    "get": {
+                        "operationId": "getUser",
+                        "parameters": [
+                            { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+                        ],
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/User" } } }
+                            }
+                        }
+                    }
+                },
+                "/users": {
+                    "get": {
+                        "operationId": "listUsers",
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/User" } } }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "User": {
+                        "type": "object",
+                        "required": ["id", "email"],
+                        "properties": {
+                            "id": { "type": "string" },
+                            "email": { "type": "string" }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn identical_specs_have_no_changes() {
+        let old = base_spec();
+        let new = base_spec();
+        let diff = native_diff(&spec(old), &spec(new));
+        assert!(diff.changes.is_empty(), "{:?}", diff.changes);
+        assert_eq!(diff.operations, Operations::default());
+    }
+
+    #[test]
+    fn removed_component_property_is_breaking() {
+        let old = base_spec();
+        let mut new = base_spec();
+        new["components"]["schemas"]["User"]["properties"]
+            .as_object_mut()
+            .expect("properties")
+            .remove("email");
+        new["components"]["schemas"]["User"]["required"] = json!(["id"]);
+        let diff = native_diff(&spec(old), &spec(new));
+        let change = diff
+            .changes
+            .iter()
+            .find(|change| change.kind == "schema_property_removed")
+            .expect("property removed");
+        assert_eq!(change.severity, Severity::Breaking);
+        assert_eq!(change.pointer, "/components/schemas/User/properties/email");
+    }
+
+    #[test]
+    fn property_type_change_is_breaking() {
+        let old = base_spec();
+        let mut new = base_spec();
+        new["components"]["schemas"]["User"]["properties"]["id"] = json!({ "type": "integer" });
+        let diff = native_diff(&spec(old), &spec(new));
+        let change = diff
+            .changes
+            .iter()
+            .find(|change| change.kind == "schema_type_changed")
+            .expect("type changed");
+        assert_eq!(change.severity, Severity::Breaking);
+        assert_eq!(change.pointer, "/components/schemas/User/properties/id");
+    }
+
+    #[test]
+    fn new_required_parameter_is_breaking_and_optional_is_not() {
+        let old = base_spec();
+        let mut new = base_spec();
+        new["paths"]["/users/{id}"]["get"]["parameters"]
+            .as_array_mut()
+            .expect("parameters")
+            .push(json!({ "name": "verbose", "in": "query", "required": true, "schema": { "type": "boolean" } }));
+        let diff = native_diff(&spec(old.clone()), &spec(new.clone()));
+        let change = diff
+            .changes
+            .iter()
+            .find(|change| change.kind == "parameter_added")
+            .expect("parameter added");
+        assert_eq!(change.severity, Severity::Breaking);
+        assert_eq!(change.pointer, "/paths/GET ~1users~1{id}/parameters/1");
+
+        new["paths"]["/users/{id}"]["get"]["parameters"][1]["required"] = json!(false);
+        let diff = native_diff(&spec(old), &spec(new));
+        let change = diff
+            .changes
+            .iter()
+            .find(|change| change.kind == "parameter_added")
+            .expect("parameter added");
+        assert_eq!(change.severity, Severity::NonBreaking);
+    }
+
+    #[test]
+    fn renamed_schema_is_paired_as_review() {
+        let old = base_spec();
+        let mut new = base_spec();
+        let schema = new["components"]["schemas"]["User"].clone();
+        new["components"]["schemas"]
+            .as_object_mut()
+            .expect("schemas")
+            .remove("User");
+        new["components"]["schemas"]["Account"] = schema;
+        replace_schema_ref(&mut new, "User", "Account");
+        let diff = native_diff(&spec(old), &spec(new));
+        let rename = diff
+            .changes
+            .iter()
+            .find(|change| change.kind == "schema_renamed")
+            .expect("schema renamed");
+        assert_eq!(rename.severity, Severity::Review);
+        assert_eq!(rename.before.as_deref(), Some("User"));
+        assert_eq!(rename.after.as_deref(), Some("Account"));
+        assert_eq!(rename.pointer, "/components/schemas/Account");
+    }
+
+    fn replace_schema_ref(value: &mut Value, old: &str, new: &str) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "$ref"
+                        && child.as_str().is_some_and(|reference| {
+                            reference == format!("#/components/schemas/{old}")
+                        })
+                    {
+                        *child = json!(format!("#/components/schemas/{new}"));
+                    } else {
+                        replace_schema_ref(child, old, new);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    replace_schema_ref(item, old, new);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn response_status_removed_and_added() {
+        let old = base_spec();
+        let mut new = base_spec();
+        let responses = new["paths"]["/users"]["get"]["responses"]
+            .as_object_mut()
+            .expect("responses");
+        responses.remove("200");
+        responses.insert("201".to_owned(), json!({ "description": "created" }));
+        let diff = native_diff(&spec(old), &spec(new));
+        let removed = diff
+            .changes
+            .iter()
+            .find(|change| change.kind == "response_removed")
+            .expect("response removed");
+        assert_eq!(removed.severity, Severity::Breaking);
+        assert_eq!(removed.pointer, "/paths/GET ~1users/responses/200");
+        let added = diff
+            .changes
+            .iter()
+            .find(|change| change.kind == "response_added")
+            .expect("response added");
+        assert_eq!(added.severity, Severity::NonBreaking);
+        assert_eq!(added.pointer, "/paths/GET ~1users/responses/201");
+    }
+
+    #[test]
+    fn operation_move_is_paired_and_breaking() {
+        let old = base_spec();
+        let mut new = base_spec();
+        let operation = new["paths"]
+            .as_object_mut()
+            .expect("paths")
+            .remove("/users")
+            .expect("users path");
+        new["paths"]["/people"] = operation;
+        let diff = native_diff(&spec(old), &spec(new));
+        let moved = diff
+            .changes
+            .iter()
+            .find(|change| change.kind == "operation_moved")
+            .expect("operation moved");
+        assert_eq!(moved.severity, Severity::Breaking);
+        assert_eq!(moved.after.as_deref(), Some("GET /people"));
+        assert!(
+            !diff
+                .changes
+                .iter()
+                .any(|change| change.kind == "operation_removed")
+        );
+    }
+
+    #[test]
+    fn evidence_lookup_strips_keywords_and_never_guesses_parents() {
+        let elements = BTreeMap::from([(
+            "/components/schemas/User/properties/id".to_owned(),
+            EvidenceElement {
+                evidence: "cited".to_owned(),
+                citation: Some(EvidenceCitation {
+                    file: "src/users.rs".to_owned(),
+                    start_line: 6,
+                    end_line: 6,
+                }),
+            },
+        )]);
+        let (pointer, element) =
+            lookup_evidence(&elements, "/components/schemas/User/properties/id/type")
+                .expect("keyword stripped");
+        assert_eq!(pointer, "/components/schemas/User/properties/id");
+        assert_eq!(element.evidence, "cited");
+        assert!(
+            lookup_evidence(&elements, "/components/schemas/User/properties/missing").is_none()
+        );
+        // A parent pointer is not evidence for its missing child.
+        assert!(lookup_evidence(&elements, "/components/schemas/User").is_none());
+        // A property literally named `type` is not stripped away.
+        assert_eq!(
+            strip_schema_keywords("/components/schemas/User/properties/type"),
+            "/components/schemas/User/properties/type"
+        );
+    }
+
+    #[test]
+    fn vimanam_changes_map_to_nasca_pointers() {
+        let document: VimanamDiffDocument = serde_json::from_value(json!({
+            "generator": { "name": "vimanam", "version": "2.7.1" },
+            "summary": {
+                "operations_added": 0, "operations_removed": 0, "operations_changed": 1,
+                "breaking": 2, "non_breaking": 1, "review": 0
+            },
+            "changes": [
+                {
+                    "id": "vc2_a",
+                    "kind": "field_type_changed",
+                    "severity": "breaking",
+                    "native_kind": "component_schema_changed",
+                    "native": { "method": null, "path": null, "parameter_in": null, "status": null,
+                                "pointer": "/types/User/properties/id/type" },
+                    "details": { "component": "User",
+                                 "schema_change": { "pointer": "/properties/id/type",
+                                                    "before": { "present": true, "value": "string" },
+                                                    "after": { "present": true, "value": "integer" } } }
+                },
+                {
+                    "id": "vc2_b",
+                    "kind": "argument_added",
+                    "severity": "breaking",
+                    "native": { "method": "GET", "path": "/users", "parameter_in": "query", "status": null, "pointer": "" },
+                    "details": { "name": "verbose", "location": "query", "required": true }
+                }
+            ]
+        }))
+        .expect("vimanam document");
+        let view = spec(base_spec());
+        let changes = map_vimanam_changes(&document, &view, &view);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].pointer, "/components/schemas/User/properties/id");
+        assert_eq!(changes[0].before.as_deref(), Some("\"string\""));
+        assert_eq!(changes[0].after.as_deref(), Some("\"integer\""));
+        assert_eq!(changes[1].pointer, "/paths/GET ~1users/parameters");
+        assert_eq!(changes[1].severity, Severity::Breaking);
+    }
+
+    #[test]
+    fn markdown_renders_summary_and_change_groups() {
+        let report = ChangeReport {
+            from: RevisionInfo {
+                reference: "main".to_owned(),
+                commit: "aaaaaaaaaaaaaaaa".to_owned(),
+            },
+            to: RevisionInfo {
+                reference: "HEAD".to_owned(),
+                commit: "bbbbbbbbbbbbbbbb".to_owned(),
+            },
+            spec_path: Some("openapi.yaml".to_owned()),
+            engine: ENGINE_NASCA.to_owned(),
+            vimanam_version: None,
+            summary: ChangeSummary {
+                breaking: 1,
+                ..ChangeSummary::default()
+            },
+            sides: Sides::default(),
+            changes: vec![
+                Change::new(
+                    "schema_property_removed",
+                    Severity::Breaking,
+                    "/components/schemas/User/properties/email",
+                )
+                .with_before("email: type=string"),
+            ],
+            warnings: vec!["no evidence".to_owned()],
+        };
+        let markdown = report.render_markdown();
+        assert!(markdown.contains("## Breaking (1)"), "{markdown}");
+        assert!(markdown.contains("BREAKING"), "{markdown}");
+        assert!(markdown.contains("schema_property_removed"), "{markdown}");
+        assert!(
+            markdown.contains("previous evidence: none stored"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("> warning: no evidence"), "{markdown}");
+    }
+
+    #[test]
+    fn empty_report_markdown_is_explicit() {
+        let report = ChangeReport {
+            from: RevisionInfo {
+                reference: "a".to_owned(),
+                commit: "aaaaaaaa".to_owned(),
+            },
+            to: RevisionInfo {
+                reference: "b".to_owned(),
+                commit: "bbbbbbbb".to_owned(),
+            },
+            spec_path: None,
+            engine: ENGINE_NASCA.to_owned(),
+            vimanam_version: None,
+            summary: ChangeSummary::default(),
+            sides: Sides::default(),
+            changes: Vec::new(),
+            warnings: Vec::new(),
+        };
+        assert!(report.render_markdown().contains("No contract changes"));
+    }
+
+    #[test]
+    fn normalized_paths_ignore_version_segments() {
+        assert_eq!(
+            normalized_path("/v1/users/{id}"),
+            normalized_path("/v2/users/{id}")
+        );
+        assert_ne!(normalized_path("/v1/users"), normalized_path("/v1/people"));
+    }
+
+    fn element(grade: &str, file: &str, line: u32) -> EvidenceElement {
+        EvidenceElement {
+            evidence: grade.to_owned(),
+            citation: Some(EvidenceCitation {
+                file: file.to_owned(),
+                start_line: line,
+                end_line: line,
+            }),
+        }
+    }
+
+    #[test]
+    fn parameter_index_shift_does_not_misattribute_evidence() {
+        let old = base_spec();
+        let mut new = base_spec();
+        new["paths"]["/users/{id}"]["get"]["parameters"] = json!([
+            { "name": "verbose", "in": "query", "required": true, "schema": { "type": "boolean" } },
+            { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+        ]);
+        let old_view = spec(old);
+        let new_view = spec(new);
+        let old_evidence = BTreeMap::from([(
+            "/paths/GET ~1users~1{id}/parameters/0".to_owned(),
+            element("cited", "src/server.rs", 12),
+        )]);
+        let new_evidence = BTreeMap::from([
+            (
+                "/paths/GET ~1users~1{id}/parameters/0".to_owned(),
+                element("cited", "src/server.rs", 14),
+            ),
+            (
+                "/paths/GET ~1users~1{id}/parameters/1".to_owned(),
+                element("cited", "src/server.rs", 15),
+            ),
+        ]);
+        let mut diff = native_diff(&old_view, &new_view);
+        for change in &mut diff.changes {
+            attach_evidence(change, &old_evidence, &new_evidence, &old_view, &new_view);
+        }
+        let added = diff
+            .changes
+            .iter()
+            .find(|change| change.kind == "parameter_added")
+            .expect("parameter added");
+        assert_eq!(added.pointer, "/paths/GET ~1users~1{id}/parameters/0");
+        assert!(added.evidence_before.is_none(), "{added:?}");
+        assert_eq!(
+            added
+                .evidence_after
+                .as_ref()
+                .and_then(|evidence| evidence.citation.as_ref())
+                .map(|citation| citation.start_line),
+            Some(14)
+        );
+        let changed = diff
+            .changes
+            .iter()
+            .find(|change| change.kind == "parameter_type_changed")
+            .expect("id type changed");
+        assert_eq!(changed.pointer, "/paths/GET ~1users~1{id}/parameters/1");
+        assert_eq!(
+            changed
+                .evidence_before
+                .as_ref()
+                .and_then(|evidence| evidence.citation.as_ref())
+                .map(|citation| citation.start_line),
+            Some(12)
+        );
+        assert_eq!(
+            changed
+                .evidence_after
+                .as_ref()
+                .and_then(|evidence| evidence.citation.as_ref())
+                .map(|citation| citation.start_line),
+            Some(15)
+        );
+    }
+
+    #[test]
+    fn vimanam_parameter_index_shift_uses_per_side_pointers() {
+        let old = base_spec();
+        let mut new = base_spec();
+        new["paths"]["/users/{id}"]["get"]["parameters"] = json!([
+            { "name": "verbose", "in": "query", "required": true, "schema": { "type": "boolean" } },
+            { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+        ]);
+        let old_view = spec(old);
+        let new_view = spec(new);
+        let document: VimanamDiffDocument = serde_json::from_value(json!({
+            "schema_version": 2,
+            "changes": [
+                {
+                    "id": "vc2_added",
+                    "kind": "argument_added",
+                    "severity": "breaking",
+                    "native": { "method": "GET", "path": "/users/{id}", "parameter_in": "query", "status": null, "pointer": "" },
+                    "details": { "name": "verbose", "location": "query", "required": true }
+                },
+                {
+                    "id": "vc2_changed",
+                    "kind": "argument_changed",
+                    "severity": "breaking",
+                    "native": { "method": "GET", "path": "/users/{id}", "parameter_in": "path", "status": null, "pointer": "" },
+                    "details": { "name": "id", "location": "path", "required": true }
+                }
+            ]
+        }))
+        .expect("document");
+        let mut changes = map_vimanam_changes(&document, &old_view, &new_view);
+        let old_evidence = BTreeMap::from([(
+            "/paths/GET ~1users~1{id}/parameters/0".to_owned(),
+            element("cited", "src/server.rs", 12),
+        )]);
+        let new_evidence = BTreeMap::from([
+            (
+                "/paths/GET ~1users~1{id}/parameters/0".to_owned(),
+                element("cited", "src/server.rs", 14),
+            ),
+            (
+                "/paths/GET ~1users~1{id}/parameters/1".to_owned(),
+                element("cited", "src/server.rs", 15),
+            ),
+        ]);
+        for change in &mut changes {
+            attach_evidence(change, &old_evidence, &new_evidence, &old_view, &new_view);
+        }
+        let added = changes
+            .iter()
+            .find(|change| change.kind == "argument_added")
+            .expect("argument added");
+        assert_eq!(added.pointer, "/paths/GET ~1users~1{id}/parameters/0");
+        assert!(added.evidence_before.is_none(), "{added:?}");
+        assert_eq!(
+            added
+                .evidence_after
+                .as_ref()
+                .and_then(|evidence| evidence.citation.as_ref())
+                .map(|citation| citation.start_line),
+            Some(14)
+        );
+        let changed = changes
+            .iter()
+            .find(|change| change.kind == "argument_changed")
+            .expect("argument changed");
+        assert_eq!(changed.pointer, "/paths/GET ~1users~1{id}/parameters/1");
+        assert_eq!(
+            changed
+                .evidence_before
+                .as_ref()
+                .and_then(|evidence| evidence.citation.as_ref())
+                .map(|citation| citation.start_line),
+            Some(12)
+        );
+        assert_eq!(
+            changed
+                .evidence_after
+                .as_ref()
+                .and_then(|evidence| evidence.citation.as_ref())
+                .map(|citation| citation.start_line),
+            Some(15)
+        );
+    }
+
+    #[test]
+    fn affected_operations_follow_component_refs_transitively() {
+        let mut old = base_spec();
+        old["components"]["schemas"]["Address"] = json!({
+            "type": "object",
+            "properties": { "street": { "type": "string" } }
+        });
+        old["components"]["schemas"]["User"]["properties"]["address"] =
+            json!({ "$ref": "#/components/schemas/Address" });
+        let mut new = old.clone();
+        new["components"]["schemas"]
+            .as_object_mut()
+            .expect("schemas")
+            .remove("Address");
+
+        let old_view = spec(old);
+        let new_view = spec(new);
+        assert!(
+            old_view
+                .schema_uses
+                .get("Address")
+                .is_some_and(|uses| uses.len() == 2),
+            "{:?}",
+            old_view.schema_uses
+        );
+        let diff = native_diff(&old_view, &new_view);
+        let removed = diff
+            .changes
+            .iter()
+            .find(|change| {
+                change.kind == "schema_removed" && change.pointer == "/components/schemas/Address"
+            })
+            .expect("Address removed");
+        assert_eq!(removed.severity, Severity::Breaking, "{removed:?}");
+        assert_eq!(
+            removed.affected_operations,
+            vec!["GET /users".to_owned(), "GET /users/{id}".to_owned()]
+        );
+    }
+
+    #[test]
+    fn operation_move_requires_the_same_method() {
+        let old = json!({
+            "paths": {
+                "/v1/users": { "get": { "operationId": "same", "responses": {} } }
+            }
+        });
+        let new = json!({
+            "paths": {
+                "/v2/users": { "post": { "operationId": "same", "responses": {} } }
+            }
+        });
+        let diff = native_diff(&spec(old), &spec(new));
+        assert!(
+            !diff
+                .changes
+                .iter()
+                .any(|change| change.kind == "operation_moved"),
+            "{:?}",
+            diff.changes
+        );
+        assert!(
+            diff.changes
+                .iter()
+                .any(|change| change.kind == "operation_removed")
+        );
+        assert!(
+            diff.changes
+                .iter()
+                .any(|change| change.kind == "operation_added")
+        );
+    }
+
+    #[test]
+    fn moved_operation_still_reports_internal_changes() {
+        let old = json!({
+            "paths": {
+                "/v1/users": {
+                    "get": {
+                        "operationId": "same",
+                        "parameters": [
+                            { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+                        ],
+                        "responses": {}
+                    }
+                }
+            }
+        });
+        let new = json!({
+            "paths": {
+                "/v2/users": {
+                    "get": {
+                        "operationId": "same",
+                        "parameters": [
+                            { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+                        ],
+                        "responses": {}
+                    }
+                }
+            }
+        });
+        let diff = native_diff(&spec(old), &spec(new));
+        let moved = diff
+            .changes
+            .iter()
+            .find(|change| change.kind == "operation_moved")
+            .expect("moved");
+        assert_eq!(moved.severity, Severity::Breaking);
+        let changed = diff
+            .changes
+            .iter()
+            .find(|change| change.kind == "parameter_type_changed")
+            .expect("internal change");
+        assert_eq!(changed.pointer, "/paths/GET ~1v2~1users/parameters/0");
+        assert_eq!(
+            changed.pointer_before.as_deref(),
+            Some("/paths/GET ~1v1~1users/parameters/0")
+        );
+        assert_eq!(diff.operations.changed, 1);
+    }
+
+    #[test]
+    fn vimanam_contract_version_is_validated() {
+        let v1 = br#"{"schema_version":1,"changes":[]}"#;
+        let err = parse_vimanam_diff(v1).expect_err("v1 rejected");
+        assert!(err.contains("expected 2"), "{err}");
+        let missing = br#"{"changes":[]}"#;
+        assert!(parse_vimanam_diff(missing).is_err());
+        let v2 = br#"{"schema_version":2,"changes":[]}"#;
+        assert!(parse_vimanam_diff(v2).is_ok());
+    }
+
+    #[test]
+    fn rename_equivalence_ignores_unordered_required_and_enum() {
+        let old = json!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {
+                "a": { "type": "string", "enum": ["x", "y"] },
+                "b": { "type": "integer" }
+            }
+        });
+        let new = json!({
+            "type": "object",
+            "required": ["b", "a"],
+            "properties": {
+                "a": { "type": "string", "enum": ["y", "x"] },
+                "b": { "type": "integer" }
+            }
+        });
+        assert!(schemas_equivalent(&Value::Null, &Value::Null, &old, &new));
+    }
+
+    #[test]
+    fn deep_nesting_stops_at_the_cap_with_a_review_change() {
+        let mut schema = json!({ "type": "string" });
+        for index in (0..40).rev() {
+            schema = json!({
+                "type": "object",
+                "properties": { format!("p{index}"): schema }
+            });
+        }
+        let document = json!({
+            "paths": {},
+            "components": { "schemas": { "Deep": schema } }
+        });
+        let view = spec(document);
+        let diff = native_diff(&view, &view);
+        assert!(
+            diff.changes
+                .iter()
+                .any(|change| change.kind == "schema_nesting_limit"
+                    && change.severity == Severity::Review),
+            "{:?}",
+            diff.changes
+                .iter()
+                .map(|change| &change.kind)
+                .collect::<Vec<_>>()
+        );
+    }
+}

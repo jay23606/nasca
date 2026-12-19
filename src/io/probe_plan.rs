@@ -4,12 +4,13 @@
 //!
 //! # Source of truth
 //!
-//! Nasca does not depend on a YAML parser: the assembled `openapi.yaml` is a
-//! deterministic rendering of the re-verified, kept-pointer-pruned verified
-//! fragments (the same data [`crate::app::App::assemble`] emits). Plan
-//! generation derives its operations and component schemas from those exact
-//! effective fragments instead of re-parsing YAML, so there is no second
-//! parser to drift from the emitter and no new dependency.
+//! Plan generation derives its operations and component schemas from the
+//! re-verified, kept-pointer-pruned verified fragments directly (the same data
+//! [`crate::app::App::assemble`] emits), not from a re-parse of the assembled
+//! `openapi.yaml`: there is no second interpretation of the contract to drift
+//! from the emitter. (The crate does carry `serde_yaml_ng` at runtime for
+//! `nasca changes --spec`, which parses an externally supplied OpenAPI
+//! document; plan generation still uses the effective fragment data.)
 //!
 //! # Generation heuristics
 //!

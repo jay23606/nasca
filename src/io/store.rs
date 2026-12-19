@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
 /// Current schema version stored in `PRAGMA user_version`.
 ///
@@ -1383,6 +1383,92 @@ impl Store {
             })
         })
     }
+}
+
+/// Copy `<repo_root>/.nasca/state.db` to `target` without writing to the
+/// source workspace.
+///
+/// When the database has no `-wal` side file it is opened with
+/// `SQLITE_OPEN_READ_ONLY` through an `immutable=1` URI and copied with SQLite
+/// `VACUUM INTO`: no WAL pragma, schema migration, checkpoint, lock, or side
+/// file ever touches the user's workspace, so the source may live in a
+/// read-only directory.
+///
+/// If a `-wal` file exists, SQLite readers would have to write shared-memory
+/// read marks, so the database files are copied into a staging directory beside
+/// `target` and vacuumed from the copy instead. That fallback reads the files
+/// without a lock and is best-effort if some other process is writing at the
+/// same instant; it never opens the source through SQLite.
+///
+/// `target` must be in a writable scratch location and is replaced if it
+/// already exists.
+pub fn backup_workspace_read_only(repo_root: &Path, target: &Path) -> StoreResult<()> {
+    let source = repo_root.join(".nasca").join("state.db");
+    if target.exists() {
+        fs::remove_file(target)?;
+    }
+    if !sidecar(&source, "-wal").is_file() && vacuum_immutable(&source, target).is_ok() {
+        return Ok(());
+    }
+    if target.exists() {
+        fs::remove_file(target)?;
+    }
+    let staging = target
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("state-copy");
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    fs::create_dir_all(&staging)?;
+    let copied = staging.join("state.db");
+    let result = (|| -> StoreResult<()> {
+        fs::copy(&source, &copied)?;
+        for suffix in ["-wal", "-shm"] {
+            let from = sidecar(&source, suffix);
+            if from.is_file() {
+                fs::copy(&from, sidecar(&copied, suffix))?;
+            }
+        }
+        let conn = Connection::open(&copied)?;
+        conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+        vacuum_into(&conn, target)
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn vacuum_immutable(source: &Path, target: &Path) -> StoreResult<()> {
+    let url = url::Url::from_file_path(source).map_err(|()| {
+        StoreError::InvalidValue(format!(
+            "workspace path is not an absolute file path: {}",
+            source.display()
+        ))
+    })?;
+    let uri = format!("{url}?mode=ro&immutable=1");
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+    vacuum_into(&conn, target)
+}
+
+fn vacuum_into(conn: &Connection, target: &Path) -> StoreResult<()> {
+    let target = target.to_str().ok_or_else(|| {
+        StoreError::InvalidValue(format!(
+            "backup target is not valid UTF-8: {}",
+            target.display()
+        ))
+    })?;
+    conn.execute("VACUUM INTO ?1", [target])?;
+    Ok(())
 }
 
 /// Transaction-scoped store operations used by [`Store::with_transaction`].

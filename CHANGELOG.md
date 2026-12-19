@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]` (issue
+  #107): an evidence-aware contract change report between two committed git
+  revisions. Each structural change (operation added/removed/moved,
+  parameter, request body, response status, media type, schema property
+  type/requiredness/enum/rename, `$ref` target) is classified `breaking`,
+  `review`, or `non_breaking` and joined to the `evidence.json` element and
+  `file:line` citation on both sides. `--spec` reads a committed contract plus
+  its sibling evidence; without it each revision is assembled in a throwaway
+  worktree from a SQLite backup of the workspace. The configured `vimanam`
+  binary's `diff` is used when available and the built-in Nasca diff otherwise.
+  Output is a Markdown PR comment by default and a deterministic
+  `ChangeReport` JSON with `--json`.
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

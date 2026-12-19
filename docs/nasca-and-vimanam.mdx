@@ -25,7 +25,7 @@ below was run against that example. Absolute paths are shortened to
 | Writes or edits the spec | Sole emitter of `openapi.yaml` and `evidence.json` | Never writes or edits a spec |
 | Ties a claim to source | Citation gate plus `evidence.json` | Not its job |
 | Structural hygiene | Runs the check and files requeue tasks | `surface` reports the findings |
-| Breaking-change detection | Re-verifies its own stored claims | `diff` classifies spec changes as breaking, non-breaking, or review |
+| Breaking-change detection | Re-verifies its own stored claims; `nasca changes` joins a contract diff to the evidence on both sides | `diff` classifies spec changes as breaking, non-breaking, or review (used by `nasca changes` when configured) |
 | Change timeline | Records the verified commit per element | `history` walks Git refs and dates the changes |
 | Runtime confirmation | `probe` upgrades confirmed elements to `observed:N` | Not involved |
 | Who acts on a finding | The agent claims the requeue, re-drafts, and resubmits | A reviewer records intentional changes in an accept file |
@@ -359,6 +359,44 @@ exits `1` after writing the report when an entry is expired, stale, or
 scope-mismatched. The accept file records a decision; it does not change the
 spec.
 
+### Review with evidence attached
+
+Vimanam's diff says *what* changed. `nasca changes` says what changed **and**
+which source line supported the old and new element, because it joins the
+structural diff to Nasca's `evidence.json` on both sides:
+
+```bash
+nasca changes --from origin/main --to HEAD
+```
+
+```text
+# Contract change report
+
+origin/main (e3ba398) → HEAD (d9f3bde) · engine `vimanam` (vimanam 2.7.1)
+
+**Summary:** 1 breaking · 2 non-breaking · 1 review · operations +0 / -0 / ~1
+
+## Breaking (1)
+
+- **BREAKING** field_type_changed at `/components/schemas/RunSummary/properties/seed`
+  - before: `"u64"`
+  - after: `"string"`
+  - previous evidence: `cited` at `src/server.rs:7` (`/components/schemas/RunSummary/properties/seed`)
+  - current evidence: `cited` at `src/server.rs:12` (`/components/schemas/RunSummary/properties/seed`)
+  - affected operations: `GET /api/runs`
+```
+
+`nasca changes` uses the configured Vimanam `diff` when the binary provides it
+and falls back to its own comparison otherwise, so the report works in a repo
+with no Vimanam installed. `--spec PATH` reads a committed spec (plus its
+sibling `evidence.json`) at each revision; without it, each revision is
+assembled from the workspace in a throwaway worktree, so old-side evidence is
+re-verified against the old source tree rather than trusted from today's
+working tree. See [CLI and MCP](./cli-and-mcp.mdx#nasca-changes---from-ref---to-ref---spec-path---vimanam-path)
+for every flag and the JSON shape, and the
+[Kindread drift measurement](./benchmarks/kindread.mdx#drift) for a real
+two-commit comparison.
+
 ### Dated history
 
 `diff` compares two points. `history` walks the refs between them and emits a
@@ -481,10 +519,11 @@ to `HEAD` after a successful run. See
 - **Hygiene needs a compatible Vimanam.** Without one, `nasca check` reports a
   degraded warning and exits successfully; Nasca still assembles, verifies,
   probes, and reports.
-- **An evidence-aware change report is future work.** A later report will join
-  Vimanam's change records to Nasca's evidence
-  ([#107](https://github.com/noemaforge/nasca/issues/107)); today the two
-  outputs are reviewed side by side.
+- **An evidence-aware change report is available.** `nasca changes --from
+  <ref> --to <ref>` joins Vimanam's (or Nasca's own) structural classification
+  to the evidence element on both sides of the change
+  ([#107](https://github.com/noemaforge/nasca/issues/107)); the two outputs
+  can still be reviewed side by side.
 
 ## Related pages
 

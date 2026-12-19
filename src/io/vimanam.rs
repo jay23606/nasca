@@ -5,10 +5,10 @@
 //!
 //! # CLI contract
 //!
-//! This module shells out to the configured `vimanam` binary with only three
-//! fixed invocations: `--version`, `surface --help`, and `surface <spec>`. No
-//! user-controlled extra arguments are ever appended; the spec path is always
-//! passed as the single positional argument of `surface`.
+//! This module shells out to the configured `vimanam` binary with only fixed
+//! invocations: `--version`, `surface --help`, `surface <spec>`, `diff --help`,
+//! and `diff <old> <new> --format json`. No user-controlled extra arguments are
+//! ever appended; spec paths are always passed as positional arguments.
 //!
 //! # Binary selection
 //!
@@ -86,6 +86,9 @@ pub const DEFAULT_VIMANAM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum captured stdout for `vimanam surface <spec>` (16 MiB).
 pub const MAX_SURFACE_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum captured stdout for `vimanam diff ... --format json` (32 MiB).
+pub const MAX_DIFF_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 
 const MAX_VERSION_STDOUT_BYTES: usize = 64 * 1024;
 const MAX_HELP_STDOUT_BYTES: usize = 256 * 1024;
@@ -285,6 +288,13 @@ pub enum VimanamError {
         /// Parser/validation message (never includes spec contents).
         message: String,
     },
+    /// Captured stdout exceeded the configured limit for the operation.
+    OutputTooLarge {
+        /// Operation label (`diff`).
+        operation: String,
+        /// Configured stdout cap in bytes.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for VimanamError {
@@ -321,6 +331,9 @@ impl fmt::Display for VimanamError {
             }
             Self::Json { message } => {
                 write!(f, "invalid vimanam Contract v2 JSON: {message}")
+            }
+            Self::OutputTooLarge { operation, limit } => {
+                write!(f, "vimanam {operation} output exceeded {limit} bytes")
             }
         }
     }
@@ -468,55 +481,10 @@ impl VimanamRunner {
 /// Runs only `vimanam --version` and `vimanam surface --help`.
 #[must_use]
 pub fn detect(options: &VimanamOptions) -> VimanamStatus {
-    let version_args = [OsStr::new("--version")];
-    let version_output = match run_command(
-        &options.binary,
-        &version_args,
-        options.timeout,
-        MAX_VERSION_STDOUT_BYTES,
-    ) {
-        Ok(output) => output,
-        Err(ExecFailure::NotFound) => return VimanamStatus::Missing,
-        Err(ExecFailure::Timeout) => {
-            return VimanamStatus::SurfaceUnavailable {
-                version: "unknown".to_owned(),
-                reason: format!("`--version` timed out after {:?}", options.timeout),
-            };
-        }
-        Err(ExecFailure::Spawn(err)) => {
-            return VimanamStatus::SurfaceUnavailable {
-                version: "unknown".to_owned(),
-                reason: format!("could not spawn `--version`: {err}"),
-            };
-        }
-        Err(ExecFailure::Wait(err)) => {
-            return VimanamStatus::SurfaceUnavailable {
-                version: "unknown".to_owned(),
-                reason: format!("could not wait for `--version`: {err}"),
-            };
-        }
+    let version_text = match probe_version(options) {
+        Ok(version) => version,
+        Err(status) => return status,
     };
-    if !version_output.status.success() {
-        return VimanamStatus::SurfaceUnavailable {
-            version: "unknown".to_owned(),
-            reason: format!(
-                "`--version` exited with {}: {}",
-                status_label(&version_output.status),
-                stderr_excerpt(&version_output.stderr)
-            ),
-        };
-    }
-    let version_stdout = String::from_utf8_lossy(&version_output.stdout);
-    let Some(version) = parse_version(&version_stdout) else {
-        return VimanamStatus::SurfaceUnavailable {
-            version: "unknown".to_owned(),
-            reason: format!(
-                "could not parse version from `--version` output {:?}",
-                truncate_text(version_stdout.trim(), 120)
-            ),
-        };
-    };
-    let version_text = version.to_string();
     let help_args = [OsStr::new("surface"), OsStr::new("--help")];
     let help_result = run_command(
         &options.binary,
@@ -526,7 +494,7 @@ pub fn detect(options: &VimanamOptions) -> VimanamStatus {
     );
     match help_result {
         Ok(output) if output.status.success() => {
-            if surface_help_is_functional(&output) {
+            if subcommand_help_is_functional(&output, "surface") {
                 VimanamStatus::Ready {
                     version: version_text,
                 }
@@ -563,20 +531,196 @@ pub fn detect(options: &VimanamOptions) -> VimanamStatus {
     }
 }
 
-/// A successful `surface --help` normally names `surface` in its usage or
-/// description. Older CLIs that predate the subcommand may treat
-/// `surface --help` as top-level `usage --help` and exit 0 with the main
-/// command help instead; that output never mentions `surface` and is
-/// rejected. Empty output is accepted so minimal stubs that simply exit 0
-/// still count as functional.
-fn surface_help_is_functional(output: &ProcessOutput) -> bool {
+/// Capability of the configured binary's `diff` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VimanamDiffStatus {
+    /// `diff` is available and ready to run.
+    Ready {
+        /// Dynamically parsed version string.
+        version: String,
+    },
+    /// The binary could not be found or spawned.
+    Missing,
+    /// The binary answered `--version` but `diff --help` is unavailable.
+    Unavailable {
+        /// Parsed version string, or `"unknown"`.
+        version: String,
+        /// Sanitized reason.
+        reason: String,
+    },
+}
+
+impl VimanamDiffStatus {
+    /// Whether `diff` can be invoked.
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    /// Parsed version string, when one was obtained.
+    #[must_use]
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Self::Ready { version } => Some(version),
+            Self::Unavailable { version, .. } if version != "unknown" => Some(version),
+            Self::Unavailable { .. } | Self::Missing => None,
+        }
+    }
+
+    /// Human-readable degradation reason, or `None` when ready.
+    #[must_use]
+    pub fn degradation_reason(&self) -> Option<String> {
+        match self {
+            Self::Ready { .. } => None,
+            Self::Missing => Some(
+                "the configured vimanam binary was not found; install vimanam with the \
+                 `diff` subcommand, pass --vimanam PATH, or set NASCA_VIMANAM_BIN (using \
+                 Nasca's own diff)"
+                    .to_owned(),
+            ),
+            Self::Unavailable { version, reason } => Some(format!(
+                "vimanam {version} cannot run `diff`: {reason} (using Nasca's own diff)"
+            )),
+        }
+    }
+}
+
+/// Probe binary availability, version, and `diff` capability.
+///
+/// Runs only `vimanam --version` and `vimanam diff --help`.
+#[must_use]
+pub fn detect_diff(options: &VimanamOptions) -> VimanamDiffStatus {
+    let version_text = match probe_version(options) {
+        Ok(version) => version,
+        Err(VimanamStatus::Missing) => return VimanamDiffStatus::Missing,
+        Err(VimanamStatus::SurfaceUnavailable { version, reason }) => {
+            return VimanamDiffStatus::Unavailable { version, reason };
+        }
+        Err(VimanamStatus::TooOld { version }) => {
+            return VimanamDiffStatus::Unavailable {
+                version,
+                reason: "the binary does not support the `diff` subcommand".to_owned(),
+            };
+        }
+        Err(VimanamStatus::Ready { .. }) => {
+            return VimanamDiffStatus::Unavailable {
+                version: "unknown".to_owned(),
+                reason: "capability probe failed".to_owned(),
+            };
+        }
+    };
+    let help_args = [OsStr::new("diff"), OsStr::new("--help")];
+    let help_result = run_command(
+        &options.binary,
+        &help_args,
+        options.timeout,
+        MAX_HELP_STDOUT_BYTES,
+    );
+    match help_result {
+        Ok(output) if output.status.success() => {
+            if subcommand_help_is_functional(&output, "diff") {
+                VimanamDiffStatus::Ready {
+                    version: version_text,
+                }
+            } else {
+                VimanamDiffStatus::Unavailable {
+                    version: version_text,
+                    reason: "`diff --help` did not describe a functional diff subcommand"
+                        .to_owned(),
+                }
+            }
+        }
+        Ok(output) => VimanamDiffStatus::Unavailable {
+            version: version_text,
+            reason: format!(
+                "`diff --help` exited with {}: {}",
+                status_label(&output.status),
+                stderr_excerpt(&output.stderr)
+            ),
+        },
+        Err(ExecFailure::NotFound) => VimanamDiffStatus::Missing,
+        Err(ExecFailure::Timeout) => VimanamDiffStatus::Unavailable {
+            version: version_text,
+            reason: format!("`diff --help` timed out after {:?}", options.timeout),
+        },
+        Err(ExecFailure::Spawn(err)) => VimanamDiffStatus::Unavailable {
+            version: version_text,
+            reason: format!("could not spawn `diff --help`: {err}"),
+        },
+        Err(ExecFailure::Wait(err)) => VimanamDiffStatus::Unavailable {
+            version: version_text,
+            reason: format!("could not wait for `diff --help`: {err}"),
+        },
+    }
+}
+
+/// Run `vimanam --version` and parse the version, or return the degraded
+/// status that prevented it.
+fn probe_version(options: &VimanamOptions) -> Result<String, VimanamStatus> {
+    let version_args = [OsStr::new("--version")];
+    let version_output = match run_command(
+        &options.binary,
+        &version_args,
+        options.timeout,
+        MAX_VERSION_STDOUT_BYTES,
+    ) {
+        Ok(output) => output,
+        Err(ExecFailure::NotFound) => return Err(VimanamStatus::Missing),
+        Err(ExecFailure::Timeout) => {
+            return Err(VimanamStatus::SurfaceUnavailable {
+                version: "unknown".to_owned(),
+                reason: format!("`--version` timed out after {:?}", options.timeout),
+            });
+        }
+        Err(ExecFailure::Spawn(err)) => {
+            return Err(VimanamStatus::SurfaceUnavailable {
+                version: "unknown".to_owned(),
+                reason: format!("could not spawn `--version`: {err}"),
+            });
+        }
+        Err(ExecFailure::Wait(err)) => {
+            return Err(VimanamStatus::SurfaceUnavailable {
+                version: "unknown".to_owned(),
+                reason: format!("could not wait for `--version`: {err}"),
+            });
+        }
+    };
+    if !version_output.status.success() {
+        return Err(VimanamStatus::SurfaceUnavailable {
+            version: "unknown".to_owned(),
+            reason: format!(
+                "`--version` exited with {}: {}",
+                status_label(&version_output.status),
+                stderr_excerpt(&version_output.stderr)
+            ),
+        });
+    }
+    let version_stdout = String::from_utf8_lossy(&version_output.stdout);
+    let Some(version) = parse_version(&version_stdout) else {
+        return Err(VimanamStatus::SurfaceUnavailable {
+            version: "unknown".to_owned(),
+            reason: format!(
+                "could not parse version from `--version` output {:?}",
+                truncate_text(version_stdout.trim(), 120)
+            ),
+        });
+    };
+    Ok(version.to_string())
+}
+
+/// A successful `<subcommand> --help` normally names the subcommand in its
+/// usage or description. Older CLIs that predate the subcommand may treat it as
+/// top-level `usage --help` and exit 0 with the main command help instead; that
+/// output never mentions the subcommand and is rejected. Empty output is
+/// accepted so minimal stubs that simply exit 0 still count as functional.
+fn subcommand_help_is_functional(output: &ProcessOutput, subcommand: &str) -> bool {
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     let trimmed = combined.trim();
-    trimmed.is_empty() || trimmed.to_ascii_lowercase().contains("surface")
+    trimmed.is_empty() || trimmed.to_ascii_lowercase().contains(subcommand)
 }
 
 /// Run `vimanam surface <spec>` and parse its Contract v2 JSON envelope.
@@ -626,6 +770,48 @@ pub fn surface(options: &VimanamOptions, spec: &Path) -> Result<ContractSurface,
         });
     }
     Ok(parsed)
+}
+
+/// Run `vimanam diff <old> <new> --format json` and return the raw JSON bytes.
+///
+/// The arguments are fixed: two spec paths and the JSON output format. No
+/// user-controlled extra arguments are appended. `--fail-on-breaking` is
+/// deliberately not passed, so a breaking change is still a successful
+/// (exit 0) run whose JSON the caller classifies. Stdout is capped at
+/// [`MAX_DIFF_STDOUT_BYTES`]; stderr excerpts are bounded and sanitized.
+pub fn diff_json(
+    options: &VimanamOptions,
+    old_spec: &Path,
+    new_spec: &Path,
+) -> Result<Vec<u8>, VimanamError> {
+    let args = [
+        OsStr::new("diff"),
+        old_spec.as_os_str(),
+        new_spec.as_os_str(),
+        OsStr::new("--format"),
+        OsStr::new("json"),
+    ];
+    let output = run_command(
+        &options.binary,
+        &args,
+        options.timeout,
+        MAX_DIFF_STDOUT_BYTES,
+    )
+    .map_err(|failure| exec_failure_to_vimanam("diff", failure))?;
+    if !output.status.success() {
+        return Err(VimanamError::ExitStatus {
+            operation: "diff".to_owned(),
+            code: output.status.code(),
+            stderr_excerpt: stderr_excerpt(&output.stderr),
+        });
+    }
+    if output.stdout_truncated {
+        return Err(VimanamError::OutputTooLarge {
+            operation: "diff".to_owned(),
+            limit: MAX_DIFF_STDOUT_BYTES,
+        });
+    }
+    Ok(output.stdout)
 }
 
 fn exec_failure_to_vimanam(operation: &str, failure: ExecFailure) -> VimanamError {
@@ -1598,21 +1784,27 @@ mod tests {
             stdout_truncated: false,
             stderr: stderr.as_bytes().to_vec(),
         };
-        assert!(surface_help_is_functional(&output("", "")));
-        assert!(surface_help_is_functional(&output("  \n", "")));
-        assert!(surface_help_is_functional(&output(
-            "Usage: vimanam surface <FILE>",
-            ""
-        )));
-        assert!(surface_help_is_functional(&output(
-            "",
-            "Run a Surface inspection"
-        )));
-        assert!(!surface_help_is_functional(&output(
-            "usage: vimanam [OPTIONS] <FILE>\ncommands: diff help",
-            ""
-        )));
-        assert!(!surface_help_is_functional(&output("vimanam help", "")));
+        assert!(subcommand_help_is_functional(&output("", ""), "surface"));
+        assert!(subcommand_help_is_functional(
+            &output("  \n", ""),
+            "surface"
+        ));
+        assert!(subcommand_help_is_functional(
+            &output("Usage: vimanam surface <FILE>", ""),
+            "surface"
+        ));
+        assert!(subcommand_help_is_functional(
+            &output("", "Run a Surface inspection"),
+            "surface"
+        ));
+        assert!(!subcommand_help_is_functional(
+            &output("usage: vimanam [OPTIONS] <FILE>\ncommands: diff help", ""),
+            "surface"
+        ));
+        assert!(!subcommand_help_is_functional(
+            &output("vimanam help", ""),
+            "surface"
+        ));
     }
 
     #[cfg(unix)]

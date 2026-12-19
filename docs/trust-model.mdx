@@ -256,6 +256,41 @@ report-only), do not re-run probes, and do not detect missing elements.
 `observed:N` survives re-verification unless the citation itself was
 relocated.
 
+## Contract change reports: what `nasca changes` establishes
+
+`nasca changes` (issue #107) compares two committed revisions and joins each
+structural change to the evidence element on both sides.
+
+**What it establishes:**
+
+| Fact | How |
+| --- | --- |
+| Both contracts come from committed revisions | Refs resolve to commits with `git rev-parse`; the working tree is never read (a dirty tree is only warned about). |
+| Each evidence entry is the stored one | `evidence_before`/`evidence_after` are copied from `evidence.json` (grade plus `file:line` citation), matched by exact pointer, then after stripping trailing schema keywords. Missing elements stay absent; the report never synthesizes evidence. |
+| Assembly-mode evidence is from that revision | Each revision is checked out in a throwaway worktree and assembled there from a read-only SQLite `VACUUM INTO` backup of the workspace; stale citations are dropped in the copy, and the throwaway is removed. The real workspace is never opened read-write or migrated. |
+| The report is reproducible | Changes are sorted by severity/pointer/kind and de-duplicated; summary counts derive from the retained list. |
+| Vimanam is optional | The configured binary's `diff` is used only when it probes ready; otherwise the built-in comparison runs, with a warning. Version text is reported, never pinned. |
+
+**What it does not establish:**
+
+- **A structural classification is not a compatibility proof.** `breaking`,
+  `review`, and `non-breaking` are heuristics over OpenAPI structure (from
+  Vimanam or from Nasca's own comparison); they do not prove that existing
+  clients work. A `review` item still needs a human decision.
+- **Evidence is a citation, not the claim.** A `cited`/`static` grade says the
+  span, snippet, and anchor verified; it does not prove the drafted meaning was
+  right. See [Citation validity](#citation-validity).
+- **The old side can be incomplete.** In assembly mode a stored fragment that
+  no longer verifies at the older revision is dropped there (and counted in
+  `sides.from.stale_dropped`), so the old contract may be smaller than it was
+  when that revision shipped. Use `--spec` with a committed contract when the
+  exact historical contract matters.
+- **Not every OpenAPI keyword is classified.** Security changes are `review`;
+  descriptions and examples are not compared; component-schema severities
+  cannot tell request from response usage, so ambiguous cases are conservative.
+- **Rename detection is structural.** A schema or property renamed *and*
+  reshaped is reported as removed plus added, not as one rename.
+
 ## Formal models: what Lean proves
 
 The Lean 4 development under [`formal/`](../formal/README.md) models the pure
