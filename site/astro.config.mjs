@@ -119,6 +119,7 @@ export default defineConfig({
           items: [
             { label: 'Installation', slug: 'installation' },
             { label: 'Quickstart', slug: 'quickstart' },
+            { label: 'Five-minute walkthrough', slug: 'walkthrough' },
             { label: 'Interactive demo', link: '/#source-to-contract' },
             { label: 'Nasca + Vimanam workflow', slug: 'nasca-and-vimanam' },
             { label: 'Agent setup guides', slug: 'setup-guides' },

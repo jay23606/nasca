@@ -256,7 +256,10 @@ fix the dropped citations against the real source and resubmit with the same
 
 The [Quickstart](https://vimanam.dev/nasca/quickstart/) walks a small axum
 fixture through the full fragment walkthrough, including a verified
-`RunSummary` schema fragment.
+`RunSummary` schema fragment. The
+[five-minute walkthrough](https://vimanam.dev/nasca/walkthrough/) does the same
+on a real public Express repository, from clone through probing and Vimanam
+hygiene.
 
 Optional verification one-liners:
 
@@ -314,6 +317,7 @@ The documentation pages below are published at **[vimanam.dev/nasca](https://vim
 - **[Installation](https://vimanam.dev/nasca/installation/)** — `cargo install nasca --locked` from crates.io, source builds from the public repository or a local clone, which prebuilt binaries each release ships, and how to generate shell completions.
 - **[Agent setup guides](https://vimanam.dev/nasca/setup-guides/)** — connect the stdio MCP server to Claude Code, Codex, Cursor, or OpenCode: exact config files, JSON/TOML snippets, verification, first prompt, and troubleshooting.
 - **[Quickstart](https://vimanam.dev/nasca/quickstart/)** — install `nasca` and take a small axum fixture from `init` to `assemble` and `report`.
+- **[Five-minute walkthrough](https://vimanam.dev/nasca/walkthrough/)** — a timed, copy-pasteable run on a real public Express repository: discover, draft and submit one claim, assemble, report, explain, probe one endpoint, run Vimanam hygiene, and watch a citation go stale.
 - **[Nasca + Vimanam workflow](https://vimanam.dev/nasca/nasca-and-vimanam/)** — one repository end to end: Nasca creates the contract, then Vimanam checks its surface, renders a skill tree, and classifies breaking drift across dated history.
 - **[CLI and MCP reference](https://vimanam.dev/nasca/cli-and-mcp/)** — every subcommand, global flag, JSON payload shape, exit code, MCP tool and prompt, and workspace lifecycle rule.
 - **[Evidence and citations](https://vimanam.dev/nasca/evidence-and-citations/)** — evidence grades, the `DraftFragment` contract, citation gate rules 1-5, drop accounting, and the `evidence.json` sidecar.

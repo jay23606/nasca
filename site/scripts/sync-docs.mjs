@@ -16,6 +16,7 @@ const publicSchemas = join(siteRoot, 'public/schemas');
 const pages = [
   'installation.mdx',
   'quickstart.mdx',
+  'walkthrough.mdx',
   'nasca-and-vimanam.mdx',
   'setup-guides.mdx',
   'evidence-and-citations.mdx',

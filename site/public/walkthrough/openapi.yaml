@@ -1,0 +1,29 @@
+openapi: "3.1.0"
+info:
+  title: "Demo Shop API"
+  version: "0.1.0"
+paths:
+  "/products/{id}":
+    get:
+      summary: "Get one product by id."
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "OK"
+components:
+  schemas:
+    AppDependencies:
+      type: "object"
+      required:
+        - "orders"
+        - "products"
+      properties:
+        orders:
+          type: "object"
+        products:
+          type: "object"

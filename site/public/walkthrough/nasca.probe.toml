@@ -1,0 +1,15 @@
+base_url = "http://127.0.0.1:18082"
+
+[[steps]]
+name = "seed-product"
+method = "POST"
+path = "/products"
+json = { sku = "WALK-001", name = "Walkthrough product", priceCents = 1999, stock = 5 }
+expect_status = [201]
+save = { product_id = "$.id" }
+
+[[steps]]
+name = "get-product"
+method = "GET"
+path = "/products/{{product_id}}"
+expect_status = [200]

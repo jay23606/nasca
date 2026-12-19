@@ -1,0 +1,613 @@
+---
+title: "Five-minute walkthrough"
+description: "A timed, copy-pasteable path through a real public Express repository: install, demo, discover, draft and submit one claim, assemble, report, explain, probe one endpoint, run Vimanam hygiene, and watch a citation go stale."
+---
+
+This page is the shortest path from a repository you have never seen to a
+citation-backed OpenAPI document you can inspect. It uses
+[`janikdotzel/demo-shop-api`](https://github.com/janikdotzel/demo-shop-api), a
+small Express 5 + TypeScript CRUD API, pinned at commit
+`657d83ba73e735e0abe7e417da1580fc66fd2e8f` so the numbers below are
+reproducible.
+
+Every command on this page was run with `nasca 0.1.1` from the development tree
+(the published 0.1.1 predates `nasca demo`/`nasca explain`; see the note below); the repository steps ran
+on a copy of that repository. Outputs are trimmed (blank lines, repeated lease
+fields, and incidental counters removed) and absolute paths are shortened to
+`/path/to/demo-shop-api`, but the counts, citations, and verdicts are real.
+Timings are targets, not a stopwatch: reading the outputs is most of the five
+minutes, and they assume the binary and `node_modules` are already installed.
+
+## 0:00 - Install
+
+```bash
+cargo install nasca --locked
+nasca --version
+```
+
+```text
+nasca 0.1.1
+```
+
+Rust 1.96+ is required. To build the latest `main` instead of the crates.io
+release:
+
+```bash
+cargo install --git https://github.com/noemaforge/nasca --locked
+```
+
+Releases can lag the development tree: if `nasca --help` does not list `demo`
+or `explain`, build from a checkout that contains them with
+`cargo install --path . --locked`.
+
+See [Installation](./installation.mdx) for prebuilt binaries, shell
+completions, and where to put them.
+
+## 0:30 - See the whole pipeline once, offline
+
+Before touching a real repository, watch the pipeline run on a bundled fixture:
+
+```bash
+nasca demo
+```
+
+```text
+nasca demo - a bundled axum fixture through the real pipeline
+prerecorded typed drafts, a loopback probe, no model calls
+
+[1/10] init
+  fixture: demo-users-api - a small axum router over two serde wire types
+  adapters detected: rust-axum
+  ...
+[4/10] routes (operations)
+  prerecorded draft (deliberately invalid): route GET /users/{id}
+    gate rejected: operation /paths/GET ~1users~1{id} -> snippetMismatch
+    the task stays claimed under the same claim id; resubmitting the corrected draft
+  prerecorded draft: route GET /users/{id} -> kept 4 dropped 0 (task done)
+  ...
+[6/10] assemble
+  wrote openapi.yaml: 2 paths, 2 operations, 2 component schemas
+  wrote evidence.json: 14 elements
+  ...
+```
+
+It runs offline, makes no model calls, finishes in under five seconds, and
+removes its workspace afterwards. `nasca demo --keep` keeps it so you can run
+`nasca explain GET /users/{id}` inside it. If your installed binary predates
+`demo`, skip to the next section: the
+[interactive demo](https://vimanam.dev/nasca/#source-to-contract) on the docs
+landing page shows the same recorded run.
+
+## 1:00 - Point Nasca at a real repository
+
+```bash
+git clone https://github.com/janikdotzel/demo-shop-api.git
+cd demo-shop-api
+git checkout 657d83ba73e735e0abe7e417da1580fc66fd2e8f
+nasca init
+nasca discover
+nasca next --kind schema --batch 1
+```
+
+`nasca init` creates `.nasca/state.db` and pins the repository root, commit, and
+detected adapters:
+
+```text
+initialized workspace at /path/to/demo-shop-api
+  database: /path/to/demo-shop-api/.nasca/state.db
+  git commit: 657d83ba73e735e0abe7e417da1580fc66fd2e8f
+  adapters: express
+  created at: 2026-12-19T02:52:27Z
+  git exclude: added .nasca/ to /path/to/demo-shop-api/.git/info/exclude
+
+next: nasca discover
+```
+
+`nasca discover` runs the adapters and enqueues shared-schema tasks, route
+tasks, and exclusions:
+
+```text
+adapters: express
+schemas enqueued: 9
+routes enqueued: 9
+exclusions: 0
+exclusions by reason: test_code=4
+schemas: discovered=9 reachable=9 parked=0 (mode reachable)
+warning: unknown handler schema seeds; keeping all discovered schemas reachable
+unknown seed routes: route:DELETE /products/:id, route:GET /health, ...
+tasks total: 18
+
+next: nasca next --kind schema --batch 1
+connect your agent: nasca mcp --repo . (https://vimanam.dev/nasca/setup-guides/)
+```
+
+The four `test_code` exclusions are files under `test/`; they are reported but
+create no tasks. Nine schemas and nine routes become eighteen tasks.
+
+`nasca next` leases the next task and prints a claim id:
+
+```text
+claim id: claim-1438834-1797648753-1797648753176892615-0
+claimed tasks: 1
+lease expires: 2026-12-19T02:57:33Z
+  - schema AppDependencies (schema:AppDependencies)
+remaining: schema=8 route=9 requeue=0 total=17
+```
+
+Keep the printed claim id in a shell variable; leases last five minutes by
+default and every `submit` refreshes the lease.
+
+```bash
+export CLAIM_ID=claim-1438834-1797648753-1797648753176892615-0   # your own id
+```
+
+Everything below drives the CLI directly. An MCP agent gets the same claim
+payload and submits the same fragment through `nasca mcp --repo .`; see
+[Agent setup guides](./setup-guides.mdx) for connecting one.
+
+## 2:00 - Draft and submit one claim
+
+`nasca next --json` returns the same claim with self-contained source spans.
+The interesting part for `schema:AppDependencies` (trimmed: the task object
+inside `tasks`, with target/transport/lease fields, `property_metadata`, and
+`schema_index` omitted):
+
+```json
+{
+  "task_id": "schema:AppDependencies",
+  "kind": "schema",
+  "source_kind": "deterministic_static",
+  "source_spans": {
+    "declaration_span": {
+      "file": "src/app.ts",
+      "start_line": 8,
+      "end_line": 11,
+      "snippet": "export interface AppDependencies {\n  products: ProductRepository;\n  orders: OrderService;\n}"
+    },
+    "property_spans": {
+      "orders": {
+        "file": "src/app.ts",
+        "start_line": 10,
+        "end_line": 10,
+        "snippet": "  orders: OrderService;"
+      },
+      "products": {
+        "file": "src/app.ts",
+        "start_line": 9,
+        "end_line": 9,
+        "snippet": "  products: ProductRepository;"
+      }
+    }
+  }
+}
+```
+
+A schema draft answers that task with typed JSON. This is the agent's half of
+the loop: read the claim's source spans, write the fragment, submit it. Nasca
+never drafts text itself. Save this as `fragment.json`:
+
+```json
+{
+  "kind": "schema",
+  "task_id": "schema:AppDependencies",
+  "name": "AppDependencies",
+  "source_kind": "deterministic_static",
+  "citation": {
+    "file": "src/app.ts",
+    "start_line": 8,
+    "end_line": 11,
+    "snippet": "export interface AppDependencies {\n  products: ProductRepository;\n  orders: OrderService;\n}"
+  },
+  "properties": {
+    "products": {
+      "schema_type": "object",
+      "required": true,
+      "citation": {
+        "file": "src/app.ts",
+        "start_line": 9,
+        "end_line": 9,
+        "snippet": "  products: ProductRepository;"
+      }
+    },
+    "orders": {
+      "schema_type": "object",
+      "required": true,
+      "citation": {
+        "file": "src/app.ts",
+        "start_line": 10,
+        "end_line": 10,
+        "snippet": "  orders: OrderService;"
+      }
+    }
+  }
+}
+```
+
+```bash
+nasca submit fragment.json --claim-id "$CLAIM_ID"
+```
+
+```text
+task: schema:AppDependencies
+claim id: claim-1438834-1797648753-1797648753176892615-0
+kind: schema
+target: AppDependencies
+proposed: 3
+kept: 3
+dropped: 0
+task status: done
+```
+
+`proposed = kept + dropped` is always accounted for. If anything had been
+dropped, the task would stay claimed under the same claim id so you could fix
+the citation and resubmit.
+
+Now do the same for a route:
+
+```bash
+nasca next --kind route --batch 1
+```
+
+```text
+claim id: claim-1438936-1797648760-1797648760387125442-0
+claimed tasks: 1
+lease expires: 2026-12-19T02:57:40Z
+  - route GET /products/:id (route:GET /products/:id)
+remaining: schema=8 route=8 requeue=0 total=16
+```
+
+The route task carries `route_span` and `handler_span`. This fragment answers it
+with an operation citation, a path parameter, and one status-only response;
+save it as `route.json`:
+
+```json
+{
+  "kind": "route",
+  "task_id": "route:GET /products/:id",
+  "method": "GET",
+  "path": "/products/:id",
+  "transport": "http",
+  "operation_citation": {
+    "file": "src/products/product.routes.ts",
+    "start_line": 14,
+    "end_line": 14,
+    "snippet": "  router.get(\"/:id\", (req, res) => {"
+  },
+  "handler_citation": {
+    "file": "src/products/product.routes.ts",
+    "start_line": 14,
+    "end_line": 14,
+    "snippet": "  router.get(\"/:id\", (req, res) => {"
+  },
+  "summary": "Get one product by id.",
+  "parameters": [
+    {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema_type": "string",
+      "citation": {
+        "file": "src/products/product.routes.ts",
+        "start_line": 15,
+        "end_line": 15,
+        "snippet": "    res.json(products.get(req.params.id));"
+      }
+    }
+  ],
+  "responses": {
+    "200": {
+      "citation": {
+        "file": "src/products/product.routes.ts",
+        "start_line": 15,
+        "end_line": 15,
+        "snippet": "    res.json(products.get(req.params.id));"
+      }
+    }
+  }
+}
+```
+
+```bash
+export CLAIM_ID=claim-1438936-1797648760-1797648760387125442-0   # your own id
+nasca submit route.json --claim-id "$CLAIM_ID"
+```
+
+```text
+task: route:GET /products/:id
+kind: route
+target: GET /products/:id
+proposed: 4
+kept: 4
+dropped: 0
+task status: done
+  semantic finding [status-code-mismatch] route:GET /products/:id /paths/GET ~1products~1:id/responses/200: status 200 is documented with no schema, media type, headers, or content note
+```
+
+The semantic finding is advice, not a rejection: the citation gate kept the
+four elements, and the finding becomes a requeue you can fix later.
+
+## 3:00 - Assemble, inspect, report, explain
+
+```bash
+nasca assemble --title "Demo Shop API"
+```
+
+```text
+openapi: /path/to/demo-shop-api/openapi.yaml
+evidence: /path/to/demo-shop-api/evidence.json
+paths: 1
+routes: 1
+schemas: 1
+evidence elements: 7
+```
+
+`assemble` is the only emitter. `openapi.yaml` contains the normalized path
+(the raw Express `:id` becomes an OpenAPI template):
+
+```yaml
+openapi: "3.1.0"
+info:
+  title: "Demo Shop API"
+  version: "0.1.0"
+paths:
+  "/products/{id}":
+    get:
+      summary: "Get one product by id."
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "OK"
+components:
+  schemas:
+    AppDependencies:
+      type: "object"
+      required:
+        - "orders"
+        - "products"
+      properties:
+        orders:
+          type: "object"
+        products:
+          type: "object"
+```
+
+`evidence.json` maps every canonical JSON Pointer to its grade and citation
+(trimmed; the response status is `cited` at this point and becomes
+`observed:1` after the probe below):
+
+```json
+{
+  "openapi": "3.1.0",
+  "format_version": "1.0",
+  "provenance": {
+    "commit": "657d83ba73e735e0abe7e417da1580fc66fd2e8f",
+    "nasca_version": "0.1.1"
+  },
+  "elements": {
+    "/components/schemas/AppDependencies": {
+      "evidence": "static",
+      "citation": { "file": "src/app.ts", "start_line": 8, "end_line": 11 }
+    },
+    "/paths/GET ~1products~1{id}": {
+      "evidence": "cited",
+      "citation": { "file": "src/products/product.routes.ts", "start_line": 14, "end_line": 14 }
+    },
+    "/paths/GET ~1products~1{id}/responses/200": {
+      "evidence": "cited",
+      "citation": { "file": "src/products/product.routes.ts", "start_line": 15, "end_line": 15 }
+    }
+  }
+}
+```
+
+`nasca report` is the workspace scorecard (reads `.nasca/state.db` only;
+`--json` gives the same data):
+
+```bash
+nasca report
+```
+
+```text
+schemas: total=9 done=1 pending=8 claimed=0 excluded=0 reachable=9 parked=0
+route coverage: total=9 done=1 pending=8 claimed=0 excluded=0
+drop rate: dropped=0 kept=7 proposed=7 (0 bp)
+evidence mix: total=7 static=3 cited=3 inferred=1 observed=0
+hygiene: requeue=1 pending=1 claimed=0 done=0 excluded=0 findings=1
+  by hygiene finding: status-code-mismatch=1
+...
+```
+
+There is no separate HTML report artifact in the current binary: the text
+report (or its `--json` form) is the report. The documentation site's
+[benchmark dashboard](./benchmarks/index.mdx) is the HTML rendering of the
+published benchmark reports.
+
+To trace one element back to its stored provenance:
+
+```bash
+nasca explain 'GET /products/:id'
+```
+
+```text
+target: GET /products/:id
+resolved: yes
+
+task: route:GET /products/:id (route) GET /products/:id
+  status: done
+  discovery adapter_static, transport http
+  verified: 2026-12-19T02:52:44Z by nasca 0.1.1 at commit 657d83ba73e735e0abe7e417da1580fc66fd2e8f (fresh)
+  kept elements: 4
+
+evidence:
+  /paths/GET ~1products~1:id [operation] cited (draft)
+    citation: src/products/product.routes.ts:14-14
+    |   router.get("/:id", (req, res) => {
+    verification: fresh
+  ...
+```
+
+Use the task spelling from `next` (`/products/:id`): `assemble` normalizes the
+emitted path to `/products/{id}`, but `explain` resolves the stored task key
+first today. If your binary predates `explain`, the same provenance is in
+`evidence.json` under the matching pointer.
+
+## 4:00 - Probe one endpoint, run Vimanam, watch a citation go stale
+
+Generate a probe-plan skeleton from the assembled spec:
+
+```bash
+nasca probe --plan-from-spec
+```
+
+```text
+probe plan: /path/to/demo-shop-api/nasca.probe.toml
+base url: http://127.0.0.1:8080
+steps: 1 (ready: 0, commented: 1)
+auth: no
+```
+
+Because `GET /products/:id` has a path parameter, the generated step is
+commented out until you supply a value. Start the app; the plan below seeds a
+product so the GET has something to return:
+
+```bash
+npm install
+# The seeded SKU is not idempotent: restart the server (or change the SKU)
+# before re-running the probe.
+PORT=18082 npx tsx src/server.ts     # another terminal; keep 18082 or change the plan's base_url too
+```
+
+Replace `nasca.probe.toml` with a two-step plan: create a product, save its id,
+then fetch it through the assembled route.
+
+```toml
+base_url = "http://127.0.0.1:18082"
+
+[[steps]]
+name = "seed-product"
+method = "POST"
+path = "/products"
+json = { sku = "WALK-001", name = "Walkthrough product", priceCents = 1999, stock = 5 }
+expect_status = [201]
+save = { product_id = "$.id" }
+
+[[steps]]
+name = "get-product"
+method = "GET"
+path = "/products/{{product_id}}"
+expect_status = [200]
+```
+
+```bash
+nasca probe --config nasca.probe.toml
+```
+
+```text
+base url: http://127.0.0.1:18082
+steps: 2
+  - seed-product: POST /products -> status 201 (matched)
+  - get-product: GET /products/{{product_id}} -> status 200 (matched)
+confirmed: 1
+mismatched: 7
+skipped: 1
+updates: applied=1 skipped=0
+requeues enqueued: 1
+```
+
+The `200` status was confirmed and upgraded to `observed:1`. The seven
+mismatches come from the live `Product` body, whose seven fields the minimal
+status-only draft does not document; they become a requeue instead of silently
+upgrading. The `POST` step is `skipped` for reconciliation because no stored
+route matches it, but it still ran and supplied `product_id`.
+
+Re-assemble to publish the upgraded grade (the sidecar on disk is only
+rewritten by `assemble`):
+
+```bash
+nasca assemble --title "Demo Shop API"
+grep -n -A3 observed evidence.json
+```
+
+```text
+52:      "evidence": "observed:1",
+53-      "citation": {
+54-        "file": "src/products/product.routes.ts",
+55-        "start_line": 15,
+```
+
+Vimanam provides structural hygiene. Selection is explicit `--vimanam PATH`,
+then `NASCA_VIMANAM_BIN`, then `vimanam` on `PATH`; capability is probed at
+runtime and `check` degrades cleanly when no compatible binary exists:
+
+```bash
+nasca check --vimanam /path/to/vimanam
+```
+
+```text
+vimanam: 2.7.1
+status: ready
+spec: /path/to/demo-shop-api/openapi.yaml
+file sha256: 69df98b32d806926c260b487f6d03608198925187d66b0a1a70cfe266b747ee8
+findings: 3
+  missing-response-schema: 1
+  status-code-mismatch: 1
+  unused-component-schema: 1
+requeues enqueued: 2
+```
+
+Finally, edit one source line and watch the citation gate notice:
+
+```bash
+sed -i 's/  products: ProductRepository;/  products: ProductRepository | null;/' src/app.ts
+nasca verify
+```
+
+```text
+checked elements: 7
+valid elements: 5
+stale citations: 2
+  schema:AppDependencies requestField /components/schemas/AppDependencies: snippetMismatch
+  schema:AppDependencies requestField /components/schemas/AppDependencies/properties/products: snippetMismatch
+observed resets: 0
+requeued tasks: schema:AppDependencies
+requeue tasks: requeue:AppDependencies
+```
+
+Restore the file:
+
+```bash
+git checkout -- src/app.ts
+```
+
+`assemble` re-verifies too: a stale element is dropped from the emitted spec
+and left as a requeue for the agent, never silently shipped.
+
+## 5:00 - Where to go next
+
+- [Quickstart](./quickstart.mdx) - the same pipeline on a tiny axum fixture,
+  with a focused schema fragment and the full flag surface.
+- [CLI and MCP reference](./cli-and-mcp.mdx) - every subcommand, JSON payload,
+  exit code, MCP tool, and workspace rule.
+- [Evidence and citations](./evidence-and-citations.mdx) - the
+  `DraftFragment` contract, citation gate rules, and drop accounting.
+- [Live probing](./probing.mdx) - probe plan grammar, variable capture,
+  reconciliation verdicts, and the localhost safety lock.
+- [Nasca + Vimanam workflow](./nasca-and-vimanam.mdx) - contract, surface
+  hygiene, skill tree, and breaking-change drift across history.
+- [Express benchmark](./benchmarks/express.mdx) - the full measured run on the
+  same repository, with discovery, drafting, and completeness numbers.
+- [Agent setup guides](./setup-guides.mdx) - connect `nasca mcp --repo .` to
+  Claude Code, Codex, Cursor, or OpenCode.
+- [Trust model](./trust-model.mdx) - exactly what a verified citation does and
+  does not guarantee.
+
+The artifacts from this run are downloadable:
+[openapi.yaml](https://vimanam.dev/nasca/walkthrough/openapi.yaml),
+[evidence.json](https://vimanam.dev/nasca/walkthrough/evidence.json), and
+[nasca.probe.toml](https://vimanam.dev/nasca/walkthrough/nasca.probe.toml).
+They are the three files you would commit or publish alongside the contract.

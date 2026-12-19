@@ -11,7 +11,9 @@ import InstallSwitcher from '../../components/InstallSwitcher.astro';
 This page walks a fresh checkout through the complete workflow:
 `init -> discover -> next -> submit -> assemble -> report`. The example uses a
 tiny Rust `axum` fixture whose `RunSummary` schema fragment is verified end to
-end, with every element citing a real `file:line` in the repository.
+end, with every element citing a real `file:line` in the repository. For the
+same pipeline on a real public repository, see the
+[five-minute walkthrough](./walkthrough.mdx).
 
 ## Install
 
@@ -345,6 +347,9 @@ configuration rules.
 
 ## Next steps
 
+- [Five-minute walkthrough](./walkthrough.mdx) — the same pipeline on a real
+  public Express repository, with probing, Vimanam hygiene, and a stale
+  citation.
 - [Nasca + Vimanam workflow](./nasca-and-vimanam.mdx) — the same contract
   through Vimanam surface hygiene, the agent skill tree, breaking-change
   drift, dated history, the accept file, and a CI gate.
