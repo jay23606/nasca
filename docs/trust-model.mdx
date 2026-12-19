@@ -235,6 +235,12 @@ The end-to-end behaviour is covered by
 and
 [`issue84_ambiguous_duplicate_snippet_relocation_fails_closed`](https://github.com/noemaforge/nasca/blob/main/tests/issue84.rs#L793).
 
+Stale claims and observed resets are exportable for code scanning with
+`nasca verify --sarif` (policy violations are included with `--policy`), and
+portable verification exports its own families with
+`nasca verify --spec ... --sarif`. See
+[SARIF export](./cli-and-mcp.mdx#sarif-export-issue-111).
+
 ### What re-verification does not check yet
 
 Issue #103 records a dependency set beyond each cited span, but only from what

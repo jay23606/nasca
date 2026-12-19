@@ -510,6 +510,12 @@ counts, `proposed = kept + dropped`, `rate` holds integer `numerator`,
 zero, never a floating-point NaN), plus sorted `by_element_kind` and
 `by_drop_reason` maps.
 
+The same findings are exportable for code scanning: `nasca report --sarif`
+emits drops (with their stored citations), type/semantic/path/hygiene
+findings, completeness gaps, stale citations, and policy violations as SARIF
+2.1.0 with stable rule ids and fingerprints. See
+[SARIF export](./cli-and-mcp.mdx#sarif-export-issue-111).
+
 ### Drop-heavy submissions stay claimed
 
 When `dropped > 0`, `submit` still stores the partial verified fragment and its

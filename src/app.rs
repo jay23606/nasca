@@ -82,6 +82,7 @@ use crate::path_parameters::{
     FINDING_DUPLICATE_PATH_TEMPLATE, FINDING_UNSUPPORTED_PATH_TEMPLATE, PathParameterIssue,
     check_path_parameters,
 };
+use crate::sarif::SarifFinding;
 pub use crate::semantic_checks::{
     Confidence, DeriveShape, FINDING_NULLABILITY_MISMATCH, FINDING_RENAME_MISMATCH,
     FINDING_REQUEST_RESPONSE_SWAP, FINDING_STATUS_CODE_MISMATCH, SemanticCheckKind,
@@ -4722,6 +4723,239 @@ impl App {
             probes,
         })
     }
+
+    /// Build the SARIF findings for the workspace report (issue #111).
+    ///
+    /// Read-only over `state.db`: unresolved citation-gate drops with their
+    /// recorded citation (retirement audit rows, drops on done tasks, and
+    /// pointers that are kept again are skipped), stored type mismatches and
+    /// semantic findings (located at the nearest kept evidence pointer,
+    /// falling back to the owning task's declaration span), path-template
+    /// findings, route exclusions (unresolved framework mounts included), open
+    /// hygiene requeues, and completeness rows classified `unknown`/`absent`.
+    /// Findings with no real citation carry no location; their message names
+    /// the pointer or target.
+    ///
+    /// Stale citations from re-verification and policy violations are added by
+    /// the CLI, which owns those reports ([`App::verify`] and
+    /// [`crate::policy`]).
+    pub fn sarif_findings(&self) -> Result<Vec<SarifFinding>, AppError> {
+        let store = self.require_store()?;
+        let tasks = store.list_tasks(None, None)?;
+        let drops = store.list_drops()?;
+        let fragments = store.list_verified_fragments()?;
+        let probe_runs = store.list_probe_runs()?;
+        let meta = store.get_meta()?;
+        let index = sarif_fragment_index(&fragments);
+        let citations = &index.citations;
+        let tasks_by_id: BTreeMap<&str, &Task> =
+            tasks.iter().map(|task| (task.id.as_str(), task)).collect();
+
+        let mut findings = Vec::new();
+        for drop in &drops {
+            // Audit rows and findings the workspace has since resolved are not
+            // active findings: `removed_since` is retirement audit (the report
+            // excludes it from the drop rate), a done task has been answered,
+            // and a pointer that is kept again has been corrected.
+            if drop.drop_reason == REASON_REMOVED_SINCE {
+                continue;
+            }
+            if tasks_by_id
+                .get(drop.task_id.as_str())
+                .is_some_and(|task| task.status == TaskStatus::Done)
+            {
+                continue;
+            }
+            if index
+                .kept_pointers
+                .get(&drop.task_id)
+                .is_some_and(|pointers| pointers.contains(&drop.pointer))
+            {
+                continue;
+            }
+            let citation: Option<Citation> =
+                serde_json::from_str(&drop.citation_json).unwrap_or(None);
+            findings.push(SarifFinding::from_drop(
+                &drop.task_id,
+                &drop.element_kind,
+                &drop.pointer,
+                &drop.drop_reason,
+                citation.as_ref(),
+            ));
+        }
+        for mismatch in stored_type_mismatches(store)? {
+            let task_id = format!("schema:{}", mismatch.schema);
+            let citation = pointer_citation(citations, &task_id, &mismatch.pointer).or_else(|| {
+                tasks_by_id
+                    .get(task_id.as_str())
+                    .and_then(|task| task_primary_citation(task))
+            });
+            findings.push(SarifFinding::from_type_mismatch(
+                &mismatch,
+                citation.as_ref(),
+            ));
+        }
+        for finding in self.stored_semantic_findings()? {
+            let citation =
+                pointer_citation(citations, &finding.task_id, &finding.pointer).or_else(|| {
+                    tasks_by_id
+                        .get(finding.task_id.as_str())
+                        .and_then(|task| task_primary_citation(task))
+                });
+            findings.push(SarifFinding::from_semantic(&finding, citation.as_ref()));
+        }
+        let mut path_findings = stored_path_findings(&fragments)?;
+        normalize_hygiene_findings(&mut path_findings);
+        for finding in &path_findings {
+            let citation =
+                pointer_citation(citations, &finding.task_id, &finding.pointer).or_else(|| {
+                    tasks_by_id
+                        .get(finding.task_id.as_str())
+                        .and_then(|task| task_primary_citation(task))
+                });
+            findings.push(SarifFinding::from_path_finding(finding, citation.as_ref()));
+        }
+        for task in &tasks {
+            if task.kind != TaskKind::Requeue {
+                continue;
+            }
+            if task.id.starts_with("exclude:") {
+                let reason = task_requeue_reason(task).unwrap_or_else(|| "unknown".to_owned());
+                findings.push(SarifFinding::from_exclusion(
+                    &task.id,
+                    &task.target_key,
+                    &reason,
+                ));
+                continue;
+            }
+            // Only open requeues are active findings; done/excluded rows are
+            // history that the workspace has already resolved.
+            if !matches!(task.status, TaskStatus::Pending | TaskStatus::Claimed) {
+                continue;
+            }
+            let Some(payload) = task_requeue_payload(task) else {
+                continue;
+            };
+            let Some(code) = payload.hygiene_finding.as_deref() else {
+                continue;
+            };
+            let citation = payload
+                .source_spans
+                .route_span
+                .clone()
+                .or_else(|| payload.source_spans.handler_span.clone())
+                .or_else(|| payload.source_spans.declaration_span.clone())
+                .or_else(|| {
+                    // The pointer belongs to the canonical target, not the
+                    // `requeue:` row that carries the payload.
+                    let pointer = payload.pointer.as_deref()?;
+                    let task_id = payload.canonical_task_id.as_deref().unwrap_or(&task.id);
+                    pointer_citation(citations, task_id, pointer)
+                })
+                .or_else(|| {
+                    payload
+                        .canonical_task_id
+                        .as_deref()
+                        .and_then(|id| tasks_by_id.get(id))
+                        .and_then(|task| task_primary_citation(task))
+                });
+            findings.push(SarifFinding::from_requeue_hygiene(
+                code,
+                &task.id,
+                &task.target_key,
+                payload.pointer.as_deref(),
+                citation.as_ref(),
+            ));
+        }
+        let completeness = derive_completeness(&tasks, &fragments, &probe_runs, meta.as_ref());
+        for row in &completeness.rows {
+            if !matches!(
+                row.status,
+                CompletenessStatus::Unknown | CompletenessStatus::Absent
+            ) {
+                continue;
+            }
+            let citation = row
+                .pointer
+                .as_deref()
+                .and_then(|pointer| pointer_citation(citations, &row.subject, pointer))
+                .or_else(|| {
+                    tasks_by_id
+                        .get(row.subject.as_str())
+                        .and_then(|task| task_primary_citation(task))
+                });
+            if let Some(finding) = SarifFinding::from_completeness_row(row, citation.as_ref()) {
+                findings.push(finding);
+            }
+        }
+        Ok(findings)
+    }
+}
+
+/// Stored fragment evidence indexed for SARIF location and resolution lookup.
+#[derive(Debug, Default)]
+struct SarifFragmentIndex {
+    /// Verified citation per task id and kept pointer.
+    citations: BTreeMap<String, BTreeMap<String, Citation>>,
+    /// Kept pointers per task id: a drop at one of these has been resolved.
+    kept_pointers: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Map every kept evidence pointer to its verified citation, per task id.
+fn sarif_fragment_index(fragments: &[VerifiedFragment]) -> SarifFragmentIndex {
+    let mut index = SarifFragmentIndex::default();
+    for row in fragments {
+        let Ok(evidence) = serde_json::from_str::<FragmentEvidence>(&row.evidence_json) else {
+            continue;
+        };
+        let pointers = index.kept_pointers.entry(row.task_id.clone()).or_default();
+        let entries = index.citations.entry(row.task_id.clone()).or_default();
+        for kept in evidence.kept {
+            pointers.insert(kept.pointer.clone());
+            if let Some(citation) = kept.citation {
+                entries.insert(kept.pointer, citation);
+            }
+        }
+    }
+    index
+}
+
+/// Citation of `pointer` (or its nearest kept ancestor) for `task_id`.
+fn pointer_citation(
+    index: &BTreeMap<String, BTreeMap<String, Citation>>,
+    task_id: &str,
+    pointer: &str,
+) -> Option<Citation> {
+    let entries = index.get(task_id)?;
+    if let Some(citation) = entries.get(pointer) {
+        return Some(citation.clone());
+    }
+    let mut candidate = pointer;
+    while let Some((parent, _)) = candidate.rsplit_once('/') {
+        if parent.is_empty() {
+            break;
+        }
+        if let Some(citation) = entries.get(parent) {
+            return Some(citation.clone());
+        }
+        candidate = parent;
+    }
+    None
+}
+
+/// Primary source citation recorded on a task's payload (route declaration,
+/// handler, or schema declaration), when present.
+fn task_primary_citation(task: &Task) -> Option<Citation> {
+    let payload = task
+        .payload_json
+        .as_deref()
+        .and_then(|raw| TaskPayload::from_json(raw).ok())?;
+    let spans = payload.source_spans();
+    spans
+        .route_span
+        .clone()
+        .or_else(|| spans.handler_span.clone())
+        .or_else(|| spans.declaration_span.clone())
 }
 
 fn stored_route_candidate(task: &Task) -> Option<Candidate> {

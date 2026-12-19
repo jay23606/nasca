@@ -257,6 +257,7 @@ nasca next --kind schema --batch 1   # prints a claim_id and self-contained sour
 nasca submit - --claim-id "$CLAIM_ID" < fragment.json
 nasca assemble                  # writes openapi.yaml + evidence.json
 nasca report                    # coverage, drop rate, evidence mix, hygiene, completeness, probes
+nasca report --sarif report.sarif    # SARIF 2.1.0 findings for GitHub code scanning
 nasca policy check --policy nasca.toml   # gate CI on thresholds + a recorded baseline
 nasca changes --from origin/main --to HEAD   # evidence-aware contract diff between two revisions
 ```
@@ -360,6 +361,28 @@ steps:
 (the action reads the markdown summary in that case), and even when the
 summary step cannot run.
 
+To surface findings in GitHub code scanning, write SARIF and upload it:
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+steps:
+  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  - uses: noemaforge/nasca@v0.3.0
+    id: nasca
+    with:
+      command: report
+      sarif: true
+  - uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+    with:
+      sarif_file: ${{ steps.nasca.outputs.sarif-file }}
+      category: nasca
+```
+
+`sarif: true` works with `verify`, `report`, `check`, and `policy`; the
+findings are covered by the SARIF export section of the CLI docs.
+
 Complete workflows live in [`examples/action/`](examples/action/) and the
 action's own CI job runs it against a demo fixture.
 
@@ -380,6 +403,7 @@ action's own CI job runs it against a demo fixture.
 | `vimanam` | `PATH` lookup | Vimanam binary for `check`/`changes`/`doctor` |
 | `allow-remote`, `confirm-remote` | `false` | Must be set together to probe a non-localhost host |
 | `json` | `true` | Pass `--json` and expose parsed outputs |
+| `sarif` | `false` | Write SARIF 2.1.0 for `verify`/`report`/`check`/`policy` and expose `sarif-file` |
 | `strict` | `false` | `--strict` for portable `verify` or `assemble` |
 | `fail-on-breaking` | `false` | Fail when `changes` reports breaking changes |
 | `comment` | `false` | Post the `changes` markdown as a PR comment |
@@ -403,13 +427,15 @@ action's own CI job runs it against a demo fixture.
 | `policy-passed` | `true`/`false` when a policy report ran |
 | `violations` | Policy violation count |
 | `findings` | Per-command finding count (stale citations, hygiene findings, contract changes, ...) |
+| `sarif-file` | SARIF 2.1.0 file written when `sarif` is true (absolute path) |
 | `spec`, `evidence` | Assembled or verified spec/evidence paths |
 | `nasca-version` | `nasca --version` output |
 
 Failures keep the CLI's exit code, so policy violations, strict stale
 citations, and breaking changes fail the step. Each run also writes a
-`$GITHUB_STEP_SUMMARY` table and `::error::`/`::warning::` annotations. SARIF
-upload is tracked in [#111](https://github.com/noemaforge/nasca/issues/111).
+`$GITHUB_STEP_SUMMARY` table and `::error::`/`::warning::` annotations. Set
+`sarif: true` to additionally write SARIF 2.1.0 for code scanning (see the
+upload example above).
 
 ## Downloadable example outputs
 

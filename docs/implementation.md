@@ -779,12 +779,12 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, refresh `claimed_at` with the task's lease, return counts + `task_status` + `lease_expires_at` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
 | Renew claim | `nasca renew --claim-id ID [--lease-secs N]` | `nasca_renew` (`claim_id`, `lease_secs`) | Refresh `claimed_at` for tasks still claimed under `ID`; optional `--lease-secs`/`lease_secs` (`1..=86400`) replaces the TTL; returns `task_ids`, `claimed_at`, `lease_ttl_secs`, `lease_expires_at`; fails with `claim_not_active` when none are claimed |
-| Verify citations | `nasca verify [--policy PATH [--baseline PATH]]`; portable: `nasca verify --spec PATH [--evidence PATH] [--strict]` | — | Workspace mode re-verifies stored kept elements (and their declared dependencies, issue #103) against the working tree without writing; reports stale citations (including `dependencyStale`), observed resets, and tasks that would be requeued (with `--policy`, evaluates the policy and exits `1` on violations). Portable mode (issue #110) checks an assembled `openapi.yaml` + `evidence.json` pair against the checkout with no `.nasca/state.db`: sidecar structure, spec↔evidence coverage, citations/spans/anchors, declared dependency files/spans, and provenance commit vs `HEAD`; `--strict` exits `1` on stale, missing/orphan evidence, or a commit mismatch |
+| Verify citations | `nasca verify [--policy PATH [--baseline PATH]] [--sarif [PATH]]`; portable: `nasca verify --spec PATH [--evidence PATH] [--strict] [--sarif [PATH]]` | — | Workspace mode re-verifies stored kept elements (and their declared dependencies, issue #103) against the working tree without writing; reports stale citations (including `dependencyStale`), observed resets, and tasks that would be requeued (with `--policy`, evaluates the policy and exits `1` on violations). Portable mode (issue #110) checks an assembled `openapi.yaml` + `evidence.json` pair against the checkout with no `.nasca/state.db`: sidecar structure, spec↔evidence coverage, citations/spans/anchors, declared dependency files/spans, and provenance commit vs `HEAD`; `--strict` exits `1` on stale, missing/orphan evidence, or a commit mismatch. `--sarif` (issue #111) also writes the findings as SARIF 2.1.0 |
 | Assemble spec | `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]` | `nasca_assemble` (`inline_evidence`, `strict`, `out`, `title`, `api_version`, `server` string-or-array, `force`) | Re-verify citations, drop/requeue stale elements by default (fail with `--strict`), skip/requeue routes with path-template or path-parameter findings (`path_findings`), refuse foreign `openapi.yaml`/`evidence.json` unless `--force`/`force`, emit OpenAPI 3.1.0 `openapi.yaml` + `evidence.json` with provenance and configured title/version/servers |
-| Hygiene check | `nasca check [--spec PATH] [--vimanam PATH]` | `nasca_check` | Run `vimanam surface`, ingest Contract v2 JSON, append local `type-mismatch` and path-template findings, enqueue `requeue` tasks |
+| Hygiene check | `nasca check [--spec PATH] [--vimanam PATH] [--sarif [PATH]]` | `nasca_check` | Run `vimanam surface`, ingest Contract v2 JSON, append local `type-mismatch` and path-template findings, enqueue `requeue` tasks; `--sarif` also writes the findings as SARIF 2.1.0 |
 | Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`; `nasca probe --plan-from-spec [--out PATH] [--force]` | `nasca_probe` (`config`, `allow_remote`, `confirm_remote`, `check_unauthenticated`, `timeout_secs`; or `plan_from_spec`, `out`, `force`) | Execute probe plan, persist `probe_runs`, upgrade kept `cited`/`static` → `observed(n)`, enqueue mismatches; `--plan-from-spec`/`plan_from_spec: true` instead generates a `nasca.probe.toml` skeleton from the assembled spec (mutually exclusive with plan execution; existing output fails with `output_exists` unless forced) |
-| Scorecard | `nasca report [--write-baseline [--policy PATH] [--baseline PATH]]` | `nasca_report` | Output route coverage, drop rate, evidence mix, dependency counts, hygiene, completeness & probe stats; `--write-baseline` records the policy baseline (issue #106) |
-| Policy gate | `nasca policy check [--policy PATH] [--baseline PATH]`, `nasca policy show [--policy PATH]`, `nasca policy baseline [--policy PATH] [--baseline PATH]` | — | Evaluate `[policy]` thresholds from `nasca.toml` (and the baseline) against the workspace; print stable violation reasons; exit `1` on violations (issue #106) |
+| Scorecard | `nasca report [--write-baseline [--policy PATH] [--baseline PATH]] [--sarif [PATH]]` | `nasca_report` | Output route coverage, drop rate, evidence mix, dependency counts, hygiene, completeness & probe stats; `--write-baseline` records the policy baseline (issue #106); `--sarif` also writes every finding as SARIF 2.1.0 (issue #111) |
+| Policy gate | `nasca policy check [--policy PATH] [--baseline PATH] [--sarif [PATH]]`, `nasca policy show [--policy PATH]`, `nasca policy baseline [--policy PATH] [--baseline PATH]` | — | Evaluate `[policy]` thresholds from `nasca.toml` (and the baseline) against the workspace; print stable violation reasons; exit `1` on violations (issue #106); `check --sarif` also writes the violations as SARIF 2.1.0 |
 | Explain provenance | `nasca explain <TARGET> [--kind KIND]` | `nasca_explain` (`target`, `kind`, `json`) | Explain one operation, schema, property, task, or drop from stored state: evidence grade + stored citation, declared dependencies with known/unknown status, source stage, probe runs, drops, findings, completeness, requeue chain |
 | Run bundled demo | `nasca demo [--keep]` | — | Offline end-to-end tutorial over an embedded axum fixture in a temporary workspace: real init/discover/next/submit/assemble/report/verify/explain with prerecorded typed drafts, two deliberately invalid drafts rejected with exact `DropReason`s, one loopback probe reaching `observed:N`, and a stale-citation report of the tasks assemble would requeue after a source edit; deterministic staged narration (`--json` for the structured report), workspace removed unless `--keep` |
 | Diagnose readiness | `nasca doctor [--vimanam PATH]` | — | Read-only checklist of git state, workspace schema/meta/pin/tasks, detected and unsupported adapters, Vimanam availability, probe plan + auth env names, assembled-output hashes, and the MCP config snippet; exits `1` only on hard failures |
@@ -1247,6 +1247,38 @@ revisions, joined to the evidence recorded for each element:
 - **Zero auth / Origin-guard surface:** Local stdio pipes cannot be hit by cross-origin browser requests.
 - **Universal Nexus support:** Works out-of-the-box with `nexus claude`, `nexus codex`, and `nexus opencode`.
 - **Future HTTP:** Because handlers live in `App` and `rmcp` separates service handlers from transports, adding `nasca mcp --http 127.0.0.1:<port>` later is a pure transport swap.
+
+### SARIF export (issue #111)
+
+`--sarif [PATH]` (`PATH` defaults to `-`, stdout) on `report`, `verify`,
+`check`, and `policy check` serializes findings as SARIF 2.1.0 for GitHub code
+scanning and SARIF-aware editors. `src/sarif.rs` owns the document shape
+(`$schema`, `version`, one `runs[]` entry with `tool.driver { name: "nasca",
+informationUri, version, rules[] }` and `results[]`), a stable rule catalogue
+(one rule per finding kind, `nasca/<family>/<kind>`), deterministic ordering
+(rules by id, results by `(ruleId, file, line, pointer, taskId, message)`), and
+partial fingerprints (SHA-256 of
+`ruleId|taskId|targetKey|pointer|file|startLine|endLine|identity`). `App::sarif_findings`
+gathers report-level findings read-only from `state.db`: unresolved drops with
+their stored citation (drops on done tasks, drops whose pointer is kept again,
+and `removed_since` retirement audit rows are skipped), stored type mismatches
+and semantic findings (located through the fragment's kept-evidence pointer
+index, falling back to the owning task's recorded span), path-template
+findings, route exclusions (including unresolved mounts), open hygiene
+requeues (only `pending`/`claimed`), and `unknown`/`absent` completeness rows;
+the CLI adds verification stale claims/resets, policy violations, and (for
+portable verification) a provenance-mismatch result. Locations are emitted
+only for real citations as repo-relative `artifactLocation.uri` with
+`uriBaseId: "%SRCROOT%"` and 1-based regions; findings without a citation
+carry no location and name the pointer or target in the message, and a
+citation path that is absolute or contains `.`/`..` is rejected during
+portable sidecar validation and never becomes an artifact location.
+`--sarif -` owns stdout (rejected with `--json` before the command runs); a
+SARIF file leaves the ordinary report on stdout. With
+`--write-baseline`, policy results use the pre-run baseline because the
+baseline is written after the export. There is no MCP tool for export; the
+GitHub Action (`sarif: true`, `sarif-file` output) writes the file for
+`github/codeql-action/upload-sarif`.
 
 ---
 

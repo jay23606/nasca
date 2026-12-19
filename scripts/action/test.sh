@@ -277,6 +277,39 @@ end_case
 expect_in "$case_dir/summary" "| Route coverage | 2/2 |"
 expect_in "$case_dir/summary" "| Drop rate | 12.5% |"
 
+# 11b. SARIF export writes a valid SARIF 2.1.0 file and exposes sarif-file.
+begin_case report-sarif 0
+run_action INPUT_COMMAND=report INPUT_SARIF=true
+end_case
+expect_in "$case_dir/outputs" "sarif-file="
+sarif_path="$(sed -n 's/^sarif-file=//p' "$case_dir/outputs" | tail -n1)"
+expect_file "$sarif_path"
+if ! python3 - "$sarif_path" <<'SARIF_PY'
+import json
+import sys
+
+document = json.load(open(sys.argv[1], encoding="utf-8"))
+assert document["version"] == "2.1.0", document.get("version")
+run = document["runs"][0]
+assert run["tool"]["driver"]["name"] == "nasca"
+assert run["tool"]["driver"]["rules"], "rules present"
+for result in run["results"]:
+    assert result["ruleId"].startswith("nasca/")
+    assert result["message"]["text"]
+    assert result["partialFingerprints"]["nascaFinding/v1"]
+SARIF_PY
+then
+  failures=$((failures + 1))
+  echo "FAIL $case_name: SARIF export failed its structural assertions" >&2
+fi
+expect_in "$case_dir/summary" "| SARIF |"
+
+# 11c. sarif is rejected for commands that produce no findings document.
+begin_case sarif-unsupported 2
+run_action INPUT_COMMAND=doctor INPUT_SARIF=true
+end_case
+expect_in "$case_dir/stderr" "sarif: not supported"
+
 # 11. explain resolves a route target.
 begin_case explain 0
 run_action INPUT_COMMAND=explain INPUT_TARGET='GET /users/{id}'

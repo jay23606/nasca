@@ -14,15 +14,16 @@
 //! - `nasca next [--kind schema|route|requeue] [--batch N] [--lease-secs N]`
 //! - `nasca submit <FILE|-> --claim-id ID`
 //! - `nasca renew --claim-id ID [--lease-secs N]`
-//! - `nasca verify [--policy PATH [--baseline PATH]]`
-//! - `nasca verify --spec PATH [--evidence PATH] [--strict]` (portable
+//! - `nasca verify [--policy PATH [--baseline PATH]] [--sarif [PATH]]`
+//! - `nasca verify --spec PATH [--evidence PATH] [--strict] [--sarif [PATH]]` (portable
 //!   verification of an assembled pair without a workspace)
 //! - `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]`
-//! - `nasca check [--spec PATH] [--vimanam PATH]`
+//! - `nasca check [--spec PATH] [--vimanam PATH] [--sarif [PATH]]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
-//! - `nasca report [--write-baseline] [--policy PATH] [--baseline PATH]`
+//! - `nasca report [--write-baseline] [--policy PATH] [--baseline PATH] [--sarif [PATH]]`
 //! - `nasca policy check|show|baseline` (`check`/`baseline` take
-//!   `[--policy PATH] [--baseline PATH]`; `show` takes `[--policy PATH]`)
+//!   `[--policy PATH] [--baseline PATH]`; `check` also takes `[--sarif [PATH]]`;
+//!   `show` takes `[--policy PATH]`)
 //! - `nasca explain <TARGET> [--kind KIND]`
 //! - `nasca demo [--keep]`
 //! - `nasca doctor [--vimanam PATH]`
@@ -85,6 +86,7 @@ use crate::io::vimanam::VimanamOptions;
 use crate::policy::{
     Baseline, BaselineState, PolicyConfig, PolicyError, PolicyMetrics, PolicyReport, git_head,
 };
+use crate::sarif::{SarifFinding, SarifLog};
 
 /// Top-level `nasca` command line.
 #[derive(Debug, Parser)]
@@ -387,6 +389,18 @@ pub struct VerifyArgs {
     /// (without it these are only reported).
     #[arg(long = "strict", requires = "spec")]
     pub strict: bool,
+
+    /// Write the findings as SARIF 2.1.0 to PATH (`-` = stdout, which
+    /// suppresses the ordinary report on stdout). Stale citations become
+    /// `nasca/stale/*` results, portable coverage problems
+    /// `nasca/standalone/*`, and `--policy` violations `nasca/policy/*`.
+    #[arg(
+        long = "sarif",
+        value_name = "PATH",
+        num_args = 0..=1,
+        default_missing_value = "-"
+    )]
+    pub sarif: Option<PathBuf>,
 }
 
 /// Arguments for `nasca assemble`.
@@ -443,6 +457,16 @@ pub struct CheckArgs {
     /// (see `nasca mcp --vimanam-bin`).
     #[arg(long = "vimanam", value_name = "PATH")]
     pub vimanam: Option<PathBuf>,
+
+    /// Write the hygiene findings as SARIF 2.1.0 to PATH (`-` = stdout,
+    /// which suppresses the ordinary report on stdout).
+    #[arg(
+        long = "sarif",
+        value_name = "PATH",
+        num_args = 0..=1,
+        default_missing_value = "-"
+    )]
+    pub sarif: Option<PathBuf>,
 }
 
 /// Route transport accepted by `nasca register-route --transport`.
@@ -555,6 +579,20 @@ pub struct ReportArgs {
     /// Baseline output path override (requires --write-baseline).
     #[arg(long = "baseline", value_name = "PATH", requires = "write_baseline")]
     pub baseline: Option<PathBuf>,
+
+    /// Write all findings as SARIF 2.1.0 to PATH (`-` = stdout, which
+    /// suppresses the ordinary report on stdout). The export is read-only and
+    /// additionally re-verifies citations and evaluates the effective policy
+    /// (`nasca.toml`, or `--policy` with `--write-baseline`). With
+    /// `--write-baseline`, policy results use the baseline as it was before
+    /// this run: the baseline is written after the export.
+    #[arg(
+        long = "sarif",
+        value_name = "PATH",
+        num_args = 0..=1,
+        default_missing_value = "-"
+    )]
+    pub sarif: Option<PathBuf>,
 }
 
 /// Arguments for `nasca policy <check|show|baseline>`.
@@ -586,6 +624,16 @@ pub struct PolicyCheckArgs {
     /// Override the baseline path from the policy.
     #[arg(long = "baseline", value_name = "PATH")]
     pub baseline: Option<PathBuf>,
+
+    /// Write the policy violations as SARIF 2.1.0 to PATH (`-` = stdout,
+    /// which suppresses the ordinary report on stdout).
+    #[arg(
+        long = "sarif",
+        value_name = "PATH",
+        num_args = 0..=1,
+        default_missing_value = "-"
+    )]
+    pub sarif: Option<PathBuf>,
 }
 
 /// Arguments for `nasca policy show`.
@@ -987,6 +1035,8 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
         }
         Command::Verify(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
+            validate_sarif_stdout(args.sarif.as_deref(), json)?;
+            let sarif_stdout = sarif_writes_stdout(args.sarif.as_deref());
             if let Some(spec) = &args.spec {
                 let evidence = args
                     .evidence
@@ -995,14 +1045,20 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 let report = crate::standalone::run(&crate::standalone::StandaloneOptions {
                     spec: spec.clone(),
                     evidence,
-                    repo,
+                    repo: repo.clone(),
                     strict: args.strict,
                 })
                 .map_err(|err| CliError::new("standalone_verify_error", err.to_string()))?;
-                if json {
-                    print_json(&report)?;
-                } else {
-                    print_standalone_human(&report)?;
+                if !sarif_stdout {
+                    if json {
+                        print_json(&report)?;
+                    } else {
+                        print_standalone_human(&report)?;
+                    }
+                }
+                if let Some(path) = &args.sarif {
+                    let findings = SarifFinding::all_from_standalone(&report);
+                    write_sarif(&findings, &repo, path, json)?;
                 }
                 return Ok(report.exit_code);
             }
@@ -1016,10 +1072,32 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     let metrics = PolicyMetrics::from_report(&report, verify.stale.len());
                     let policy_report =
                         evaluate_policy(&repo, &policy, args.baseline.as_deref(), metrics)?;
-                    if json {
-                        print_json(&policy_report)?;
-                    } else {
-                        print_policy_human(&policy_report, &path)?;
+                    if !sarif_stdout {
+                        if json {
+                            print_json(&policy_report)?;
+                        } else {
+                            print_policy_human(&policy_report, &path)?;
+                        }
+                    }
+                    if let Some(sarif) = &args.sarif {
+                        let mut findings: Vec<SarifFinding> = verify
+                            .stale
+                            .iter()
+                            .map(|stale| SarifFinding::from_stale(stale, false))
+                            .collect();
+                        findings.extend(
+                            verify
+                                .observed_resets
+                                .iter()
+                                .map(SarifFinding::from_observed_reset),
+                        );
+                        findings.extend(
+                            policy_report
+                                .violations
+                                .iter()
+                                .map(SarifFinding::from_policy_violation),
+                        );
+                        write_sarif(&findings, &repo, sarif, json)?;
                     }
                     if !policy_report.passed {
                         return Ok(1);
@@ -1027,10 +1105,26 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 }
                 None => {
                     let result = run_verify(&repo)?;
-                    if json {
-                        print_json(&result)?;
-                    } else {
-                        print_verify_human(&result)?;
+                    if !sarif_stdout {
+                        if json {
+                            print_json(&result)?;
+                        } else {
+                            print_verify_human(&result)?;
+                        }
+                    }
+                    if let Some(sarif) = &args.sarif {
+                        let mut findings: Vec<SarifFinding> = result
+                            .stale
+                            .iter()
+                            .map(|stale| SarifFinding::from_stale(stale, false))
+                            .collect();
+                        findings.extend(
+                            result
+                                .observed_resets
+                                .iter()
+                                .map(SarifFinding::from_observed_reset),
+                        );
+                        write_sarif(&findings, &repo, sarif, json)?;
                     }
                 }
             }
@@ -1046,6 +1140,7 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
         }
         Command::Check(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
+            validate_sarif_stdout(args.sarif.as_deref(), json)?;
             let mut options = VimanamOptions::default();
             if let Some(spec) = args.spec {
                 options = options.with_spec(spec);
@@ -1053,11 +1148,23 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
             if let Some(vimanam) = args.vimanam {
                 options = options.with_binary(vimanam);
             }
-            let result = run_check(&repo, &options)?;
-            if json {
-                print_json(&result)?;
-            } else {
-                print_check_human(&result)?;
+            let app = App::open(&repo)?;
+            let result = app.check(&options)?;
+            let sarif_stdout = sarif_writes_stdout(args.sarif.as_deref());
+            if !sarif_stdout {
+                if json {
+                    print_json(&result)?;
+                } else {
+                    print_check_human(&result)?;
+                }
+            }
+            if let Some(sarif) = &args.sarif {
+                let findings: Vec<SarifFinding> = result
+                    .findings
+                    .iter()
+                    .map(|finding| SarifFinding::from_hygiene_finding(finding, None))
+                    .collect();
+                write_sarif(&findings, &repo, sarif, json)?;
             }
         }
         Command::RegisterRoute(args) => {
@@ -1072,18 +1179,62 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
         }
         Command::Report(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
+            validate_sarif_stdout(args.sarif.as_deref(), json)?;
             let app = App::open(&repo)?;
             let report = app.report()?;
-            if json {
-                print_json(&report)?;
+            let sarif_stdout = sarif_writes_stdout(args.sarif.as_deref());
+            if !sarif_stdout {
+                if json {
+                    print_json(&report)?;
+                } else {
+                    print_report_human(&report)?;
+                }
+            }
+            let verify = if args.sarif.is_some() || args.write_baseline {
+                Some(app.verify()?)
             } else {
-                print_report_human(&report)?;
+                None
+            };
+            if let Some(sarif) = &args.sarif {
+                let verify = verify
+                    .as_ref()
+                    .ok_or_else(|| CliError::new("internal_error", "verify result missing"))?;
+                let mut findings = app.sarif_findings()?;
+                findings.extend(
+                    verify
+                        .stale
+                        .iter()
+                        .map(|stale| SarifFinding::from_stale(stale, false)),
+                );
+                findings.extend(
+                    verify
+                        .observed_resets
+                        .iter()
+                        .map(SarifFinding::from_observed_reset),
+                );
+                // The default policy is empty when nasca.toml is absent, so
+                // this is read-only in every workspace and adds violations
+                // only when a policy is configured (issue #111).
+                let (policy, _) = PolicyConfig::load_optional(&repo, args.policy.as_deref())
+                    .map_err(policy_cli_error)?;
+                let metrics = PolicyMetrics::from_report(&report, verify.stale.len());
+                let policy_report =
+                    evaluate_policy(&repo, &policy, args.baseline.as_deref(), metrics)?;
+                findings.extend(
+                    policy_report
+                        .violations
+                        .iter()
+                        .map(SarifFinding::from_policy_violation),
+                );
+                write_sarif(&findings, &repo, sarif, json)?;
             }
             if args.write_baseline {
                 let (policy, _) = PolicyConfig::load_optional(&repo, args.policy.as_deref())
                     .map_err(policy_cli_error)?;
-                let verify = app.verify()?;
-                let metrics = PolicyMetrics::from_report(&report, verify.stale.len());
+                let metrics = PolicyMetrics::from_report(
+                    &report,
+                    verify.as_ref().map_or(0, |verify| verify.stale.len()),
+                );
                 let location = policy.baseline_location(&repo, args.baseline.as_deref());
                 let baseline = Baseline::new(
                     git_head(app.repo_root().unwrap_or(&repo)),
@@ -1092,7 +1243,7 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     metrics,
                 );
                 baseline.write(&location.path).map_err(policy_cli_error)?;
-                if !json {
+                if !json && !sarif_stdout {
                     write_stdout(&format!("baseline written: {}\n", location.path.display()))?;
                 }
             }
@@ -1100,12 +1251,24 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
         Command::Policy(args) => match args.command {
             PolicyCommand::Check(args) => {
                 let repo = resolve_repo(global_repo.as_deref(), None);
+                validate_sarif_stdout(args.sarif.as_deref(), json)?;
                 let (report, path) =
                     run_policy_check(&repo, args.policy.as_deref(), args.baseline.as_deref())?;
-                if json {
-                    print_json(&report)?;
-                } else {
-                    print_policy_human(&report, &path)?;
+                let sarif_stdout = sarif_writes_stdout(args.sarif.as_deref());
+                if !sarif_stdout {
+                    if json {
+                        print_json(&report)?;
+                    } else {
+                        print_policy_human(&report, &path)?;
+                    }
+                }
+                if let Some(sarif) = &args.sarif {
+                    let findings: Vec<SarifFinding> = report
+                        .violations
+                        .iter()
+                        .map(SarifFinding::from_policy_violation)
+                        .collect();
+                    write_sarif(&findings, &repo, sarif, json)?;
                 }
                 if !report.passed {
                     return Ok(1);
@@ -1364,11 +1527,6 @@ fn run_assemble(repo: &Path, args: &AssembleArgs) -> Result<crate::app::Assemble
     })?)
 }
 
-fn run_check(repo: &Path, options: &VimanamOptions) -> Result<CheckResult, CliError> {
-    let app = App::open(repo)?;
-    Ok(app.check(options)?)
-}
-
 fn run_register_route(
     repo: &Path,
     input: &RegisterRouteInput,
@@ -1481,6 +1639,53 @@ fn run_completions(shell: Shell) -> Result<(), CliError> {
         Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         other => other.map_err(CliError::from),
     }
+}
+
+/// Whether `--sarif` writes to stdout (`--sarif` or `--sarif -`).
+fn sarif_writes_stdout(path: Option<&Path>) -> bool {
+    path == Some(Path::new("-"))
+}
+
+/// Reject `--sarif -` combined with `--json`: both would own stdout.
+fn validate_sarif_stdout(path: Option<&Path>, json: bool) -> Result<(), CliError> {
+    if sarif_writes_stdout(path) && json {
+        return Err(CliError::new(
+            "invalid_arguments",
+            "--json and --sarif - both write to stdout; pass a SARIF file path instead",
+        ));
+    }
+    Ok(())
+}
+
+/// Serialize findings as SARIF 2.1.0 and write them to `path` (`-` = stdout).
+///
+/// Relative paths resolve against the repository root.
+fn write_sarif(
+    findings: &[SarifFinding],
+    repo: &Path,
+    path: &Path,
+    json: bool,
+) -> Result<(), CliError> {
+    validate_sarif_stdout(Some(path), json)?;
+    let log = SarifLog::from_findings(findings, env!("CARGO_PKG_VERSION"));
+    let rendered = log.to_json_pretty()?;
+    if path == Path::new("-") {
+        return write_stdout(&rendered);
+    }
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        repo.join(path)
+    };
+    if let Some(parent) = resolved.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&resolved, rendered).map_err(|err| {
+        CliError::new(
+            "io_error",
+            format!("failed to write {}: {err}", resolved.display()),
+        )
+    })
 }
 
 /// Read the submitted fragment JSON from `file`, or stdin when `file` is `-`.

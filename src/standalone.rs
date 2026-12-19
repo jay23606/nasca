@@ -902,6 +902,21 @@ fn validate_citation(
         )),
         None => errors.push(format!("elements[{pointer:?}].citation.file is required")),
     }
+    if let Some(file) = file.filter(|file| !file.is_empty()) {
+        // Mirror the dependency-path check: a citation is resolved under the
+        // checkout, so an absolute or traversing path would escape it (and
+        // would become an absolute/escaping SARIF artifactLocation).
+        let path = Path::new(file);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            errors.push(format!(
+                "elements[{pointer:?}].citation.file {file:?} must be a relative path without parent traversal"
+            ));
+        }
+    }
     let start = object.get("start_line").and_then(serde_json::Value::as_u64);
     let end = object.get("end_line").and_then(serde_json::Value::as_u64);
     match start {
@@ -1846,5 +1861,35 @@ x-static-fallback:
             element_from_pointer("/components/schemas/Run/description").expect("description");
         assert_eq!(description.label, "description");
         assert_eq!(description.target, None);
+    }
+
+    #[test]
+    fn citation_file_must_be_relative_without_traversal() {
+        for file in [
+            "/etc/passwd",
+            "../secret.rs",
+            "src/../../x.rs",
+            "./src/lib.rs",
+        ] {
+            let value = serde_json::json!({
+                "file": file,
+                "start_line": 1,
+                "end_line": 1
+            });
+            let errors = validate_citation("/paths/~1x/get", &value)
+                .expect_err("non-relative citation file is rejected");
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("relative path without parent traversal")),
+                "{file}: {errors:?}"
+            );
+        }
+        let value = serde_json::json!({
+            "file": "src/lib.rs",
+            "start_line": 1,
+            "end_line": 1
+        });
+        assert!(validate_citation("/paths/~1x/get", &value).is_ok());
     }
 }

@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- SARIF 2.1.0 export (issue #111): `nasca report|verify|check --sarif [PATH]`
+  and `nasca policy check --sarif [PATH]` serialize findings for GitHub code
+  scanning and SARIF-aware editors (`PATH` defaults to stdout). Results carry
+  stable rule ids (`nasca/drop/<reason>`, `nasca/stale/<reason>`,
+  `nasca/type-mismatch`, `nasca/semantic/<kind>`, `nasca/path/<kind>`,
+  `nasca/policy/<rule>`, `nasca/hygiene/<kind>`, `nasca/exclusion/<reason>`,
+  `nasca/completeness/<status>`, `nasca/standalone/<kind>`), repo-relative
+  locations under `%SRCROOT%` only for real citations, and
+  `partialFingerprints.nascaFinding/v1` (SHA-256 of the canonical finding
+  identity). Only unresolved findings are exported: drops on done tasks,
+  drops whose pointer is kept again, `removed_since` audit rows, and closed
+  requeues are skipped. Portable verification also reports a
+  `nasca/standalone/provenance-mismatch` result, and citation paths that are
+  absolute or traverse (`..`) are rejected by sidecar validation and never
+  become artifact locations. Rules and results are deterministically ordered,
+  and the output validates against the vendored official SARIF 2.1.0 schema.
+  The GitHub Action gained `sarif: true` and a `sarif-file` output for
+  `github/codeql-action/upload-sarif`.
+
 - Dependency evidence beyond the cited span (issue #103): every kept element
   records an optional `depends_on` set (`type_definition`, `helper`, `impl`,
   `schema_ref`, `module`) plus a `known`/`unknown` derivation status, derived at

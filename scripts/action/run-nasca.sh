@@ -87,6 +87,8 @@ json_mode=false
 is_true "${INPUT_JSON:-true}" && json_mode=true
 strict=false
 is_true "${INPUT_STRICT:-false}" && strict=true
+sarif=false
+is_true "${INPUT_SARIF:-false}" && sarif=true
 
 sub=("$cmd")
 args=()
@@ -170,6 +172,20 @@ case "$cmd" in
     ;;
 esac
 
+# SARIF is supported where findings exist: verify (stale/policy), report
+# (drops, type/semantic/path/hygiene/completeness/stale/policy), check
+# (hygiene), and policy check (violations). The file is written to the
+# output directory so upload-sarif can consume it through `sarif-file`.
+sarif_file=""
+if $sarif; then
+  case "$cmd" in
+    verify | report | check | policy) ;;
+    *) fail "sarif: not supported for command '$cmd' (expected verify, report, check or policy)" ;;
+  esac
+  sarif_file="${outdir}/nasca-${cmd}.sarif"
+  args+=(--sarif "$sarif_file")
+fi
+
 comment=false
 is_true "${INPUT_COMMENT:-false}" && comment=true
 if $comment && [ "$cmd" != "changes" ]; then
@@ -237,6 +253,7 @@ if command -v python3 >/dev/null 2>&1; then
     NASCA_OUTDIR="$outdir" \
     NASCA_FAIL_ON_BREAKING="$fail_on_breaking" \
     NASCA_VERSION="$version" \
+    NASCA_SARIF="$sarif_file" \
     python3 "${script_dir}/summarize.py" || true
   if [ -f "${outdir}/.action-fail" ]; then
     reason="$(cat "${outdir}/.action-fail")"
@@ -269,6 +286,9 @@ append_output "exit-code" "$code"
 append_output "command" "$cmd"
 append_output "nasca-version" "$version"
 append_output "report" "$out_file"
+if [ -n "$sarif_file" ] && [ -f "$sarif_file" ]; then
+  append_output "sarif-file" "$sarif_file"
+fi
 if [ "$cmd" = "changes" ] && $comment; then
   append_output "markdown" "$out_file"
 fi

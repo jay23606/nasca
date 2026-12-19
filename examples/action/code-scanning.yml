@@ -1,0 +1,38 @@
+# Export Nasca findings as SARIF and upload them to GitHub code scanning.
+# Findings appear inline on the pull request diff (drops, type/semantic
+# findings, path findings, hygiene, completeness, stale citations, and policy
+# violations).
+# Copy into the consuming repo at .github/workflows/nasca-code-scanning.yml.
+name: Nasca code scanning
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  sarif:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # `report` exports the workspace findings (and re-verifies citations and
+      # evaluates nasca.toml when present). Use `command: verify` or
+      # `command: policy` for stale citations or policy violations only.
+      - uses: noemaforge/nasca@v0.3.0
+        id: nasca
+        with:
+          version: v0.3.0
+          command: report
+          sarif: true
+
+      - uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          sarif_file: ${{ steps.nasca.outputs.sarif-file }}
+          category: nasca

@@ -66,6 +66,10 @@ inputs:
     description: "Pass --json and expose the parsed report as outputs"
     required: false
     default: "true"
+  sarif:
+    description: "Write SARIF 2.1.0 findings for verify/report/check/policy and expose `sarif-file` (for github/codeql-action/upload-sarif)"
+    required: false
+    default: "false"
   strict:
     description: "Pass --strict to verify (portable) or assemble"
     required: false
@@ -133,6 +137,9 @@ outputs:
   findings:
     description: "Finding count for the command (stale citations, hygiene findings, contract changes, ...)"
     value: ${{ steps.run.outputs.findings }}
+  sarif-file:
+    description: "SARIF 2.1.0 file written when the `sarif` input is true (upload with github/codeql-action/upload-sarif)"
+    value: ${{ steps.run.outputs.sarif-file }}
   spec:
     description: "Assembled or verified OpenAPI spec path (assemble/portable verify)"
     value: ${{ steps.run.outputs.spec }}
@@ -178,6 +185,7 @@ runs:
         INPUT_ALLOW_REMOTE: ${{ inputs.allow-remote }}
         INPUT_CONFIRM_REMOTE: ${{ inputs.confirm-remote }}
         INPUT_JSON: ${{ inputs.json }}
+        INPUT_SARIF: ${{ inputs.sarif }}
         INPUT_STRICT: ${{ inputs.strict }}
         INPUT_FAIL_ON_BREAKING: ${{ inputs.fail-on-breaking }}
         INPUT_COMMENT: ${{ inputs.comment }}

@@ -740,7 +740,7 @@ lease expires: 2026-12-17T04:09:00Z
 }
 ```
 
-### `nasca verify [--policy PATH [--baseline PATH]]`
+### `nasca verify [--policy PATH [--baseline PATH]] [--sarif [PATH]]`
 
 Re-verify every stored kept element against the working tree without writing
 any store rows, drops, requeues, or output files.
@@ -828,7 +828,7 @@ workspace report, and exits `1` when the policy fails. `--baseline PATH`
 overrides the baseline configured in the policy. Without `--policy`, verify
 remains a read-only report and exits `0` even when citations are stale.
 
-#### Portable verification: `nasca verify --spec PATH [--evidence PATH] [--strict]`
+#### Portable verification: `nasca verify --spec PATH [--evidence PATH] [--strict] [--sarif [PATH]]`
 
 Re-checks an assembled `openapi.yaml` + `evidence.json` pair against the
 checkout **without opening `.nasca/state.db`** (issue #110). `--evidence`
@@ -1105,7 +1105,7 @@ Fields: `task_id`, uppercase `method`, `path`, `transport`,
 `discovery_source` (always `agent_registered`), and `status` (always
 `pending` on success).
 
-### `nasca report [--write-baseline [--policy PATH] [--baseline PATH]]`
+### `nasca report [--write-baseline [--policy PATH] [--baseline PATH]] [--sarif [PATH]]`
 
 Print the deterministic workspace scorecard from `.nasca/state.db`. With no
 flags it reads the store only. `--write-baseline` (issue #106) additionally
@@ -1555,7 +1555,7 @@ unless absolute.
 
 | Subcommand | Flags |
 | --- | --- |
-| `nasca policy check` | `--policy PATH`, `--baseline PATH` |
+| `nasca policy check` | `--policy PATH`, `--baseline PATH`, `--sarif [PATH]` |
 | `nasca policy show` | `--policy PATH` |
 | `nasca policy baseline` | `--policy PATH`, `--baseline PATH` |
 
@@ -2152,7 +2152,7 @@ nullable `status`, `status_matched`, `expected_status`,
 `error`), `confirmed`, `mismatched`, `skipped`, `updates_applied`,
 `updates_skipped`, `requeues_enqueued`, and `base_url`.
 
-### `nasca check [--spec PATH] [--vimanam PATH]`
+### `nasca check [--spec PATH] [--vimanam PATH] [--sarif [PATH]]`
 
 Run the configured external Vimanam `surface` hygiene check and enqueue
 requeue tasks for findings.
@@ -2281,6 +2281,114 @@ Redirect it to the file your shell
 loads; see
 [Shell completions](./installation.mdx#shell-completions) for per-shell
 instructions. Release archives do not bundle completion files.
+
+## SARIF export (issue #111)
+
+`--sarif [PATH]` turns a findings command into a [SARIF
+2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html) export
+for GitHub code scanning and SARIF-aware editors. `PATH` defaults to `-`
+(stdout); relative paths resolve against the repository root.
+
+```bash
+nasca report --sarif report.sarif        # every workspace finding
+nasca verify --sarif -                  # stale citations
+nasca verify --policy nasca.toml --sarif verify.sarif   # stale + policy
+nasca verify --spec openapi.yaml --evidence evidence.json --strict --sarif portable.sarif
+nasca check --sarif check.sarif          # hygiene findings
+nasca policy check --sarif policy.sarif  # policy violations
+```
+
+When `PATH` is a file the ordinary report is still printed on stdout
+(including with `--json`); `--sarif -` writes only the SARIF document, and
+combining it with `--json` is rejected as `invalid_arguments` before the
+command runs. With `report --sarif --write-baseline`, policy results use the
+baseline as it was before the run: the baseline is written after the export.
+
+| Command | Result families |
+| --- | --- |
+| `report --sarif` | `nasca/drop/*`, `nasca/type-mismatch`, `nasca/semantic/*`, `nasca/path/*`, `nasca/hygiene/*`, `nasca/exclusion/*` (unresolved mounts included), `nasca/completeness/*`, `nasca/stale/*`, and `nasca/policy/*` from the effective policy (`nasca.toml`, or `--policy` with `--write-baseline`) |
+| `verify --sarif` | `nasca/stale/*` (stale citations and observed resets), plus `nasca/policy/*` with `--policy` |
+| `verify --spec ... --sarif` | `nasca/stale/*` for each standalone stale claim, `nasca/stale/observed-reset`, `nasca/standalone/{missing-evidence,orphan-evidence,evidence-error,provenance-mismatch}` |
+| `check --sarif` | `nasca/hygiene/*` |
+| `policy check --sarif` | `nasca/policy/*` |
+
+The document is:
+
+```json
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "nasca",
+          "informationUri": "https://vimanam.dev/nasca",
+          "version": "0.2.0",
+          "rules": [
+            {
+              "id": "nasca/drop/snippet-mismatch",
+              "name": "NascaDropSnippetMismatch",
+              "shortDescription": { "text": "Cited snippet does not match the source" },
+              "fullDescription": { "text": "..." },
+              "defaultConfiguration": { "level": "error" },
+              "helpUri": "https://vimanam.dev/nasca/evidence-and-citations/"
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "nasca/drop/snippet-mismatch",
+          "ruleIndex": 0,
+          "level": "error",
+          "message": { "text": "citation gate dropped requestField /components/schemas/RunSummary/properties/seed (snippetMismatch)" },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "src/models.rs", "uriBaseId": "%SRCROOT%" },
+                "region": { "startLine": 7, "endLine": 7 }
+              }
+            }
+          ],
+          "partialFingerprints": { "nascaFinding/v1": "<sha256>" },
+          "properties": {
+            "taskId": "schema:RunSummary",
+            "pointer": "/components/schemas/RunSummary/properties/seed",
+            "evidence": "requestField",
+            "verdict": "snippetMismatch"
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+Levels follow the finding: `error` for citation-gate drops, policy
+violations, path-template findings, and strict stale claims; `warning` for
+report-only type/semantic/completeness findings, hygiene findings, route
+exclusions, and non-strict stale citations; `note` for observed resets and
+`absent` completeness rows. Only unresolved findings are exported: drops on
+done tasks, drops whose pointer is kept again, `removed_since` retirement
+audit rows, and closed (done/excluded) requeues are skipped. A provenance
+mismatch in portable verification is a warning (`error` under `--strict`).
+Every rule id is stable
+(`nasca/<family>/<kind>`), every result carries
+`partialFingerprints.nascaFinding/v1` (SHA-256 of
+`ruleId|taskId|targetKey|pointer|file|startLine|endLine|identity`), and locations are
+emitted only for real citations, as repo-relative `artifactLocation.uri`
+under `uriBaseId: "%SRCROOT%"` with 1-based `startLine`/`endLine`. Findings
+without a citation name their pointer or target in the message instead; a
+citation file that is absolute or contains `.`/`..` components is rejected
+(portable sidecar validation) and never becomes an artifact location.
+Rules are sorted by id and results by `(ruleId, file, line, pointer, taskId,
+message)`, so repeated runs are byte-identical.
+
+GitHub code scanning consumes the file through
+`github/codeql-action/upload-sarif`; the action's `sarif: true` input writes it
+and exposes `sarif-file` (see [the GitHub Action section of the
+README](https://github.com/noemaforge/nasca#github-action)).
 
 ## MCP server
 

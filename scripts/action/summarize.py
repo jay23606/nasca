@@ -80,6 +80,7 @@ def main():
     fail_on_breaking = os.environ.get("NASCA_FAIL_ON_BREAKING", "false") == "true"
     version = os.environ.get("NASCA_VERSION", "")
     outdir = os.environ.get("NASCA_OUTDIR", "")
+    sarif = os.environ.get("NASCA_SARIF", "")
 
     data = None
     if emit_json and json_path and os.path.isfile(json_path) and os.path.getsize(json_path):
@@ -406,6 +407,8 @@ def main():
     else:
         rows.append(("Output", json_path or "(none)"))
 
+    if sarif and os.path.isfile(sarif):
+        rows.append(("SARIF", sarif))
     rows.append(("Exit code", str(1 if fail_reason else code)))
 
     # Console view (the JSON itself is kept in the report file).
