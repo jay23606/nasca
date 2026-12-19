@@ -122,6 +122,7 @@ export default defineConfig({
             { label: 'Five-minute walkthrough', slug: 'walkthrough' },
             { label: 'Interactive demo', link: '/#source-to-contract' },
             { label: 'Nasca + Vimanam workflow', slug: 'nasca-and-vimanam' },
+            { label: 'Contract generation approaches', slug: 'contract-generation-approaches' },
             { label: 'Agent setup guides', slug: 'setup-guides' },
           ],
         },

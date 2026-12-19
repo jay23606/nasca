@@ -1,0 +1,461 @@
+---
+title: "Comparing API contract generation approaches"
+description: "A fair comparison of framework-native generation, annotation-first codegen, static source extraction, traffic capture, unverified agent drafting, and Nasca's citation-gated hybrid - what each needs, what it can guarantee, where it fails, and when to choose it."
+---
+
+Every working HTTP API has a contract, even when nobody wrote it down. The
+question is how to get that contract out of the code, the traffic, or both -
+and what you are willing to trust when it comes back.
+
+There is no single best answer. A greenfield FastAPI service that already
+serves a complete OpenAPI document should use it. A team that can add
+annotations should probably annotate. A black-box third-party API with no
+source should be inferred from traffic. Nasca is aimed at a narrower,
+harder case: an existing repository whose source is available, whose routes
+and types are too irregular for annotations or a pure static analyzer, and
+whose contract needs to be reviewable line by line. This page tries to be
+honest about which case is which.
+
+## How to read this page
+
+- It compares **documented capabilities**, not marketing claims. Every
+  statement about another tool is limited to what its official documentation
+  or repository states, and each is linked under [Sources](#sources).
+- It is a **December 2026 survey**. Tools change, get acquired, and get
+  archived; statuses noted here (for example "repository archived") were
+  checked at that time. Where this page could not verify a behaviour it says
+  **verify upstream** instead of guessing.
+- It is **not a hands-on benchmark**. Nasca's own numbers come from its
+  published benchmark reports; other tools are not scored against Nasca here.
+- Nasca is one of the options compared. The [Nasca section](#nasca-citation-gated-hybrid)
+  and [When Nasca is the wrong tool](#when-nasca-is-the-wrong-tool) are
+  deliberately unflattering.
+
+A useful way to judge any approach is to ask three questions:
+
+1. **What does it need?** Code changes, a running service and representative
+   traffic, a model, or some combination.
+2. **What can it guarantee?** Not "what does it usually get right" - what
+   property holds even when it is wrong.
+3. **Where does it fail first?** Every approach has a characteristic failure
+   mode; knowing it is more useful than a feature list.
+
+## The approaches
+
+### Framework-native generation
+
+**Representative tools:** FastAPI's automatic OpenAPI, springdoc-openapi for
+Spring Boot, the NestJS Swagger module.
+
+**How it works.** The framework already knows the route table and, to some
+degree, the handler types. A generator walks that metadata at runtime or at
+build time and serializes an OpenAPI document. FastAPI derives operations,
+parameters, and Pydantic schemas from Python type hints and serves them at
+`/docs` and `/redoc`. springdoc-openapi does the equivalent for Spring Boot
+applications. NestJS's Swagger module combines decorators with an optional
+CLI plugin that reads TypeScript types.
+
+**Strengths.** No separate source of truth: the spec is derived from the same
+declarations the server uses. Marginal cost is near zero once the app is
+typed. Interactive docs and client generation come for free. It is the right
+default for a greenfield service on a supported framework.
+
+**Limits.** The document is only as complete as the framework's view of the
+app. Routes added dynamically, responses written outside the type system,
+custom serializers, streaming or file responses, and middleware-generated
+errors tend to be missing or misdescribed. Decorator-based variants can drift
+from the handler just like hand-written docs. The emitted document usually has
+no per-element provenance, so a reviewer cannot tell which line produced a
+given operation or field.
+
+**Evidence and provenance.** Source truth exists in the code, but the artifact
+is a plain OpenAPI document. There is no standard companion map from JSON
+Pointer to source line.
+
+**Choose it when.** You control the code, you are on the framework, and the
+generated document is complete enough for your consumers. For many projects,
+that is genuinely the best option.
+
+**Where Nasca differs.** Nasca does not require annotations and discovers
+routes itself, but it also has a FastAPI adapter. If FastAPI already emits a
+complete spec you trust, Nasca adds provenance, probing, and re-verification
+at the cost of extra setup - not a better-generated spec. Nasca is not the
+right replacement for a working framework-native pipeline.
+
+### Annotation-first codegen
+
+**Representative tools:** utoipa (Rust), tsoa (TypeScript), go-swagger and
+swaggo/swag (Go).
+
+**How it works.** You annotate handlers and types - `#[utoipa::path]` and
+`ToSchema` derives in Rust, decorators in tsoa, `swagger:route` comments in
+go-swagger, `@Router` comments in swaggo - and a macro or CLI generates the
+OpenAPI document from those annotations plus the type system.
+
+**Strengths.** Precise control over the document: summaries, examples, enums,
+security schemes, status codes, and vendor extensions can all be expressed.
+It needs no running service and no model. The output can be reviewed like
+code, and it is a good fit for a stable, public API where documentation
+richness matters.
+
+**Limits.** The annotation burden is real, and annotations drift: the spec
+compiles while the handler changes underneath it. The generator checks that
+the annotation is well-formed, not that it matches behaviour. Dynamic
+responses, generic wrappers, and framework magic still need manual overrides.
+It requires changing code you may not own or want to touch.
+
+**Evidence and provenance.** The annotations are the evidence - but the
+emitted document does not carry line-level provenance back to them, and
+nothing proves the annotation is true.
+
+**Choose it when.** You can modify the code, you want a curated contract, and
+your framework/language has a mature generator.
+
+**Where Nasca differs.** Nasca removes the annotation step by having an agent
+draft from source, then gates each structural claim on a citation. It is a
+trade: less expressive control than a carefully annotated spec, but usable on
+code you cannot or will not annotate.
+
+### Static source extraction
+
+**Representative tools:** go-apispec (Go source analysis, zero annotations,
+framework detection), api2spec (tree-sitter static analysis; documents 36
+frameworks across 15 languages), and Powerduck's code-to-openapi (a
+language-neutral AST engine with framework packs and an optional AI gap
+resolver). Nasca's adapters are also static extractors, but Nasca as a whole
+is not this category.
+
+**How it works.** Parse the source - by AST, or by a careful lexical scan -
+find framework registration calls, follow mounts and prefixes, and infer
+request/response types from structs, interfaces, or annotations already
+present in the type system. Some tools also infer handler behaviour from
+common idioms.
+
+**Strengths.** No code changes, no traffic, no model. Deterministic and fast,
+suitable for CI and for an inventory of routes you may have forgotten. Works
+on a legacy repository you are afraid to touch, and can see routes that no
+test traffic exercises.
+
+**Limits.** Framework-specific: the parser only knows the frameworks it
+supports, and everything else is invisible - api2spec documents 36 across 15
+languages, while most tools cover far fewer. Dynamic registration, reflection, metaprogramming,
+computed paths, middleware, and mount composition are hard and are often
+approximated or skipped. Type inference is shallow compared with a real type
+checker. The output may look complete while missing an operation, or invent a
+plausible one.
+
+**Evidence and provenance.** The derivation is deterministic from source, but
+most tools emit only the document. Some may include source locations for
+operations; this survey did not establish that for the named tools - verify
+upstream.
+
+**Choose it when.** You need a no-model, deterministic draft, you can review
+the output, and your framework is supported.
+
+**Where Nasca differs.** Nasca uses static adapters for *discovery* - routes,
+shared schemas, exclusions - and then has an agent draft the semantics, with a
+citation gate on every structural element. That is more moving parts than a
+pure static extractor, and it requires an agent. If a static tool covers your
+framework and you only need a reviewable inventory, it is simpler.
+
+**Hybrid note: code-to-openapi.** Powerduck's code-to-openapi is a close
+neighbour of this category and a useful comparison. Its README documents a
+language-neutral AST engine plus framework packs that prove a route through
+framework instance tracing, a completeness gate that labels every parameter,
+request body, and response as proven, proven-empty, or an explicit gap, and an
+optional AI resolver that fills only the specific gaps it is handed - it can
+never invent a route, method, or path. It writes a
+`.powerduck/discovery.json` sidecar for incremental rescans.
+
+What it does not document is Nasca's side of the comparison: a published
+per-element evidence map with grades and `file:line` citations, a citation
+gate (repository confinement, span cap, verbatim snippet, and element anchor
+for every emitted element), or runtime probe reconciliation. It also needs no
+agent on the deterministic path and supports many more frameworks than Nasca's
+five adapters - a real coverage advantage, not a footnote.
+
+### Traffic capture
+
+**Representative tools:** Optic, Akita, Levo, Redocly `generate-spec`. At
+survey time, Optic's repository and the Akita CLI repository were archived;
+Levo and Redocly's CLI documentation were live.
+
+**How it works.** Capture real HTTP requests and responses - via a proxy, a
+HAR file, a test run, an SDK, or a Burp extension - and infer paths, methods,
+parameters, request bodies, response schemas, and examples from the observed
+payloads. Some tools then diff an existing spec against the traffic; Optic
+also documents automatic schema patches.
+Redocly's `generate-spec` documents deterministic inference from recorded
+traffic with optional AI refinement, one operation at a time, grounded in real
+requests.
+
+**Strengths.** It reflects what actually crossed the wire, including routes and
+fields nobody documented. No code changes are needed, which makes it the only
+option for a black-box API with no usable documentation or old spec. Real
+examples improve the spec, and
+traffic-vs-spec diffing is an excellent drift detector.
+
+**Limits.** Coverage is exactly what the traffic exercised. A field that was
+always present in the samples looks required; a branch that never ran is
+absent; error responses, auth states, and rare types are underrepresented. A
+single sample can make a string look like a date or an integer look like a
+string. Captured traffic may contain secrets or personal data. And when the
+inferred contract is wrong, there is no source line to fix - you have to
+correct the spec by hand or change the service.
+
+**Evidence and provenance.** Observed samples. That is strong evidence of
+behaviour and weak evidence of intent or completeness. It is not source
+provenance.
+
+**Choose it when.** You have no source access, you want to validate what
+actually goes over the wire, or you have good traffic coverage and want a
+living contract.
+
+**Where Nasca differs.** Nasca's probing is the opposite direction: it only
+confirms elements that were already drafted from source, never drafts new ones,
+and never upgrades a mismatch. It is an opt-in TOML plan under a localhost lock.
+If you have no source, traffic capture is the right family and Nasca is not
+applicable.
+
+### Agent drafting without verification
+
+**Representative tools:** a general coding agent given the repository (or its
+docs) and asked to write `openapi.yaml`. This is a workflow, not one product.
+
+**How it works.** The model reads code, comments, and maybe an old spec, then
+writes an OpenAPI document in one pass. It can be asked to explain, summarize,
+or produce examples.
+
+**Strengths.** Handles messy, multi-language, half-documented repositories.
+Needs no annotations, no traffic, and no framework support. It is fast to a
+first draft and can write prose that no static analyzer will.
+
+**Limits.** There is no structural guarantee: invented paths, fields, types,
+and status codes are indistinguishable from correct ones in the output.
+Coverage is limited by context and attention, results are non-deterministic,
+and a re-run can silently regress. Reviewing the whole document by hand is the
+only check, and the reviewer has no pointer back to source.
+
+**Evidence and provenance.** None beyond the model's text, unless the prompt
+also asks for citations - which are then unverified.
+
+**Choose it when.** You need a throwaway or internal first draft, a human will
+review every line, and no better signal exists.
+
+**Where Nasca differs.** Nasca keeps the agent but surrounds it with a
+deterministic gate: typed fragments instead of raw YAML, citation checks,
+drop accounting, requeue on failure, and assembly only of verified elements.
+It is more work than a one-shot prompt, and it inherits the agent's judgment -
+but a wrong claim has to get past a deterministic checkpoint, not merely sound
+plausible.
+
+### Nasca: citation-gated hybrid
+
+**How it works.** Framework adapters discover routes, shared schemas, and
+deliberate exclusions. An agent claims a leased task over stdio MCP or the CLI,
+reads the provided source spans, and submits a typed `DraftFragment` - schema
+or route JSON, never raw OpenAPI YAML. A deterministic Rust gate checks every
+structural element: repository confinement, line range and the 16-line span
+cap, verbatim snippet, comment stripping, and an element-aware anchor. Kept
+and dropped elements are accounted for. Assembly re-verifies before emitting
+`openapi.yaml` plus an `evidence.json` sidecar; optional probing can upgrade
+confirmed elements to `observed:N` while preserving their citations.
+
+**What it needs.** Source in a repository; a supported adapter (Rust axum,
+Home Assistant/aiohttp, Express, FastAPI, Go net/http or chi) or the
+citation-gated `register-route` fallback; and an MCP-capable agent or
+hand-written fragments, because the binary never drafts. Probing needs a
+running service and a plan; hygiene needs a compatible Vimanam binary.
+
+**What it can guarantee.** Every emitted structural element has an evidence
+entry; a kept element passed the citation rules (or is adapter-declared
+deterministic-static provenance); `proposed = kept + dropped`; an agent cannot
+supply `observed` evidence; every `$ref` resolves; stale citations are
+re-detected before assembly. The pure decision rules are modelled and proved
+in Lean 4. See the [trust model](./trust-model.mdx) for the exact boundary of
+each promise.
+
+**What it cannot guarantee.** That a cited claim is *correct* - the anchor is
+lexical, not semantic. That the contract is complete - a missing route or field
+is not generally detected. Full type or behaviour equivalence - the semantic
+checks are report-only. Runtime truth beyond the elements a probe plan
+exercised. And no provenance can exist for code Nasca never saw.
+
+**Measured limits.** Nasca publishes its own numbers, including unflattering
+ones: 1,970 of 1,976 proposed elements kept on Kindread (6 drops, 0.30%), but
+documented completeness of 62.02% there, 73.30% on the FastAPI benchmark,
+45.21% on Express, and 43.15% on Go. The accuracy benchmark's Mean F1 is 0.973,
+with schema recall 0.909 and security recall 0.750. The adversarial scorecard
+catches 23 of 26 bad drafts and lists 3 known misses. See
+[Benchmarks](./benchmarks/index.mdx), the [accuracy report](./benchmarks/accuracy.mdx),
+and the [adversarial scorecard](./benchmarks/bad-drafts.mdx).
+
+**Choose it when.** You have source, you need per-element provenance and an
+audit trail, you want an agent's coverage without trusting it blindly, and you
+can accept that the result is a reviewable draft rather than a proof.
+
+## Side by side
+
+### What each approach needs
+
+| Approach | Source code | Code changes | Traffic | Model | Also needs |
+|---|---|---|---|---|---|
+| Framework-native | Yes, in the framework | Existing declarations only | No | No | Framework support |
+| Annotation/codegen | Yes | Yes, annotations | No | No | Generator or macros |
+| Static extraction | Yes | No | No | No | A parser for your framework and language |
+| Traffic capture | No | No | Yes, representative | Optional (for example Redocly's AI refinement) | A running service and a capture path |
+| Agent drafting | Yes, or good docs | No | No | Yes | Human review |
+| Nasca hybrid | Yes | No annotations; optional `register-route` | Optional, probe only | Yes, external agent | Adapter or fallback, agent, optional probe plan |
+
+### What each can guarantee
+
+| Approach | Narrow guarantee | Does not guarantee |
+|---|---|---|
+| Framework-native | The document matches the routes and types the framework can see | Wire behaviour, middleware responses, dynamic routes, completeness |
+| Annotation/codegen | The document matches the annotations that compile | That annotations match handlers, or stay current |
+| Static extraction | A deterministic derivation from source, if the analyzer is correct | Completeness, runtime truth, intent or descriptions |
+| Traffic capture | The contract is consistent with the captured samples | Unseen branches, requiredness, errors, intent |
+| Agent drafting | Nothing structural; a plausible document | Correctness, completeness, stability |
+| Nasca hybrid | Every emitted structural element has verified provenance; drop accounting; no agent-supplied `observed`; `$ref` closure; staleness re-check | That the claim is right, completeness, full semantics, unprobed runtime truth |
+
+### Where each fails first
+
+| Approach | First failure | What you see |
+|---|---|---|
+| Framework-native | A handler outgrows the type or annotation system | Missing or wrong operations, only the happy-path status, empty schemas |
+| Annotation/codegen | Annotations drift from behaviour | A spec that compiles and lies |
+| Static extraction | Dynamic registration or metaprogramming | Missing routes, wrong mount prefixes, over-approximated paths |
+| Traffic capture | Thin coverage | Fields marked required from one sample, wrong types, no error responses, sensitive data |
+| Agent drafting | Nothing checks it | Invented endpoints, wrong auth, wrong statuses, different output each run |
+| Nasca hybrid | The lexical gate meets a wrong but well-anchored claim | A valid citation behind a wrong type or status; a missing element; low coverage on unsupported frameworks |
+
+## Decision table
+
+| If your situation is | A strong default | Where Nasca fits |
+|---|---|---|
+| Greenfield app on FastAPI, Spring, or NestJS with typed handlers | Framework-native generation | Optional. Adds provenance and probing, but not a better spec. Use the framework output if you trust it |
+| You can change the code and want a rich, curated public contract | Annotation-first codegen | Reasonable when annotations are impractical or the codebase is too irregular; otherwise annotate |
+| Legacy repository, source available, no annotations, agent available | Nasca | Its main use case |
+| Legacy repository, source available, but no model may run | Static extraction | Nasca cannot draft without an agent; use a static tool |
+| Third-party or black-box API, traffic available | Traffic capture | Not applicable: there is no source to cite |
+| Only an old spec or prose docs, no source and no traffic | Agent drafting plus human review | Nasca cannot cite what it cannot see |
+| You need an audit trail per emitted element | Nasca | Its strongest differentiator |
+| You need to know what actually happens at runtime | Traffic capture | Nasca probing only confirms elements already drafted from source |
+| You need a deterministic, offline, no-model pipeline | Static extraction or annotations | Nasca deliberately needs an agent |
+| You need a CI gate on spec drift | Framework-native or annotations, plus a linter/differ | `nasca changes` and `nasca policy check` add evidence-aware gates once a workspace exists |
+
+These approaches also compose. A team might generate a spec with FastAPI,
+capture traffic to find what the framework missed, then use Nasca only on the
+routes that need provenance. Or use Nasca first and `vimanam diff` to classify
+breaking changes downstream. The point of the table is to pick the smallest
+tool that answers your actual question.
+
+## What nobody else does (December 2026 survey)
+
+This section is the most likely to age badly, so it is scoped tightly:
+**among the tools surveyed for this page**, documented as of December 2026.
+It is not a claim about every API tool in existence, and several of these
+tools overlap with Nasca on individual capabilities. Verify upstream before
+relying on a difference.
+
+- **Per-element evidence in the artifact.** The surveyed generators emit a
+  document; code-to-openapi also writes a discovery fingerprint for
+  incremental rescans. Nasca additionally emits a companion `evidence.json`
+  keyed by JSON Pointer, where every structural element carries a grade and,
+  where applicable, a repo-relative `file:line` citation and dependency
+  spans. Framework-native and annotation tools have source truth in the code,
+  but the document does not say which line produced which element; traffic
+  tools record observed samples, not source lines. If another tool now does
+  this, this survey missed it - verify upstream.
+- **Rejected drafts are accounted for and retried.** Nasca records
+  `proposed = kept + dropped`, keeps the drop reason, and leaves the task
+  claimed so the same agent can fix the citation and resubmit under the same
+  claim. Other tools have related loops - code-to-openapi's completeness gate
+  marks each parameter, body, and response as proven, proven-empty, or gap,
+  and its optional resolver fills specific gaps - but the surveyed docs do not
+  describe per-element drop accounting in a persistent task queue. Optic can
+  diff and patch specs; Redocly can diff and lint them, and Respect monitors
+  live APIs.
+- **Traffic can only confirm, never invent.** Probe reconciliation upgrades
+  existing kept elements and requeues mismatches; it never drafts new
+  elements. Traffic-first tools do the opposite - they infer the contract from
+  what they observed. Redocly's `generate-spec` adds optional AI refinement,
+  but still grounded in recorded requests, which is traffic-first rather than
+  draft-first.
+- **A machine-checked model of the decision core.** Nasca documents Lean 4
+  proofs for its evidence merge, citation gate, discovery merge, pointer
+  assembly, and probe reconciliation. None of the surveyed tools documents a
+  comparable proof suite. This says nothing about the correctness of Nasca's
+  Rust or HTTP code - see [Nasca ❤️ Lean](./nasca-hearts-lean.mdx) for the
+  model boundaries.
+- **One documented pipeline across discovery, drafting, verification,
+  assembly, probing, re-verification, and change reports.** Each piece exists
+  elsewhere; the surveyed tools document parts. Nasca's distinction is the
+  joined, auditable path, not any single link.
+
+What Nasca does **not** do uniquely, and should not claim:
+
+- generate a spec automatically from a typed framework (FastAPI, springdoc,
+  and NestJS do that with no agent);
+- infer a contract from traffic (Optic, Akita, Levo, Redocly);
+- extract routes statically with no model (go-apispec, api2spec, code-to-openapi);
+- write readable prose (any competent LLM);
+- lint, diff, or classify OpenAPI changes (Redocly, Optic, Vimanam);
+- discover routes at runtime from probes (Nasca's probe does not do this).
+
+## When Nasca is the wrong tool
+
+Being explicit about this is part of the design, not a disclaimer.
+
+- **Your framework already emits a complete spec you trust.** Use it. Adding
+  Nasca adds an agent, a workspace, and a review loop for provenance you may
+  not need.
+- **You can annotate and want a rich, curated spec.** Annotation-first
+  generators give you more control over examples, descriptions, enums, and
+  security than Nasca's narrower fragment surface.
+- **You have no source, only a running service.** Use traffic capture. Nasca
+  has nothing to cite.
+- **You need a fully deterministic pipeline with no model.** Use static
+  extraction or annotations. Nasca's binary makes no model calls, but its
+  workflow requires an agent to draft fragments.
+- **You need runtime discovery of undocumented endpoints.** Use traffic
+  capture. Nasca probing confirms what was already drafted; it never invents.
+- **You need a guarantee that the contract is semantically correct.** No tool
+  here gives that. Nasca's semantic checks are report-only heuristics, and a
+  valid citation is not a verified claim.
+- **Your framework is unsupported and you cannot register routes.** Coverage
+  will be poor. The [framework support matrix](./framework-support.mdx) says
+  what is covered.
+
+Nasca's honest pitch is narrow: when you have source, no trustworthy spec, no
+appetite for annotating everything, and a need to show your work, it produces a
+reviewable contract with a provenance trail. When you have a better signal,
+use the better signal.
+
+## Sources
+
+External sources were checked in December 2026. Statuses (active, archived,
+acquired) change; verify upstream.
+
+| Source | Used for |
+|---|---|
+| [FastAPI documentation](https://fastapi.tiangolo.com/) | Automatic OpenAPI from Python type hints and Pydantic models |
+| [springdoc-openapi](https://springdoc.org/) | OpenAPI 3 generation for Spring Boot |
+| [NestJS OpenAPI docs](https://docs.nestjs.com/openapi/introduction) | Swagger module and decorator-based generation |
+| [utoipa on docs.rs](https://docs.rs/utoipa/) | Proc-macro, code-first OpenAPI generation for Rust |
+| [tsoa documentation](https://tsoa-community.github.io/docs/) | TypeScript controller/decorator to OpenAPI |
+| [go-swagger](https://goswagger.io/) | Annotation-driven Swagger 2.0 generation for Go |
+| [swaggo/swag](https://github.com/swaggo/swag) | Annotation-driven Swagger generation for Go |
+| [go-apispec](https://github.com/antst/go-apispec) | Go static analysis, zero annotations, automatic framework detection |
+| [api2spec](https://github.com/api2spec/api2spec) | Tree-sitter static analysis; documents 36 frameworks across 15 languages |
+| [powerducklab/code-to-openapi](https://github.com/powerducklab/code-to-openapi) | Static AST and framework-instance route extraction to OpenAPI 3.2, completeness gate, optional AI gap resolver |
+| [Optic repository](https://github.com/opticdev/optic) | OpenAPI generation from test traffic, schema testing and patches, lint/diff; repository archived at survey time |
+| [Akita CLI (postmanlabs/observability-cli)](https://github.com/postmanlabs/observability-cli) | Traffic capture (`apidump`), API modelling (`apispec`), diffing (`apidiff`); archived at survey time |
+| [Levo](https://www.levo.ai/) and [Levo Burp extension](https://github.com/levoai/levoai-burp-extension) | Building OpenAPI specs from captured traffic, PII detection |
+| [Redocly generate-spec](https://redocly.com/docs/cli/commands/generate-spec) | OpenAPI from recorded HTTP traffic, deterministic inference with optional AI refinement |
+| [Redocly Respect](https://redocly.com/respect) | Live API monitoring and checking |
+| [Nasca README](../README.md) | Nasca's own description, quickstart, and measured scorecards |
+| [Framework adapters](./adapters.mdx) | Discovery, adapters, exclusions, merge semantics |
+| [Evidence and citations](./evidence-and-citations.mdx) | DraftFragment contract, citation rules, evidence grades |
+| [Trust model](./trust-model.mdx) | Exact guarantees and known limitations per layer |
+| [Benchmarks](./benchmarks/index.mdx) | Measured runs, completeness, and reproduce commands |

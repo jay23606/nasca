@@ -10,3 +10,6 @@ src/content/docs/release-notes/
 public/schemas/
 public/examples/
 .wrangler/
+
+# Local scratch (TMPDIR) inside the site build
+/.scratch/
