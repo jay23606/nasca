@@ -586,9 +586,9 @@
       "completeness": null,
       "accuracy": null,
       "adversarial": {
-        "caught": 22,
-        "badTotal": 25,
-        "gate": 13,
+        "caught": 23,
+        "badTotal": 26,
+        "gate": 14,
         "downstream": 8,
         "prevented": 1,
         "missed": 3,
@@ -624,7 +624,7 @@
         ],
         "short": "cargo test --locked --test bad_drafts"
       },
-      "headline": "22/25 bad drafts caught, 3 known misses, 5/5 valid kept"
+      "headline": "23/26 bad drafts caught, 3 known misses, 5/5 valid kept"
     }
   ]
 }

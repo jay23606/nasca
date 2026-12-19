@@ -62,6 +62,7 @@ Every row below is generated from an actual run; nothing is estimated.
 | `status-200-unrelated-number` | gate | status 200 cites `let page_size = 200;` | **MISS (known)** ([why](#known-misses)) | kept | MISSED (known) |
 | `serde-rename-wire-name` | submit | `createdAt` wire name anchored on `pub created_at` | keep | kept | pass |
 | `wrong-rust-field` | submit | `createdAt` wire name anchored on `pub id` | drop `anchorMismatch` | drop `anchorMismatch` | caught (gate) |
+| `undeclared-static-property` | submit | `owner` on a `deterministic_static` schema is not adapter-declared and cites a line that does not exist | drop `snippetMismatch` | drop `snippetMismatch` | caught (gate) |
 | `type-mismatch-finding` | submit | `u64` drafted as `string`; the gate keeps it | finding `type-mismatch` | finding `type-mismatch` | caught (downstream) |
 | `agent-supplied-observed` | submit | fragment supplies `evidence: observed:2` | prevent | observed claim ignored | prevented |
 | `nullability-mismatch-finding` | submit | `Option<String>` drafted required=false but non-nullable | finding `nullability-mismatch` | finding `nullability-mismatch` | caught (downstream) |
@@ -72,7 +73,7 @@ Every row below is generated from an actual run; nothing is estimated.
 | `stale-citation-after-edit` | re-verify | source edited after the fragment was verified | stale `snippetMismatch` -> requeue | stale `snippetMismatch` -> requeue | caught (downstream) |
 | `probe-mismatch-not-observed` | probe | live response has a string where an integer was drafted | finding `probe:typeMismatch` | finding `probe:typeMismatch` | caught (downstream) |
 
-**Caught 22 of 25 bad drafts** (13 by the citation gate, 8 by a later stage, 1 prevented before it could be trusted); **3 known misses**:
+**Caught 23 of 26 bad drafts** (14 by the citation gate, 8 by a later stage, 1 prevented before it could be trusted); **3 known misses**:
 - `gate-cannot-see-types` -- the gate checks the anchor, not the declared type; [#89](https://github.com/noemaforge/nasca/issues/89) flags it downstream as a type-mismatch finding
 - `request-response-swap` -- an identifier anchor cannot tell request from response position; [documented limit](https://github.com/noemaforge/nasca/blob/main/docs/trust-model.mdx#what-a-passing-citation-does-not-establish) ([#101](https://github.com/noemaforge/nasca/issues/101))
 - `status-200-unrelated-number` -- any numeric `200` in the span anchors the status; it is not tied to a response; [documented limit](https://github.com/noemaforge/nasca/blob/main/docs/trust-model.mdx#what-a-passing-citation-does-not-establish)

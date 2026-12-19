@@ -38,7 +38,7 @@ use crate::completeness::derive_completeness;
 pub use crate::completeness::{
     CompletenessReport, CompletenessRow, CompletenessStatus, CompletenessTally,
 };
-use crate::core::citation::DropReason;
+use crate::core::citation::{CitationFacts, DropReason};
 use crate::core::dependency::{Dependency, DependencyKind, DependencyStatus};
 use crate::core::discovery::{Candidate, DiscoverySource, Method, Transport, merge_discovered};
 use crate::core::evidence::{ElementKind, Evidence};
@@ -3218,9 +3218,9 @@ impl App {
         // payload, never from the submitted fragment: an LLM-drafted schema
         // must not be able to self-declare `deterministic_static` and bypass
         // the citation gate.
-        let (schema_source_kind, schema_property_metadata) = match fragment {
+        let (schema_source_kind, schema_source_spans) = match fragment {
             DraftFragment::Schema(schema) => {
-                let (claimed, metadata) = stored_schema_source_kind_and_metadata(&canonical_task)?;
+                let (claimed, spans) = stored_schema_source_kind_and_spans(&canonical_task)?;
                 if schema.source_kind != claimed {
                     return Err(AppError::SourceKindMismatch {
                         task_id,
@@ -3228,9 +3228,9 @@ impl App {
                         submitted: schema.source_kind,
                     });
                 }
-                (Some(claimed), metadata)
+                (Some(claimed), spans)
             }
-            DraftFragment::Route(_) => (None, BTreeMap::new()),
+            DraftFragment::Route(_) => (None, TaskSourceSpans::default()),
         };
 
         // Citation gate: combined anchor rules over the built-in adapters
@@ -3251,7 +3251,7 @@ impl App {
             {
                 check_fragment(FragmentCheckInput::Schema {
                     schema,
-                    property_metadata: &schema_property_metadata,
+                    property_metadata: &schema_source_spans.property_metadata,
                 })
             }
             DraftFragment::Route(route) => {
@@ -3279,7 +3279,11 @@ impl App {
             DraftFragment::Schema(schema)
                 if schema_source_kind == Some(SourceKind::DeterministicStatic) =>
             {
-                derive_type_mismatches(&schema.name, &schema.properties, &schema_property_metadata)
+                derive_type_mismatches(
+                    &schema.name,
+                    &schema.properties,
+                    &schema_source_spans.property_metadata,
+                )
             }
             _ => Vec::new(),
         };
@@ -3289,8 +3293,7 @@ impl App {
         normalize_hygiene_findings(&mut hygiene_findings);
 
         let rules = combined_rules.rules();
-        let proposed =
-            build_proposed_elements(fragment, schema_source_kind, &schema_property_metadata);
+        let proposed = build_proposed_elements(fragment, schema_source_kind, &schema_source_spans);
         let proposed_count = proposed.len();
         let (kept, dropped) = verify_proposed_elements(&reader, &rules, &task_id, &proposed);
         let kept_count = kept.len();
@@ -5054,6 +5057,17 @@ pub struct KeptElementRecord {
     /// Verified citation provenance, when the element carries one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub citation: Option<Citation>,
+    /// Whether this element passed the citation gate at submission time
+    /// (issue #131).
+    ///
+    /// `true` only when every citation fact held for an ordinary draft, or,
+    /// for a `deterministic_static` structural element, when the property was
+    /// adapter-declared and its citation was structurally valid (file, range,
+    /// span cap, snippet). Records written before this field existed read as
+    /// `false` (serde default), so a legacy row is always re-verified in full
+    /// instead of being trusted through the unchanged-file shortcut.
+    #[serde(default)]
+    pub gate_verified: bool,
     /// Source dependencies beyond the cited span that the claim relies on
     /// (issue #103): referenced type definitions, handler helpers, `$ref`
     /// targets, serialized-field impls, module declarations. Omitted when
@@ -5071,11 +5085,22 @@ pub struct KeptElementRecord {
 
 impl KeptElementRecord {
     fn from_verified(element: &VerifiedElement) -> Self {
+        let facts = element.check.facts;
+        // `static` evidence is the deterministic-static structural exemption;
+        // it is only trustworthy for the shortcut when the citation is at
+        // least structurally valid (adapter declaration is enforced before
+        // the exemption is granted). Every other grade required all facts.
+        let gate_verified = if element.evidence == Evidence::Static {
+            facts.file_exists && facts.range_valid && facts.span_within_cap && facts.snippet_matches
+        } else {
+            facts.all()
+        };
         Self {
             pointer: element.pointer.clone(),
             element_kind: element.element_kind.as_str().to_owned(),
             evidence: element.evidence.as_str(),
             citation: element.citation.clone(),
+            gate_verified,
             depends_on: Vec::new(),
             dependency_status: None,
         }
@@ -5387,9 +5412,9 @@ enum ProposedElement {
     Description { pointer: String, parent: String },
 }
 
-fn stored_schema_source_kind_and_metadata(
+fn stored_schema_source_kind_and_spans(
     task: &Task,
-) -> Result<(SourceKind, BTreeMap<String, AdapterProperty>), AppError> {
+) -> Result<(SourceKind, TaskSourceSpans), AppError> {
     let raw = task.payload_json.as_deref().ok_or_else(|| {
         AppError::Payload(PayloadError::MissingPayload {
             task_id: task.id.clone(),
@@ -5408,7 +5433,7 @@ fn stored_schema_source_kind_and_metadata(
                     ),
                 }));
             }
-            Ok((schema.source_kind, schema.source_spans.property_metadata))
+            Ok((schema.source_kind, schema.source_spans))
         }
         other => Err(AppError::Payload(PayloadError::InvalidPayload {
             task_id: task.id.clone(),
@@ -5423,14 +5448,14 @@ fn stored_schema_source_kind_and_metadata(
 fn build_proposed_elements(
     fragment: &DraftFragment,
     schema_source_kind: Option<SourceKind>,
-    schema_property_metadata: &BTreeMap<String, AdapterProperty>,
+    schema_source_spans: &TaskSourceSpans,
 ) -> Vec<ProposedElement> {
     let task_id = fragment.task_id().to_owned();
     let elements = flatten_fragment(fragment);
     let mut proposed = Vec::with_capacity(elements.len());
     match fragment {
         DraftFragment::Schema(schema) => {
-            let source_kind = schema_source_kind
+            let schema_kind = schema_source_kind
                 .expect("schema source kind is resolved from the claimed task before verification");
             for element in elements {
                 match element.kind {
@@ -5447,12 +5472,29 @@ fn build_proposed_elements(
                         let identifier = schema_property_anchor_identifier(
                             &element.pointer,
                             &schema.name,
-                            schema_property_metadata,
+                            &schema_source_spans.property_metadata,
                         )
                         .unwrap_or_else(|| anchor_identifier_from_pointer(&element.pointer));
                         let citation = element
                             .citation
                             .expect("flattened schema structural element is cited");
+                        // Issue #131: the deterministic-static structural
+                        // exemption is limited to elements the adapter
+                        // actually declared. A drafted property absent from
+                        // `property_metadata`/`property_spans` (an invented
+                        // field, or an external `#[serde(flatten)]` shape the
+                        // adapter could not resolve) is an ordinary LLM draft
+                        // and must pass the full gate, anchor included.
+                        let source_kind = if schema_kind == SourceKind::DeterministicStatic
+                            && schema_element_is_adapter_declared(
+                                &element.pointer,
+                                &schema.name,
+                                schema_source_spans,
+                            ) {
+                            SourceKind::DeterministicStatic
+                        } else {
+                            SourceKind::LlmDraft
+                        };
                         proposed.push(ProposedElement::Gated(ElementRequest::new(
                             task_id.clone(),
                             ElementKind::RequestField,
@@ -5638,7 +5680,32 @@ fn verify_proposed_elements(
         match element {
             ProposedElement::Gated(request) => {
                 match reader.verify_element_citation(request, rules) {
-                    ElementResult::Kept(kept_element) => kept.push(kept_element),
+                    ElementResult::Kept(kept_element) => {
+                        // Issue #131: a deterministic-static structural
+                        // element is only exempt while its citation is
+                        // structurally valid (file, range, span cap, snippet).
+                        // Otherwise it is an ordinary LLM draft: the normal
+                        // gate decides, dropping it with the first failing
+                        // reason rather than trusting it as static.
+                        if request.source_kind == SourceKind::DeterministicStatic
+                            && !structural_facts_valid(kept_element.check.facts)
+                        {
+                            let drop_reason = kept_element
+                                .check
+                                .drop_reason()
+                                .unwrap_or(DropReason::AnchorMismatch);
+                            dropped.push(DroppedElement {
+                                task_id: kept_element.task_id,
+                                element_kind: kept_element.element_kind,
+                                pointer: kept_element.pointer,
+                                drop_reason,
+                                citation: kept_element.citation,
+                                check: kept_element.check,
+                            });
+                        } else {
+                            kept.push(kept_element);
+                        }
+                    }
                     ElementResult::Dropped(dropped_element) => dropped.push(dropped_element),
                 }
             }
@@ -5692,11 +5759,59 @@ fn last_pointer_token(pointer: &str) -> &str {
     pointer.rsplit('/').next().unwrap_or("")
 }
 
+/// Rules 1–4 hold: the cited file exists, the range is valid, the span is
+/// within the anti-gaming cap, and the snippet matches. Rule 5 (the anchor)
+/// is deliberately excluded: adapter-declared static elements are trusted
+/// without it (issue #131), but only while these four hold.
+fn structural_facts_valid(facts: CitationFacts) -> bool {
+    facts.file_exists && facts.range_valid && facts.span_within_cap && facts.snippet_matches
+}
+
 fn parent_pointer(pointer: &str) -> Option<&str> {
     pointer
         .rsplit_once('/')
         .map(|(parent, _)| parent)
         .filter(|parent| !parent.is_empty())
+}
+
+/// Effective wire name of a schema property pointer, when the pointer names a
+/// direct top-level property (or its `/items` chain):
+/// `/components/schemas/{escaped_name}/properties/{wire}[/items...]`.
+///
+/// Nested inline fields do not qualify: adapter property metadata is flat per
+/// top-level property.
+fn schema_property_wire_name(pointer: &str, schema_name: &str) -> Option<String> {
+    let prefix = append_token(&schema_pointer(schema_name), "properties");
+    let rest = pointer.strip_prefix(&prefix)?.strip_prefix('/')?;
+    let mut tokens = rest.split('/');
+    let wire_token = tokens.next()?;
+    if wire_token.is_empty() || !tokens.all(|token| token == "items") {
+        return None;
+    }
+    unescape_token(wire_token).ok()
+}
+
+/// Whether a flattened schema structural pointer was declared by the adapter
+/// that produced the claimed schema task (issue #131).
+///
+/// The schema declaration itself is adapter-discovered by construction. A
+/// property is declared when its effective wire name appears in the task
+/// payload's `property_metadata` or `property_spans`; anything else (an
+/// invented field, a nested inline field, an external `#[serde(flatten)]`
+/// shape) is not, and must pass the full citation gate instead of receiving
+/// the deterministic-static structural exemption.
+fn schema_element_is_adapter_declared(
+    pointer: &str,
+    schema_name: &str,
+    spans: &TaskSourceSpans,
+) -> bool {
+    if pointer == schema_pointer(schema_name) {
+        return true;
+    }
+    schema_property_wire_name(pointer, schema_name).is_some_and(|wire_name| {
+        spans.property_metadata.contains_key(&wire_name)
+            || spans.property_spans.contains_key(&wire_name)
+    })
 }
 
 /// Typed property metadata for a schema-level property pointer, when the
@@ -5712,14 +5827,7 @@ fn adapter_property_for_pointer<'a>(
     schema_name: &str,
     property_metadata: &'a BTreeMap<String, AdapterProperty>,
 ) -> Option<&'a AdapterProperty> {
-    let prefix = append_token(&schema_pointer(schema_name), "properties");
-    let rest = pointer.strip_prefix(&prefix)?.strip_prefix('/')?;
-    let mut tokens = rest.split('/');
-    let wire_token = tokens.next()?;
-    if wire_token.is_empty() || !tokens.all(|token| token == "items") {
-        return None;
-    }
-    let wire_name = unescape_token(wire_token).ok()?;
+    let wire_name = schema_property_wire_name(pointer, schema_name)?;
     property_metadata.get(&wire_name)
 }
 
@@ -6869,7 +6977,6 @@ fn sanitize_excerpt(text: &str) -> String {
 /// hand-edited rows).
 fn fallback_proposal(
     fragment: &DraftFragment,
-    source_kind: Option<SourceKind>,
     metadata: &BTreeMap<String, AdapterProperty>,
     kind: ElementKind,
     pointer: &str,
@@ -6879,11 +6986,14 @@ fn fallback_proposal(
         DraftFragment::Schema(schema) => {
             let identifier = schema_property_anchor_identifier(pointer, &schema.name, metadata)
                 .unwrap_or_else(|| anchor_identifier_from_pointer(pointer));
+            // A fallback pointer is not in the flattened draft, so there is no
+            // proof it was adapter-declared: never grant the deterministic-
+            // static exemption here (issue #131).
             ProposedElement::Gated(ElementRequest::new(
                 schema.task_id.clone(),
                 kind,
                 pointer.to_owned(),
-                source_kind.unwrap_or(SourceKind::LlmDraft),
+                SourceKind::LlmDraft,
                 citation,
                 AnchorTarget::identifier(identifier),
             ))
@@ -7249,7 +7359,15 @@ fn reverify_rows(
         let has_unknown_dependencies = evidence.kept.iter().any(|record| {
             record.depends_on.is_empty() && record.dependency_state() == DependencyStatus::Unknown
         });
-        let untouched = if base.is_empty() || cited_files.is_empty() || has_unknown_dependencies {
+        // Issue #131: the shortcut trusts a row only when every kept element
+        // is known to have passed the gate at submission time. Legacy records
+        // (no `gate_verified`) read as false and are re-verified in full.
+        let all_gate_verified = evidence.kept.iter().all(|record| record.gate_verified);
+        let untouched = if base.is_empty()
+            || cited_files.is_empty()
+            || has_unknown_dependencies
+            || !all_gate_verified
+        {
             false
         } else {
             match context
@@ -7278,19 +7396,26 @@ fn reverify_rows(
             continue;
         }
 
-        let source_kind = match &fragment {
-            DraftFragment::Schema(schema) => Some(schema.source_kind),
-            DraftFragment::Route(_) => None,
-        };
         let task_payload = get_task(&row.task_id)?.and_then(|task| {
             task.payload_json
                 .as_deref()
                 .and_then(|raw| TaskPayload::from_json(raw).ok())
         });
+        // The claimed task payload is authoritative for a schema's source kind
+        // (submit refuses a fragment that disagrees with it, issue #131). The
+        // stored fragment is only a fallback for rows whose payload is gone.
+        let payload_source_kind = task_payload.as_ref().and_then(|payload| match payload {
+            TaskPayload::Schema(schema) => Some(schema.source_kind),
+            _ => None,
+        });
+        let source_kind = payload_source_kind.or(match &fragment {
+            DraftFragment::Schema(schema) => Some(schema.source_kind),
+            DraftFragment::Route(_) => None,
+        });
         let metadata = task_payload
             .as_ref()
             .and_then(|payload| match payload {
-                TaskPayload::Schema(schema) => Some(schema.source_spans.property_metadata.clone()),
+                TaskPayload::Schema(schema) => Some(schema.source_spans.clone()),
                 _ => None,
             })
             .unwrap_or_default();
@@ -7363,15 +7488,22 @@ fn reverify_rows(
             let proposal = by_pointer.remove(&record.pointer).unwrap_or_else(|| {
                 fallback_proposal(
                     &fragment,
-                    source_kind,
-                    &metadata,
+                    &metadata.property_metadata,
                     kind,
                     &record.pointer,
                     citation.clone(),
                 )
             });
             let check = check_proposed_citation(reader, &rules, &proposal, &citation);
-            if check.passed() {
+            // A deterministic-static proposal is trusted without the anchor
+            // when its citation is structurally valid, mirroring submit's
+            // limited exemption (issue #131). Everything else needs all facts.
+            let static_proposal = matches!(
+                &proposal,
+                ProposedElement::Gated(request)
+                    if request.source_kind == SourceKind::DeterministicStatic
+            );
+            if check.passed() || (static_proposal && structural_facts_valid(check.facts)) {
                 let dependencies = reverify_record_dependencies(reader, record);
                 if let Some((dependency, reason, current)) = dependencies.stale {
                     stale_slots[index] = Some(dependency_stale_citation(
@@ -7385,6 +7517,7 @@ fn reverify_rows(
                     continue;
                 }
                 let mut updated = record.clone();
+                updated.gate_verified = true;
                 if dependencies.relocated {
                     updated.depends_on = dependencies.dependencies;
                 }
@@ -7429,6 +7562,7 @@ fn reverify_rows(
                 }
                 let mut updated = record.clone();
                 updated.citation = Some(new_citation.clone());
+                updated.gate_verified = true;
                 if dependencies.relocated {
                     updated.depends_on = dependencies.dependencies;
                 }
@@ -7472,7 +7606,9 @@ fn reverify_rows(
             }
             let parent = parent_pointer(&record.pointer).unwrap_or_default();
             if structural_surviving.contains(parent) {
-                kept_slots[index] = Some(record.clone());
+                let mut updated = record.clone();
+                updated.gate_verified = true;
+                kept_slots[index] = Some(updated);
             } else {
                 stale_slots[index] = Some(StaleCitation {
                     task_id: row.task_id.clone(),
@@ -12129,6 +12265,7 @@ class ApiStatusView(HomeAssistantView):
                     element_kind: "requestField".to_owned(),
                     evidence: "static".to_owned(),
                     citation: None,
+                    gate_verified: false,
                     depends_on: Vec::new(),
                     dependency_status: None,
                 })
@@ -18098,6 +18235,7 @@ mod probe_tests {
             element_kind: kind.as_str().to_owned(),
             evidence: evidence.as_str(),
             citation: Some(citation()),
+            gate_verified: false,
             depends_on: Vec::new(),
             dependency_status: None,
         }
@@ -19741,6 +19879,7 @@ mod path_template_tests {
             element_kind: ElementKind::Operation.as_str().to_owned(),
             evidence: Evidence::Cited.as_str(),
             citation: Some(citation()),
+            gate_verified: false,
             depends_on: Vec::new(),
             dependency_status: None,
         }];

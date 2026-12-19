@@ -263,6 +263,7 @@ fn seed_schema_row(
         evidence: "cited".to_owned(),
         citation: Some(declaration.clone()),
         depends_on: Vec::new(),
+        gate_verified: false,
         dependency_status: None,
     }];
     for (name, citation, evidence) in properties {
@@ -286,6 +287,7 @@ fn seed_schema_row(
             evidence: (*evidence).to_owned(),
             citation: Some(citation),
             depends_on: Vec::new(),
+            gate_verified: false,
             dependency_status: None,
         });
     }
@@ -321,6 +323,31 @@ fn seed_schema_row(
         .expect("store")
         .upsert_verified_fragment(&row)
         .expect("upsert seeded row");
+}
+
+/// Mark a seeded row as written by the current gate: every kept element
+/// recorded gate passage and a complete dependency derivation, so the
+/// touched-file optimization may skip it (#131).
+fn mark_seeded_row_gate_verified(repo: &Path) {
+    use nasca::app::{App, FragmentEvidence};
+    use nasca::core::dependency::DependencyStatus;
+
+    let mut app = App::open(repo).expect("open workspace");
+    let store = app.store_mut().expect("store");
+    let mut row = store
+        .get_verified_fragment("schema:RunSummary")
+        .expect("get fragment")
+        .expect("fragment row");
+    let mut evidence: FragmentEvidence =
+        serde_json::from_str(&row.evidence_json).expect("parse evidence");
+    for record in &mut evidence.kept {
+        record.gate_verified = true;
+        record.dependency_status = Some(DependencyStatus::Known);
+    }
+    row.evidence_json = serde_json::to_string(&evidence).expect("serialize evidence");
+    store
+        .upsert_verified_fragment(&row)
+        .expect("upsert gate-verified row");
 }
 
 #[test]
@@ -698,6 +725,59 @@ fn issue84_touched_optimization_rename_and_delete_detect_stale() {
         );
         assert_eq!(stale[0]["drop_reason"], "fileMissing", "{mode}: {verified}");
     }
+}
+
+#[test]
+fn issue84_touched_optimization_skips_only_gate_verified_rows() {
+    if !git_available() {
+        eprintln!("skipping issue84 gate-verified skip test: git is not available");
+        return;
+    }
+    let source = "pub struct RunSummary {\n    pub id: String,\n}\n";
+    let (_dir, repo, old_sha) = init_source_repo(source, &[]);
+    nasca_json(&["init", repo_str(&repo), "--json"]);
+    // The stored citation does not match the (unchanged) file: only a
+    // re-verification can notice.
+    let bad_declaration = json!({
+        "file": "src/server.rs",
+        "start_line": 1,
+        "end_line": 1,
+        "snippet": "pub struct Missing {",
+    });
+    seed_schema_row(&repo, &old_sha, bad_declaration, &[]);
+
+    // Control: a legacy record without `gate_verified` is re-verified in full
+    // even though every cited file is tracked and unchanged.
+    let legacy = nasca_json(&["verify", "--repo", repo_str(&repo), "--json"]);
+    assert_eq!(
+        legacy["stale"].as_array().expect("stale array").len(),
+        1,
+        "{legacy}"
+    );
+
+    // With recorded gate passage the unchanged-file shortcut applies: the row
+    // is skipped, so the stale stored snippet is not reported.
+    mark_seeded_row_gate_verified(&repo);
+    let skipped = nasca_json(&["verify", "--repo", repo_str(&repo), "--json"]);
+    assert_eq!(
+        skipped["stale"].as_array().map_or(0, Vec::len),
+        0,
+        "{skipped}"
+    );
+    assert_eq!(skipped["checked_elements"], 1, "{skipped}");
+    assert_eq!(skipped["valid_elements"], 1, "{skipped}");
+
+    // Touching the cited file disables the shortcut and the stale citation is
+    // reported again, proving the skip above came from the optimization.
+    fs::write(
+        repo.join("src/server.rs"),
+        "pub struct RunSummary {\n    pub id: u64,\n}\n",
+    )
+    .expect("touch source");
+    let touched = nasca_json(&["verify", "--repo", repo_str(&repo), "--json"]);
+    let stale = touched["stale"].as_array().expect("stale array");
+    assert_eq!(stale.len(), 1, "{touched}");
+    assert_eq!(stale[0]["drop_reason"], "snippetMismatch", "{touched}");
 }
 
 #[test]

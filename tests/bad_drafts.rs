@@ -313,6 +313,13 @@ const CASES: &[Case] = &[
         run: case_wrong_rust_field,
     },
     Case {
+        name: "undeclared-static-property",
+        area: "submit",
+        what: "`owner` on a `deterministic_static` schema is not adapter-declared and cites a line that does not exist",
+        expected: Expected::Dropped(DropReason::SnippetMismatch),
+        run: case_undeclared_static_property,
+    },
+    Case {
         name: "type-mismatch-finding",
         area: "submit",
         what: "`u64` drafted as `string`; the gate keeps it",
@@ -922,6 +929,53 @@ fn case_wrong_rust_field(fixture: &Fixture) -> Actual {
     Actual::Dropped(
         DropReason::parse(&dropped.drop_reason).expect("drop reason is a known spelling"),
     )
+}
+
+fn case_undeclared_static_property(fixture: &Fixture) -> Actual {
+    let mut app = app_with_discovery(fixture);
+    let claim_id = claim_schema(&mut app, "RunSummary");
+    // `owner` is not in the adapter metadata, and its citation points at the
+    // `id` line with a snippet that exists nowhere. The static exemption must
+    // not apply, so the ordinary gate drops it.
+    let (line, _) = fixture.line("src/models.rs", "pub id: String,");
+    let bogus = Citation {
+        file: "src/models.rs".to_owned(),
+        start_line: line,
+        end_line: line,
+        snippet: "    pub owner: String,".to_owned(),
+    };
+    let fragment = schema_fragment(
+        fixture,
+        "RunSummary",
+        &[
+            (
+                "id",
+                SchemaType::String,
+                true,
+                fixture.citation("src/models.rs", "pub id: String,"),
+            ),
+            ("owner", SchemaType::String, true, bogus),
+        ],
+    );
+    let submitted = app
+        .submit_fragment(&claim_id, &DraftFragment::Schema(fragment))
+        .expect("submit schema");
+    let id = submitted
+        .kept_elements
+        .iter()
+        .find(|element| element.pointer.ends_with("/properties/id"))
+        .unwrap_or_else(|| panic!("declared id property not kept: {submitted:?}"));
+    assert_eq!(id.evidence, Evidence::Static.as_str(), "{submitted:?}");
+    match submitted
+        .drops
+        .iter()
+        .find(|drop| drop.pointer.ends_with("/properties/owner"))
+    {
+        Some(dropped) => Actual::Dropped(
+            DropReason::parse(&dropped.drop_reason).expect("drop reason is a known spelling"),
+        ),
+        None => Actual::Kept,
+    }
 }
 
 fn case_type_mismatch_finding(fixture: &Fixture) -> Actual {
@@ -1584,7 +1638,7 @@ fn replace_published_block(document: &str, generated: &str) -> String {
 
 /// Pinned verdict sets: changing behaviour or adding a case must update this
 /// line deliberately (and the published scorecard with it).
-const PINNED_SETS: &str = "gate: comment-only-anchor, description-parent-unverified, file-missing, non-200-status-implicit-ok, operation-wrong-method, operation-wrong-path, path-traversal, range-invalid, snippet-mismatch, span-too-wide, string-only-anchor, wrong-identifier, wrong-rust-field; downstream: nullability-mismatch-finding, path-parameter-missing, probe-mismatch-not-observed, rename-mismatch-finding, request-response-swap-finding, stale-citation-after-edit, status-code-mismatch-finding, type-mismatch-finding; prevented: agent-supplied-observed; missed: gate-cannot-see-types, request-response-swap, status-200-unrelated-number; passed: description-parent-verified, operation-valid, serde-rename-wire-name, status-200-implicit-ok, valid-identifier-anchor";
+const PINNED_SETS: &str = "gate: comment-only-anchor, description-parent-unverified, file-missing, non-200-status-implicit-ok, operation-wrong-method, operation-wrong-path, path-traversal, range-invalid, snippet-mismatch, span-too-wide, string-only-anchor, undeclared-static-property, wrong-identifier, wrong-rust-field; downstream: nullability-mismatch-finding, path-parameter-missing, probe-mismatch-not-observed, rename-mismatch-finding, request-response-swap-finding, stale-citation-after-edit, status-code-mismatch-finding, type-mismatch-finding; prevented: agent-supplied-observed; missed: gate-cannot-see-types, request-response-swap, status-200-unrelated-number; passed: description-parent-verified, operation-valid, serde-rename-wire-name, status-200-implicit-ok, valid-identifier-anchor";
 
 fn measured_sets(runs: &[CaseRun]) -> String {
     let names = |wanted: Verdict| {

@@ -688,6 +688,7 @@ fn seed_route(repo: &Path) {
             evidence: Evidence::Cited.as_str(),
             citation: Some(route_cite),
             depends_on: Vec::new(),
+            gate_verified: false,
             dependency_status: None,
         },
         KeptElementRecord {
@@ -696,6 +697,7 @@ fn seed_route(repo: &Path) {
             evidence: Evidence::Cited.as_str(),
             citation: Some(response_cite),
             depends_on: Vec::new(),
+            gate_verified: false,
             dependency_status: None,
         },
     ];

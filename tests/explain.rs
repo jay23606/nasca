@@ -91,7 +91,24 @@ fn write_repo_with(source: &str) -> (tempfile::TempDir, PathBuf) {
     fs::create_dir_all(root.join("src")).expect("create src");
     fs::write(root.join("Cargo.toml"), AXUM_CARGO).expect("write cargo");
     fs::write(root.join("src/server.rs"), source).expect("write source");
+    isolate_from_enclosing_repo(&root);
     (dir, root)
+}
+
+/// Pin the fixture as its own git repository (unborn `HEAD`).
+///
+/// Tests run under `$TMPDIR`, which may itself sit inside a git work tree (for
+/// example when `TMPDIR` is set inside the project being tested). Without this,
+/// the in-process `App::init` discovers the enclosing repository and records its
+/// commit, so `explain` reports a fresh verification instead of `unknown`.
+/// A failed `git init` (git unavailable) is ignored: the fixture then behaves
+/// as before.
+fn isolate_from_enclosing_repo(root: &Path) {
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["init", "-q"])
+        .status();
 }
 
 fn two_route_repo() -> (tempfile::TempDir, PathBuf) {

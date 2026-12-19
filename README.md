@@ -609,11 +609,12 @@ Full report: [Accuracy benchmark](https://vimanam.dev/nasca/benchmarks/accuracy/
 
 | Verdict | Count |
 |---|---|
-| Caught by the citation gate | 13 |
-| Caught by a later stage (hygiene finding, path check, re-verify, probe) | 4 |
+| Caught by the citation gate | 14 |
+| Caught by a later stage (hygiene finding, path check, re-verify, probe) | 8 |
 | Prevented before it could be trusted (agent-supplied `observed`) | 1 |
 | **Known misses** (kept, no finding) | **3** |
 | Valid drafts kept | 5/5 |
+| Total bad drafts | 26 |
 
 The misses are deliberate and documented: the gate checks the anchor, not the
 declared type; an identifier anchor cannot tell request from response

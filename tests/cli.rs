@@ -83,6 +83,10 @@ fn git_head(repo: &Path) -> String {
     Command::new("git")
         .arg("-C")
         .arg(repo)
+        // Same ceiling as the spawned `nasca` commands: a bare temp dir must
+        // not be resolved against a repository that happens to enclose
+        // `$TMPDIR` (the test compares this against `nasca init`'s output).
+        .env("GIT_CEILING_DIRECTORIES", git_ceiling())
         .args(["rev-parse", "HEAD"])
         .output()
         .ok()
@@ -1681,6 +1685,7 @@ fn seed_probe_route(repo: &Path) {
             evidence: Evidence::Cited.as_str(),
             citation: Some(cite.clone()),
             depends_on: Vec::new(),
+            gate_verified: false,
             dependency_status: None,
         },
         KeptElementRecord {
@@ -1689,6 +1694,7 @@ fn seed_probe_route(repo: &Path) {
             evidence: Evidence::Cited.as_str(),
             citation: Some(cite.clone()),
             depends_on: Vec::new(),
+            gate_verified: false,
             dependency_status: None,
         },
         KeptElementRecord {
@@ -1697,6 +1703,7 @@ fn seed_probe_route(repo: &Path) {
             evidence: Evidence::Cited.as_str(),
             citation: Some(cite),
             depends_on: Vec::new(),
+            gate_verified: false,
             dependency_status: None,
         },
     ];

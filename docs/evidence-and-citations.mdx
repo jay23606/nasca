@@ -25,7 +25,7 @@ evidence, and `evidence.json`; the oracle encodes `Observed(n)` as the pair
 
 | Grade | Meaning | Where it comes from |
 |---|---|---|
-| `static` | Deterministic adapter-derived static fact. | Schema tasks whose stored payload has `source_kind = deterministic_static` (shared schema declarations and properties discovered by `rust-axum`, `python-ha`, or `express`). The pure discovery model also grades an `adapter_static` route source as `static`; emitted route fragments still pass the citation gate as LLM drafts and carry `cited` evidence. |
+| `static` | Deterministic adapter-derived static fact. | Schema tasks whose stored payload has `source_kind = deterministic_static` (shared schema declarations and properties discovered by `rust-axum`, `python-ha`, or `express`). The exemption is limited to elements the adapter declared (`property_spans` / `property_metadata`); an undeclared property is gated as an ordinary draft (issue #131, see [Citation gate rules](#citation-gate-rules)). The pure discovery model also grades an `adapter_static` route source as `static`; emitted route fragments still pass the citation gate as LLM drafts and carry `cited` evidence. |
 | `cited` | A verified LLM-drafted element backed by a passing `file:line` citation. | Route fragments (operation, parameters, request body, responses/status codes, headers, security, inline fields) and schema fragments submitted as `llm_draft`. Every structural element proposed by a route or an `llm_draft` schema must pass all five gate rules. |
 | `observed:N` | Confirmed live at least `N` times by probing. | `nasca probe` reconciliation upgrades a confirmed element's grade: `observed n` increments to `observed n+1`, and every other grade becomes `observed:1`. Mismatches never upgrade evidence. The count saturates at `u32::MAX` in Rust. |
 | `inferred` | Uncited free-text annotation permitted only under a verified parent. | Operation `summary`/`description` and schema/property/parameter/response/header `description` fields. Inferred descriptions are never structural; if the parent element fails verification, the description is dropped. |
@@ -82,8 +82,11 @@ Common rules:
   For a schema submission, the gate resolves `source_kind` from the claimed
   canonical task's stored `SchemaTaskPayload`, never from the submitted
   fragment; a mismatch is rejected with `source_kind_mismatch` before
-  verification or mutation. Route fragments have no `source_kind` field and
-  are always gated as `llm_draft`.
+  verification or mutation. Even under `deterministic_static`, the static
+  exemption only applies to adapter-declared structural elements with a
+  structurally valid citation; an undeclared property (including an external
+  `#[serde(flatten)]` shape) is gated as `llm_draft`. Route fragments have no
+  `source_kind` field and are always gated as `llm_draft`.
 - Inline object fields are always verified as `llm_draft` (`cited`), never
   trusted as adapter-derived `static`.
 - `handler_citation` on a route fragment is supporting context: the contract
@@ -219,8 +222,15 @@ Route-specific fields:
 The five rules are evaluated in order. The first failing check determines the
 `DropReason`: `fileMissing`, `rangeInvalid`, `spanTooWide`, `snippetMismatch`,
 then `anchorMismatch`. A deterministic static schema keeps its `static`
-exemption for structural kinds, but the description parent gate applies to
-every source kind.
+exemption for structural kinds only when the adapter declared the element (the
+schema declaration, or a property present in the task payload's
+`property_spans` / `property_metadata`) and the citation is structurally valid
+(rules 1–4). An undeclared property is gated as an ordinary LLM draft, anchor
+included. Metadata is flat per top-level property, so a nested inline field is
+never exempt: its anchor is the wire-name token in its pointer, and it must
+cite a span containing that wire name (a Rust declaration line under a
+container `rename_all` does not) or it drops with `anchorMismatch`. The
+description parent gate applies to every source kind.
 
 ### Rule 1: repository confinement
 
@@ -590,15 +600,19 @@ writing anything and reports:
   `verified_commit` that is an ancestor of `HEAD` and the root is the git
   work-tree top level, only files changed since that commit (`git diff
   --no-renames --name-only` plus untracked files) are re-verified. The
-  optimization only skips a row when every cited file is tracked in that
-  commit tree (`git ls-tree -r --name-only <verified_commit>`) and unchanged;
-  untracked/absent cited files, renames (old and new paths both listed),
-  git failures, non-top-level repository roots, non-ancestor commits, and rows
-  with empty `verified_commit` (legacy v2 rows) always fall back to full
-  verification. Re-verification requires every citation fact even for
-  `deterministic_static` schema rows (unlike submission's core
-  deterministic-static exemption). Git scans, source reads, relocation
-  decisions, and output temp staging happen outside the SQLite write lock;
+  optimization only skips a row when every kept element is recorded as
+  `gate_verified` (it passed the gate at submit) and every cited file is
+  tracked in that commit tree (`git ls-tree -r --name-only
+  <verified_commit>`) and unchanged; untracked/absent cited files, renames
+  (old and new paths both listed), git failures, non-top-level repository
+  roots, non-ancestor commits, elements without recorded gate passage (legacy
+  `evidence_json`, serde default `false`), and rows with empty
+  `verified_commit` (legacy v2 rows) always fall back to full verification.
+  Re-verification mirrors submission's limited exemption: an adapter-declared
+  `deterministic_static` structural element is kept when rules 1–4 hold, while
+  undeclared properties and every other element require all citation facts.
+  Git scans, source reads, relocation decisions, and output temp staging
+  happen outside the SQLite write lock;
   only a short database-only `IMMEDIATE` transaction re-reads the current
   fragment rows and `meta`, verifies the snapshot fingerprint (`updated_at`,
   `evidence_json`, and other row fields), and applies row updates, drops, and

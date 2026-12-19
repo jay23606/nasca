@@ -472,6 +472,7 @@ fn seed_verified_route(
         evidence: Evidence::Cited.as_str(),
         citation: Some(operation_citation),
         depends_on: Vec::new(),
+        gate_verified: false,
         dependency_status: None,
     }];
     for (index, parameter) in route.parameters.iter().enumerate() {
@@ -481,6 +482,7 @@ fn seed_verified_route(
             evidence: Evidence::Cited.as_str(),
             citation: Some(parameter.citation.clone()),
             depends_on: Vec::new(),
+            gate_verified: false,
             dependency_status: None,
         });
     }
@@ -490,6 +492,7 @@ fn seed_verified_route(
         evidence: Evidence::Cited.as_str(),
         citation: Some(response_citation),
         depends_on: Vec::new(),
+        gate_verified: false,
         dependency_status: None,
     });
     let draft = DraftFragment::Route(Box::new(route.clone()));

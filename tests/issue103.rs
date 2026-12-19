@@ -676,6 +676,7 @@ fn unknown_dependency_sets_are_rederived_on_assemble() {
                 evidence: "static".to_owned(),
                 citation: Some(run_id_citation()),
                 depends_on: Vec::new(),
+                gate_verified: false,
                 dependency_status: Some(DependencyStatus::Known),
             },
             KeptElementRecord {
@@ -684,6 +685,7 @@ fn unknown_dependency_sets_are_rederived_on_assemble() {
                 evidence: "static".to_owned(),
                 citation: Some(run_id_value_citation()),
                 depends_on: Vec::new(),
+                gate_verified: false,
                 dependency_status: Some(DependencyStatus::Known),
             },
         ],
@@ -978,6 +980,7 @@ fn refresh_reverifies_when_only_a_dependency_file_changed() {
             evidence: "static".to_owned(),
             citation: Some(declaration),
             depends_on: Vec::new(),
+            gate_verified: false,
             dependency_status: Some(DependencyStatus::Known),
         },
         KeptElementRecord {
@@ -997,6 +1000,7 @@ fn refresh_reverifies_when_only_a_dependency_file_changed() {
                     &run_id_value_citation(),
                 ),
             ],
+            gate_verified: false,
             dependency_status: Some(DependencyStatus::Known),
         },
     ];

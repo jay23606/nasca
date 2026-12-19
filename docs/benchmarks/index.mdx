@@ -26,7 +26,7 @@ node scripts/bench/generate-benchmark-index.mjs
 | [Home Assistant](./home-assistant.mdx) | `home-assistant/core` @ `974e452` | 2026-12-17 | nasca 0.1.0 @ `219806a` | 7 / 185 dropped (3.78%) | not measured | 12/22 route tasks covered · 7/185 elements dropped (3.78%) |
 | [Express](./express.mdx) | `janikdotzel/demo-shop-api` @ `657d83b` | 2026-12-18 | nasca 0.1.0 working tree (based on @ `cf51d49`) | 0 / 63 dropped (0.00%) | 45.21% | 9/9 route tasks covered · 0/63 elements dropped (0.00%) |
 | [Accuracy](./accuracy.mdx) | `nasca (in-repo fixtures)` | 2026-12-18 | nasca 0.1.1 working tree (commit not recorded) | 0 / 96 dropped (0.00%) | 68.25% | Mean F1 0.973 (operations 1.000, schemas 0.909, security 0.750) |
-| [Adversarial drafts](./bad-drafts.mdx) | `nasca (in-repo fixtures)` | not recorded | not recorded | not recorded | not measured | 22/25 bad drafts caught, 3 known misses, 5/5 valid kept |
+| [Adversarial drafts](./bad-drafts.mdx) | `nasca (in-repo fixtures)` | not recorded | not recorded | not recorded | not measured | 23/26 bad drafts caught, 3 known misses, 5/5 valid kept |
 
 Cost and time are not recorded yet for any run. Issue #120 tracks agent-cost
 and extraction-efficiency rows (agent and model, wall time, tokens or cost,
@@ -83,11 +83,11 @@ re-verification and probe reconciliation ([full scorecard](./bad-drafts.mdx)):
 
 | Outcome | Count |
 | --- | --- |
-| Bad drafts caught by the citation gate | 13 |
+| Bad drafts caught by the citation gate | 14 |
 | Caught by a later stage | 8 |
 | Prevented before it could be trusted | 1 |
 | Known misses (kept and not flagged) | 3 |
-| Total bad drafts | 25 |
+| Total bad drafts | 26 |
 | Valid drafts kept | 5 of 5 |
 
 ## Contract completeness

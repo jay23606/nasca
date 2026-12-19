@@ -1792,6 +1792,7 @@ mod tests {
                     evidence: (*evidence).to_owned(),
                     citation: None,
                     depends_on: Vec::new(),
+                    gate_verified: false,
                     dependency_status: None,
                 })
                 .collect(),
@@ -1884,6 +1885,7 @@ mod tests {
                     evidence: (*evidence).to_owned(),
                     citation: None,
                     depends_on: Vec::new(),
+                    gate_verified: false,
                     dependency_status: None,
                 })
                 .collect(),

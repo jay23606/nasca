@@ -684,7 +684,8 @@ four entries):**
         "start_line": 5,
         "end_line": 5,
         "snippet": "pub struct RunSummary {"
-      }
+      },
+      "gate_verified": true
     }
   ],
   "drops": []
@@ -695,7 +696,11 @@ Fields: `task_id`, `claim_id`, `kind` (`schema` or `route`), `target_key`,
 `proposed`, `kept`, `dropped`, `task_status` (`done` or `claimed`),
 `lease_expires_at`, `kept_elements` (each with `pointer`, `element_kind`,
 `evidence` spelling such as `static`, `cited`, `inferred`, or `observed:N`,
-and optional `citation`), `drops` (each with `pointer`, `element_kind`,
+optional `citation`, and `gate_verified`: whether the element passed the
+citation gate at submit, `true` for an ordinary draft that passed every fact
+or an adapter-declared static element whose citation is structurally valid,
+and `false` on records written before the flag existed, which forces full
+re-verification), `drops` (each with `pointer`, `element_kind`,
 `drop_reason`, and optional `citation`), optional `type_mismatches` (#89), and
 optional `semantic_findings` (#101: each with `kind`
 `nullability-mismatch`/`rename-mismatch`/`status-code-mismatch`/
@@ -747,13 +752,17 @@ any store rows, drops, requeues, or output files.
 
 The same citation gate rules as submission are applied (repo confinement,
 line range, span cap, verbatim snippet, element-aware anchors over the
-detected adapters, and description parent gating). Unlike submission's core
-`verify_element` deterministic-static exemption (which keeps structural schema
-rows as `static` even when a citation fact fails), re-verification requires
-**all** citation facts — including file existence, range, span cap, snippet,
-and anchor — for every stored row, including `deterministic_static` schema
-rows; any failing fact makes the element stale or a relocation candidate.
-Elements whose exact cited
+detected adapters, and description parent gating). Re-verification mirrors
+submission's limited deterministic-static exemption (issue #131): an
+adapter-declared structural schema element is kept when rules 1–4 hold (file
+existence, range, span cap, snippet), while undeclared properties and every
+other element require **all** citation facts, anchor included; any failing
+required fact (rules 1–4 for the static exemption, anchor included for
+everything else) makes the element stale or a relocation candidate. Rows
+citing only
+unchanged, tracked files are skipped by the touched-file optimization only
+when every kept element recorded `gate_verified: true` at submission; legacy
+records without that flag are re-verified in full. Elements whose exact cited
 snippet moved to another line in the same file are reported as relocated:
 their citation would be updated and any `observed:N` grade reset to `cited`
 (only when exactly one other position passes the full citation gate; ambiguous

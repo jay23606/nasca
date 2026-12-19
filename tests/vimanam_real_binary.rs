@@ -105,6 +105,7 @@ fn seed_bare_route(repo: &Path) -> App {
             evidence: Evidence::Cited.as_str(),
             citation: Some(route_cite),
             depends_on: Vec::new(),
+            gate_verified: false,
             dependency_status: None,
         },
         KeptElementRecord {
@@ -113,6 +114,7 @@ fn seed_bare_route(repo: &Path) -> App {
             evidence: Evidence::Cited.as_str(),
             citation: Some(response_cite),
             depends_on: Vec::new(),
+            gate_verified: false,
             dependency_status: None,
         },
     ];
