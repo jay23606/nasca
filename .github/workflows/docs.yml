@@ -5,11 +5,13 @@ on:
     branches: [main]
     paths:
       - 'docs/**'
+      - 'schemas/**'
       - 'site/**'
       - '.github/workflows/docs.yml'
   pull_request:
     paths:
       - 'docs/**'
+      - 'schemas/**'
       - 'site/**'
       - '.github/workflows/docs.yml'
   workflow_dispatch:

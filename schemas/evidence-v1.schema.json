@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
+  "title": "Nasca evidence.json sidecar (format version 1)",
+  "description": "JSON Schema (Draft 2020-12) for the evidence.json sidecar emitted by `nasca assemble` next to openapi.yaml. The sidecar maps every emitted OpenAPI element, identified by its canonical RFC 6901 JSON Pointer, to its evidence grade and optional verified file:line citation, with optional assembly provenance. Format versioning: `format_version` is MAJOR.MINOR. Additive changes bump MINOR and update this document in place; breaking changes bump MAJOR and publish a new evidence-v{N}.schema.json with a new $id. Consumers should accept any 1.x document, check the major version, and ignore fields they do not understand. The inline `x-evidence` extension written by `--inline-evidence` into openapi.yaml is described by $defs.inlineEvidence (not by the root of this schema).",
+  "type": "object",
+  "required": ["openapi", "format_version", "$schema", "elements"],
+  "properties": {
+    "openapi": {
+      "const": "3.1.0",
+      "description": "OpenAPI version of the paired openapi.yaml document. Always \"3.1.0\"."
+    },
+    "format_version": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$",
+      "description": "Version of the evidence.json format as MAJOR.MINOR. This schema describes major version 1. Additive changes bump the minor version; breaking changes bump the major version and publish a new schema."
+    },
+    "$schema": {
+      "const": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
+      "description": "Stable URL of the JSON Schema describing this document (this schema)."
+    },
+    "provenance": {
+      "$ref": "#/$defs/provenance"
+    },
+    "elements": {
+      "type": "object",
+      "description": "Map from the canonical RFC 6901 JSON Pointer of every emitted OpenAPI element to its evidence entry. Pointers escape `~` as `~0` and `/` as `~1`; the canonical scheme is documented in docs/evidence-and-citations.mdx and defined by src/io/pointer.rs. Keys are sorted lexicographically in Nasca's output.",
+      "patternProperties": {
+        "^(?:/(?:components/schemas|components/securitySchemes|paths|x-static-fallback))(?:/(?:[^/~]|~[01])+)*$": {
+          "$ref": "#/$defs/element"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "evidenceGrade": {
+      "type": "string",
+      "pattern": "^(?:inferred|cited|static|observed:[1-9][0-9]*)$",
+      "description": "Evidence grade spelling produced by Evidence::as_str: `inferred` (uncited free-text annotation under a verified parent), `cited` (verified file:line citation), `static` (deterministic adapter-derived fact), or `observed:N` (confirmed live N times by probing, N >= 1; the count saturates at u32::MAX). observed:0 is inadmissible and never emitted. In the Lean oracle observed is encoded structurally as [\"observed\", N]; evidence.json always uses the string spelling."
+    },
+    "citation": {
+      "type": "object",
+      "description": "Verified source provenance for one element. The citation gate enforces that the file is confined to the repository, the range is within the file, end_line >= start_line, and the span is at most 16 lines (end_line - start_line <= 15). The last two constraints are documented here because JSON Schema 2020-12 cannot express them without $data.",
+      "required": ["file", "start_line", "end_line"],
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Repository-relative path of the cited file."
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "First cited line (1-based, inclusive)."
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Last cited line (1-based, inclusive); must be >= start_line and at most start_line + 15. The source snippet is intentionally omitted from the sidecar."
+        }
+      },
+      "additionalProperties": false
+    },
+    "element": {
+      "type": "object",
+      "description": "Evidence entry for one emitted element.",
+      "required": ["evidence"],
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/evidenceGrade"
+        },
+        "citation": {
+          "$ref": "#/$defs/citation"
+        }
+      },
+      "additionalProperties": false
+    },
+    "provenance": {
+      "type": "object",
+      "description": "Assembly provenance. Optional: it is omitted when the emitter is not given one. generated_at is wall-clock and is the only sidecar field that can differ between repeated assemblies of the same fragments.",
+      "required": ["commit", "nasca_version", "generated_at"],
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})?$",
+          "description": "Git commit SHA of the working tree at assembly time (40 hex for SHA-1 repositories, 64 for SHA-256), or the empty string outside a git repository."
+        },
+        "nasca_version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+          "description": "Nasca version that assembled the sidecar (CARGO_PKG_VERSION, SemVer)."
+        },
+        "generated_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+          "description": "Assembly timestamp in UTC, fixed width: YYYY-MM-DDTHH:MM:SSZ (RFC 3339 date-time)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "inlineEvidenceChild": {
+      "type": "object",
+      "description": "Entry for a scalar/array child folded into its parent's x-evidence.children map, keyed by the child's last pointer token.",
+      "required": ["evidence"],
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/evidenceGrade"
+        },
+        "citation": {
+          "$ref": "#/$defs/citation"
+        }
+      },
+      "additionalProperties": false
+    },
+    "inlineEvidence": {
+      "type": "object",
+      "description": "Shape of the `x-evidence` extension attached to emitted OpenAPI objects when `nasca assemble --inline-evidence` is used. This is a $defs entry, not part of the evidence.json root document: validate an x-evidence object against this definition. Scalar and array fields that cannot host their own extension (summary, description, the operation security array) are recorded under children, keyed by their last pointer token.",
+      "required": ["evidence"],
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/evidenceGrade"
+        },
+        "citation": {
+          "$ref": "#/$defs/citation"
+        },
+        "children": {
+          "type": "object",
+          "patternProperties": {
+            "^[^/]+$": {
+              "$ref": "#/$defs/inlineEvidenceChild"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

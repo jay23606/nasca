@@ -473,7 +473,7 @@ Findings carry `kind`, `confidence` (`error`/`review`), `task_id`, `target_key`,
 A fragment's verification provenance is recorded when it is stored: each
 `verified_fragments` row carries `verified_commit` (git `HEAD` at submission),
 `nasca_version`, and `verified_at` (schema v3). The emitted `evidence.json`
-sidecar records top-level `provenance: { commit, nasca_version, generated_at }`
+sidecar carries `format_version` and `$schema` ([`schemas/evidence-v1.schema.json`](../schemas/evidence-v1.schema.json)) plus top-level `provenance: { commit, nasca_version, generated_at }`
 for the tree that produced it; stored rows keep their original verification
 provenance.
 

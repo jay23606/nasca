@@ -621,6 +621,8 @@ entry as `x-evidence` extensions on emitted objects. The sidecar shape is:
 ```json
 {
   "openapi": "3.1.0",
+  "format_version": "1.0",
+  "$schema": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
   "provenance": {
     "commit": "<git-sha>",
     "nasca_version": "0.1.0",
@@ -650,6 +652,9 @@ entry as `x-evidence` extensions on emitted objects. The sidecar shape is:
 }
 ```
 
+- `format_version` is the sidecar format version (`MAJOR.MINOR`, `1.0`
+  today) and `$schema` is the stable URL of its JSON Schema. Both are
+  additive fields: consumers that only read `elements` keep working.
 - `provenance` is top-level and records the working-tree commit SHA
   (empty outside git), Nasca version, and assembly timestamp. `generated_at`
   is wall-clock, so it is the only sidecar field that can differ between
@@ -670,6 +675,60 @@ entry as `x-evidence` extensions on emitted objects. The sidecar shape is:
   assembly re-verification finds the exact cited snippet at a new line range,
   in which case the citation is updated and an `observed:N` grade resets to
   `cited`.
+
+### Format versioning and JSON Schema
+
+The sidecar contract is published as a JSON Schema (Draft 2020-12) at
+[`schemas/evidence-v1.schema.json`](https://github.com/noemaforge/nasca/blob/main/schemas/evidence-v1.schema.json),
+served at a stable URL:
+
+```text
+https://vimanam.dev/nasca/schemas/evidence-v1.schema.json
+```
+
+Every emitted sidecar carries that URL in `$schema` and its format version in
+`format_version`. The compatibility policy is:
+
+- `format_version` is `MAJOR.MINOR`.
+- **Additive changes are minor:** new optional fields or new enum members bump
+  the minor version and update the v1 schema document in place. Consumers
+  should accept any `1.x` document, check the major version, and ignore fields
+  they do not understand.
+- **Breaking changes are major:** removed/renamed fields, changed meanings, or
+  newly required fields bump the major version and publish a new
+  `evidence-v{N}.schema.json` with a new `$id`. `evidence-v1.schema.json` is
+  then frozen.
+
+The schema requires `openapi` (const `3.1.0`), `format_version`, `$schema`, and
+`elements`; `provenance` is optional. `elements` keys must be canonical RFC 6901
+pointers under `/components/schemas`, `/components/securitySchemes`, `/paths`,
+or `/x-static-fallback`. Each element has a required `evidence` grade
+(`inferred`, `cited`, `static`, or `observed:N` with `N >= 1`) and an optional
+`citation` (`file`, `start_line`, `end_line`). `observed:N` is a string in
+`evidence.json` even though the Lean oracle encodes `Observed(n)` structurally
+as `["observed", n]`. Object shapes are closed (`additionalProperties: false`),
+so a field outside the contract is a validation error.
+
+Two citation invariants cannot be expressed in JSON Schema 2020-12 and are
+documented in the schema descriptions instead: `end_line >= start_line`, and
+the 16-line span cap (`end_line - start_line <= 15`).
+
+**Where validation happens.** Nasca's typed emitter
+(`src/io/openapi_emit.rs`) is the source of truth for the format. At runtime it
+performs cheap structural sanity checks on every recorded entry (pointer
+starts with `/`, non-empty citation file, `start_line >= 1`,
+`end_line >= start_line`, `observed:N` with `N >= 1`) and fails closed with
+`EmitError::InvalidSidecarEntry`. Full JSON Schema validation is test-only
+(`tests/evidence_schema.rs`, using the `jsonschema` dev-dependency): it covers
+emitted fixture sidecars, the `nasca demo` sidecar, inline `x-evidence`
+extensions, and (with `--ignored`) the uncommitted benchmark sidecars under `.scratch`. The crate
+therefore takes on no runtime validation dependency.
+
+The inline `x-evidence` extension written by `--inline-evidence` is a different
+shape from the sidecar and is described by `$defs.inlineEvidence` (with
+`$defs.inlineEvidenceChild`) in the same schema document, not by its root:
+`evidence`, optional `citation`, and an optional `children` map keyed by the
+child's last pointer token.
 
 ### Canonical pointer scheme
 

@@ -52,6 +52,8 @@
 //! ```json
 //! {
 //!   "openapi": "3.1.0",
+//!   "format_version": "1.0",
+//!   "$schema": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
 //!   "elements": {
 //!     "/components/schemas/RunSummary": {
 //!       "evidence": "static",
@@ -71,6 +73,8 @@
 //! ```json
 //! {
 //!   "openapi": "3.1.0",
+//!   "format_version": "1.0",
+//!   "$schema": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
 //!   "provenance": {
 //!     "commit": "<git-sha>",
 //!     "nasca_version": "0.1.0",
@@ -80,9 +84,10 @@
 //! }
 //! ```
 //!
-//! Without provenance the key is omitted, so the default shape is unchanged
-//! for callers that do not provide it. Given the same input values, [`emit`]
-//! is pure and deterministic; `generated_at` is supplied by the caller.
+//! Without provenance the key is omitted, so callers that do not provide it
+//! get the same shape minus `provenance`. Given the same input values,
+//! [`emit`] is pure and deterministic; `generated_at` is supplied by the
+//! caller.
 //!
 //! - `elements` is a map keyed by canonical pointer, sorted lexicographically.
 //! - `evidence` is [`Evidence::as_str`]: `inferred`, `cited`, `static`, or
@@ -95,6 +100,23 @@
 //!   request bodies, responses/status codes, headers, security requirements,
 //!   and lifted security schemes. Descriptions are `inferred` and are only
 //!   emitted because their verified parent was emitted.
+//!
+//! # Format versioning and the JSON Schema
+//!
+//! [`EVIDENCE_FORMAT_VERSION`] (`MAJOR.MINOR`) versions the sidecar format
+//! and [`EVIDENCE_SCHEMA_URL`] is the stable URL of its published JSON Schema
+//! (`schemas/evidence-v1.schema.json` in the repository, Draft 2020-12).
+//! Additive changes bump the minor version and update the schema in place;
+//! breaking changes bump the major version and publish a new
+//! `evidence-v{N}.schema.json` with a new `$id`.
+//!
+//! The typed emitter is the source of truth for the format. At runtime,
+//! [`render_evidence_json`] performs cheap structural sanity checks (pointer
+//! starts with `/`, non-empty citation file, `start_line >= 1`,
+//! `end_line >= start_line`, `observed:N` with `N >= 1`) and fails closed with
+//! [`EmitError::InvalidSidecarEntry`]; full JSON Schema validation lives in the
+//! test suite (`tests/evidence_schema.rs`) behind the `jsonschema`
+//! dev-dependency, so the crate takes on no validation dependency at runtime.
 //!
 //! Evidence supplied through [`PointerEvidence`] is joined with the
 //! fragment-derived grade using [`crate::core::evidence::merge_evidence`]
@@ -158,7 +180,7 @@ use crate::core::fragment::{
     ResponseDraft, RouteFragment, SchemaFragment, SchemaType, SecurityDraft, SourceKind,
 };
 use crate::core::path_template::normalize_path_template;
-use crate::io::citation_reader::VerifiedElement;
+use crate::io::citation_reader::{MAX_SPAN_LINE_DIFF, VerifiedElement};
 pub use crate::io::pointer::security_scheme_pointer;
 use crate::io::pointer::{
     append_token, escape_token, is_static_fallback_route, route_pointer, schema_pointer,
@@ -421,6 +443,15 @@ pub enum EmitError {
         /// Rejected evidence grade.
         evidence: Evidence,
     },
+    /// A recorded `evidence.json` entry violated a structural invariant of
+    /// the published sidecar schema (for example a citation whose
+    /// `end_line` precedes its `start_line`).
+    InvalidSidecarEntry {
+        /// Canonical pointer of the offending entry.
+        pointer: String,
+        /// Human-readable reason.
+        reason: String,
+    },
     /// One scheme name was declared with two different scheme spellings.
     ConflictingSecurityScheme {
         /// Conflicting component name.
@@ -500,6 +531,9 @@ impl fmt::Display for EmitError {
                 "inadmissible evidence {} at {pointer}",
                 evidence.as_str()
             ),
+            Self::InvalidSidecarEntry { pointer, reason } => {
+                write!(f, "invalid evidence.json entry at {pointer:?}: {reason}")
+            }
             Self::ConflictingSecurityScheme { name } => {
                 write!(f, "conflicting security schemes for {name:?}")
             }
@@ -697,7 +731,7 @@ pub fn emit(input: &EmitInput<'_>) -> Result<EmitOutput, EmitError> {
     }
 
     let yaml = render_yaml(&Yaml::Map(root));
-    let evidence_json = render_evidence_json(&emitter.entries, input.provenance.as_ref());
+    let evidence_json = render_evidence_json(&emitter.entries, input.provenance.as_ref())?;
     Ok(EmitOutput {
         yaml,
         evidence_json,
@@ -1627,9 +1661,27 @@ fn citation_yaml(citation: &Citation) -> Yaml {
 // evidence.json
 // ---------------------------------------------------------------------------
 
+/// Format version of the `evidence.json` sidecar written by [`emit`].
+///
+/// `MAJOR.MINOR`: additive changes bump the minor version, breaking changes
+/// bump the major version and publish a new schema document. Consumers should
+/// accept any `1.x` document, check the major version, and ignore fields they
+/// do not understand. The matching JSON Schema is
+/// `schemas/evidence-v1.schema.json`, served at [`EVIDENCE_SCHEMA_URL`].
+pub const EVIDENCE_FORMAT_VERSION: &str = "1.0";
+
+/// Stable URL of the JSON Schema describing `evidence.json`.
+///
+/// The schema source is `schemas/evidence-v1.schema.json` in the repository;
+/// the docs site serves it at this URL.
+pub const EVIDENCE_SCHEMA_URL: &str = "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json";
+
 #[derive(Serialize)]
 struct SidecarDocument<'a> {
     openapi: &'static str,
+    format_version: &'static str,
+    #[serde(rename = "$schema")]
+    schema: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     provenance: Option<&'a EvidenceProvenance>,
     elements: BTreeMap<&'a str, SidecarElementJson>,
@@ -1649,12 +1701,65 @@ struct SidecarCitationJson {
     end_line: u32,
 }
 
+/// Cheap structural sanity check for one sidecar entry, mirroring the
+/// invariants of `schemas/evidence-v1.schema.json` that can be violated by a
+/// caller-built [`PointerEvidence`] citation. Full schema validation is
+/// test-only; this keeps runtime output honest without a validation
+/// dependency.
+fn validate_sidecar_entry(pointer: &str, entry: &RecordedEntry) -> Result<(), EmitError> {
+    let invalid = |reason: String| EmitError::InvalidSidecarEntry {
+        pointer: pointer.to_owned(),
+        reason,
+    };
+    if !pointer.starts_with('/') {
+        return Err(invalid(
+            "pointer must be an RFC 6901 pointer starting with '/'".to_owned(),
+        ));
+    }
+    if entry.evidence == Evidence::Observed(0) {
+        return Err(invalid(
+            "observed evidence count must be at least 1".to_owned(),
+        ));
+    }
+    if let Some(citation) = &entry.citation {
+        if citation.file.is_empty() {
+            return Err(invalid("citation file must not be empty".to_owned()));
+        }
+        if citation.start_line < 1 {
+            return Err(invalid("citation start_line must be at least 1".to_owned()));
+        }
+        if citation.end_line < citation.start_line {
+            return Err(invalid(format!(
+                "citation end_line {} is before start_line {}",
+                citation.end_line, citation.start_line
+            )));
+        }
+        if citation.end_line - citation.start_line > MAX_SPAN_LINE_DIFF {
+            return Err(invalid(format!(
+                "citation spans {} lines; the cap is {} lines of difference",
+                citation.end_line - citation.start_line,
+                MAX_SPAN_LINE_DIFF
+            )));
+        }
+    }
+    let canonical_prefix = ["/paths", "/components", "/x-static-fallback"]
+        .iter()
+        .any(|prefix| pointer == *prefix || pointer.starts_with(&format!("{prefix}/")));
+    if !canonical_prefix {
+        return Err(invalid(
+            "pointer must start with /paths, /components or /x-static-fallback".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn render_evidence_json(
     entries: &BTreeMap<String, RecordedEntry>,
     provenance: Option<&EvidenceProvenance>,
-) -> String {
+) -> Result<String, EmitError> {
     let mut elements = BTreeMap::new();
     for (pointer, entry) in entries {
+        validate_sidecar_entry(pointer, entry)?;
         elements.insert(
             pointer.as_str(),
             SidecarElementJson {
@@ -1669,13 +1774,15 @@ fn render_evidence_json(
     }
     let document = SidecarDocument {
         openapi: "3.1.0",
+        format_version: EVIDENCE_FORMAT_VERSION,
+        schema: EVIDENCE_SCHEMA_URL,
         provenance,
         elements,
     };
     let mut json = serde_json::to_string_pretty(&document)
         .expect("serializing the evidence sidecar to JSON cannot fail");
     json.push('\n');
-    json
+    Ok(json)
 }
 
 // ---------------------------------------------------------------------------
@@ -2274,6 +2381,8 @@ components:
 
         let expected_json = r#"{
   "openapi": "3.1.0",
+  "format_version": "1.0",
+  "$schema": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
   "elements": {
     "/components/schemas/CreateRunRequest": {
       "evidence": "cited",
@@ -2468,6 +2577,22 @@ components:
 }
 "#;
         assert_eq!(output.evidence_json, expected_json);
+
+        // The golden sidecar is also the schema's own regression fixture:
+        // a shape change here must be reflected in evidence-v1.schema.json.
+        let expected_value: Value = serde_json::from_str(expected_json).expect("golden sidecar");
+        let schema: Value =
+            serde_json::from_str(include_str!("../../schemas/evidence-v1.schema.json"))
+                .expect("evidence schema parses");
+        let validator = jsonschema::validator_for(&schema).expect("compile evidence schema");
+        let schema_errors: Vec<String> = validator
+            .iter_errors(&expected_value)
+            .map(|error| error.to_string())
+            .collect();
+        assert!(
+            schema_errors.is_empty(),
+            "golden evidence.json violates evidence-v1.schema.json: {schema_errors:#?}"
+        );
     }
 
     #[test]
@@ -2512,6 +2637,77 @@ components:
                 .expect("elements object")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn sidecar_carries_format_version_and_schema_url() {
+        let schemas = vec![schema_fragment()];
+        let output = emit(&EmitInput::new(&schemas, &[], &[])).expect("emit sidecar");
+        let json: Value = serde_json::from_str(&output.evidence_json).expect("parse sidecar");
+        assert_eq!(json["format_version"], EVIDENCE_FORMAT_VERSION);
+        assert_eq!(json["format_version"], "1.0");
+        assert_eq!(json["$schema"], EVIDENCE_SCHEMA_URL);
+        assert_eq!(json["openapi"], "3.1.0");
+    }
+
+    #[test]
+    fn runtime_sanity_rejects_invalid_sidecar_entries() {
+        let entry =
+            |evidence: Evidence, citation: Option<Citation>| RecordedEntry { evidence, citation };
+        let render = |pointer: &str, entry: RecordedEntry| {
+            render_evidence_json(&BTreeMap::from([(pointer.to_owned(), entry)]), None)
+        };
+
+        // A well-formed entry renders.
+        assert!(
+            render(
+                "/components/schemas/Run",
+                entry(
+                    Evidence::Observed(2),
+                    Some(citation("src/server.rs", 5, 6, "pub struct Run {"))
+                )
+            )
+            .is_ok()
+        );
+
+        let bad_pointer = render("components/schemas/Run", entry(Evidence::Cited, None))
+            .expect_err("pointer without a leading slash is rejected");
+        assert!(matches!(
+            bad_pointer,
+            EmitError::InvalidSidecarEntry { ref pointer, .. } if pointer == "components/schemas/Run"
+        ));
+
+        assert!(matches!(
+            render("/paths/GET ~1x", entry(Evidence::Observed(0), None)),
+            Err(EmitError::InvalidSidecarEntry { .. })
+        ));
+        assert!(matches!(
+            render(
+                "/paths/GET ~1x",
+                entry(Evidence::Cited, Some(citation("", 1, 1, "line")))
+            ),
+            Err(EmitError::InvalidSidecarEntry { .. })
+        ));
+        assert!(matches!(
+            render(
+                "/paths/GET ~1x",
+                entry(
+                    Evidence::Cited,
+                    Some(citation("src/server.rs", 0, 1, "line"))
+                )
+            ),
+            Err(EmitError::InvalidSidecarEntry { .. })
+        ));
+        assert!(matches!(
+            render(
+                "/paths/GET ~1x",
+                entry(
+                    Evidence::Cited,
+                    Some(citation("src/server.rs", 9, 4, "line"))
+                )
+            ),
+            Err(EmitError::InvalidSidecarEntry { .. })
+        ));
     }
 
     #[test]

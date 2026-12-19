@@ -28,9 +28,12 @@ The source of truth for the reference pages stays in repository-root `docs/`
 `docs/benchmarks/*.mdx`).
 
 `scripts/sync-docs.mjs` copies those files byte-for-byte into
-`src/content/docs/` before every `dev` and `build` run. The copies and
-`benchmarks/` directory are ignored by git; `src/content/docs/index.mdx` is
-site-owned and is not generated. `astro.config.mjs` runs a remark link plugin
+`src/content/docs/` before every `dev` and `build` run, and copies the
+repository-root `schemas/*.json` documents into `public/schemas/` so the
+`evidence.json` schema is served at its stable URL
+(`https://vimanam.dev/nasca/schemas/evidence-v1.schema.json`). The copies,
+the `benchmarks/` directory, and `public/schemas/` are ignored by git;
+`src/content/docs/index.mdx` is site-owned and is not generated. `astro.config.mjs` runs a remark link plugin
 at build time that maps relative `.mdx` links between synced pages to their
 Starlight routes (keeping the `/nasca` base) and links to repository files
 outside `docs/` (README, implementation plan, task index, formal README, skill

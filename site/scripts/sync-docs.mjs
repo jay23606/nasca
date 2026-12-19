@@ -10,6 +10,8 @@ const siteRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = resolve(siteRoot, '..');
 const docsSource = join(repoRoot, 'docs');
 const contentDocs = join(siteRoot, 'src/content/docs');
+const schemasSource = join(repoRoot, 'schemas');
+const publicSchemas = join(siteRoot, 'public/schemas');
 
 const pages = [
   'installation.mdx',
@@ -54,6 +56,15 @@ for (const name of releaseNotes) {
   await cp(join(docsSource, 'release-notes', name), join(contentDocs, 'release-notes', name));
 }
 
+// Publish the evidence.json JSON Schemas at stable URLs under
+// https://vimanam.dev/nasca/schemas/ (site public assets keep the /nasca base).
+await rm(publicSchemas, { recursive: true, force: true });
+await mkdir(publicSchemas, { recursive: true });
+const schemas = (await readdir(schemasSource)).filter((name) => name.endsWith('.json'));
+for (const name of schemas) {
+  await cp(join(schemasSource, name), join(publicSchemas, name));
+}
+
 console.log(
-  `synced ${pages.length} docs pages, ${benchmarks.length} benchmark pages, and ${releaseNotes.length} release notes into site/src/content/docs`,
+  `synced ${pages.length} docs pages, ${benchmarks.length} benchmark pages, ${releaseNotes.length} release notes, and ${schemas.length} schema documents`,
 );

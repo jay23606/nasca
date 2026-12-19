@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Versioned `evidence.json` format (issue #128): every sidecar now carries
+  `format_version` (`MAJOR.MINOR`, `1.0` today) and `$schema`, the stable URL
+  of the published JSON Schema (`schemas/evidence-v1.schema.json`, served at
+  <https://vimanam.dev/nasca/schemas/evidence-v1.schema.json>). Additive
+  changes bump the minor version; breaking changes publish a new major schema.
+  Both fields are additive for existing consumers. The schema covers the
+  sidecar root plus the inline `x-evidence` shape (`$defs.inlineEvidence`);
+  the typed emitter keeps cheap runtime sanity checks that fail closed with
+  `EmitError::InvalidSidecarEntry`, and full schema validation runs in the
+  test suite.
 - `nasca demo [--keep]` (issue #112): an offline, deterministic end-to-end
   tutorial over a small axum fixture embedded in the binary. It drives the
   real `init`, `discover`, `next`, `submit`, loopback `probe`, `assemble`,

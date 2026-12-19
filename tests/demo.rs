@@ -211,6 +211,7 @@ fn demo_fixture_ships_in_the_packaged_crate() {
         "src/demo/fixture/repo/Cargo.toml.fixture",
         "src/demo/fixture/repo/src/main.rs",
         "src/demo/fixture/repo/src/models.rs",
+        "schemas/evidence-v1.schema.json",
         "tests/demo.rs",
         "tests/fixtures/demo/expected.txt",
     ];

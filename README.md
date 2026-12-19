@@ -336,6 +336,8 @@ confirming probes):
 ```json
 {
   "openapi": "3.1.0",
+  "format_version": "1.0",
+  "$schema": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
   "elements": {
     "/components/schemas/RunSummary": {"evidence": "static", "citation": {"file": "src/server.rs", "start_line": 5, "end_line": 5}},
     "/paths/GET ~1api~1runs": {"evidence": "cited", "citation": {"file": "src/server.rs", "start_line": 12, "end_line": 12}},
@@ -344,6 +346,11 @@ confirming probes):
   }
 }
 ```
+
+`format_version` is `MAJOR.MINOR` and `$schema` points at the published
+[`evidence-v1.schema.json`](schemas/evidence-v1.schema.json): additive changes
+bump the minor version, breaking changes publish a new major schema. Both
+fields are additive, so consumers that only read `elements` keep working.
 
 ## Live scorecards
 
