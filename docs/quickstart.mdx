@@ -44,6 +44,26 @@ The binary makes zero LLM calls and needs
 no API key; your coding agent (or you) supplies typed `DraftFragment` JSON,
 while Nasca verifies citations and emits OpenAPI 3.1.0 itself.
 
+## Try the demo first
+
+`nasca demo` runs the whole pipeline on a small axum users API bundled into the
+binary, with prerecorded typed drafts instead of an agent:
+
+```bash
+nasca demo            # narrated run; workspace removed afterwards
+nasca demo --keep     # keep the workspace and print its path
+```
+
+It exercises the real `init -> discover -> next -> submit -> assemble ->
+report` machinery, including two deliberately invalid drafts that the citation
+gate rejects with their exact `DropReason`s, one live probe against a loopback
+fixture server (so elements reach `observed:N`), and a source edit that makes a
+citation stale and reports the tasks that `assemble` would requeue. It runs
+offline, makes no model calls,
+and takes well under five seconds. `--json` emits the same staged report as
+structured JSON. Follow it with `nasca explain GET /users/{id}` in the kept
+workspace to inspect one route's stored provenance.
+
 ## Create a tiny example repository
 
 Create a repository with the two files below (or use your own repository and

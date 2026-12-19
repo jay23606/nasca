@@ -34,6 +34,13 @@ with no provenance. Nasca lets your coding agent do the reading and drafting,
 then checks every claim against the repository with a deterministic Rust core
 before anything is emitted.
 
+See it work before you wire anything up: `nasca demo` runs a small bundled
+axum fixture through the real pipeline - discover, claim, submit, a loopback
+probe, assemble, report, re-verification, and explain - with prerecorded typed
+drafts and no model calls. It is offline, finishes in under five seconds, and
+shows the citation gate rejecting two deliberately invalid drafts with their
+exact `DropReason`s.
+
 <div class="nasca-meta not-content">
   <span class="nasca-pill">v0.1.1</span>
   <span>Rust 1.96+ · OpenAPI 3.1.0 · CLI + stdio MCP · zero LLM calls in the binary</span>

@@ -805,6 +805,7 @@ fn no_subcommand_prints_getting_started_guidance() {
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
     for needle in [
+        "nasca demo",
         "nasca init",
         "nasca discover",
         "nasca next",

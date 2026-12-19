@@ -1290,6 +1290,44 @@ normalized path template to the owning route (for a schema, to every stored
 route fragment that `$ref`s it); an `observed` grade with no attributable run is
 reported honestly in `notes` instead of guessing.
 
+### `nasca demo [--keep]`
+
+Run a bundled, reproducible end-to-end example. It needs no repository, no
+agent, no network access, and no model calls: the fixture (a small axum users
+API with `GET /users/{id}` and `POST /users`) is embedded in the binary, and
+the demo drives the real `App` pipeline over a temporary copy.
+
+**Behavior:** creates a unique workspace under the system temporary
+directory, writes the fixture, then runs `init -> discover -> next -> submit
+-> assemble -> report` with prerecorded typed `DraftFragment` drafts. The
+narration is staged and deterministic (no timestamps, claim ids, or absolute
+paths). It includes:
+
+- two **deliberately invalid** drafts rejected by the citation gate with their
+  exact `DropReason` (`snippetMismatch`, `anchorMismatch`); the task stays
+  claimed and a corrected draft is resubmitted under the same claim id;
+- one live probe against a loopback fixture server started by the demo, so
+  elements reach `observed:N` (never any external host);
+- an assembly of `openapi.yaml` + `evidence.json`;
+- a report (coverage, drop rate, evidence mix, hygiene, completeness, probes);
+- a source edit followed by `verify`, showing a citation going stale
+  (`snippetMismatch`) and reporting the tasks `assemble` would requeue
+  (`verify` itself is read-only);
+- an `explain GET /users/{id}` summary and the output file names.
+
+`--keep` leaves the workspace in place and prints its path; that path is the
+only nondeterministic content of the demo (it appears in the narration and in
+the JSON `workspace` field), so you can run `nasca explain GET /users/{id}`
+there.
+The global `--repo` flag has no effect on `demo`; `--json` emits the staged
+report as structured JSON (`stages[]`, `summary`, `output_files`, and
+`workspace` only when kept) instead of the narration.
+
+**Exit codes:** `0` on success; `1` when the temporary workspace cannot be
+created, a real pipeline operation fails, or a demo invariant is broken (for
+example a deliberately invalid draft is accepted). The whole run takes well
+under five seconds.
+
 ### `nasca doctor [--vimanam PATH]`
 
 Read-only readiness report for the repository, the workspace, and the local

@@ -100,13 +100,13 @@ where
 ///
 /// The process still exits `2`: this replaces clap's terse
 /// "requires a subcommand" error, not the usage-error exit code.
-// Issue #119 asked for a `nasca demo` pointer, but #112 (the demo command) is
-// still open. Point at the quickstart rather than advertising a command that
-// does not exist; add the demo line once #112 lands.
 fn print_first_run_guidance() {
     eprintln!(
         "\
 nasca: no subcommand given
+
+try it first (no repository needed):
+  nasca demo        run the bundled example end to end, offline
 
 getting started in a repository:
   nasca init        initialize the workspace (.nasca/state.db)

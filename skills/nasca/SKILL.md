@@ -25,6 +25,12 @@ submissions.
 Do not use for editing an existing hand-written OpenAPI file or for calling a
 model from inside Nasca (the binary makes zero LLM calls).
 
+To see the pipeline end to end without a repository, run `nasca demo`
+(offline; a bundled axum fixture with prerecorded drafts, a loopback probe,
+and a stale-citation report of what `assemble` would requeue).
+`nasca demo --keep` leaves the workspace in place so
+`nasca explain GET /users/{id}` can be run against it.
+
 ## MCP setup
 
 Add a stdio MCP server entry for the target repository. The generic shape

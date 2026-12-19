@@ -218,6 +218,21 @@ cargo install nasca --locked
 nasca --version                 # nasca 0.1.1
 ```
 
+See the whole pipeline work before you have a repository or an agent:
+
+```bash
+nasca demo                      # bundled axum fixture, offline, no model calls
+```
+
+`nasca demo` runs `init`, `discover`, claim, `submit`, a loopback probe,
+`assemble`, `report`, re-verification and `explain` over a temporary copy of a
+small bundled axum users API with prerecorded typed drafts. Two deliberately
+invalid drafts are rejected by the citation gate with their exact
+`DropReason`s before a corrected draft is accepted under the same claim. It
+needs no network access and no API key, finishes in well under five seconds,
+and removes its workspace unless you pass `--keep` (which prints the path so
+you can run `nasca explain GET /users/{id}` yourself).
+
 From the root of the repository you want to spec:
 
 ```bash

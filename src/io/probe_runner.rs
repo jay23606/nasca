@@ -1232,16 +1232,28 @@ pub fn run_plan(
         .map(|config| expand_auth(config, env))
         .transpose()?;
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .timeout_global(Some(options.timeout))
-        .timeout_connect(Some(options.timeout))
-        .timeout_per_read(Some(options.timeout))
-        .user_agent("nasca-probe/0.1")
-        .build()
-        .into();
+    let agent: ureq::Agent = {
+        let builder = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .timeout_global(Some(options.timeout))
+            .timeout_connect(Some(options.timeout))
+            .timeout_per_read(Some(options.timeout))
+            .user_agent("nasca-probe/0.1");
+        // A loopback probe must never be routed through an environment proxy
+        // (HTTP_PROXY / HTTPS_PROXY / ALL_PROXY): the localhost safety lock
+        // guarantees the target is local, and honoring a proxy would let it
+        // capture or refuse a request that is supposed to stay on the machine.
+        // Remote probes keep the environment proxy (there is no lock to
+        // protect and operators may need it to reach the host).
+        let builder = if is_localhost_url(&base_url) {
+            builder.proxy(None)
+        } else {
+            builder
+        };
+        builder.build().into()
+    };
 
     let base_origin = base_url.origin().ascii_serialization();
     let mut variables: BTreeMap<String, serde_json::Value> = BTreeMap::new();

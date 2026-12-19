@@ -18,6 +18,7 @@
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
 //! - `nasca report`
 //! - `nasca explain <TARGET> [--kind KIND]`
+//! - `nasca demo [--keep]`
 //! - `nasca doctor [--vimanam PATH]`
 //! - `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`
 //! - `nasca probe --plan-from-spec [--out PATH] [--force]`
@@ -122,6 +123,8 @@ pub enum Command {
     Report(ReportArgs),
     /// Explain stored provenance for one operation, schema, property, task, or drop.
     Explain(ExplainArgs),
+    /// Run a bundled end-to-end example offline with prerecorded drafts.
+    Demo(DemoArgs),
     /// Diagnose repository, workspace, and integration readiness.
     Doctor(DoctorArgs),
     /// Execute a live probe plan, upgrade cited→observed, and enqueue mismatches.
@@ -459,6 +462,20 @@ pub fn parse_element_kind(value: &str) -> Result<ElementKind, String> {
              requestField, responseField, statusCode, header, security, description"
             )
         })
+}
+
+/// Arguments for `nasca demo [--keep]`.
+///
+/// The demo always runs in its own temporary workspace, so the global
+/// `--repo` flag has no effect on it.
+#[derive(Debug, Args)]
+#[command(
+    after_help = "The global --repo flag has no effect: the demo always runs in its own temporary workspace."
+)]
+pub struct DemoArgs {
+    /// Keep the temporary demo workspace instead of deleting it on exit.
+    #[arg(long)]
+    pub keep: bool,
 }
 
 /// Arguments for `nasca doctor`.
@@ -822,6 +839,18 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 print_json(&explanation)?;
             } else {
                 write_stdout(&crate::explain::render_human(&explanation))?;
+            }
+        }
+        Command::Demo(args) => {
+            let report = crate::demo::run(crate::demo::DemoOptions {
+                keep: args.keep,
+                json,
+            })
+            .map_err(|err| CliError::new("demo_error", err.to_string()))?;
+            if json {
+                print_json(&report)?;
+            } else {
+                write_stdout(&report.render_human())?;
             }
         }
         Command::Doctor(args) => {

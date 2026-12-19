@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nasca demo [--keep]` (issue #112): an offline, deterministic end-to-end
+  tutorial over a small axum fixture embedded in the binary. It drives the
+  real `init`, `discover`, `next`, `submit`, loopback `probe`, `assemble`,
+  `report`, `verify` and `explain` machinery with prerecorded typed drafts,
+  shows two deliberately invalid drafts rejected by the citation gate with
+  their exact `DropReason`s, reaches `observed:N` through a local fixture
+  server, and reports the stale citation that `assemble` would requeue after
+  a source edit. `--json` emits
+  the staged report; the temporary workspace is removed unless `--keep`.
 - Contract completeness in `nasca report` (issue #102): a `completeness`
   section (CLI human/JSON and MCP) classifying route, schema, and adapter
   capabilities as `known`, `absent`, `unknown`, or `not_applicable` from
