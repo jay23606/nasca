@@ -6,6 +6,11 @@
 > Committed to the repo as of `4ca497f` (one documentation commit pending); the
 > branch is ahead of `origin/main`, and the user owns submission and any
 > publication decision.
+>
+> **Snapshot, not a live status page.** Commit counts, remote tips and site
+> checks below are frozen at the 18 Dec 2026 verification. Version and
+> crates.io references were refreshed for the v0.2.0 release cut; for current
+> install instructions see `README.md` and `docs/installation.mdx`.
 
 **Snapshot verified on 18 Dec 2026 (IST) at `4ca497f`:**
 
@@ -38,12 +43,13 @@
 > this documentation update is committed). See §5.1. Do not submit until the
 > push is complete and the repo page shows `4ca497f` (or newer).
 >
-> **crates.io:** the crate `nasca` 0.1.0 is published on crates.io
-> (`cargo search nasca` lists `nasca = "0.1.0"`, checked 17 Dec 2026), and
+> **crates.io:** the crate `nasca` 0.2.0 is published on crates.io
+> (`cargo search nasca` lists the current version), and
 > `cargo install nasca --locked` is the documented install (`README.md`,
-> `docs/installation.mdx`). Only the source crate is published, and the v0.1.0
-> GitHub release has a single Linux x86_64 binary: no packaged archives or
-> installers (the cargo-dist workflow applies to releases after v0.1.0).
+> `docs/installation.mdx`). Only the source crate is published by hand; the
+> cargo-dist workflow builds the GitHub release. v0.2.0 is the first
+> cargo-dist release (archives, installers, checksums), v0.1.0 had a single
+> Linux x86_64 binary, and v0.1.1 exists on crates.io only.
 
 ### 1.2 Project overview (paste draft, ~150 words)
 
@@ -104,7 +110,7 @@ Upload after recording (§2–§3). Paste the HackerSquad video URL here once up
 | Time | Visuals / commands | Narration |
 |---|---|---|
 | 0:00–0:20 | Title card: **Nasca** — "Point it at a codebase with no API spec. Get an OpenAPI 3.1.0 spec where every line points at the code it came from." Then a split screen: a real handler snippet (`sim/src/server.rs` route/guard lines) beside an `openapi.yaml` operation and its `evidence.json` citation. | "Vibecoded and fast-growing apps ship with working HTTP APIs but no contract. Docs drift, model-written specs can't be trusted, and agents need something exact. Nasca turns source code into OpenAPI 3.1.0 where every element cites the file and line it came from." |
-| 0:20–0:45 | Terminal: `nasca --version` -> `nasca 0.1.0`; `nasca --help` briefly; show `docs/tasks.md` and `formal/` tree, then `README.md` quickstart. | "Nasca has two halves. A deterministic Rust binary with zero LLM calls discovers routes, verifies citations, and emits the spec. The agent only drafts typed JSON fragments — never raw YAML. A Lean 4.37.0 proof suite mirrors the trust boundary, and tests replay Lean oracle vectors." |
+| 0:20–0:45 | Terminal: `nasca --version` -> `nasca 0.2.0`; `nasca --help` briefly; show `docs/tasks.md` and `formal/` tree, then `README.md` quickstart. | "Nasca has two halves. A deterministic Rust binary with zero LLM calls discovers routes, verifies citations, and emits the spec. The agent only drafts typed JSON fragments — never raw YAML. A Lean 4.37.0 proof suite mirrors the trust boundary, and tests replay Lean oracle vectors." |
 | 0:45–1:20 | Terminal: `git log --oneline --since='2026-12-15 23:45' --until='2026-12-16 00:30'` (scroll the 22 early commits); cut to a slide of the three-layer build loop: Lean specs -> Rust core -> MCP drafting/requeue loops; then show issue numbers `#26`–`#82` in commit subjects. | "How it was built: task-by-task from the blueprint and task index in `docs/tasks.md` — implementation, review, and remediation (RnR) loops, with each task landing as an issue-linked commit and CI checking Rust stable, MSRV, package layout, and the Lean proofs. The early foundation — blueprint, Lean proofs and oracle, Rust core mirror, and SQLite store — was built in Fireworks Nexus Auto on 15–16 December. The later adapters, CLI/MCP, probing, benchmarks, and docs continued in OpenCode with OpenCode Go DeepSeek/Savant models. The drafting loop Nasca exposes to Nexus agents is MCP-native: claim a leased task, read its `source_spans`, submit a citation-gated `DraftFragment`, and retry drops under the same claim." |
 | 1:20–2:05 | **Live run on the Kindread bench copy** (`/tmp/opencode/kindread-bench`). Commands: `$NASCA --repo /tmp/opencode/kindread-bench report`; `$NASCA --repo /tmp/opencode/kindread-bench assemble`; `sed -n '1,40p' /tmp/opencode/kindread-bench/openapi.yaml`; `python3`/`jq` snippet of `evidence.json` showing `cited` + `observed:1` entries with citations. | "Here's the real Kindread run at commit `b2895739`: 25 of 28 route tasks covered, 3 excluded, 156 schemas drafted, 1,970 elements kept with 6 citation-gate drops — a 0.30% drop rate, all anchor mismatches. After two live probe runs against a local Kindread server, 257 of 1,970 elements are `observed:1`, including `POST /api/runs`' 201 response and `RunSummary.id`, while every original `file:line` citation stays intact. This is `openapi.yaml` — 127,475 bytes, 24 paths, 25 operations, 156 schemas — and the `evidence.json` sidecar that says where each piece came from." |
 | 2:05–2:30 | **Citation drop/retry beat.** Show `sqlite3 .nasca/state.db "select task_id, element_kind, drop_reason from drops;"` (6 rows) and the `T6.1` drop table in `docs/benchmarks/kindread.mdx`. Optional small cut: `nasca report` highlighting `dropped=6 kept=1970 proposed=1976 (30 bp)`. | "The gate is not decorative. Six elements were proposed with citations that didn't anchor — for example `GET /api/runs/{id}/lives` cited the handler signature, which has no implicit-OK `Json(` marker. The gate dropped it and kept the task claimed; the agent re-read source, cited `Ok(Json(lives))` at line 1313, and resubmitted under the same claim. All six were fixed, with `proposed = kept + dropped` accounted in SQLite." |
@@ -143,7 +149,7 @@ Use if the recording runs long or HackerSquad imposes a tighter limit:
 
 Artifacts already present from the benchmark runs (verified 17 Dec 2026):
 
-- Nasca binary: `<repo>/target/debug/nasca` (`nasca 0.1.0`). Rebuild if absent: `cd <repo> && cargo build --locked`.
+- Nasca binary: `<repo>/target/debug/nasca` (`nasca 0.2.0`). Rebuild if absent: `cd <repo> && cargo build --locked`.
 - Kindread bench copy: `/tmp/opencode/kindread-bench` — includes `.nasca/state.db` (156 schemas + 25 routes drafted, 2 probe runs, 145 hygiene findings), `openapi.yaml` (127,475 bytes), `evidence.json` (426,186 bytes after probing), `nasca.probe.toml`, and `nasca.probe.gated.toml`. `docs/benchmarks/kindread.mdx` says this workspace was intentionally left in place.
 - Kindread server binary (only if doing an optional live probe): `/tmp/opencode/kindread-bench/sim/target/debug/kindread-sim`.
 - Drift specs: `/tmp/opencode/kindread-drift-specs/{old,new}.yaml` plus `diff.json`, `diff-markdown.md`, `diff-report.json`.
@@ -309,7 +315,7 @@ Workflows in `.github/workflows/`:
   - `package`: `cargo package --allow-dirty`, unpack `.crate`, `cargo test --locked` inside it.
   - `msrv`: Rust `1.96`, `cargo build --locked`.
   - `formal`: Lean `lake build --wfail` (pinned `leanprover/lean4:v4.37.0`), axiom audit, oracle vector check, model-drift check.
-- **`release.yml`** (cargo-dist, generated) runs only on `v*` tag pushes; no release has been cut with it yet (v0.1.0 was released by hand, see `RELEASING.md`), so it is not part of the post-push CI check.
+- **`release.yml`** (cargo-dist, generated) runs only on `v*` tag pushes; v0.2.0 is the first cargo-dist release (v0.1.0 was released by hand and v0.1.1 exists on crates.io only, see `RELEASING.md`), so it is not part of the post-push CI check.
 - **`docs.yml`** triggers on `docs/**`, `site/**`, `.github/workflows/docs.yml`:
   - Builds the Starlight site (`npm ci`, `npm run build`).
   - Deploys to Cloudflare Worker `nasca-docs` **only when** `github.ref == 'refs/heads/main'`, repository variable `vars.CLOUDFLARE_ACCOUNT_ID != ''`, **and** secret `CLOUDFLARE_API_TOKEN != ''` (the workflow sets `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` at job env level and gates the deploy step on both, since GitHub does not allow `secrets` in `if:`).
@@ -318,8 +324,8 @@ Workflows in `.github/workflows/`:
 
 ### 5.3 crates.io / publish status
 
-- `Cargo.toml` package name is `nasca` version `0.1.0`, published on crates.io; `README.md` and `docs/installation.mdx` document `cargo install nasca --locked`.
-- `cargo search nasca` on 17 Dec 2026 lists `nasca = "0.1.0"`. The crates.io release may be cited; do not claim packaged archives or `cargo binstall` support, and do not run `cargo publish` as part of submission.
+- `Cargo.toml` package name is `nasca` version `0.2.0`, published on crates.io; `README.md` and `docs/installation.mdx` document `cargo install nasca --locked`.
+- `cargo search nasca` lists the current published version. The crates.io release may be cited; do not claim packaged archives or `cargo binstall` support for versions without a cargo-dist GitHub release, and do not run `cargo publish` as part of submission.
 
 ### 5.4 Vimanam cross-link (separate repo; done)
 
@@ -382,7 +388,7 @@ Every number, link, and factual claim in the drafts above maps to a source. Item
 | 17 | Candidate B: twelve MCP tools + `nasca_spec_repo` prompt; config for `nexus claude`/`codex`/`opencode`; Kindread drafting over MCP stdio | `README.md` lines 105–126; `skills/nasca/SKILL.md`; `docs/implementation.md` §7; `kindread.mdx` lines 41–48 | Twelve tools listed in README and `skills/nasca/SKILL.md`; `nasca_spec_repo` prompt is an additional surface, not a tool. Do not claim which model served Kindread drafting |
 | 18 | Live docs URL / benchmark URLs HTTP 200 | `curl -sI` 17 Dec 2026; `site/wrangler.toml` routes `vimanam.dev/nasca`, `/nasca/*`; `docs/implementation.md` §11 | Site is live; future CI deploy depends on Cloudflare vars (§5.2) |
 | 19 | Local ahead count 7 as of `4ca497f` (8 after this documentation update); `origin/main` `05fc340`; `HEAD` `4ca497f`; total commits 89 as of `4ca497f` (90 after this update) | `git rev-list --count origin/main..HEAD`; `git log -1` | `docs/submission.md` is tracked (not untracked) |
-| 20 | Published on crates.io as `nasca` 0.1.0 | `README.md` install section; `docs/installation.mdx`; `cargo search nasca` 17 Dec 2026 | Source crate only; no packaged archives or `cargo binstall` metadata |
+| 20 | Published on crates.io as `nasca` 0.2.0 | `README.md` install section; `docs/installation.mdx`; `cargo search nasca` | Source crate published by hand; prebuilt archives and `cargo binstall` metadata only for cargo-dist GitHub releases (v0.2.0+) |
 | 21 | Vimanam homepage cross-link committed and deployed | `git -C ~/work/vimanam log -1 --oneline` -> `20347e7`; `git -C ~/work/vimanam status --short` -> empty | Done; not in Nasca repo |
 | 22 | Deadline Mon 21 Dec 2026 13:29 IST; intake opens 18 Dec; Nexus Pro free until 22 Dec 23:59 UTC | **External** private external brief (not in repo) | **Not in repo docs**; verify on HackerSquad/official page before relying on it |
 | 23 | Track Indie; solo builder; prior-work credit framing | **External** private external brief (not in repo); `Cargo.toml` author `Narayan SS`; `README.md`/`docs/implementation.md` | User confirm HackerSquad builder profile details |

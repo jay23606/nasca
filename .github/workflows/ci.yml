@@ -2,6 +2,10 @@ name: CI
 
 on:
   push:
+    # All branches, but not release tags: the release workflow owns `v*`
+    # tags, and a tag push would otherwise run CI a second time.
+    branches: ['**']
+    tags-ignore: ['v*']
   pull_request:
 
 permissions:
@@ -54,6 +58,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Release gate regression tests
+        run: python3 scripts/test_require_green_ci.py
 
   package:
     name: Published crate layout (package + test in the unpacked crate)
@@ -92,7 +98,7 @@ jobs:
           cargo test --locked
 
   msrv:
-    name: cargo build --locked (MSRV 1.96)
+    name: Build and test (MSRV 1.96)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,6 +118,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: cargo build --locked
+      - run: cargo test --locked
 
   formal:
     name: Lean proofs, axiom audit, oracle, model drift

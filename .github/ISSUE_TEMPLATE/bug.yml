@@ -58,7 +58,7 @@ body:
     attributes:
       label: Nasca version
       description: Output of `nasca --version`.
-      placeholder: nasca 0.1.0
+      placeholder: nasca 0.2.0
     validations:
       required: true
   - type: dropdown

@@ -4,10 +4,14 @@ Two paths exist today:
 
 - **v0.1.0 (already shipped)** was released by hand: local build, manual
   crates.io publish, and a hand-made GitHub release with one Linux binary.
-- **v0.1.1 and later** are built and published by the cargo-dist release
-  workflow on tag push. crates.io publishing is still manual.
+- **v0.1.1** was published to crates.io only: its cargo-dist release run
+  failed on the missing `dist` cargo profile (now defined in `Cargo.toml`), so
+  there is no GitHub release for it.
+- **v0.2.0 and later** are built and published by the cargo-dist release
+  workflow on tag push (v0.2.0 is the first successful cargo-dist release).
+  crates.io publishing is still manual.
 
-## Automated releases (v0.1.1 and later)
+## Automated releases (v0.2.0 and later)
 
 ### 0. Preconditions
 
@@ -20,7 +24,17 @@ Two paths exist today:
       was green on the commit you are about to tag.
 - [ ] `HOMEBREW_TAP_TOKEN` is available to this repo: the Noema org secret is
       granted to all public repositories, so no repo-level secret is needed
-      (see below).
+      (see below). Verify before tagging:
+
+      ```bash
+      gh api orgs/noemaforge/actions/secrets --jq '.secrets[].name' \
+        | grep -qx HOMEBREW_TAP_TOKEN \
+        && echo "HOMEBREW_TAP_TOKEN present" \
+        || echo "MISSING: HOMEBREW_TAP_TOKEN (do not tag)"
+      ```
+
+      The check needs org admin access; without it the token cannot be
+      verified from here, and the publish job is the first real proof.
 
 ### 1. Verify
 
@@ -29,6 +43,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo publish --dry-run --locked
+cargo build --locked --profile dist           # exactly the v0.1.1 failure mode
 (cd site && npm ci --no-audit --no-fund && npm run build)
 python3 scripts/generate-release.py --check   # release workflow is current
 dist plan                                    # optional local plan of the artifacts
@@ -42,10 +57,12 @@ anything.
 
 ```bash
 git add -A
-git commit -m "release: v0.1.1"
-git tag -a v0.1.1 -m "nasca 0.1.1"
+git commit -m "release: v0.2.0"
 git push origin main
-git push origin v0.1.1
+# Wait until CI is green on that exact commit: the release plan job refuses
+# to run otherwise and only polls for ten minutes.
+git tag -a v0.2.0 -m "nasca 0.2.0"
+git push origin v0.2.0
 ```
 
 Pushing the tag is the release trigger: `.github/workflows/release.yml` runs
@@ -91,6 +108,23 @@ gh secret set HOMEBREW_TAP_TOKEN -R noemaforge/nasca
 Without the token the build and GitHub release still succeed, but
 `publish-homebrew-formula` fails, the `announce` job is skipped, and the tap
 keeps the old formula.
+
+### Docs deployment token
+
+The docs site deploys from `.github/workflows/docs.yml`, which needs the
+repository variable `CLOUDFLARE_ACCOUNT_ID` and the secret
+`CLOUDFLARE_API_TOKEN` (a Cloudflare Workers-edit token). The account id is
+set; the API token can only be created and pasted by a repository admin:
+
+```bash
+gh secret set CLOUDFLARE_API_TOKEN -R noemaforge/nasca
+```
+
+When the token is missing, the deploy step is skipped. On `main` the workflow
+now emits a loud `::warning title=Docs deploy skipped::` annotation in the
+Actions run, but it does not fail the job, so a green run does not prove the
+site updated. After a release, check that the run actually executed "Deploy to
+Cloudflare Workers" and spot-check `https://vimanam.dev/nasca/`.
 
 ### 4. Publish to crates.io (manual)
 
@@ -146,4 +180,4 @@ gh release create v0.1.0 --title "Nasca 0.1.0" --notes-file /tmp/nasca-release-n
 
 The release notes file must be plain Markdown, not the MDX page: GitHub shows
 MDX frontmatter as text and does not render `<Badge>` components. Do not repeat
-this by hand for v0.1.1: push the tag and let the workflow do it.
+this by hand for v0.2.0: push the tag and let the workflow do it.

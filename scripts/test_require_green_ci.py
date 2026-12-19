@@ -216,5 +216,20 @@ class ReleaseGateTests(unittest.TestCase):
                     require.assert_not_called()
 
 
+class RequiredJobsMatchCiWorkflow(unittest.TestCase):
+    def test_required_jobs_exist_in_ci_workflow(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+        import re
+        for name in gate.REQUIRED_JOBS:
+            self.assertTrue(
+                re.search(
+                    rf'name:\s*["\']?{re.escape(name)}["\']?\s*$',
+                    workflow,
+                    re.MULTILINE,
+                ),
+                f"{name} is not a ci.yml job name",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

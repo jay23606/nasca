@@ -53,6 +53,10 @@ jobs:
       - name: Build docs site
         run: npm run build --prefix site
 
+      - name: Warn when the docs deploy will be skipped
+        if: github.ref == 'refs/heads/main' && env.CLOUDFLARE_API_TOKEN == ''
+        run: echo '::warning title=Docs deploy skipped::CLOUDFLARE_API_TOKEN is not set; vimanam.dev/nasca will not update'
+
       - name: Deploy to Cloudflare Workers
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.CLOUDFLARE_ACCOUNT_ID != '' && env.CLOUDFLARE_API_TOKEN != ''
         run: npx --yes wrangler@4.120.0 deploy --config site/wrangler.toml

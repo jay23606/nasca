@@ -5,7 +5,7 @@ description: "Install the Nasca binary from crates.io with cargo install, or bui
 
 import { Aside } from '@astrojs/starlight/components';
 
-Nasca is a single Rust binary named `nasca` (version `0.1.1`). Building it
+Nasca is a single Rust binary named `nasca` (version `0.2.0`). Building it
 needs **Rust 1.96 or newer** (edition 2024); nothing else is required at
 runtime. SQLite is bundled through `rusqlite`, and Vimanam is an optional
 external tool, not a dependency.
@@ -20,7 +20,7 @@ workflow also builds Windows and macOS artifacts.
 
 ## Install from crates.io
 
-`nasca` 0.1.1 is published on crates.io. This is the recommended install:
+`nasca` 0.2.0 is published on crates.io. This is the recommended install:
 
 ```bash
 cargo install nasca --locked
@@ -72,18 +72,20 @@ offers depends on the release:
 - **v0.1.0** has a single unpackaged Linux x86_64 binary attached (asset
   `nasca`, built for `x86_64-unknown-linux-gnu`), with no archives, installers,
   or checksums, and nothing for other platforms.
-- **Releases after v0.1.0** are built by the cargo-dist release workflow. Each
-  one attaches archives for macOS (Apple Silicon and Intel), Linux (aarch64 and
-  x86_64), and Windows (x86_64, MSVC), SHA-256 checksums, a shell installer,
-  and a PowerShell installer. The release page shows the exact install
-  commands for that version.
+- **v0.2.0** is the first cargo-dist release. It attaches archives for macOS
+  (Apple Silicon and Intel), Linux (aarch64 and x86_64), and Windows (x86_64,
+  MSVC), SHA-256 checksums, a shell installer, and a PowerShell installer. The
+  release page shows the exact install commands for that version.
+- **v0.1.1** exists on crates.io only: there is no GitHub release for it,
+  because its release run failed on the missing `dist` cargo profile (now
+  defined in `Cargo.toml`).
 
-If the latest release is still v0.1.0, none of the packaged artifacts exist
-yet: install from crates.io instead.
+If there is no GitHub release for the version you installed, none of the
+packaged artifacts exist yet: install from crates.io instead.
 
 `cargo binstall` looks for archives on the GitHub release that matches the
-crates.io version. For 0.1.0 there are none, which is why it falls back as
-described [above](#install-from-cratesio).
+crates.io version. For 0.1.0 and 0.1.1 there are none, which is why it falls
+back as described [above](#install-from-cratesio).
 
 ### Homebrew
 
@@ -95,9 +97,9 @@ brew install noemaforge/tap/nasca
 ```
 
 For 0.1.0 it installs the Linux x86_64 binary above and builds from the
-crates.io source everywhere else (Homebrew pulls in Rust for the build). For
-releases after v0.1.0, the release workflow is set up to publish a formula that
-installs the prebuilt archives instead.
+crates.io source everywhere else (Homebrew pulls in Rust for the build). From
+v0.2.0 on, the release workflow publishes a formula that installs the
+prebuilt archives instead.
 
 ## Shell completions
 
@@ -151,7 +153,7 @@ installing. An unknown shell name is a usage error (exit code `2`).
 ## Verify the install
 
 ```bash
-nasca --version   # nasca 0.1.1
+nasca --version   # nasca 0.2.0
 nasca --help      # every subcommand and flag
 ```
 
