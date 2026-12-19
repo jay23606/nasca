@@ -6,8 +6,10 @@ description: "Generated benchmark dashboard: measured results, repository and Na
 import BenchmarkDashboard from '../../../components/BenchmarkDashboard.astro';
 
 Every number in the Nasca benchmarks comes from a recorded end-to-end run;
-nothing is estimated. This overview is generated from the measured tables and
-summary lines of the reports below by
+nothing is estimated. (The agent-cost report is the one exception, and says
+so itself: its token counts are labelled approximations, `ceil(bytes / 4)`,
+because no model ran.) This overview is generated from the measured tables
+and summary lines of the reports below by
 `scripts/bench/generate-benchmark-index.mjs`; the site build runs that script
 with `--check` and fails if the reports and this page drift. Edit the reports,
 then regenerate:
@@ -29,11 +31,7 @@ node scripts/bench/generate-benchmark-index.mjs
 | [Go](./go.mdx) | `go-chi/chi` @ `3a33ba5` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `7e23e1d`) | 0 / 258 dropped (0.00%) | 43.15% | 42/49 route tasks covered · 0/258 elements dropped (0.00%) |
 | [Accuracy](./accuracy.mdx) | `nasca (in-repo fixtures)` | 2026-12-18 | nasca 0.1.1 working tree (commit not recorded) | 0 / 96 dropped (0.00%) | 68.25% | Mean F1 0.973 (operations 1.000, schemas 0.909, security 0.750) |
 | [Adversarial drafts](./bad-drafts.mdx) | `nasca (in-repo fixtures)` | not recorded | not recorded | not recorded | not measured | 23/26 bad drafts caught, 3 known misses, 5/5 valid kept |
-
-Cost and time are not recorded yet for any run. Issue #120 tracks agent-cost
-and extraction-efficiency rows (agent and model, wall time, tokens or cost,
-tool calls, submissions and requeues); the dashboard picks them up
-automatically once a report records them.
+| [Agent Cost](./agent-cost.mdx) | `3 repositories` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `536ec23`) | 6 / 486 dropped (1.23%) | not measured | 74/81 route tasks covered · 6/486 elements dropped (1.23%) |
 
 ## Repositories and commits
 
@@ -46,6 +44,7 @@ automatically once a report records them.
 | Go | `go-chi/chi` at tag `v5.5.0`, commit `3a33ba578e0dd93444e0ff386cc26e665d92e31e` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `7e23e1d`) | not used | [Read](./go.mdx) |
 | Accuracy | `tests/fixtures/accuracy/<case>/` | 2026-12-18 | nasca 0.1.1 working tree (commit not recorded) | not used | [Read](./accuracy.mdx) |
 | Adversarial drafts | `tests/fixtures/bad-drafts/` | not recorded | not recorded | not used | [Read](./bad-drafts.mdx) |
+| Agent Cost | `fastapi/full-stack-fastapi-template` @ `19245037d83a87900fa78a23940a315cc98c8cc4`, `go-chi/chi` @ `3a33ba578e0dd93444e0ff386cc26e665d92e31e`, `janikdotzel/demo-shop-api` @ `657d83ba73e735e0abe7e417da1580fc66fd2e8f` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `536ec23`) | not used | [Read](./agent-cost.mdx) |
 
 Working-tree runs are marked as such; the base commit is shown when the report
 records one, and a bare working tree says so instead of guessing. Dates are the
@@ -110,6 +109,7 @@ denominator is `known + unknown`.
 | Go | 2026-12-20 | 145 | 0 | 191 | 68 | 336 | 43.15% |
 | Accuracy | 2026-12-19 | 86 | 4 | 40 | 20 | 126 | 68.25% |
 | Adversarial drafts | not measured | — | — | — | — | — | — |
+| Agent Cost | not measured | — | — | — | — | — | — |
 
 ## Reproduce this row
 
@@ -293,6 +293,48 @@ scripts/bench/bad-drafts --report             # print the full table
 scripts/bench/bad-drafts                      # regenerate the block above
 ```
 
+### Agent Cost
+
+The full recorded recipe:
+
+```sh
+# All three workspaces: clone each public repository at its measured commit
+# (.scratch/express-bench was absent, so Express is re-created the same way).
+clone_at() {
+  repo=$1; url=$2; commit=$3
+  mkdir -p "$repo"
+  git -C "$repo" init -q
+  git -C "$repo" fetch --depth 1 "$url" "$commit"
+  git -C "$repo" checkout -q FETCH_HEAD
+}
+clone_at .scratch/agent-cost/fastapi \
+  https://github.com/fastapi/full-stack-fastapi-template.git \
+  19245037d83a87900fa78a23940a315cc98c8cc4
+clone_at .scratch/agent-cost/go \
+  https://github.com/go-chi/chi.git \
+  3a33ba578e0dd93444e0ff386cc26e665d92e31e
+clone_at .scratch/agent-cost/express \
+  https://github.com/janikdotzel/demo-shop-api.git \
+  657d83ba73e735e0abe7e417da1580fc66fd2e8f
+cargo build --locked
+export TMPDIR=$PWD/.scratch/tmp
+node scripts/bench/agent-cost.mjs --nasca ./target/debug/nasca \
+  --repo .scratch/agent-cost/fastapi --target fastapi/full-stack-fastapi-template \
+  --title "FastAPI Full Stack Template" --force \
+  --out scripts/bench/data/agent-cost-fastapi.json
+node scripts/bench/agent-cost.mjs --nasca ./target/debug/nasca \
+  --repo .scratch/agent-cost/go --target go-chi/chi \
+  --title "Go chi benchmark" --force --out scripts/bench/data/agent-cost-go.json
+node scripts/bench/agent-cost.mjs --nasca ./target/debug/nasca \
+  --repo .scratch/agent-cost/express --target janikdotzel/demo-shop-api \
+  --title "Express demo shop API" --force \
+  --out scripts/bench/data/agent-cost-express.json
+# Metrics only, from a checked-in transcript (no workspace needed)
+node scripts/bench/agent-cost.mjs --from-transcript scripts/bench/data/agent-cost-go.json
+# Unit tests for the metric computation
+node --test scripts/bench/agent-cost.test.mjs
+```
+
 ## Known limitations
 
 The titles are the report's own limitation headings; follow the link for the
@@ -367,6 +409,18 @@ measured detail and caveats.
 - Numeric status literals.
 - Anchor presence without position semantics.
 
+### Agent Cost
+
+[7 documented limits](./agent-cost.mdx#honest-limits) in the report:
+
+- Token counts are approximations, not model tokens.
+- The scripted drafter is minimal.
+- One route stays claimed.
+- Gate counts and submission counts differ in one way.
+- Requeues are not a quality verdict.
+- Wall time is machine-specific.
+- Payloads are the delivered JSON.
+
 ## Method
 
 Each run starts from an isolated copy of the target repository (under `/tmp`,
@@ -420,6 +474,7 @@ report totals and exclude the extra cited security-scheme element that
 - [Go Benchmark](./go.mdx) - Measured Nasca Go-adapter discovery, struct schema and route drafting, citation-gate, assembly, verification and completeness results against the public go-chi/chi repository.
 - [Accuracy Benchmark](./accuracy.mdx) - Measured precision and recall of assembled Nasca contracts against hand-written expected contracts for axum, Express, Home Assistant, and an edge case, with the misses documented.
 - [Adversarial Draft Scorecard](./bad-drafts.mdx) - Deliberately bad drafts run through Nasca's real citation, submission, assembly, re-verification and probe-reconciliation stages, with the measured caught/missed outcome for each case - including the cases Nasca does not catch.
+- [Agent Cost Benchmark](./agent-cost.mdx) - Measured agent-loop cost and extraction efficiency for scripted drafting over three public benchmark repositories: claim-payload bytes and approximated tokens, average payload by task kind, payload per cited source line, output tokens per kept element, retry overhead, round-trips, and requeues.
 
 Each report ends with a reproduction section and an honest-limits section.
 Where a number is a limitation of the draft or of discovery, the report says so

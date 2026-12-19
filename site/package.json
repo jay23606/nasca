@@ -9,7 +9,7 @@
     "sync-demo-data": "node scripts/sync-demo-data.mjs",
     "sync-benchmark-data": "node ../scripts/bench/sync-benchmark-data.mjs",
     "sync-benchmark-index": "node ../scripts/bench/generate-benchmark-index.mjs",
-    "test-bench-data": "node --test ../scripts/bench/benchmark-index.test.mjs",
+    "test-bench-data": "node --test ../scripts/bench/benchmark-index.test.mjs ../scripts/bench/agent-cost.test.mjs",
     "dev": "npm run sync-benchmark-index && npm run sync-benchmark-data && npm run sync-docs && npm run sync-demo-data && astro dev",
     "start": "astro dev",
     "build": "npm run test-bench-data && npm run sync-docs && node scripts/sync-demo-data.mjs --check && node ../scripts/bench/sync-benchmark-data.mjs --check && node ../scripts/bench/generate-benchmark-index.mjs --check && astro build && node cloudflare/package.mjs",

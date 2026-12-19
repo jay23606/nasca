@@ -41,12 +41,21 @@ test('the accuracy fixture count follows the aggregate table', () => {
   assert.match(renderIndex(input), /2 fixtures/);
 });
 
-test('the cost sentence disappears once a report records cost', () => {
+test('the cost sentence appears only while no report records cost', () => {
   const input = structuredClone(data);
+  for (const report of input.reports) {
+    report.cost = { recorded: false, note: 'not recorded' };
+  }
   assert.match(renderIndex(input), /Cost and time are not recorded yet for any run/);
 
   input.reports[0].cost = { recorded: true, items: [{ metric: 'Wall time', result: '1 s' }] };
   assert.doesNotMatch(renderIndex(input), /Cost and time are not recorded yet for any run/);
+});
+
+test('the agent-cost report records cost rows', () => {
+  const cost = report(data, 'agent-cost').cost;
+  assert.equal(cost.recorded, true);
+  assert.ok(cost.items.some((item) => /tokens/i.test(item.metric)));
 });
 
 test('working-tree runs keep the marker even when a base commit is known', () => {

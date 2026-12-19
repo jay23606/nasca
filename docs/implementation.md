@@ -1558,6 +1558,12 @@ live server (`nasca probe`, above).
 - **Discovery/benchmark:** Default discovery yields 43 canonical route tasks with 6 route exclusions and 33 `test_code` files, and 32 schemas (all kept by fail-open reachable selection because 11 routes have unknown handler seeds). A scripted drafter produced 258/258 kept elements with 0 drops (165 static, 93 cited), assembled to 32 paths / 38 operations / 32 schemas and verified by `nasca verify`. Contract completeness documents 145 of 336 known-or-unknown rows (43.15%; the report has 404 rows in total). See `docs/benchmarks/go.mdx`.
 - **Limits:** No live probing, Vimanam `check`, or drift diff was run; one panic-only route stays undrafted, and four `{id}` operations are requeued because the parameter name appears only in the template string (no citable code line).
 
+### Agent cost and extraction efficiency (#120)
+
+- **Measured:** 2026-12-20 with `scripts/bench/agent-cost.mjs` over the FastAPI, Go, and Express benchmark workspaces (fresh copies under `.scratch/agent-cost/`, each with a pristine `.nasca/`). The agent is the deterministic scripted drafter in the script (no model); token counts are the documented approximation `ceil(bytes / 4)`.
+- **Result:** 133 claims, 138 submissions, 5 resubmissions, 6 dropped elements (1.23% of 486 proposed), 677,457 approximated input tokens and 32,365 output tokens, 67.4 output tokens per kept element, and 50,289 retry-overhead tokens on the Go run (49,129 input re-sent, 9.9% of its input, plus 1,160 output in superseded attempts). Payloads total 2,388,508 bytes over 8,120 cited source lines (294 bytes/line, 10.1x the cited source bytes). See `docs/benchmarks/agent-cost.mdx`; the JSON transcripts are in `scripts/bench/data/`.
+- **Limits:** Token counts are byte approximations, not provider usage; the scripted drafter is minimal, so its drafting accuracy is not scored here; one Go route (`GET /panic`) stays claimed; requeues are the post-assembly semantic findings, not adapter errors.
+
 ---
 
 ## 11. Documentation as First-Class Citizen & `vimanam.dev/nasca`
@@ -1574,7 +1580,7 @@ Documentation lives inside `noemaforge/nasca` and is written alongside each buil
   - `probing.mdx`
   - `cli-and-mcp.mdx`
   - `nasca-hearts-lean.mdx`
-  - `benchmarks/kindread.mdx`, `benchmarks/home-assistant.mdx`, `benchmarks/express.mdx`, `benchmarks/fastapi.mdx` & `benchmarks/go.mdx`
+  - `benchmarks/kindread.mdx`, `benchmarks/home-assistant.mdx`, `benchmarks/express.mdx`, `benchmarks/fastapi.mdx`, `benchmarks/go.mdx` & `benchmarks/agent-cost.mdx`
 - **Starlight site & `vimanam.dev/nasca`:** `site/` inside `noemaforge/nasca` builds an Astro Starlight site matching Vimanam's doc quality, deployed to Cloudflare as Worker `nasca-docs` and exposed at **`vimanam.dev/nasca/`** via Worker routes `vimanam.dev/nasca` and `vimanam.dev/nasca/*` (`site/wrangler.toml`, `base: '/nasca'`, assets from `dist/nasca`, `workers_dev = false`). The rest of `vimanam.dev` keeps being served by the existing `vimanam-docs` Pages project. `npm run build` in `site/` syncs docs, builds `dist/nasca/`, and packages `dist/_worker.js` via `site/cloudflare/package.mjs`; `npm run deploy` (or CI `.github/workflows/docs.yml` with `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN`) publishes it. The cross-link from the Vimanam homepage lives in the separate `vimanam` repo (`site/cloudflare/home/index.html` nav/footer) and is deployed with that repo's Pages docs workflow.
 
 ---

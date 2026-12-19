@@ -6,7 +6,8 @@
     "docs/benchmarks/fastapi.mdx",
     "docs/benchmarks/go.mdx",
     "docs/benchmarks/accuracy.mdx",
-    "docs/benchmarks/bad-drafts.mdx"
+    "docs/benchmarks/bad-drafts.mdx",
+    "docs/benchmarks/agent-cost.mdx"
   ],
   "reports": [
     {
@@ -913,6 +914,213 @@
         "short": "cargo test --locked --test bad_drafts"
       },
       "headline": "23/26 bad drafts caught, 3 known misses, 5/5 valid kept"
+    },
+    {
+      "id": "agent-cost",
+      "source": "docs/benchmarks/agent-cost.mdx",
+      "title": "Agent Cost Benchmark",
+      "description": "Measured agent-loop cost and extraction efficiency for scripted drafting over three public benchmark repositories: claim-payload bytes and approximated tokens, average payload by task kind, payload per cited source line, output tokens per kept element, retry overhead, round-trips, and requeues.",
+      "target": {
+        "repo": "3 repositories",
+        "repos": [
+          "fastapi/full-stack-fastapi-template",
+          "go-chi/chi",
+          "janikdotzel/demo-shop-api"
+        ],
+        "detail": "`fastapi/full-stack-fastapi-template` @ `19245037d83a87900fa78a23940a315cc98c8cc4`, `go-chi/chi` @ `3a33ba578e0dd93444e0ff386cc26e665d92e31e`, `janikdotzel/demo-shop-api` @ `657d83ba73e735e0abe7e417da1580fc66fd2e8f`",
+        "commit": null
+      },
+      "runDate": "2026-12-20",
+      "nasca": {
+        "version": "0.3.0",
+        "commit": "536ec23",
+        "workingTree": true,
+        "detail": "nasca 0.3.0 from the working tree based on commit 536ec23 (cargo build --locked, ./target/debug/nasca). The cost script and this page were measured uncommitted; this task does not commit or push."
+      },
+      "vimanam": null,
+      "scorecard": [
+        {
+          "metric": "Target",
+          "result": "`fastapi/full-stack-fastapi-template` @ `19245037d83a87900fa78a23940a315cc98c8cc4`, `go-chi/chi` @ `3a33ba578e0dd93444e0ff386cc26e665d92e31e`, `janikdotzel/demo-shop-api` @ `657d83ba73e735e0abe7e417da1580fc66fd2e8f`"
+        },
+        {
+          "metric": "Agent",
+          "result": "Scripted drafter: deterministic heuristics in `scripts/bench/agent-cost.mjs`"
+        },
+        {
+          "metric": "Model",
+          "result": "none (no LLM call is made)"
+        },
+        {
+          "metric": "Routes covered / total",
+          "result": "74 covered / 81 route tasks (74 done, 0 pending, 1 claimed, 6 excluded)"
+        },
+        {
+          "metric": "Schema tasks",
+          "result": "61 discovered; 58 drafted"
+        },
+        {
+          "metric": "Citation-gate drops",
+          "result": "proposed 486; kept 480; dropped 6 (123 basis points)"
+        },
+        {
+          "metric": "Claims",
+          "result": "133 claimed tasks (40 FastAPI, 75 Go, 18 Express)"
+        },
+        {
+          "metric": "Submissions / resubmissions",
+          "result": "138 submissions; 5 resubmissions after drops"
+        },
+        {
+          "metric": "Round-trips",
+          "result": "12 `next` batches + 138 `submit` calls = 150 tool round-trips"
+        },
+        {
+          "metric": "Approx. input tokens (bytes/4)",
+          "result": "677,457 over 2,709,620 B (claim payloads plus submitted fragments, every submission)"
+        },
+        {
+          "metric": "Approx. output tokens (bytes/4)",
+          "result": "32,365 over 129,236 B of submitted fragments"
+        },
+        {
+          "metric": "Payload size",
+          "result": "2,388,508 B (~597,171 tokens) over 8,120 cited source lines: 294 B per line, 10.1x the 236,745 B of cited source snippets"
+        },
+        {
+          "metric": "Cost per kept element",
+          "result": "67.4 output tokens, 1,479 input+output tokens per kept element (480 kept)"
+        },
+        {
+          "metric": "Retry overhead",
+          "result": "5 resubmissions: 49,129 input tokens in superseded attempts plus 1,160 output tokens in superseded attempts = 50,289 tokens; the input part is 7.3% of all input tokens"
+        },
+        {
+          "metric": "Requeues",
+          "result": "47 pending requeue tasks after assembly (6 Express, 13 FastAPI, 28 Go)"
+        },
+        {
+          "metric": "Wall time",
+          "result": "4.43 s whole run across the three workspaces; 4.33 s in CLI calls (81 ms init, 181 ms discover, 244 ms next, 3,333 ms submit, 226 ms assemble, 142 ms verify, 123 ms report). Per-repository rows round each component (444 + 1,925 + 2,058 ms), hence the ≈"
+        }
+      ],
+      "routes": {
+        "covered": 74,
+        "total": 81,
+        "excluded": 6,
+        "metric": "Routes covered / total",
+        "result": "74 covered / 81 route tasks (74 done, 0 pending, 1 claimed, 6 excluded)"
+      },
+      "schemas": {
+        "discovered": 61,
+        "drafted": 58,
+        "result": "61 discovered; 58 drafted"
+      },
+      "gate": {
+        "proposed": 486,
+        "kept": 480,
+        "dropped": 6,
+        "percent": 1.23
+      },
+      "observed": null,
+      "completeness": null,
+      "accuracy": null,
+      "adversarial": null,
+      "cost": {
+        "recorded": true,
+        "items": [
+          {
+            "metric": "Approx. input tokens (bytes/4)",
+            "result": "677,457 over 2,709,620 B (claim payloads plus submitted fragments, every submission)"
+          },
+          {
+            "metric": "Approx. output tokens (bytes/4)",
+            "result": "32,365 over 129,236 B of submitted fragments"
+          },
+          {
+            "metric": "Cost per kept element",
+            "result": "67.4 output tokens, 1,479 input+output tokens per kept element (480 kept)"
+          },
+          {
+            "metric": "Wall time",
+            "result": "4.43 s whole run across the three workspaces; 4.33 s in CLI calls (81 ms init, 181 ms discover, 244 ms next, 3,333 ms submit, 226 ms assemble, 142 ms verify, 123 ms report). Per-repository rows round each component (444 + 1,925 + 2,058 ms), hence the ≈"
+          }
+        ]
+      },
+      "headlineCaveat": null,
+      "limitations": [
+        {
+          "title": "Token counts are approximations, not model tokens.",
+          "detail": "No model ran, so there is no provider-reported usage to compare against; the 4-bytes-per-token ratio is a documented convenience, and non-ASCII or dense JSON can deviate."
+        },
+        {
+          "title": "The scripted drafter is minimal.",
+          "detail": "It drafts path parameters, one response per operation, and only the request bodies and security a cited line supports. The accuracy of its drafts is not scored here; the Accuracy benchmark covers contract correctness with a richer drafter."
+        },
+        {
+          "title": "One route stays claimed.",
+          "detail": "GET /panic in the Go examples has no anchorable success status, so its response was dropped and not resubmitted; it is the 1 claimed route task in the totals."
+        },
+        {
+          "title": "Gate counts and submission counts differ in one way.",
+          "detail": "report counts unique dropped elements (6 of 260 proposed on Go); the cost transcript also counts the elements re-proposed by a resubmission (270 proposed across 80 submissions)."
+        },
+        {
+          "title": "Requeues are not a quality verdict.",
+          "detail": "They come from the semantic checks against deliberately thin drafts (missing path parameters the drafter could not cite, status codes the handler documents but the draft omits), not from adapter errors."
+        },
+        {
+          "title": "Wall time is machine-specific.",
+          "detail": "The runs are dominated by CLI startup and SQLite writes on this machine; the scripted drafting itself is negligible."
+        },
+        {
+          "title": "Payloads are the delivered JSON.",
+          "detail": "next pretty-prints, so the bytes include indentation; the compact serialization of the same tasks is recorded in each transcript for comparison."
+        }
+      ],
+      "limitationsAnchor": "honest-limits",
+      "limitationsHeading": "Honest limits",
+      "reproduce": {
+        "lines": [
+          "# All three workspaces: clone each public repository at its measured commit",
+          "# (.scratch/express-bench was absent, so Express is re-created the same way).",
+          "clone_at() {",
+          "  repo=$1; url=$2; commit=$3",
+          "  mkdir -p \"$repo\"",
+          "  git -C \"$repo\" init -q",
+          "  git -C \"$repo\" fetch --depth 1 \"$url\" \"$commit\"",
+          "  git -C \"$repo\" checkout -q FETCH_HEAD",
+          "}",
+          "clone_at .scratch/agent-cost/fastapi \\",
+          "  https://github.com/fastapi/full-stack-fastapi-template.git \\",
+          "  19245037d83a87900fa78a23940a315cc98c8cc4",
+          "clone_at .scratch/agent-cost/go \\",
+          "  https://github.com/go-chi/chi.git \\",
+          "  3a33ba578e0dd93444e0ff386cc26e665d92e31e",
+          "clone_at .scratch/agent-cost/express \\",
+          "  https://github.com/janikdotzel/demo-shop-api.git \\",
+          "  657d83ba73e735e0abe7e417da1580fc66fd2e8f",
+          "cargo build --locked",
+          "export TMPDIR=$PWD/.scratch/tmp",
+          "node scripts/bench/agent-cost.mjs --nasca ./target/debug/nasca \\",
+          "  --repo .scratch/agent-cost/fastapi --target fastapi/full-stack-fastapi-template \\",
+          "  --title \"FastAPI Full Stack Template\" --force \\",
+          "  --out scripts/bench/data/agent-cost-fastapi.json",
+          "node scripts/bench/agent-cost.mjs --nasca ./target/debug/nasca \\",
+          "  --repo .scratch/agent-cost/go --target go-chi/chi \\",
+          "  --title \"Go chi benchmark\" --force --out scripts/bench/data/agent-cost-go.json",
+          "node scripts/bench/agent-cost.mjs --nasca ./target/debug/nasca \\",
+          "  --repo .scratch/agent-cost/express --target janikdotzel/demo-shop-api \\",
+          "  --title \"Express demo shop API\" --force \\",
+          "  --out scripts/bench/data/agent-cost-express.json",
+          "# Metrics only, from a checked-in transcript (no workspace needed)",
+          "node scripts/bench/agent-cost.mjs --from-transcript scripts/bench/data/agent-cost-go.json",
+          "# Unit tests for the metric computation",
+          "node --test scripts/bench/agent-cost.test.mjs"
+        ],
+        "short": null
+      },
+      "headline": "74/81 route tasks covered · 6/486 elements dropped (1.23%)"
     }
   ]
 }

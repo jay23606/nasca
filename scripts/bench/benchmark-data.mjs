@@ -20,6 +20,7 @@ export const REPORTS = [
   { id: 'go', file: 'go.mdx' },
   { id: 'accuracy', file: 'accuracy.mdx' },
   { id: 'bad-drafts', file: 'bad-drafts.mdx' },
+  { id: 'agent-cost', file: 'agent-cost.mdx' },
 ];
 
 const DATE = /(\d{4}-\d{2}-\d{2})/;
@@ -217,9 +218,23 @@ function parseTarget(rows, body, report) {
     };
   }
   const tokens = [...row.result.matchAll(/`([^`]+)`/g)].map((match) => match[1]);
-  const commit = tokens.find((token) => /^[0-9a-f]{7,40}$/.test(token)) ?? null;
-  const repo = tokens.find((token) => token !== commit) ?? null;
-  return { repo, detail: row.result, commit };
+  const commits = tokens.filter((token) => /^[0-9a-f]{7,40}$/.test(token));
+  // Backticked tokens also include version tags and bench-copy paths; only
+  // repository names identify a target.
+  const repos = tokens.filter(
+    (token) =>
+      !commits.includes(token) &&
+      !/^v?\d+(\.\d+)*$/.test(token) &&
+      !token.startsWith('/') &&
+      !token.startsWith('~'),
+  );
+  const commit = repos.length > 1 ? null : (commits[0] ?? null);
+  return {
+    repo: repos.length > 1 ? `${repos.length} repositories` : (repos[0] ?? null),
+    ...(repos.length > 1 ? { repos } : {}),
+    detail: row.result,
+    commit,
+  };
 }
 
 function parseNasca(sections, body, report) {

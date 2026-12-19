@@ -1,0 +1,180 @@
+---
+title: "Agent Cost Benchmark"
+description: "Measured agent-loop cost and extraction efficiency for scripted drafting over three public benchmark repositories: claim-payload bytes and approximated tokens, average payload by task kind, payload per cited source line, output tokens per kept element, retry overhead, round-trips, and requeues."
+---
+
+This page measures what an extraction loop *costs*, not how accurate it is:
+for every claimed task, how many bytes of self-contained payload the agent
+had to read, how many bytes of draft it wrote back, how many `next`/`submit`
+round-trips that took, and what a drop cost when the citation gate rejected an
+element and the draft had to be resubmitted. It runs over three public
+repositories whose workspaces were available or cheaply re-created:
+`fastapi/full-stack-fastapi-template`, `go-chi/chi`, and
+`janikdotzel/demo-shop-api`.
+
+Every number comes from a recorded run of
+`scripts/bench/agent-cost.mjs` on 2026-12-20; the JSON transcripts are checked
+in under `scripts/bench/data/`. Nothing is estimated except the token counts,
+which are explicitly an approximation (`tokens = ceil(bytes / 4)`) because no
+model ran: the agent is the deterministic scripted drafter in that script.
+
+## TL;DR scorecard
+
+| Metric | Result |
+|---|---|
+| Target | `fastapi/full-stack-fastapi-template` @ `19245037d83a87900fa78a23940a315cc98c8cc4`, `go-chi/chi` @ `3a33ba578e0dd93444e0ff386cc26e665d92e31e`, `janikdotzel/demo-shop-api` @ `657d83ba73e735e0abe7e417da1580fc66fd2e8f` |
+| Agent | Scripted drafter: deterministic heuristics in `scripts/bench/agent-cost.mjs` |
+| Model | none (no LLM call is made) |
+| Routes covered / total | 74 covered / 81 route tasks (74 done, 0 pending, 1 claimed, 6 excluded) |
+| Schema tasks | 61 discovered; 58 drafted |
+| Citation-gate drops | proposed 486; kept 480; dropped 6 (123 basis points) |
+| Claims | 133 claimed tasks (40 FastAPI, 75 Go, 18 Express) |
+| Submissions / resubmissions | 138 submissions; 5 resubmissions after drops |
+| Round-trips | 12 `next` batches + 138 `submit` calls = 150 tool round-trips |
+| Approx. input tokens (bytes/4) | 677,457 over 2,709,620 B (claim payloads plus submitted fragments, every submission) |
+| Approx. output tokens (bytes/4) | 32,365 over 129,236 B of submitted fragments |
+| Payload size | 2,388,508 B (~597,171 tokens) over 8,120 cited source lines: 294 B per line, 10.1x the 236,745 B of cited source snippets |
+| Cost per kept element | 67.4 output tokens, 1,479 input+output tokens per kept element (480 kept) |
+| Retry overhead | 5 resubmissions: 49,129 input tokens in superseded attempts plus 1,160 output tokens in superseded attempts = 50,289 tokens; the input part is 7.3% of all input tokens |
+| Requeues | 47 pending requeue tasks after assembly (6 Express, 13 FastAPI, 28 Go) |
+| Wall time | 4.43 s whole run across the three workspaces; 4.33 s in CLI calls (81 ms init, 181 ms discover, 244 ms next, 3,333 ms submit, 226 ms assemble, 142 ms verify, 123 ms report). Per-repository rows round each component (444 + 1,925 + 2,058 ms), hence the ≈ |
+
+## Results
+
+Measured with a 200-task claim batch, at most 3 resubmissions per task, on
+the workspaces and commits in [Method](#method). Gate counts are the final
+`nasca report` numbers; token counts are approximations.
+
+| Repository | Claims | Submissions | Resubmissions | Gate kept / proposed / dropped | Payload B (approx tokens) | Input tokens | Output tokens | Output tokens / kept | Wall time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Express (`demo-shop-api`) | 18 | 18 | 0 | 70 / 70 / 0 | 133,700 (33,434) | 37,670 | 4,247 | 60.7 | ≈0.44 s |
+| FastAPI (`full-stack-fastapi-template`) | 40 | 40 | 0 | 156 / 156 / 0 | 530,202 (132,564) | 143,394 | 10,846 | 69.5 | ≈1.92 s |
+| Go (`chi`) | 75 | 80 | 5 | 254 / 260 / 6 | 1,724,606 (431,173) | 496,393 | 17,272 | 68.0 | ≈2.06 s |
+| **All three** | **133** | **138** | **5** | **480 / 486 / 6** | **2,388,508 (597,171)** | **677,457** | **32,365** | **67.4** | **4.43 s** |
+
+The three runs assemble to 50 paths, 58 component schemas, and 480 kept
+elements (Express 6 paths / 9 schemas, FastAPI 15 / 17, Go 29 / 32), with
+`nasca verify` reporting every checked element valid (70, 156, 254).
+
+## Payload size by task kind
+
+Route claims dominate: a route payload carries the route and handler spans
+plus the verified `$ref` schema index, so it grows with the number of schemas
+already assembled. Schema claims are small and flat. Bytes are the exact
+delivered task object; tokens are `ceil(bytes / 4)`.
+
+| Repository | Kind | Claims | Avg payload B | Avg tokens | B per cited source line |
+|---|---|---:|---:|---:|---:|
+| Express | schema | 9 | 2,494 | 624 | 244.0 |
+| Express | route | 9 | 12,361 | 3,091 | 132.9 |
+| FastAPI | schema | 17 | 2,225 | 557 | 485.0 |
+| FastAPI | route | 23 | 21,407 | 5,352 | 296.8 |
+| Go | schema | 32 | 2,367 | 592 | 482.4 |
+| Go | route | 43 | 38,346 | 9,587 | 311.3 |
+
+A cited source line costs roughly 130-490 payload bytes depending on language
+and kind: Go and FastAPI route payloads are the expensive ones because each
+carries the full schema index, while Express routes are cheapest because the
+whole repository has only nine schemas. The payload-to-source ratio is 10.1x
+in bytes overall, which is the price of self-contained claims (span snippets,
+typed metadata, and dependency citations) over raw source.
+
+## Retry overhead
+
+Only the Go run dropped elements: 6 of 260 proposed (2.31%), all
+`anchorMismatch` (5 path parameters, 1 status code). Five were resubmitted
+after removing the rejected element and succeeded; `GET /panic` stayed
+claimed because its only response could not be replaced.
+
+| Measure | Go |
+|---|---:|
+| Dropped elements | 6 |
+| Resubmissions | 5 |
+| Input tokens in superseded attempts | 49,129 |
+| Output tokens in superseded attempts | 1,160 |
+| Input re-sent as share of input tokens | 9.9% |
+| Total retry overhead as share of input tokens | 10.1% |
+
+Re-drafting after a drop costs about a tenth of the input budget on the Go
+run: the whole claim payload is delivered again for every resubmission, so the
+retry price is dominated by the payload, not the superseded draft.
+
+## Round-trips and requeues
+
+| Repository | `next` batches | `submit` calls | Resubmissions | Pending requeues |
+|---|---:|---:|---:|---:|
+| Express | 4 | 18 | 0 | 6 |
+| FastAPI | 4 | 40 | 0 | 13 |
+| Go | 4 | 80 | 5 | 28 |
+| **All three** | **12** | **138** | **5** | **47** |
+
+Each run needs four `next` calls: one schema batch, one empty schema poll, one
+route batch, one empty route poll. Requeues are the semantic and hygiene
+findings the report records after assembly (`missing-path-parameter`,
+`status-code-mismatch`, `request-response-swap`); they are not retried by this
+script, so they appear as pending tasks and are the next agent's input.
+
+## Method
+
+- **Date:** 2026-12-20, the local calendar date at run time (each transcript also records the UTC `generatedAt` timestamp).
+- **Nasca binary:** `nasca 0.3.0` from the working tree based on commit `536ec23` (`cargo build --locked`, `./target/debug/nasca`). The cost script and this page were measured uncommitted; this task does not commit or push.
+- **Agent and model:** the scripted drafter in `scripts/bench/agent-cost.mjs` (deterministic heuristics, no model, no network; its version is the script's content hash, recorded in each transcript). Schema drafts come from declaration spans, property spans, and typed property metadata; route drafts come from the route/handler spans, path parameters found in the handler body, the first status line or implicit-OK marker, a request body when a handler line names a schema from the verified index, and a security citation when the claim requires auth and a cited line anchors it.
+- **Repositories and workspaces:** FastAPI `fastapi/full-stack-fastapi-template` at `19245037d83a87900fa78a23940a315cc98c8cc4` (copy of `.scratch/fastapi-bench`), Go `go-chi/chi` at `3a33ba578e0dd93444e0ff386cc26e665d92e31e` (copy of `.scratch/go-bench`), Express `janikdotzel/demo-shop-api` at `657d83ba73e735e0abe7e417da1580fc66fd2e8f` (re-cloned into `.scratch/agent-cost/express` because `.scratch/express-bench` was absent). The measured runs used these retained copies; the Reproduce recipe clones fresh equivalents from the same commits. Each run gets a pristine `.nasca/` workspace, so no state from earlier benchmarks leaks in.
+- **Not measured:** Kindread. `.scratch/kindread-plan-check` was absent; the Kindread source tree is large and its earlier report predates later policy changes, so it was not re-created and no Kindread row is reported.
+- **Token approximation:** `tokens = ceil(utf8_bytes / 4)`, applied per record and summed. Bytes are exact UTF-8 lengths: claim payloads are the raw task-object slices of the CLI's `next --json` output; draft fragments are the exact JSON sent on stdin to `submit`.
+- **Definitions:** a *claim* is one task delivered by `next`. *Payload bytes* are the delivered task object (not the claim envelope, which is recorded per batch). *Cited source lines* count each distinct span once and sum `end_line - start_line + 1`. *Input bytes* per submission are payload plus fragment; *output bytes* are the submitted fragment. A *resubmission* is a `submit` after a drop under the same claim id. *Drop rate* is dropped elements over proposed elements across submissions. *Cost per kept element* is output tokens over the final kept elements. *Retry overhead* is the cost of superseded attempts - every submission except the last one - so it counts `(submissions - 1) x payload` on input plus the fragments of all but the final submission on input and output; the final submission's payload and fragment are the baseline cost of the task.
+- **Retry policy:** on a drop the script removes the rejected element (schema property, response, parameter, request body, or security) and resubmits under the same claim id, at most 3 times.
+- **Determinism:** the metric computation is a pure function of the per-task records (`node --test scripts/bench/agent-cost.test.mjs`); re-aggregating each checked-in transcript reproduces its embedded metrics exactly.
+
+## Honest limits
+
+- **Token counts are approximations, not model tokens.** No model ran, so there is no provider-reported usage to compare against; the 4-bytes-per-token ratio is a documented convenience, and non-ASCII or dense JSON can deviate.
+- **The scripted drafter is minimal.** It drafts path parameters, one response per operation, and only the request bodies and security a cited line supports. The accuracy of its drafts is not scored here; the [Accuracy benchmark](./accuracy.mdx) covers contract correctness with a richer drafter.
+- **One route stays claimed.** `GET /panic` in the Go examples has no anchorable success status, so its response was dropped and not resubmitted; it is the 1 claimed route task in the totals.
+- **Gate counts and submission counts differ in one way.** `report` counts unique dropped elements (6 of 260 proposed on Go); the cost transcript also counts the elements re-proposed by a resubmission (270 proposed across 80 submissions).
+- **Requeues are not a quality verdict.** They come from the semantic checks against deliberately thin drafts (missing path parameters the drafter could not cite, status codes the handler documents but the draft omits), not from adapter errors.
+- **Wall time is machine-specific.** The runs are dominated by CLI startup and SQLite writes on this machine; the scripted drafting itself is negligible.
+- **Payloads are the delivered JSON.** `next` pretty-prints, so the bytes include indentation; the compact serialization of the same tasks is recorded in each transcript for comparison.
+
+## Reproduce
+
+```sh
+# All three workspaces: clone each public repository at its measured commit
+# (.scratch/express-bench was absent, so Express is re-created the same way).
+clone_at() {
+  repo=$1; url=$2; commit=$3
+  mkdir -p "$repo"
+  git -C "$repo" init -q
+  git -C "$repo" fetch --depth 1 "$url" "$commit"
+  git -C "$repo" checkout -q FETCH_HEAD
+}
+clone_at .scratch/agent-cost/fastapi \
+  https://github.com/fastapi/full-stack-fastapi-template.git \
+  19245037d83a87900fa78a23940a315cc98c8cc4
+clone_at .scratch/agent-cost/go \
+  https://github.com/go-chi/chi.git \
+  3a33ba578e0dd93444e0ff386cc26e665d92e31e
+clone_at .scratch/agent-cost/express \
+  https://github.com/janikdotzel/demo-shop-api.git \
+  657d83ba73e735e0abe7e417da1580fc66fd2e8f
+
+cargo build --locked
+export TMPDIR=$PWD/.scratch/tmp
+node scripts/bench/agent-cost.mjs --nasca ./target/debug/nasca \
+  --repo .scratch/agent-cost/fastapi --target fastapi/full-stack-fastapi-template \
+  --title "FastAPI Full Stack Template" --force \
+  --out scripts/bench/data/agent-cost-fastapi.json
+node scripts/bench/agent-cost.mjs --nasca ./target/debug/nasca \
+  --repo .scratch/agent-cost/go --target go-chi/chi \
+  --title "Go chi benchmark" --force --out scripts/bench/data/agent-cost-go.json
+node scripts/bench/agent-cost.mjs --nasca ./target/debug/nasca \
+  --repo .scratch/agent-cost/express --target janikdotzel/demo-shop-api \
+  --title "Express demo shop API" --force \
+  --out scripts/bench/data/agent-cost-express.json
+
+# Metrics only, from a checked-in transcript (no workspace needed)
+node scripts/bench/agent-cost.mjs --from-transcript scripts/bench/data/agent-cost-go.json
+
+# Unit tests for the metric computation
+node --test scripts/bench/agent-cost.test.mjs
+```
