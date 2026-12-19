@@ -10,9 +10,9 @@
     "discovery_source": "adapter_static",
     "payload_kind": "schema",
     "source_kind": "deterministic_static",
-    "verified_at": "2026-12-19T03:19:45Z",
-    "verified_commit": "308fc3db6c241361a99055074b516edd692123e4",
-    "nasca_version": "0.1.1",
+    "verified_at": "2026-12-19T11:05:01Z",
+    "verified_commit": "5f588ee37d7e54a1d71d192320e67ab08da7c54b",
+    "nasca_version": "0.2.0",
     "verification": "fresh",
     "kept_elements": 4
   },
@@ -28,6 +28,7 @@
         "end_line": 7,
         "snippet": "#[derive(Debug, Clone, Serialize)]\npub struct User {"
       },
+      "dependency_status": "known",
       "source_stage": "adapter",
       "observed_runs": [],
       "verification": "fresh"
@@ -43,13 +44,14 @@
         "end_line": 10,
         "snippet": "    pub email: String,"
       },
+      "dependency_status": "known",
       "source_stage": "probe",
       "observed_runs": [
         {
           "probe_run_id": 1,
-          "base_url": "http://127.0.0.1:46369",
-          "started_at": "2026-12-19T03:19:45Z",
-          "finished_at": "2026-12-19T03:19:45Z",
+          "base_url": "http://127.0.0.1:42891",
+          "started_at": "2026-12-19T11:05:01Z",
+          "finished_at": "2026-12-19T11:05:01Z",
           "steps": [
             "get-user"
           ]
@@ -68,13 +70,14 @@
         "end_line": 8,
         "snippet": "    pub id: u64,"
       },
+      "dependency_status": "known",
       "source_stage": "probe",
       "observed_runs": [
         {
           "probe_run_id": 1,
-          "base_url": "http://127.0.0.1:46369",
-          "started_at": "2026-12-19T03:19:45Z",
-          "finished_at": "2026-12-19T03:19:45Z",
+          "base_url": "http://127.0.0.1:42891",
+          "started_at": "2026-12-19T11:05:01Z",
+          "finished_at": "2026-12-19T11:05:01Z",
           "steps": [
             "get-user"
           ]
@@ -93,13 +96,14 @@
         "end_line": 9,
         "snippet": "    pub name: String,"
       },
+      "dependency_status": "known",
       "source_stage": "probe",
       "observed_runs": [
         {
           "probe_run_id": 1,
-          "base_url": "http://127.0.0.1:46369",
-          "started_at": "2026-12-19T03:19:45Z",
-          "finished_at": "2026-12-19T03:19:45Z",
+          "base_url": "http://127.0.0.1:42891",
+          "started_at": "2026-12-19T11:05:01Z",
+          "finished_at": "2026-12-19T11:05:01Z",
           "steps": [
             "get-user"
           ]

@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Dependency evidence beyond the cited span (issue #103): every kept element
+  records an optional `depends_on` set (`type_definition`, `helper`, `impl`,
+  `schema_ref`, `module`) plus a `known`/`unknown` derivation status, derived at
+  submit time only from adapter metadata (schema index including kept member
+  spans, nearby schema spans, handler span/seeds, `$ref` targets). `verify`/
+  `assemble` re-check each dependency: unchanged spans pass, a uniquely moved
+  declaration relocates, and a changed/removed/ambiguous/missing one marks the
+  element stale with reason `dependencyStale` (carrying the dependency and its
+  `dependency_reason`) and requeues its task; empty unknown sets are
+  re-derived during re-verification, and the touched-file optimization and
+  `refresh` affected selection include dependency files. Dependencies are
+  surfaced in `evidence.json` (format 1.1, `$defs.dependency` in the published
+  schema), inline `x-evidence`, `nasca explain`, portable
+  `nasca verify --spec`, and the `dependencies` section of `nasca report`.
+
 - `nasca verify --spec openapi.yaml --evidence evidence.json [--strict]`
   (issue #110): portable verification of an assembled contract pair with no
   `.nasca/state.db`. The standalone report validates the evidence sidecar

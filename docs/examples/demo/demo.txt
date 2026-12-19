@@ -127,10 +127,15 @@ prerecorded typed drafts, a loopback probe, no model calls
 
 [8/10] source drift (re-verification)
   edited the fixture copy: src/models.rs `pub email: String,` -> `pub email: u32,`
-  verify: checked 14 elements, 12 still valid, 2 stale, 0 observed resets
+  verify: checked 14 elements, 7 still valid, 7 stale, 0 observed resets
+    stale: route:GET /users/{id} operation /paths/GET ~1users~1{id}: dependencyStale
+    stale: route:GET /users/{id} statusCode /paths/GET ~1users~1{id}/responses/200: dependencyStale
+    stale: route:POST /users operation /paths/POST ~1users: dependencyStale
+    stale: route:POST /users requestField /paths/POST ~1users/requestBody: dependencyStale
+    stale: route:POST /users statusCode /paths/POST ~1users/responses/201: dependencyStale
     stale: schema:CreateUser requestField /components/schemas/CreateUser/properties/email: snippetMismatch
     stale: schema:User requestField /components/schemas/User/properties/email: snippetMismatch
-    would requeue: schema:CreateUser, schema:User (requeue:CreateUser, requeue:User)
+    would requeue: route:GET /users/{id}, route:POST /users, schema:CreateUser, schema:User (requeue:GET /users/{id}, requeue:POST /users, requeue:CreateUser, requeue:User)
   source restored: the assembled openapi.yaml/evidence.json still match the working tree
 
 [9/10] explain GET /users/{id}
@@ -149,6 +154,6 @@ prerecorded typed drafts, a loopback probe, no model calls
   nasca explain GET /users/{id}  stored provenance for the demo route
                                  (run it inside the kept workspace)
   output files (inside the demo workspace): openapi.yaml, evidence.json
-  workspace kept at: /home/nryn/work/nasca/.scratch/examples/work/demo/tmp/nasca-demo-1481052-0
-    cd /home/nryn/work/nasca/.scratch/examples/work/demo/tmp/nasca-demo-1481052-0/repo && nasca explain GET /users/{id}
+  workspace kept at: /home/nryn/work/nasca/.scratch/issue103-example/tmp/nasca-demo-931559-0
+    cd /home/nryn/work/nasca/.scratch/issue103-example/tmp/nasca-demo-931559-0/repo && nasca explain GET /users/{id}
 

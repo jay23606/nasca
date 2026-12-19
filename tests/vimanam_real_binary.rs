@@ -104,12 +104,16 @@ fn seed_bare_route(repo: &Path) -> App {
             element_kind: ElementKind::Operation.as_str().to_owned(),
             evidence: Evidence::Cited.as_str(),
             citation: Some(route_cite),
+            depends_on: Vec::new(),
+            dependency_status: None,
         },
         KeptElementRecord {
             pointer: append_token(&append_token(&base, "responses"), "200"),
             element_kind: ElementKind::StatusCode.as_str().to_owned(),
             evidence: Evidence::Cited.as_str(),
             citation: Some(response_cite),
+            depends_on: Vec::new(),
+            dependency_status: None,
         },
     ];
     let evidence = FragmentEvidence {

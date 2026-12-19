@@ -1791,6 +1791,8 @@ mod tests {
                     element_kind: "operation".to_owned(),
                     evidence: (*evidence).to_owned(),
                     citation: None,
+                    depends_on: Vec::new(),
+                    dependency_status: None,
                 })
                 .collect(),
         };
@@ -1881,6 +1883,8 @@ mod tests {
                     element_kind: "requestField".to_owned(),
                     evidence: (*evidence).to_owned(),
                     citation: None,
+                    depends_on: Vec::new(),
+                    dependency_status: None,
                 })
                 .collect(),
         };

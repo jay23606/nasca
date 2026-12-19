@@ -4,6 +4,7 @@
 //! filesystem access. See `docs/implementation.md`, section 3.
 
 pub mod citation;
+pub mod dependency;
 pub mod discovery;
 pub mod evidence;
 pub mod formal_oracle;

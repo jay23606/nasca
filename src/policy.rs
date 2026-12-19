@@ -1568,6 +1568,7 @@ allow_regressions_vs_baseline = true
                 inferred: 0,
                 observed: 1,
             },
+            dependencies: Default::default(),
             hygiene: crate::app::HygieneStats {
                 requeue_tasks: 5,
                 pending: 2,

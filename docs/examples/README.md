@@ -1,17 +1,19 @@
 # Downloadable example outputs
 
-Real terminal output from Nasca runs, captured on 2026-12-19 with
-`nasca 0.1.1` (`target/debug/nasca`, built from this repository at commit
-`308fc3db6c241361a99055074b516edd692123e4`). Nasca output is captured
-verbatim (never reformatted); input and derived files are called out per
-example: `fragment-*.json` are the submitted drafts, `probe-summary.txt` is a
-verbatim slice of `demo.txt`, and the `README.md`/`provenance.json` files are
-documentation written around the runs.
+Real terminal output from Nasca runs. Each example's `provenance.json` records
+the Nasca version, repository commit, source commit, capture date, and exact
+command list for that run (`quickstart-axum` and `walkthrough-express` were
+captured with `nasca 0.1.1` at `308fc3db`; the `demo` example was re-captured
+with `nasca 0.2.0` at `5f588ee37d7e54a1d71d192320e67ab08da7c54b`). Nasca output
+is captured verbatim (never reformatted); input and derived files are called
+out per example: `fragment-*.json` are the submitted drafts,
+`probe-summary.txt` is a verbatim slice of `demo.txt`, and the
+`README.md`/`provenance.json` files are documentation written around the runs.
 
 | Example | What ran | Source | Artifacts |
 |---|---|---|---|
 | [quickstart-axum](quickstart-axum/) | README/quickstart axum `RunSummary` fixture: init, discover, schema + route claims, assemble, report, explain, loopback probe, verify, stale-citation edit | reproduced in a scratch git repository at fixture commit `5b435d3` | `openapi.yaml`, `evidence.json`, `report.{txt,json}`, `explain-*.json`, `probe.{txt,json}`, `nasca.probe.toml`, `verify-stale.txt`, `verify.json`, the two submitted fragments |
-| [demo](demo/) | `nasca demo --keep`, then report, explain, and verify in the kept workspace | bundled demo fixture at `308fc3d` | `openapi.yaml`, `evidence.json`, `report.{txt,json}`, `explain-*.json`, `probe-summary.txt`, `verify.json`, the full `demo.txt` narration |
+| [demo](demo/) | `nasca demo --keep`, then report, explain, and verify in the kept workspace | bundled demo fixture at `5f588ee` | `openapi.yaml`, `evidence.json`, `report.{txt,json}`, `explain-*.json`, `probe-summary.txt`, `verify.json`, the full `demo.txt` narration |
 | [walkthrough-express](walkthrough-express/) | `docs/walkthrough.mdx` on `janikdotzel/demo-shop-api`: schema + route claims, assemble, report, explain, live probe, Vimanam check, stale-citation verify | real repository at `657d83b` | `openapi.yaml`, `evidence.json`, `report.json`, `explain-route.json`, `probe.txt`, `nasca.probe.toml`, `check.txt`, `verify-stale.txt`, `verify.json`, the two submitted fragments |
 
 Each directory has its own `README.md` with the exact commands and caveats, and

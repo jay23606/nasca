@@ -19,7 +19,7 @@ themselves see [Evidence and Citations](./evidence-and-citations.mdx),
 | Completeness report (#102) | Separates `known` (evidence exists) from `absent` (positively established not to exist), `unknown` (stored state cannot determine it) and `not_applicable` (the capability cannot apply), per route/schema capability. `absent` and `not_applicable` are excluded from the documented/missing denominator, so a correct `204 No Content` is never counted as missing. | That a `known` element is correct, or that `unknown` work does not exist. A pending task, an unresolved route exclusion, a dropped element, unrecorded handler seeds, or an unprobed route is `unknown`, never `absent`; positively non-API exclusions (`route_service`, test code) and parked unreachable schemas are the documented exceptions. The report re-derives nothing from source. |
 | Policy gate (#106) | The `[policy]` thresholds in `nasca.toml` are evaluated against stored state plus the read-only re-verification plan: route coverage, drop rate, response-schema completeness, type/semantic findings, open hygiene requeues, observed evidence, stale citations, and mount exclusions. Every violation is one stable JSON entry with its rule, allowed and actual values, and whether the limit came from the policy or the baseline. A baseline grandfathers today's imperfect numbers but blocks regressions. | That the configured thresholds are the right quality bar, or that a passing policy means the contract is correct. The gate aggregates the same report-only signals; it does not re-derive source semantics, prove the spec matches the API, or replace the citation gate. |
 | Runtime confirmation | `observed:N` counts `N` confirming live responses for that exact pointer, accumulated across probe runs. Mismatches never upgrade evidence. | That unprobed behaviour is correct, or which run, base URL, and time produced a count. Per-element grades carry no run attribution. |
-| Re-verification | `verify` and `assemble` re-run the full citation gate over every stored kept element against the working tree, and requeue what went stale. `refresh` narrows that to affected fragments, retires removed routes/schemas and fans changed schemas out to dependent routes (#105). | That source outside the cited span did not change and invalidate the claim. Dependency fan-out covers schema references recorded in task payloads, not arbitrary code dependencies (#103). |
+| Re-verification | `verify` and `assemble` re-run the full citation gate over every stored kept element against the working tree, re-check the declared dependencies recorded beyond each citation, and requeue what went stale. `refresh` narrows that to affected fragments (including rows affected only through a dependency file), retires removed routes/schemas and fans changed schemas out to dependent routes (#105). | That arbitrary source outside the cited *and declared dependency* spans did not change and invalidate the claim. Dependencies are derived only from adapter metadata (schema index, nearby spans, handler seeds, handler span, `$ref` targets); container `rename_all` attributes, mount prefixes in other files, and other unrecorded code dependencies are still not tracked (#103). |
 | Lean models | The pure decision rules behave as stated: merge laws, gate soundness, drop accounting, discovery precedence, assembly provenance, and probe reconciliation. | That the Rust and HTTP code around those rules is correct. The models take computed booleans and enums as inputs. |
 
 ## Citation validity
@@ -223,8 +223,9 @@ files are provably unchanged.
 | --- | --- |
 | Citation still holds | Kept elements are re-verified; stale ones are dropped from the sidecar, appended to `drops`, and their canonical task is requeued with the reason, pointer, kind, and bounded old/new excerpts. |
 | Relocated snippet | If the exact cited snippet exists at exactly one other position that passes the full gate, the citation moves and `observed:N` resets to `cited`. Zero candidates is stale; multiple candidates are ambiguous and fail closed as stale. |
-| `--strict` | Any stale citation fails with `stale_citations` before outputs or store rows are written. |
-| Touched-file optimization ([test](https://github.com/noemaforge/nasca/blob/main/tests/issue84.rs#L1140)) | Only when `verified_commit` is a non-empty ancestor of `HEAD`, the root is the work-tree top level, and every cited file is tracked in that commit and unchanged. Anything else verifies in full. |
+| Dependency still holds ([test](https://github.com/noemaforge/nasca/blob/main/tests/issue103.rs)) | Each declared dependency (referenced type definition, handler helper, `$ref` target, ...) is re-checked beyond the cited span: unchanged spans pass, a uniquely moved declaration relocates, and a changed/removed/ambiguous/missing one marks the element stale with reason `dependencyStale` and requeues its task. |
+| `--strict` | Any stale citation (including a stale dependency) fails with `stale_citations` before outputs or store rows are written. |
+| Touched-file optimization ([test](https://github.com/noemaforge/nasca/blob/main/tests/issue84.rs#L1140)) | Only when `verified_commit` is a non-empty ancestor of `HEAD`, the root is the work-tree top level, and every cited file *and dependency file* is tracked in that commit and unchanged. Anything else verifies in full. |
 | Concurrent mutation ([test](https://github.com/noemaforge/nasca/blob/main/tests/issue84.rs#L880)) | A short `IMMEDIATE` transaction re-reads rows and `meta`, checks snapshot fingerprints, and retries or fails with `concurrent_modification` instead of overwriting newer work. |
 | Incremental refresh ([test](https://github.com/noemaforge/nasca/blob/main/tests/issue105.rs)) | `nasca refresh --since REF` diffs the ref against the working tree, retires removed routes/schemas as `excluded` with reason `removed_since` (audited in `drops`, fragment row deleted), re-verifies only affected fragments, fans changed schemas out to dependent routes, and never touches tasks under an active lease. |
 | Output safety ([test](https://github.com/noemaforge/nasca/blob/main/tests/issue85.rs#L95)) | `openapi.yaml` and `evidence.json` are staged as a pair and committed together; foreign outputs are refused unless `--force`; a failed store commit restores the previous output pair. |
@@ -236,21 +237,27 @@ and
 
 ### What re-verification does not check yet
 
-Issue #103 tracks dependencies outside the cited span. A claim can depend on
-source the citation never covers:
+Issue #103 records a dependency set beyond each cited span, but only from what
+the adapters already put in the task payload. A claim can still depend on
+source neither the citation nor a recorded dependency covers:
 
-- a field's type alias or newtype defined elsewhere;
-- a container-level `#[serde(rename_all = ...)]`;
-- a shared DTO reused by many responses;
-- an Express mount prefix in another file (#98) or a `nest()` prefix in axum.
+- a container-level `#[serde(rename_all = ...)]` (no span is recorded for it);
+- an Express mount prefix in another file (#98) or a `nest()` prefix in axum
+  (mounts are folded into the route path; the mount declaration is not carried
+  as metadata);
+- a shared DTO's individual field when that DTO is not in the verified schema
+  index (member spans are collected from verified fragments; an unverified DTO
+  contributes only whatever declaration span the task payload recorded);
+- any other code dependency the adapter did not record (macro expansion,
+  runtime dispatch, external crate behavior).
 
-If one of those changes, the cited span still verifies and the claim goes
-stale silently. `nasca refresh` (#105) narrows this for shared DTOs: a removed
-or shape-changed schema requeues every route referencing it through
-`schema_index`, nearby schema spans, or handler schema seeds. It does not
-follow arbitrary code dependencies (type aliases, container-level serde
-attributes, mount prefixes in other files) - that is still #103 - and
-`verify`/`assemble` alone do not fan out at all. `verify` and `assemble` also do
+If one of those changes, the cited span and the recorded dependencies still
+verify and the claim can go stale silently. Derivation never guesses: missing
+metadata yields `dependency_status: unknown` rather than a fabricated
+dependency. `nasca refresh` (#105) additionally fans removed or shape-changed
+schemas out to every route referencing them through `schema_index`, nearby
+schema spans, or handler schema seeds, and now treats declared dependency
+files as affected files. `verify` and `assemble` also do
 not re-check semantic claims (the #89 findings are submit-time and
 report-only), do not re-run probes, and do not detect missing elements.
 `observed:N` survives re-verification unless the citation itself was
@@ -267,6 +274,7 @@ facts than workspace verification:
 | The sidecar is structurally well-formed | Runtime mirror of `evidence-v1.schema.json`: format major 1, `$schema`, pointer and grade grammar, closed shapes, citation shape, `end_line >= start_line`, 16-line span cap. |
 | Spec and sidecar describe the same elements | The emitted document is walked and every operation/parameter/body/response/header/inline field/schema property/item/security element/scheme must have an entry; every entry must name a real element. |
 | Each cited range still exists and anchors | `CitationReader` re-checks repo confinement, range, span cap, and the rule-5 anchor for the pointer's element kind over the checkout's detected adapter rules. |
+| Recorded dependencies still exist | Every `depends_on` entry names an existing file and an in-range span in the checkout; otherwise the element is reported stale with reason `dependencyStale`. |
 | The pair came from this commit (if said so) | `provenance.commit` is compared with `HEAD`; a mismatch is reported, and `--strict` fails it. |
 
 **What it does not establish:** the sidecar has no snippets, so the text in the

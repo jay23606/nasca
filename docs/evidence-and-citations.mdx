@@ -558,9 +558,10 @@ verification provenance in schema v3:
 `nasca verify` re-runs the citation gate over every stored kept element without
 writing anything and reports:
 
-- `stale[]` — elements whose citation no longer verifies, with canonical
-  `task_id`, `pointer`, `element_kind`, exact `drop_reason`, and bounded
-  sanitized `old_snippet` / `new_snippet` context;
+- `stale[]` — elements whose citation (or a declared dependency, see below)
+  no longer verifies, with canonical `task_id`, `pointer`, `element_kind`,
+  exact `drop_reason` (a `DropReason` spelling, or `dependencyStale`), and
+  bounded sanitized `old_snippet` / `new_snippet` context;
 - `observed_resets[]` — elements whose exact cited snippet still exists at a
   unique other line in the same file: the citation is updated to the new line
   range and an `observed:N` grade resets to `cited`; an ambiguous duplicate
@@ -608,6 +609,62 @@ writing anything and reports:
 `previous_commit` / `current_commit` and keeps the old pin; pass
 `nasca init --repin` to accept the new SHA explicitly.
 
+## Dependency evidence (issue #103)
+
+A citation proves one snippet at `file:line`, but a claim can rest on source
+outside that span: a field's type alias or newtype defined in another file, a
+shared DTO reused by many responses, a handler helper, a serialized field's
+`impl`, a module or mount declaration. If only that dependency changes, the
+cited span still verifies and the claim would go stale silently, so every kept
+element records an optional dependency set next to its citation:
+
+```json
+{
+  "pointer": "/components/schemas/RunSummary/properties/id",
+  "element_kind": "requestField",
+  "evidence": "cited",
+  "citation": { "file": "src/domain.rs", "start_line": 2, "end_line": 2,
+                "snippet": "    pub id: RunId," },
+  "depends_on": [
+    {
+      "file": "src/ids.rs",
+      "start_line": 1,
+      "end_line": 3,
+      "kind": "type_definition",
+      "name": "RunId",
+      "snippet": "pub struct RunId {\n    pub value: String,\n}"
+    }
+  ],
+  "dependency_status": "known"
+}
+```
+
+- **Kinds:** `type_definition` (a named type's declaration), `helper` (a
+  helper function or handler), `impl` (an implementation a serialized field
+  depends on), `schema_ref` (a shared schema referenced by `$ref` or the
+  handler's schema seeds), `module` (a module/mount/nest declaration).
+- **Recorded at submit time from metadata only.** Derivation maps the claimed
+  canonical task payload onto the flattened elements: schema properties
+  resolve `type_refs`/`type_name` against the verified schema index (which
+  carries the referenced schema's declaration and its kept property spans),
+  route elements use the handler span, nearby schema spans, handler schema
+  seeds, and `$ref` targets. Source is never scanned to invent a dependency.
+  An empty set whose status is `unknown` is re-derived during re-verification
+  once the schema index can resolve it.
+- **`dependency_status` distinguishes unknown from none.** `known` means the
+  metadata was complete: the element either has dependencies or provably none.
+  `unknown` means metadata was missing or incomplete (legacy rows included),
+  so an empty `depends_on` is not proof of no dependencies. This mirrors the
+  issue #102 completeness distinction.
+- **Re-verification:** an unchanged dependency passes; a uniquely relocated
+  declaration updates its line range; a changed, removed, ambiguous, or
+  missing dependency marks the owning element stale with reason
+  `dependencyStale` and requeues its task, even though the element's own
+  citation still verifies. Dependency ranges have no citation span cap
+  because adapter-recorded declarations may be long. `nasca refresh` treats a
+  row's dependency files as affected files, so a change confined to a shared
+  DTO's file re-verifies every dependent row.
+
 ## `evidence.json` sidecar
 
 `nasca assemble` writes `openapi.yaml` and `evidence.json` atomically as a
@@ -621,7 +678,7 @@ entry as `x-evidence` extensions on emitted objects. The sidecar shape is:
 ```json
 {
   "openapi": "3.1.0",
-  "format_version": "1.0",
+  "format_version": "1.1",
   "$schema": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
   "provenance": {
     "commit": "<git-sha>",
@@ -643,7 +700,16 @@ entry as `x-evidence` extensions on emitted objects. The sidecar shape is:
         "file": "src/server.rs",
         "start_line": 6,
         "end_line": 6
-      }
+      },
+      "depends_on": [
+        {
+          "file": "src/ids.rs",
+          "start_line": 1,
+          "end_line": 3,
+          "kind": "type_definition",
+          "name": "RunId"
+        }
+      ]
     },
     "/components/schemas/RunSummary/description": {
       "evidence": "inferred"
@@ -652,7 +718,7 @@ entry as `x-evidence` extensions on emitted objects. The sidecar shape is:
 }
 ```
 
-- `format_version` is the sidecar format version (`MAJOR.MINOR`, `1.0`
+- `format_version` is the sidecar format version (`MAJOR.MINOR`, `1.1`
   today) and `$schema` is the stable URL of its JSON Schema. Both are
   additive fields: consumers that only read `elements` keep working.
 - `provenance` is top-level and records the working-tree commit SHA
@@ -666,6 +732,11 @@ entry as `x-evidence` extensions on emitted objects. The sidecar shape is:
 - `citation` is present when the element carries provenance and holds only
   `file`, `start_line`, and `end_line`; the source snippet is intentionally
   omitted from the sidecar.
+- `depends_on` is present when the element declares dependencies beyond its
+  citation (issue #103): an array of `{ file, start_line?, end_line?, kind,
+  name? }`. It is omitted when empty, and snippets are omitted like citation
+  snippets. `kind` is `type_definition`, `helper`, `impl`, `schema_ref`, or
+  `module`.
 - Every emitted element gets an entry: schema declarations, properties, nested
   fields, array items, descriptions, operations, parameters, request bodies,
   responses/status codes, headers, security requirements, and lifted security
@@ -703,8 +774,10 @@ The schema requires `openapi` (const `3.1.0`), `format_version`, `$schema`, and
 `elements`; `provenance` is optional. `elements` keys must be canonical RFC 6901
 pointers under `/components/schemas`, `/components/securitySchemes`, `/paths`,
 or `/x-static-fallback`. Each element has a required `evidence` grade
-(`inferred`, `cited`, `static`, or `observed:N` with `N >= 1`) and an optional
-`citation` (`file`, `start_line`, `end_line`). `observed:N` is a string in
+(`inferred`, `cited`, `static`, or `observed:N` with `N >= 1`), an optional
+`citation` (`file`, `start_line`, `end_line`), and an optional `depends_on`
+array of dependency spans (`$defs.dependency`: required `file` and `kind`,
+optional `start_line`, `end_line`, `name`). `observed:N` is a string in
 `evidence.json` even though the Lean oracle encodes `Observed(n)` structurally
 as `["observed", n]`. Object shapes are closed (`additionalProperties: false`),
 so a field outside the contract is a validation error.
@@ -727,8 +800,10 @@ therefore takes on no runtime validation dependency.
 The inline `x-evidence` extension written by `--inline-evidence` is a different
 shape from the sidecar and is described by `$defs.inlineEvidence` (with
 `$defs.inlineEvidenceChild`) in the same schema document, not by its root:
-`evidence`, optional `citation`, and an optional `children` map keyed by the
-child's last pointer token.
+`evidence`, optional `citation`, optional `depends_on` (issue #103), and an
+optional `children` map keyed by the child's last pointer token. It carries the
+same evidence grade, citation, and dependency set as the sidecar entry; only
+the object shape differs.
 
 ### Canonical pointer scheme
 
@@ -800,9 +875,12 @@ an emitted pair without the workspace that produced it. Nothing under
    confined to the repository, range within the file, span at most 16 lines,
    and the element anchor for the pointer's kind (operation, identifier,
    status code, security) over the detected adapters' rules;
-4. compares `provenance.commit` with the checkout's `HEAD` and reports
+4. checks every recorded `depends_on` entry (issue #103) still names an
+   existing file and an in-range span in the checkout, reporting the element
+   as stale with reason `dependencyStale` otherwise;
+5. compares `provenance.commit` with the checkout's `HEAD` and reports
    `matches_head`;
-5. reports `observed:N` entries with their recorded counts in
+6. reports `observed:N` entries with their recorded counts in
    `observed_resets[]` and demotes them to `cited` for this gate (a probe
    cannot be reproduced from two files).
 

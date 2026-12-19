@@ -1,11 +1,11 @@
 {
   "openapi": "3.1.0",
-  "format_version": "1.0",
+  "format_version": "1.1",
   "$schema": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
   "provenance": {
-    "commit": "308fc3db6c241361a99055074b516edd692123e4",
-    "nasca_version": "0.1.1",
-    "generated_at": "2026-12-19T03:19:45Z"
+    "commit": "5f588ee37d7e54a1d71d192320e67ab08da7c54b",
+    "nasca_version": "0.2.0",
+    "generated_at": "2026-12-19T11:05:01Z"
   },
   "elements": {
     "/components/schemas/CreateUser": {
@@ -70,7 +70,44 @@
         "file": "src/main.rs",
         "start_line": 18,
         "end_line": 18
-      }
+      },
+      "depends_on": [
+        {
+          "file": "src/main.rs",
+          "start_line": 32,
+          "end_line": 32,
+          "kind": "helper",
+          "name": "get_user"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 6,
+          "end_line": 7,
+          "kind": "schema_ref",
+          "name": "User"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 8,
+          "end_line": 8,
+          "kind": "type_definition",
+          "name": "User.id"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 9,
+          "end_line": 9,
+          "kind": "type_definition",
+          "name": "User.name"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 10,
+          "end_line": 10,
+          "kind": "type_definition",
+          "name": "User.email"
+        }
+      ]
     },
     "/paths/GET ~1users~1{id}/parameters/0": {
       "evidence": "cited",
@@ -86,7 +123,37 @@
         "file": "src/main.rs",
         "start_line": 36,
         "end_line": 36
-      }
+      },
+      "depends_on": [
+        {
+          "file": "src/models.rs",
+          "start_line": 6,
+          "end_line": 7,
+          "kind": "schema_ref",
+          "name": "User"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 8,
+          "end_line": 8,
+          "kind": "type_definition",
+          "name": "User.id"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 9,
+          "end_line": 9,
+          "kind": "type_definition",
+          "name": "User.name"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 10,
+          "end_line": 10,
+          "kind": "type_definition",
+          "name": "User.email"
+        }
+      ]
     },
     "/paths/GET ~1users~1{id}/responses/404": {
       "evidence": "cited",
@@ -102,7 +169,65 @@
         "file": "src/main.rs",
         "start_line": 17,
         "end_line": 17
-      }
+      },
+      "depends_on": [
+        {
+          "file": "src/main.rs",
+          "start_line": 22,
+          "end_line": 22,
+          "kind": "helper",
+          "name": "create_user"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 6,
+          "end_line": 7,
+          "kind": "schema_ref",
+          "name": "User"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 8,
+          "end_line": 8,
+          "kind": "type_definition",
+          "name": "User.id"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 9,
+          "end_line": 9,
+          "kind": "type_definition",
+          "name": "User.name"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 10,
+          "end_line": 10,
+          "kind": "type_definition",
+          "name": "User.email"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 14,
+          "end_line": 15,
+          "kind": "schema_ref",
+          "name": "CreateUser"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 16,
+          "end_line": 16,
+          "kind": "type_definition",
+          "name": "CreateUser.name"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 17,
+          "end_line": 17,
+          "kind": "type_definition",
+          "name": "CreateUser.email"
+        }
+      ]
     },
     "/paths/POST ~1users/requestBody": {
       "evidence": "cited",
@@ -110,7 +235,58 @@
         "file": "src/main.rs",
         "start_line": 22,
         "end_line": 22
-      }
+      },
+      "depends_on": [
+        {
+          "file": "src/models.rs",
+          "start_line": 6,
+          "end_line": 7,
+          "kind": "schema_ref",
+          "name": "User"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 8,
+          "end_line": 8,
+          "kind": "type_definition",
+          "name": "User.id"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 9,
+          "end_line": 9,
+          "kind": "type_definition",
+          "name": "User.name"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 10,
+          "end_line": 10,
+          "kind": "type_definition",
+          "name": "User.email"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 14,
+          "end_line": 15,
+          "kind": "schema_ref",
+          "name": "CreateUser"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 16,
+          "end_line": 16,
+          "kind": "type_definition",
+          "name": "CreateUser.name"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 17,
+          "end_line": 17,
+          "kind": "type_definition",
+          "name": "CreateUser.email"
+        }
+      ]
     },
     "/paths/POST ~1users/responses/201": {
       "evidence": "cited",
@@ -118,7 +294,58 @@
         "file": "src/main.rs",
         "start_line": 28,
         "end_line": 28
-      }
+      },
+      "depends_on": [
+        {
+          "file": "src/models.rs",
+          "start_line": 6,
+          "end_line": 7,
+          "kind": "schema_ref",
+          "name": "User"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 8,
+          "end_line": 8,
+          "kind": "type_definition",
+          "name": "User.id"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 9,
+          "end_line": 9,
+          "kind": "type_definition",
+          "name": "User.name"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 10,
+          "end_line": 10,
+          "kind": "type_definition",
+          "name": "User.email"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 14,
+          "end_line": 15,
+          "kind": "schema_ref",
+          "name": "CreateUser"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 16,
+          "end_line": 16,
+          "kind": "type_definition",
+          "name": "CreateUser.name"
+        },
+        {
+          "file": "src/models.rs",
+          "start_line": 17,
+          "end_line": 17,
+          "kind": "type_definition",
+          "name": "CreateUser.email"
+        }
+      ]
     }
   }
 }

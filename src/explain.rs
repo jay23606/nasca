@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{FragmentEvidence, KeptElementRecord, RequeuePayload, TaskPayload};
 use crate::completeness::{CompletenessReport, CompletenessRow};
+use crate::core::dependency::Dependency;
 use crate::core::discovery::Method;
 use crate::core::evidence::ElementKind;
 use crate::core::fragment::{Citation, DraftFragment};
@@ -192,6 +193,14 @@ pub struct ElementExplanation {
     /// Verified citation, quoted from stored evidence (never re-read source).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub citation: Option<Citation>,
+    /// Declared dependencies beyond the citation (issue #103), quoted from
+    /// stored evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<Dependency>,
+    /// Dependency derivation status (`known`/`unknown`) when the record carries
+    /// one; legacy records report unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_status: Option<String>,
     /// Which stage set the grade: `adapter`, `draft`, `probe`, `inferred`, or
     /// `unknown`.
     pub source_stage: String,
@@ -280,6 +289,10 @@ pub struct RequeueExplanation {
     /// Vimanam hygiene finding code, when requeued by `nasca check`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hygiene_finding: Option<String>,
+    /// Why a dependency went stale (`fileMissing`, `rangeInvalid`,
+    /// `contentMismatch`) when the reason is `dependencyStale` (issue #103).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_reason: Option<String>,
     /// Requeue chain: this requeue, its canonical task, and every other
     /// requeue answering the same canonical task, in task order.
     #[serde(default)]
@@ -532,6 +545,8 @@ pub fn explain(query: &ExplainQuery, inputs: &ExplainInputs<'_>) -> Explanation 
             element_kind: Some(row.record.element_kind.clone()),
             grade: row.record.evidence.clone(),
             citation: row.record.citation.clone(),
+            depends_on: row.record.depends_on.clone(),
+            dependency_status: Some(row.record.dependency_state().as_str().to_owned()),
             source_stage: source_stage(&row.record.evidence).to_owned(),
             observed_runs,
             verification: row.verification.to_owned(),
@@ -1040,6 +1055,7 @@ fn build_requeue_explanation(
         observed: payload.observed,
         http_status: payload.http_status,
         hygiene_finding: payload.hygiene_finding,
+        dependency_reason: payload.dependency_reason,
         chain,
     }
 }
@@ -1464,6 +1480,24 @@ pub fn render_human(explanation: &Explanation) -> String {
                     out.push_str(&format!("    | {line}\n"));
                 }
             }
+            for dependency in &element.depends_on {
+                let span = dependency
+                    .span()
+                    .map(|(start, end)| format!("{start}-{end}"))
+                    .unwrap_or_else(|| "-".to_owned());
+                out.push_str(&format!(
+                    "    depends on: {} {} {}:{}\n",
+                    dependency.kind.as_str(),
+                    dependency.name.as_deref().unwrap_or("-"),
+                    dependency.file,
+                    span,
+                ));
+            }
+            if element.dependency_status.as_deref() == Some("unknown") {
+                out.push_str(
+                    "    dependencies: unknown (task metadata incomplete; an empty set is not proof of none)\n",
+                );
+            }
             out.push_str(&format!("    verification: {}\n", element.verification));
             for run in &element.observed_runs {
                 out.push_str(&format!(
@@ -1557,6 +1591,9 @@ pub fn render_human(explanation: &Explanation) -> String {
         }
         if let Some(finding) = &requeue.hygiene_finding {
             out.push_str(&format!("    hygiene finding: {finding}\n"));
+        }
+        if let Some(reason) = &requeue.dependency_reason {
+            out.push_str(&format!("    dependency reason: {reason}\n"));
         }
         if !requeue.chain.is_empty() {
             out.push_str(&format!("    chain: {}\n", requeue.chain.join(" -> ")));

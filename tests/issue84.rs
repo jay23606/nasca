@@ -262,6 +262,8 @@ fn seed_schema_row(
         element_kind: "requestField".to_owned(),
         evidence: "cited".to_owned(),
         citation: Some(declaration.clone()),
+        depends_on: Vec::new(),
+        dependency_status: None,
     }];
     for (name, citation, evidence) in properties {
         let citation: Citation =
@@ -283,6 +285,8 @@ fn seed_schema_row(
             element_kind: "requestField".to_owned(),
             evidence: (*evidence).to_owned(),
             citation: Some(citation),
+            depends_on: Vec::new(),
+            dependency_status: None,
         });
     }
     let fragment = DraftFragment::Schema(SchemaFragment {

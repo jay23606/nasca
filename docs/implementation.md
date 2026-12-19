@@ -513,14 +513,15 @@ earlier relocations persist across runs.
   `verified_commit` that is an ancestor of `HEAD` and the repository root is
   the work-tree top level, `git diff --no-renames --name-only -z
   <verified_commit>` plus untracked files limits re-verification to rows
-  citing changed files. `--no-renames` ensures a rename lists both the old
-  and new path. The optimization only skips a row when **every** cited file
-  is tracked in the verified commit tree (`git ls-tree -r --name-only -z
-  <verified_commit>`) and absent from the changed set; any untracked/absent
-  cited file, git failure, different root, or non-ancestor commit falls back
-  to full verification. Rows with an empty `verified_commit` (for example
-  migrated schema-v2 rows) always verify in full and never consult
-  `meta.git_commit`.
+  citing changed files. Cited files include every kept element's citation
+  **and** its declared dependency files (issue #103). `--no-renames` ensures
+  a rename lists both the old and new path. The optimization only skips a row
+  when **every** cited/dependency file is tracked in the verified commit tree
+  (`git ls-tree -r --name-only -z <verified_commit>`) and absent from the
+  changed set; any untracked/absent file, git failure, different root, or
+  non-ancestor commit falls back to full verification. Rows with an empty
+  `verified_commit` (for example migrated schema-v2 rows) always verify in
+  full and never consult `meta.git_commit`.
 - **Snapshot verification, short transactional apply, and output rollback.**
   Assembly snapshots stored rows and `meta` and computes git changed-file
   sets, detected anchor rules, `CitationReader` source reads, re-verification
@@ -545,6 +546,75 @@ earlier relocations persist across runs.
   `meta.git_commit` differs from `HEAD` reports `drifted: true` with
   `previous_commit` / `current_commit` and keeps the old pin instead of
   silently re-pinning. `nasca init --repin` accepts the new SHA.
+
+### Dependency evidence beyond the cited span (issue #103)
+
+A citation proves a snippet at `file:line`, but a claim can also depend on
+source outside that span: a field's type alias or newtype defined elsewhere, a
+shared DTO reused by many responses, a handler helper, a serialized field's
+`impl`, a module/mount declaration. Each kept element therefore records an
+optional dependency set alongside its citation.
+
+- **Model.** `KeptElementRecord.depends_on: Vec<Dependency>` where
+  `Dependency { file, start_line?, end_line?, kind, name?, snippet? }` and
+  `kind` is one of `type_definition | helper | impl | schema_ref | module`.
+  `dependency_status` is `known` when derivation had complete metadata and
+  `unknown` when it did not; records written before #103 (and rows whose task
+  payload is unavailable) read as `unknown`, so an empty set is never mistaken
+  for a proven none (the issue #102 distinction). Both fields are
+  serde-defaulted and omitted when empty/absent, so older `evidence_json`
+  documents stay readable. Dependency ranges have no citation span cap:
+  adapter-recorded declarations (a whole struct, a module block) may be longer
+  than the anti-gaming cap for model citations.
+- **Derivation at submit time, from metadata only.** Nothing is re-read from
+  arbitrary source: `submit` maps the claimed canonical task payload onto the
+  flattened elements. Schema properties resolve `type_refs`/`type_name`
+  against the verified schema index (each referenced declaration's citation).
+  Route elements attach the handler helper from the handler span (`helper`),
+  nearby DTO declarations (`type_definition`), handler schema seeds resolved
+  through the schema index (`schema_ref`), and `$ref` request/response targets
+  (`schema_ref`). A schema index entry carries the referenced schema's
+  declaration citation **and its kept property spans** (collected from verified
+  fragments), so a field-only change in a shared DTO is tracked even when the
+  declaration citation is header-only. The verified `$ref` index is recomputed
+  at submit time like `next`, so a schema verified since discovery still
+  resolves. Missing metadata, an unrecorded or explicitly incomplete seed
+  analysis, or an unresolvable named type yields `unknown` with no fabricated
+  dependency; present-but-empty metadata yields `known` with none.
+- **Unknown sets are re-derived.** A kept record whose dependency set is empty
+  and `unknown` is re-derived during `verify`/`assemble`/`refresh` from the
+  stored task payload and the current verified schema index; when derivation
+  now succeeds the record is updated in place (and its dependencies checked in
+  the same pass). Non-empty unknown sets are kept as recorded, because they
+  already carry evidence.
+- **What metadata cannot express.** Container `#[serde(rename_all)]`
+  attributes and Express mount / axum `nest()` declarations are not carried in
+  adapter metadata, so no dependency is fabricated for them (the element's set
+  is `unknown` instead). `impl` and `module` are reserved vocabulary for when
+  adapters record those spans.
+- **Re-verification.** `verify`/`assemble` re-check every recorded dependency
+  with the same file-confinement and content discipline as citations:
+  unchanged spans pass, a uniquely relocated declaration updates its range in
+  place, and a changed, removed, ambiguous, or missing dependency marks the
+  owning element stale with reason `dependencyStale` even though the element's
+  own citation still verifies. The stale entry carries the dependency and its
+  `dependency_reason` (`fileMissing`, `rangeInvalid`, or `contentMismatch`);
+  the element leaves `evidence_json`, its task is requeued exactly like a
+  stale citation (payload `reason: "dependencyStale"`, pointer, element kind,
+  expected/observed excerpts, and the same `dependency_reason`), and
+  `--strict` fails on it too. The touched-file optimization includes
+  dependency files, so a changed type definition can never be skipped behind
+  an untouched citation.
+- **Refresh.** A row's affected-file set includes its declared dependency
+  files, so a change to only a shared DTO's file re-verifies every row that
+  depends on it and requeues the ones whose dependency no longer verifies.
+- **Surfaces.** `evidence.json` reports `depends_on` per element (format 1.1;
+  snippets omitted like citation snippets; `$defs.dependency` in
+  `schemas/evidence-v1.schema.json`), `nasca explain` shows each dependency
+  plus `known`/`unknown`, `nasca verify --spec` checks that recorded
+  dependencies still exist at their spans, and the `dependencies` section of `nasca report`
+  counts examined elements, elements with/without/unknown dependencies, and
+  dependencies by kind.
 
 ### Incremental refresh (issue #105)
 
@@ -576,9 +646,10 @@ changes since a git ref, reusing the #84 re-verification machinery:
   with `AppError::TaskRetired` (`task_retired`), so an in-flight requeue
   submission cannot resurrect it.
 - **Affected fragments.** A stored fragment is affected when its kept
-  citations, earlier drop citations, or canonical task source spans intersect
-  the change set. Only those rows are re-verified (snapshot outside the write
-  lock): relocated citations are persisted without requeue, stale elements are
+  citations, declared dependency files (issue #103), earlier drop citations,
+  or canonical task source spans intersect the change set. Only those rows are
+  re-verified (snapshot outside the write lock): relocated citations are
+  persisted without requeue, stale elements (including `dependencyStale`) are
   dropped and their tasks requeued exactly like assemble.
 - **Dependency fan-out.** Removed or shape-changed schemas (renamed field,
   changed type, added/removed property) and schemas whose citations went stale
@@ -686,7 +757,7 @@ Single SQLite database in WAL mode lets `nasca mcp` (including parallel subagent
    - **Schema v5 migration:** the v4 → v5 migration adds `tasks.lease_secs` with `ALTER TABLE tasks ADD COLUMN lease_secs INTEGER NOT NULL DEFAULT 300`; existing rows keep their status, `claim_id`, and `claimed_at`, and default to the five-minute lease.
    - **Lease semantics:** leases are configurable via `next --lease-secs N` / MCP `lease_secs` and `renew --lease-secs N` / MCP `lease_secs`, bounded to `1..=86400` seconds (default `300`). Claiming writes the chosen TTL to each claimed row's `lease_secs` and `claimed_at` to the claim time. Stale checks for both claims and explicit reclaim compare each row against its own persisted `lease_secs` (`claimed_at <= now - lease_secs`), so a task claimed with a custom shorter or longer TTL is honoured by callers using any other lease. A claim that crashes without renewal is reclaimed by the next `next` or `reclaim_stale_claims` after that TTL. Every `submit` under a valid claim (including drop-heavy submissions that leave the task claimed) refreshes `claimed_at` to the submission time using the task's persisted `lease_secs` and returns the new `lease_expires_at`; `renew --claim-id ID` refreshes `claimed_at` for every task still claimed under that id (optionally replacing `lease_secs`), returning the refreshed `task_ids`, `claimed_at`, `lease_ttl_secs`, and `lease_expires_at`, and fails with `claim_not_active` when no task is still claimed under the id, or when the lease has already reached its expiry boundary. `next` returns `lease_ttl_secs` and `lease_expires_at` on each `ClaimPayload` and a batch-level `lease_expires_at`.
    - **Retirement reason:** `nasca refresh` marks a task whose route/schema disappeared from source as `excluded` and records `excluded_reason: "removed_since"` inside its schema/route payload; re-discovery resurrects it to `pending`. Active leases are never changed by refresh.
-3. **`verified_fragments`**: `task_id TEXT PRIMARY KEY`, `kind TEXT`, `target_key TEXT`, `fragment_json TEXT`, `evidence_json TEXT`, `updated_at TEXT`, `kept_element_count INTEGER NOT NULL DEFAULT 1`, plus schema v3 provenance columns `verified_commit TEXT NOT NULL DEFAULT ''`, `nasca_version TEXT NOT NULL DEFAULT ''`, and `verified_at TEXT NOT NULL DEFAULT ''` (kept-element conservation is counted separately from fragment rows). The v2 → v3 migration adds the provenance columns with defaults, preserves existing rows, and backfills `verified_at` from `updated_at` when empty; unverifiable legacy commit/version values stay empty.
+3. **`verified_fragments`**: `task_id TEXT PRIMARY KEY`, `kind TEXT`, `target_key TEXT`, `fragment_json TEXT`, `evidence_json TEXT`, `updated_at TEXT`, `kept_element_count INTEGER NOT NULL DEFAULT 1`, plus schema v3 provenance columns `verified_commit TEXT NOT NULL DEFAULT ''`, `nasca_version TEXT NOT NULL DEFAULT ''`, and `verified_at TEXT NOT NULL DEFAULT ''` (kept-element conservation is counted separately from fragment rows). `evidence_json` is a `FragmentEvidence` document whose kept elements carry `pointer`, `element_kind`, `evidence`, an optional `citation`, and since issue #103 an optional `depends_on` dependency set plus `dependency_status`; the fields are serde-defaulted so rows written earlier still parse, and no SQLite migration is needed. The v2 → v3 migration adds the provenance columns with defaults, preserves existing rows, and backfills `verified_at` from `updated_at` when empty; unverifiable legacy commit/version values stay empty.
 4. **`drops`**: `id INTEGER PRIMARY KEY`, `task_id TEXT`, `element_kind TEXT`, `pointer TEXT`, `drop_reason TEXT`, `citation_json TEXT`, `created_at TEXT` (append-only audit trail ensuring `proposed == kept + dropped` at submission time). `nasca refresh` also appends audit rows with reason `removed_since` for the kept elements of a retired route/schema before deleting its fragment row; those rows are excluded from `nasca report`'s drop rate (they are retirements, not citation-gate drops) and the reason is reported through route/schema coverage instead.
 5. **`probe_runs`**: `id INTEGER PRIMARY KEY`, `base_url TEXT`, `started_at TEXT`, `finished_at TEXT`, `summary_json TEXT`.
 
@@ -702,19 +773,19 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 |---|---|---|---|
 | Init workspace | `nasca init [REPO] [--repin]` | `nasca_init` | Initialize `.nasca/state.db`, pin repo root + git SHA; report drift and keep the old pin unless `--repin`/`repin: true` |
 | Discover | `nasca discover [REPO] [--include GLOB...] [--include-tests] [--schemas reachable\|all]` | `nasca_discover` (`include`, `include_tests`, `schemas`) | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + route exclusions; schemas reachable by default (unreachable parked as excluded `unreachable_schema`; `all` restores every schema); test code excluded by default with `exclusions_by_reason.test_code` |
-| Refresh | `nasca refresh [--since REF] [--include GLOB...] [--include-tests] [--schemas reachable\|all] [--dry-run] [--repin]` | `nasca_refresh` (`since`, `include`, `include_tests`, `schemas`, `dry_run`, `repin`) | Reconcile after source changes (issue #105): diff `since` (default: pin) against the working tree, re-discover, retire removed routes/schemas as excluded `removed_since`, enqueue new work, re-verify affected fragments (relocate or requeue), fan changed schemas out to dependent routes, respect active leases, optionally re-pin; `dry_run` mutates nothing |
+| Refresh | `nasca refresh [--since REF] [--include GLOB...] [--include-tests] [--schemas reachable\|all] [--dry-run] [--repin]` | `nasca_refresh` (`since`, `include`, `include_tests`, `schemas`, `dry_run`, `repin`) | Reconcile after source changes (issue #105): diff `since` (default: pin) against the working tree, re-discover, retire removed routes/schemas as excluded `removed_since`, enqueue new work, re-verify affected fragments (including rows affected only through a declared dependency file, issue #103; relocate or requeue), fan changed schemas out to dependent routes, respect active leases, optionally re-pin; `dry_run` mutates nothing |
 | Change report | `nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]` | — | Evidence-aware contract diff between two committed revisions (issue #107): classify operations/parameters/schemas/responses as breaking, review, or non-breaking and join each change to the `evidence.json` element and `file:line` citation on both sides; `--spec` reads a committed contract (with sibling evidence), otherwise each revision is assembled in a throwaway worktree from the workspace; uses `vimanam diff` when configured and falls back to the built-in diff; Markdown by default, `ChangeReport` JSON with `--json` |
 | Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N] [--lease-secs N]` | `nasca_next` (`kind`, `batch`, `lease_secs`) | Lease next batch with source spans, `$ref` schema index, and `lease_ttl_secs`/`lease_expires_at`; `--lease-secs`/`lease_secs` bounded to `1..=86400` (default 300) |
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, refresh `claimed_at` with the task's lease, return counts + `task_status` + `lease_expires_at` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
 | Renew claim | `nasca renew --claim-id ID [--lease-secs N]` | `nasca_renew` (`claim_id`, `lease_secs`) | Refresh `claimed_at` for tasks still claimed under `ID`; optional `--lease-secs`/`lease_secs` (`1..=86400`) replaces the TTL; returns `task_ids`, `claimed_at`, `lease_ttl_secs`, `lease_expires_at`; fails with `claim_not_active` when none are claimed |
-| Verify citations | `nasca verify [--policy PATH [--baseline PATH]]`; portable: `nasca verify --spec PATH [--evidence PATH] [--strict]` | — | Workspace mode re-verifies stored kept elements against the working tree without writing; reports stale citations, observed resets, and tasks that would be requeued (with `--policy`, evaluates the policy and exits `1` on violations). Portable mode (issue #110) checks an assembled `openapi.yaml` + `evidence.json` pair against the checkout with no `.nasca/state.db`: sidecar structure, spec↔evidence coverage, citations/spans/anchors, and provenance commit vs `HEAD`; `--strict` exits `1` on stale, missing/orphan evidence, or a commit mismatch |
+| Verify citations | `nasca verify [--policy PATH [--baseline PATH]]`; portable: `nasca verify --spec PATH [--evidence PATH] [--strict]` | — | Workspace mode re-verifies stored kept elements (and their declared dependencies, issue #103) against the working tree without writing; reports stale citations (including `dependencyStale`), observed resets, and tasks that would be requeued (with `--policy`, evaluates the policy and exits `1` on violations). Portable mode (issue #110) checks an assembled `openapi.yaml` + `evidence.json` pair against the checkout with no `.nasca/state.db`: sidecar structure, spec↔evidence coverage, citations/spans/anchors, declared dependency files/spans, and provenance commit vs `HEAD`; `--strict` exits `1` on stale, missing/orphan evidence, or a commit mismatch |
 | Assemble spec | `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]` | `nasca_assemble` (`inline_evidence`, `strict`, `out`, `title`, `api_version`, `server` string-or-array, `force`) | Re-verify citations, drop/requeue stale elements by default (fail with `--strict`), skip/requeue routes with path-template or path-parameter findings (`path_findings`), refuse foreign `openapi.yaml`/`evidence.json` unless `--force`/`force`, emit OpenAPI 3.1.0 `openapi.yaml` + `evidence.json` with provenance and configured title/version/servers |
 | Hygiene check | `nasca check [--spec PATH] [--vimanam PATH]` | `nasca_check` | Run `vimanam surface`, ingest Contract v2 JSON, append local `type-mismatch` and path-template findings, enqueue `requeue` tasks |
 | Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`; `nasca probe --plan-from-spec [--out PATH] [--force]` | `nasca_probe` (`config`, `allow_remote`, `confirm_remote`, `check_unauthenticated`, `timeout_secs`; or `plan_from_spec`, `out`, `force`) | Execute probe plan, persist `probe_runs`, upgrade kept `cited`/`static` → `observed(n)`, enqueue mismatches; `--plan-from-spec`/`plan_from_spec: true` instead generates a `nasca.probe.toml` skeleton from the assembled spec (mutually exclusive with plan execution; existing output fails with `output_exists` unless forced) |
-| Scorecard | `nasca report [--write-baseline [--policy PATH] [--baseline PATH]]` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene, completeness & probe stats; `--write-baseline` records the policy baseline (issue #106) |
+| Scorecard | `nasca report [--write-baseline [--policy PATH] [--baseline PATH]]` | `nasca_report` | Output route coverage, drop rate, evidence mix, dependency counts, hygiene, completeness & probe stats; `--write-baseline` records the policy baseline (issue #106) |
 | Policy gate | `nasca policy check [--policy PATH] [--baseline PATH]`, `nasca policy show [--policy PATH]`, `nasca policy baseline [--policy PATH] [--baseline PATH]` | — | Evaluate `[policy]` thresholds from `nasca.toml` (and the baseline) against the workspace; print stable violation reasons; exit `1` on violations (issue #106) |
-| Explain provenance | `nasca explain <TARGET> [--kind KIND]` | `nasca_explain` (`target`, `kind`, `json`) | Explain one operation, schema, property, task, or drop from stored state: evidence grade + stored citation, source stage, probe runs, drops, findings, completeness, requeue chain |
+| Explain provenance | `nasca explain <TARGET> [--kind KIND]` | `nasca_explain` (`target`, `kind`, `json`) | Explain one operation, schema, property, task, or drop from stored state: evidence grade + stored citation, declared dependencies with known/unknown status, source stage, probe runs, drops, findings, completeness, requeue chain |
 | Run bundled demo | `nasca demo [--keep]` | — | Offline end-to-end tutorial over an embedded axum fixture in a temporary workspace: real init/discover/next/submit/assemble/report/verify/explain with prerecorded typed drafts, two deliberately invalid drafts rejected with exact `DropReason`s, one loopback probe reaching `observed:N`, and a stale-citation report of the tasks assemble would requeue after a source edit; deterministic staged narration (`--json` for the structured report), workspace removed unless `--keep` |
 | Diagnose readiness | `nasca doctor [--vimanam PATH]` | — | Read-only checklist of git state, workspace schema/meta/pin/tasks, detected and unsupported adapters, Vimanam availability, probe plan + auth env names, assembled-output hashes, and the MCP config snippet; exits `1` only on hard failures |
 | MCP server | `nasca mcp [--repo PATH] [--allow-remote-probes] [--vimanam-bin PATH]` | *(server entrypoint)* | Serve tools and the `nasca_spec_repo` MCP prompt over `rmcp` stdio |
@@ -963,6 +1034,16 @@ template equals the emitted path (or a non-root suffix for mounted routers).
     `by_element_kind` / `by_drop_reason` breakdowns.
   - `evidence_mix`: counts of `static`/`cited`/`inferred`/`observed` grades parsed from
     kept elements in every `verified_fragments.evidence_json`, plus `total`.
+  - `dependencies`: dependency evidence beyond cited spans (issue #103) parsed from
+    the same kept elements. Three disjoint buckets partition `elements`:
+    `with_dependencies` (non-empty set), `without_dependencies` (known and empty),
+    and `unknown` (empty set whose status is unknown: metadata missing or
+    incomplete, or a pre-#103 record). `partial` refines the non-empty bucket:
+    elements that have recorded dependencies but an unknown (possibly incomplete)
+    status, so it is a subset of `with_dependencies` and never overlaps `unknown`.
+    Also `total` declared dependencies and `by_kind` (`type_definition`, `helper`,
+    `impl`, `schema_ref`, `module`). Older reports omit the field and deserialize
+    it as all zeros.
   - `hygiene`: counts of `requeue` task rows by status (excluding adapter route-exclusion rows, which are counted only under route coverage), sorted
     `by_reason` and `by_hygiene_finding` maps, and `hygiene_findings` (payloads
     carrying a vimanam finding code). Adapter route exclusions (`exclude:*`,
@@ -1000,7 +1081,9 @@ never re-read: a citation's snippet is quoted from the stored citation.
   reason), stored fragment verification provenance (`verified_at`,
   `verified_commit`, `nasca_version`, `fresh`/`stale`/`unknown` against the
   workspace git pin), and kept-element count. Each `evidence[]` entry carries
-  the pointer, element kind, grade, stored citation, source stage (`adapter`
+  the pointer, element kind, grade, stored citation, declared dependencies
+  beyond that citation (`depends_on`, issue #103) with their `known`/`unknown`
+  derivation status, source stage (`adapter`
   for `static`, `draft` for `cited`, `probe` for `observed:n`, `inferred` for
   descriptions), and the probe runs that observed it: probe runs are attributed
   by matching a run step's method and normalized path template to the owning
@@ -1010,7 +1093,8 @@ never re-read: a citation's snippet is quoted from the stored citation.
   projects the hygiene/semantic/type findings persisted in requeue payloads
   (never re-derived from source); `completeness` is the first
   matching completeness row; `requeue` carries the requeue reason, hygiene
-  finding, canonical task, pointer/expected/observed/status, and the requeue
+  finding, optional dependency reason, canonical task,
+  pointer/expected/observed/status, and the requeue
   chain (requeue -> canonical -> sibling requeues).
 - **Interfaces:** the CLI prints concise labelled lines by default and the
   `Explanation` as pretty JSON with the global `--json`; the MCP tool returns

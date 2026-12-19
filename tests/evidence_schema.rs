@@ -230,11 +230,21 @@ fn fixture_evidence() -> Vec<PointerEvidence> {
         PointerEvidence::new(
             "/paths/POST ~1api~1runs",
             nasca::core::evidence::Evidence::Observed(3),
-        ),
+        )
+        .with_dependencies([nasca::core::dependency::Dependency::from_citation(
+            nasca::core::dependency::DependencyKind::Helper,
+            Some("post_run".to_owned()),
+            &citation("sim/src/server.rs", 480, 484),
+        )]),
         PointerEvidence::new(
             "/components/schemas/RunSummary",
             nasca::core::evidence::Evidence::Static,
-        ),
+        )
+        .with_dependencies([nasca::core::dependency::Dependency::from_citation(
+            nasca::core::dependency::DependencyKind::TypeDefinition,
+            Some("RunId".to_owned()),
+            &citation("sim/src/domain.rs", 98, 101),
+        )]),
         PointerEvidence::new(
             "/components/schemas/RunSummary/properties/tags/items",
             nasca::core::evidence::Evidence::Observed(2),
@@ -279,6 +289,13 @@ fn emitted_sidecar_validates_against_the_schema() {
     for grade in ["inferred", "cited", "static", "observed:2", "observed:3"] {
         assert!(grades.contains(&grade), "fixture missing grade {grade:?}");
     }
+    let post = &sidecar["elements"]["/paths/POST ~1api~1runs"];
+    assert_eq!(post["depends_on"][0]["kind"], "helper");
+    assert_eq!(post["depends_on"][0]["file"], "sim/src/server.rs");
+    assert!(
+        post["depends_on"][0].get("snippet").is_none(),
+        "the sidecar omits dependency snippets like citation snippets"
+    );
     assert_valid(&sidecar);
 }
 
@@ -396,6 +413,43 @@ fn invalid_sidecars_are_rejected() {
         }),
         "snippet",
     );
+    // Dependency entries follow the same strict contract.
+    let dependent_pointer = "/paths/POST ~1api~1runs";
+    assert_invalid(
+        &mutated(&|value| {
+            value["elements"][dependent_pointer]["depends_on"][0]["kind"] = json!("mystery");
+        }),
+        "mystery",
+    );
+    assert_invalid(
+        &mutated(&|value| {
+            value["elements"][dependent_pointer]["depends_on"][0]["start_line"] = json!(0);
+        }),
+        "start_line",
+    );
+    assert_invalid(
+        &mutated(&|value| {
+            value["elements"][dependent_pointer]["depends_on"][0]["snippet"] = json!("omitted");
+        }),
+        "snippet",
+    );
+    // A half-recorded range (start without end) violates dependentRequired.
+    assert_invalid(
+        &mutated(&|value| {
+            value["elements"][dependent_pointer]["depends_on"][0]
+                .as_object_mut()
+                .expect("dependency object")
+                .remove("end_line");
+        }),
+        "end_line",
+    );
+    // A blank dependency name is not a name.
+    assert_invalid(
+        &mutated(&|value| {
+            value["elements"][dependent_pointer]["depends_on"][0]["name"] = json!("");
+        }),
+        "name",
+    );
     // Unknown top-level field.
     assert_invalid(
         &mutated(&|value| {
@@ -465,6 +519,7 @@ fn inline_x_evidence_extensions_validate() {
     .expect("compile inlineEvidence definition");
 
     let mut checked = 0;
+    let mut saw_dependency = false;
     let mut stack = vec![document];
     while let Some(value) = stack.pop() {
         match value {
@@ -480,6 +535,9 @@ fn inline_x_evidence_extensions_validate() {
                             "invalid x-evidence:\n{}\n{errors:#?}",
                             serde_json::to_string_pretty(&child).expect("child serializes")
                         );
+                        if child.get("depends_on").is_some() {
+                            saw_dependency = true;
+                        }
                         checked += 1;
                     } else {
                         stack.push(child);
@@ -493,6 +551,10 @@ fn inline_x_evidence_extensions_validate() {
     assert!(
         checked > 0,
         "no x-evidence extensions found:\n{inline_yaml}"
+    );
+    assert!(
+        saw_dependency,
+        "inline x-evidence must carry depends_on like the sidecar entry (review L9)"
     );
 }
 

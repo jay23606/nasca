@@ -2191,6 +2191,20 @@ fn print_report_human(report: &Report) -> Result<(), CliError> {
         "evidence mix: total={} static={} cited={} inferred={} observed={}\n",
         evidence.total, evidence.static_count, evidence.cited, evidence.inferred, evidence.observed,
     ));
+    let dependencies = &report.dependencies;
+    out.push_str(&format!(
+        "dependencies: elements={} with={} none={} unknown={} partial={} total={}\n",
+        dependencies.elements,
+        dependencies.with_dependencies,
+        dependencies.without_dependencies,
+        dependencies.unknown,
+        dependencies.partial,
+        dependencies.total,
+    ));
+    out.push_str(&format!(
+        "  by kind: {}\n",
+        format_breakdown(&dependencies.by_kind)
+    ));
     out.push_str(&format!(
         "hygiene: requeue={} pending={} claimed={} done={} excluded={} findings={}\n",
         hygiene.requeue_tasks,

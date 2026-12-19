@@ -293,7 +293,9 @@ function parseEdit(lines) {
       edit.observedResets = Number(match[4]);
       continue;
     }
-    match = /^ {2}stale: (\S+) (\S+) (\S+): (\S+)$/.exec(line);
+    // The task id may contain spaces (`route:GET /users/{id}`); the element
+    // kind and the pointer token never do, so anchor on the fixed suffix.
+    match = /^ {2}stale: (.+) (\S+) (\S+): (\S+)$/.exec(line);
     if (match) {
       edit.stale.push({
         task: match[1],

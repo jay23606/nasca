@@ -73,7 +73,51 @@
         },
         "citation": {
           "$ref": "#/$defs/citation"
+        },
+        "depends_on": {
+          "type": "array",
+          "description": "Source dependencies beyond the citation that the element's claim relies on (issue #103): referenced type definitions, handler helpers, serialized-field impls, $ref targets, or module declarations. Re-verification marks the element stale when one of these changed. Omitted when empty; entries written before dependencies existed have none.",
+          "items": {
+            "$ref": "#/$defs/dependency"
+          }
         }
+      },
+      "additionalProperties": false
+    },
+    "dependency": {
+      "type": "object",
+      "description": "One declared dependency span outside an element's cited span. The source snippet is intentionally omitted from the sidecar, like citation snippets.",
+      "required": ["file", "kind"],
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Repository-relative path of the dependency file."
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "First dependency line (1-based, inclusive), when the span is known."
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Last dependency line (1-based, inclusive); must be >= start_line. Dependencies have no span cap: adapter declarations may be longer than a model citation."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["type_definition", "helper", "impl", "schema_ref", "module"],
+          "description": "What the dependency span represents: a named type declaration, helper/handler, serialized-field implementation, shared $ref schema, or module/mount declaration."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Declared name of the dependency (schema/type/helper/module), when known."
+        }
+      },
+      "dependentRequired": {
+        "start_line": ["end_line"],
+        "end_line": ["start_line"]
       },
       "additionalProperties": false
     },
@@ -111,6 +155,13 @@
         },
         "citation": {
           "$ref": "#/$defs/citation"
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/dependency"
+          },
+          "description": "Declared dependencies beyond the citation (issue #103)."
         }
       },
       "additionalProperties": false
@@ -125,6 +176,13 @@
         },
         "citation": {
           "$ref": "#/$defs/citation"
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/dependency"
+          },
+          "description": "Declared dependencies beyond the citation (issue #103)."
         },
         "children": {
           "type": "object",

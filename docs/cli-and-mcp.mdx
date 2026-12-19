@@ -270,9 +270,10 @@ change can never be made permanent by moving past it.
   further submissions with `task_retired`, so an in-flight requeue cannot
   resurrect it.
 - **Affected fragments** are those citing a changed file in their kept
-  citations, earlier drops, or canonical task source spans, plus routes whose
-  schema dependencies changed. They are re-verified with the #84 gate:
-  relocated citations are updated in place (not requeued), stale elements are
+  citations, declared dependency files (issue #103), earlier drops, or
+  canonical task source spans, plus routes whose schema dependencies changed.
+  They are re-verified with the #84 gate: relocated citations are updated in
+  place (not requeued), stale elements (including `dependencyStale`) are
   dropped and their tasks requeued.
 - **Dependency fan-out**: a removed or shape-changed schema (renamed field,
   changed type, added/removed property) and any schema whose citations went
@@ -357,8 +358,9 @@ means a source file of the schema changed and it still exists),
 (requeue task ids), `tasks_enqueued`/`tasks_removed` (canonical task ids;
 `tasks_enqueued` counts rows left claimable, not resurrected-but-parked ones),
 `tasks_skipped_claimed`, and `stale_elements` (the exact `StaleCitation`
-details: task id, target key, pointer, element kind, drop reason, old/new
-bounded snippets).
+details: task id, target key, pointer, element kind, drop reason, optional
+citation, old/new bounded snippets, and for `dependencyStale` the optional
+`dependency` object plus `dependency_reason`).
 
 ### `nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]`
 
@@ -755,12 +757,17 @@ Elements whose exact cited
 snippet moved to another line in the same file are reported as relocated:
 their citation would be updated and any `observed:N` grade reset to `cited`
 (only when exactly one other position passes the full citation gate; ambiguous
-duplicate snippets are stale). Stale elements and the canonical/requeue task
+duplicate snippets are stale). Declared dependencies beyond each citation
+(issue #103) are re-checked too: an unchanged dependency passes, a uniquely
+relocated declaration updates its range, and a changed/removed/ambiguous/
+missing dependency marks the owning element stale with reason
+`dependencyStale` (reported in `stale[]` with the dependency and requeued like
+any stale element). Stale elements and the canonical/requeue task
 ids assembly would requeue are reported. When a row's verified commit is a
-non-empty ancestor of `HEAD` and every cited file is tracked in that commit
-tree and unchanged since it (including rename-aware `--no-renames` diffs),
-the row may be skipped; otherwise all rows are checked in full (rows with an
-empty `verified_commit` always verify in full).
+non-empty ancestor of `HEAD` and every cited file *and dependency file* is
+tracked in that commit tree and unchanged since it (including rename-aware
+`--no-renames` diffs), the row may be skipped; otherwise all rows are checked
+in full (rows with an empty `verified_commit` always verify in full).
 
 **Human output:**
 
@@ -811,7 +818,9 @@ requeue tasks: requeue:RunSummary
 ```
 
 Old/new snippets are bounded and sanitized (control characters stripped,
-excerpt capped).
+excerpt capped). A `dependencyStale` entry also carries the changed
+`dependency` object and its `dependency_reason` (`fileMissing`,
+`rangeInvalid`, or `contentMismatch`).
 
 With `--policy PATH`, verify instead prints a `PolicyReport` (see the
 `nasca policy` section below) built from this verification plan plus the
@@ -845,10 +854,14 @@ What it establishes:
   line range, span cap, and the rule-5 anchor for the element kind derived
   from its pointer, using the anchor tables of the adapters detected in the
   checkout. Failures are reported in `stale[]` with their exact reason.
+- **Dependencies** - each recorded `depends_on` entry (issue #103) must name
+  an existing file and an in-range span in the checkout; otherwise the
+  element is reported in `stale[]` with reason `dependencyStale`.
 
-What it cannot establish: the sidecar intentionally omits snippets, so text
-equality is not checked - the gate proves the range exists and the anchor
-matches, not that the cited text is unchanged. `observed:N` grades are runtime
+What it cannot establish: the sidecar intentionally omits snippets (for
+citations and dependencies alike), so text equality is not checked - the gate
+proves the range exists and the anchor matches, not that the cited or
+dependency text is unchanged. `observed:N` grades are runtime
 facts; they are reported with their recorded counts in `observed_resets[]` and
 demoted to `cited` for this gate when their citation verifies.
 
@@ -1112,6 +1125,8 @@ drop rate: dropped=0 kept=5 proposed=5 (0 bp)
   by element kind: (none)
   by drop reason: (none)
 evidence mix: total=5 static=2 cited=2 inferred=1 observed=0
+dependencies: elements=5 with=2 none=2 unknown=1 partial=0 total=2
+  by kind: schema_ref=1, type_definition=1
 hygiene: requeue=0 pending=0 claimed=0 done=0 excluded=0 findings=0
   by reason: (none)
   by hygiene finding: (none)
@@ -1182,6 +1197,18 @@ probes: runs=0 finished=0 unfinished=0
     "cited": 2,
     "inferred": 1,
     "observed": 0
+  },
+  "dependencies": {
+    "elements": 5,
+    "with_dependencies": 2,
+    "without_dependencies": 2,
+    "unknown": 1,
+    "partial": 0,
+    "total": 2,
+    "by_kind": {
+      "schema_ref": 1,
+      "type_definition": 1
+    }
   },
   "hygiene": {
     "requeue_tasks": 0,
@@ -1728,6 +1755,7 @@ evidence:
   /components/schemas/RunSummary/properties/id [requestField] static (adapter)
     citation: src/server.rs:6-6
     |     pub id: String,
+    depends on: type_definition RunId src/ids.rs:1-3
     verification: fresh
   /components/schemas/RunSummary/properties/seed [requestField] static (adapter)
     citation: src/server.rs:7-7
@@ -1788,6 +1816,17 @@ notes:
         "end_line": 6,
         "snippet": "    pub id: String,"
       },
+      "depends_on": [
+        {
+          "file": "src/ids.rs",
+          "start_line": 1,
+          "end_line": 3,
+          "kind": "type_definition",
+          "name": "RunId",
+          "snippet": "pub struct RunId {\n    pub value: String,\n}"
+        }
+      ],
+      "dependency_status": "known",
       "source_stage": "adapter",
       "observed_runs": [],
       "verification": "fresh"
@@ -1807,7 +1846,9 @@ notes:
 
 Fields: `target` (as queried, trimmed), `resolved`, optional `task`,
 `evidence[]` (`task_id`, `pointer`, `element_kind`, `grade`, `citation`,
-`source_stage` = `adapter`/`draft`/`probe`/`inferred`/`unknown`, `observed_runs[]`
+`depends_on[]` dependencies beyond the citation with their `known`/`unknown`
+`dependency_status` (issue #103), `source_stage` =
+`adapter`/`draft`/`probe`/`inferred`/`unknown`, `observed_runs[]`
 with run id/base URL/timestamps/matching step names, `verification` =
 `fresh`/`stale`/`unknown` against the workspace git pin), `drops[]` (`task_id`,
 `drop_id`, `pointer`, `element_kind`, exact `drop_reason`, rejected `citation`,
@@ -1816,7 +1857,7 @@ persisted in requeue payloads, with pointer, task, detail, expected/observed;
 never re-derived from source), optional `completeness` row, optional
 `requeue` provenance (`task_id`, `status`, `reason`, `canonical_task_id`,
 `pointer`, `element_kind`, `expected`, `observed`, `http_status`,
-`hygiene_finding`, `chain[]`), and `notes[]`.
+`hygiene_finding`, `dependency_reason`, `chain[]`), and `notes[]`.
 
 Probe runs are attributed to an element by matching a run step's method and
 normalized path template to the owning route (for a schema, to every stored

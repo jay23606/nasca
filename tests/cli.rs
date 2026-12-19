@@ -1680,18 +1680,24 @@ fn seed_probe_route(repo: &Path) {
             element_kind: ElementKind::Operation.as_str().to_owned(),
             evidence: Evidence::Cited.as_str(),
             citation: Some(cite.clone()),
+            depends_on: Vec::new(),
+            dependency_status: None,
         },
         KeptElementRecord {
             pointer: response.clone(),
             element_kind: ElementKind::StatusCode.as_str().to_owned(),
             evidence: Evidence::Cited.as_str(),
             citation: Some(cite.clone()),
+            depends_on: Vec::new(),
+            dependency_status: None,
         },
         KeptElementRecord {
             pointer: append_token(&append_token(&response, "properties"), "id"),
             element_kind: ElementKind::ResponseField.as_str().to_owned(),
             evidence: Evidence::Cited.as_str(),
             citation: Some(cite),
+            depends_on: Vec::new(),
+            dependency_status: None,
         },
     ];
     let evidence = FragmentEvidence {

@@ -6,6 +6,8 @@ drop rate: dropped=2 kept=14 proposed=16 (1250 bp)
   by element kind: operation=1, statusCode=1
   by drop reason: anchorMismatch=1, snippetMismatch=1
 evidence mix: total=14 static=4 cited=6 inferred=0 observed=4
+dependencies: elements=14 with=5 none=7 unknown=2 partial=0 total=31
+  by kind: helper=2, schema_ref=8, type_definition=21
 hygiene: requeue=0 pending=0 claimed=0 done=0 excluded=0 findings=0
   by reason: (none)
   by hygiene finding: (none)
@@ -32,4 +34,4 @@ completeness: rows=21 known=15 absent=0 unknown=4 not_applicable=2 documented=15
     schema: known=2 absent=0 unknown=0 n/a=0 (10000 bp) grades: static=2
     security: known=0 absent=0 unknown=2 n/a=0 (0 bp) grades: (none)
 probes: runs=1 finished=1 unfinished=0
-  probe 1 http://127.0.0.1:46369: {"all_statuses_matched":true,"auth_configured":false,"base_url":"http://127.0.0.1:46369","has_errors":false,"steps":[{"error":null,"expected_status":[200],"method":"GET","name":"get-user","path_template":"/users/{id}","response_content_type":"application/json","response_json_present":true,"saved_variables":[],"status":200,"status_matched":true,"unauthenticated_status":null}]}
+  probe 1 http://127.0.0.1:42891: {"all_statuses_matched":true,"auth_configured":false,"base_url":"http://127.0.0.1:42891","has_errors":false,"steps":[{"error":null,"expected_status":[200],"method":"GET","name":"get-user","path_template":"/users/{id}","response_content_type":"application/json","response_json_present":true,"saved_variables":[],"status":200,"status_matched":true,"unauthenticated_status":null}]}

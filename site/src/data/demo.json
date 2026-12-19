@@ -505,6 +505,36 @@
   "edit": {
     "stale": [
       {
+        "task": "route:GET /users/{id} operation",
+        "kind": "/paths/GET",
+        "pointer": "~1users~1{id}",
+        "reason": "dependencyStale"
+      },
+      {
+        "task": "route:GET /users/{id} statusCode",
+        "kind": "/paths/GET",
+        "pointer": "~1users~1{id}/responses/200",
+        "reason": "dependencyStale"
+      },
+      {
+        "task": "route:POST /users operation",
+        "kind": "/paths/POST",
+        "pointer": "~1users",
+        "reason": "dependencyStale"
+      },
+      {
+        "task": "route:POST /users requestField",
+        "kind": "/paths/POST",
+        "pointer": "~1users/requestBody",
+        "reason": "dependencyStale"
+      },
+      {
+        "task": "route:POST /users statusCode",
+        "kind": "/paths/POST",
+        "pointer": "~1users/responses/201",
+        "reason": "dependencyStale"
+      },
+      {
         "task": "schema:CreateUser",
         "kind": "requestField",
         "pointer": "/components/schemas/CreateUser/properties/email",
@@ -526,14 +556,18 @@
     "from": "pub email: String,",
     "to": "pub email: u32,",
     "checked": 14,
-    "valid": 12,
-    "staleCount": 2,
+    "valid": 7,
+    "staleCount": 7,
     "observedResets": 0,
     "requeuedTasks": [
+      "route:GET /users/{id}",
+      "route:POST /users",
       "schema:CreateUser",
       "schema:User"
     ],
     "requeueTaskIds": [
+      "requeue:GET /users/{id}",
+      "requeue:POST /users",
       "requeue:CreateUser",
       "requeue:User"
     ]
@@ -808,10 +842,15 @@
       "id": "source-drift",
       "lines": [
         "edited the fixture copy: src/models.rs `pub email: String,` -> `pub email: u32,`",
-        "verify: checked 14 elements, 12 still valid, 2 stale, 0 observed resets",
+        "verify: checked 14 elements, 7 still valid, 7 stale, 0 observed resets",
+        "  stale: route:GET /users/{id} operation /paths/GET ~1users~1{id}: dependencyStale",
+        "  stale: route:GET /users/{id} statusCode /paths/GET ~1users~1{id}/responses/200: dependencyStale",
+        "  stale: route:POST /users operation /paths/POST ~1users: dependencyStale",
+        "  stale: route:POST /users requestField /paths/POST ~1users/requestBody: dependencyStale",
+        "  stale: route:POST /users statusCode /paths/POST ~1users/responses/201: dependencyStale",
         "  stale: schema:CreateUser requestField /components/schemas/CreateUser/properties/email: snippetMismatch",
         "  stale: schema:User requestField /components/schemas/User/properties/email: snippetMismatch",
-        "  would requeue: schema:CreateUser, schema:User (requeue:CreateUser, requeue:User)",
+        "  would requeue: route:GET /users/{id}, route:POST /users, schema:CreateUser, schema:User (requeue:GET /users/{id}, requeue:POST /users, requeue:CreateUser, requeue:User)",
         "source restored: the assembled openapi.yaml/evidence.json still match the working tree"
       ]
     },

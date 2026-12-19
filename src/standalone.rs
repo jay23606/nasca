@@ -163,6 +163,11 @@ pub struct EvidenceElement {
     /// Citation provenance, when the element carries one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub citation: Option<EvidenceCitation>,
+    /// Declared dependencies beyond the citation (issue #103): extra source
+    /// spans the element's claim relies on. Empty for sidecars written before
+    /// dependencies were tracked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<crate::core::dependency::Dependency>,
 }
 
 /// Provenance comparison between the sidecar and the checkout.
@@ -477,6 +482,54 @@ pub fn run(options: &StandaloneOptions) -> Result<StandaloneReport, StandaloneEr
             }
         }
 
+        // Declared dependencies must still exist at their recorded spans: an
+        // element's own citation can verify while a shared type, handler, or
+        // module it relies on moved or vanished (issue #103).
+        if stale.is_none() {
+            let repo_root = reader.repo_root();
+            for dependency in &element.depends_on {
+                // Resolve symlinks before reading and require the target to
+                // stay under the canonical checkout: a sidecar path must not
+                // escape the repository (review L6).
+                let problem = match fs::canonicalize(repo_root.join(&dependency.file)) {
+                    Ok(resolved) if !resolved.starts_with(repo_root) => {
+                        Some(format!("{} escapes the repository", dependency.file))
+                    }
+                    Ok(resolved) if !resolved.is_file() => {
+                        Some(format!("{} is not a regular file", dependency.file))
+                    }
+                    Ok(resolved) => match dependency.span() {
+                        Some((start, end)) => {
+                            let lines = fs::read_to_string(&resolved)
+                                .map(|text| text.lines().count() as u32)
+                                .unwrap_or(0);
+                            if start < 1 || end < start || start > lines || end > lines {
+                                Some(format!(
+                                    "{}:{start}-{end} is outside the file",
+                                    dependency.file
+                                ))
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    },
+                    Err(_) => Some(format!("{} is missing", dependency.file)),
+                };
+                if let Some(detail) = problem {
+                    stale = Some(StandaloneStale {
+                        pointer: pointer.clone(),
+                        element_kind: label.clone(),
+                        evidence: element.evidence.clone(),
+                        reason: "dependencyStale".to_owned(),
+                        detail: Some(detail),
+                        citation: element.citation.clone(),
+                    });
+                    break;
+                }
+            }
+        }
+
         if let Some(Evidence::Observed(_)) = grade {
             let (new_evidence, reason) = match (&stale, &element.citation) {
                 (Some(_), _) => (None, "staleCitation"),
@@ -714,7 +767,7 @@ fn validate_element(
         return Err(errors);
     };
     for key in object.keys() {
-        if key != "evidence" && key != "citation" {
+        if key != "evidence" && key != "citation" && key != "depends_on" {
             errors.push(format!(
                 "elements[{pointer:?}] has unknown property {key:?}"
             ));
@@ -744,8 +797,81 @@ fn validate_element(
         },
         None => None,
     };
+    let depends_on = match object.get("depends_on") {
+        Some(dependencies) => match validate_dependencies(pointer, dependencies) {
+            Ok(dependencies) => dependencies,
+            Err(dependency_errors) => {
+                errors.extend(dependency_errors);
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
     if errors.is_empty() {
-        Ok(EvidenceElement { evidence, citation })
+        Ok(EvidenceElement {
+            evidence,
+            citation,
+            depends_on,
+        })
+    } else {
+        Err(errors)
+    }
+}
+
+/// Validate the `depends_on` array of one evidence element (issue #103).
+fn validate_dependencies(
+    pointer: &str,
+    value: &serde_json::Value,
+) -> Result<Vec<crate::core::dependency::Dependency>, Vec<String>> {
+    use crate::core::dependency::{Dependency, DependencyKind};
+
+    let Some(items) = value.as_array() else {
+        return Err(vec![format!(
+            "elements[{pointer:?}].depends_on must be an array"
+        )]);
+    };
+    let mut errors = Vec::new();
+    let mut dependencies = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let at = format!("elements[{pointer:?}].depends_on[{index}]");
+        let Some(object) = item.as_object() else {
+            errors.push(format!("{at} must be an object"));
+            continue;
+        };
+        for key in object.keys() {
+            if !["file", "start_line", "end_line", "kind", "name"].contains(&key.as_str()) {
+                errors.push(format!("{at} has unknown property {key:?}"));
+            }
+        }
+        match object.get("kind").and_then(serde_json::Value::as_str) {
+            Some(kind) if DependencyKind::parse(kind).is_some() => {}
+            Some(kind) => errors.push(format!("{at}.kind {kind:?} is not a dependency kind")),
+            None => errors.push(format!("{at}.kind is required")),
+        }
+        match serde_json::from_value::<Dependency>(item.clone()) {
+            Ok(dependency) if !dependency.is_valid() => errors.push(format!(
+                "{at} has an invalid file/range ({}:{:?}-{:?})",
+                dependency.file, dependency.start_line, dependency.end_line
+            )),
+            // The checkout is the trust boundary: a sidecar may only name
+            // relative, non-escaping paths.
+            Ok(dependency)
+                if Path::new(&dependency.file).is_absolute()
+                    || Path::new(&dependency.file)
+                        .components()
+                        .any(|component| !matches!(component, std::path::Component::Normal(_))) =>
+            {
+                errors.push(format!(
+                    "{at}.file {:?} must be a relative path without parent traversal",
+                    dependency.file
+                ));
+            }
+            Ok(dependency) => dependencies.push(dependency),
+            Err(err) => errors.push(format!("{at}: {err}")),
+        }
+    }
+    if errors.is_empty() {
+        Ok(dependencies)
     } else {
         Err(errors)
     }

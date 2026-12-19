@@ -22,8 +22,8 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -39,6 +39,7 @@ pub use crate::completeness::{
     CompletenessReport, CompletenessRow, CompletenessStatus, CompletenessTally,
 };
 use crate::core::citation::DropReason;
+use crate::core::dependency::{Dependency, DependencyKind, DependencyStatus};
 use crate::core::discovery::{Candidate, DiscoverySource, Method, Transport, merge_discovered};
 use crate::core::evidence::{ElementKind, Evidence};
 use crate::core::fragment::{
@@ -50,8 +51,9 @@ use crate::core::path_template::{
 };
 use crate::explain::{ExplainInputs, ExplainQuery, Explanation};
 use crate::io::citation_reader::{
-    AnchorRules, AnchorTarget, CitationError, CitationReader, DroppedElement, ElementRequest,
-    ElementResult, VerifiedElement, citation_to_json_string,
+    AnchorRules, AnchorTarget, CitationError, CitationReader, DependencyOutcome,
+    DependencyStaleReason, DroppedElement, ElementRequest, ElementResult, VerifiedElement,
+    citation_to_json_string,
 };
 use crate::io::openapi_emit::{
     EmitError, EmitInput, EvidenceProvenance, PointerEvidence, SecurityScheme, emit,
@@ -263,6 +265,13 @@ pub struct SchemaIndexEntry {
     /// Source kind of the verified schema fragment, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_kind: Option<SourceKind>,
+    /// Kept property declarations of the schema, keyed by property name, with
+    /// their verified citations. Dependency derivation records these as
+    /// member spans so a field-only change in a shared DTO is noticed even
+    /// when the declaration citation covers just the struct header (issue
+    /// #103). Omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub property_citations: BTreeMap<String, SourceSpan>,
 }
 
 impl SchemaIndexEntry {
@@ -274,7 +283,19 @@ impl SchemaIndexEntry {
             task_id: None,
             citation: None,
             source_kind: None,
+            property_citations: BTreeMap::new(),
         }
+    }
+
+    /// Attach one kept property declaration span.
+    #[must_use]
+    pub fn with_property_citation(
+        mut self,
+        property: impl Into<String>,
+        citation: SourceSpan,
+    ) -> Self {
+        self.property_citations.insert(property.into(), citation);
+        self
     }
 
     /// Attach the verified schema task id.
@@ -669,6 +690,10 @@ pub struct RequeuePayload {
     /// Verified component schema index at requeue time (omitted when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_index: Vec<SchemaIndexEntry>,
+    /// Why a declared dependency went stale (`fileMissing`, `rangeInvalid`,
+    /// `contentMismatch`) when `reason` is `dependencyStale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_reason: Option<String>,
 }
 
 impl RequeuePayload {
@@ -695,6 +720,7 @@ impl RequeuePayload {
             hygiene_finding: None,
             source_spans: TaskSourceSpans::default(),
             schema_index: Vec::new(),
+            dependency_reason: None,
         }
     }
 
@@ -735,6 +761,7 @@ impl RequeuePayload {
             hygiene_finding: None,
             source_spans: TaskSourceSpans::default(),
             schema_index: Vec::new(),
+            dependency_reason: None,
         }
     }
 
@@ -1306,6 +1333,33 @@ pub fn schema_index_from_verified_fragments(
         if let Some(schema) = parsed_schema {
             entry.citation = Some(schema.citation);
             entry.source_kind = Some(schema.source_kind);
+        }
+        // Kept property spans become member dependencies: a field-only change
+        // in a shared DTO is visible even when the declaration citation is
+        // header-only (issue #103, review L10).
+        let properties_prefix = append_token(&schema_pointer(&entry.name), "properties");
+        for kept in &evidence.kept {
+            let Some(rest) = kept.pointer.strip_prefix(&properties_prefix) else {
+                continue;
+            };
+            let Some(token) = rest.strip_prefix('/') else {
+                continue;
+            };
+            let Some(wire) = token.split('/').next() else {
+                continue;
+            };
+            let Ok(property) = unescape_token(wire) else {
+                continue;
+            };
+            if property.is_empty() {
+                continue;
+            }
+            if let Some(citation) = &kept.citation {
+                entry
+                    .property_citations
+                    .entry(property)
+                    .or_insert_with(|| citation.clone());
+            }
         }
         entries.push(entry);
     }
@@ -1995,6 +2049,35 @@ pub struct EvidenceMix {
     pub observed: usize,
 }
 
+/// Dependency-evidence section of [`Report`] (issue #103).
+///
+/// Counts kept elements by whether their dependency set is known or unknown
+/// (the issue #102 distinction: an empty known set is "none", an unknown one
+/// means metadata was incomplete) and declared dependencies by kind.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DependencyStats {
+    /// Kept elements examined across verified fragments. Equals
+    /// `with_dependencies + without_dependencies + unknown`.
+    pub elements: usize,
+    /// Elements carrying at least one declared dependency (whatever their
+    /// derivation status; see `partial`).
+    pub with_dependencies: usize,
+    /// Elements whose metadata was complete and that declare no dependency.
+    pub without_dependencies: usize,
+    /// Elements with no recorded dependency whose set is unknown: metadata
+    /// was missing or incomplete, or the record predates dependency tracking.
+    /// An empty set here is not proof of none.
+    pub unknown: usize,
+    /// Elements with recorded dependencies but an unknown (possibly
+    /// incomplete) derivation status. A subset of `with_dependencies`, so the
+    /// three top-level buckets above stay a partition.
+    pub partial: usize,
+    /// Total declared dependencies.
+    pub total: usize,
+    /// Declared dependencies by kind (`type_definition`, `helper`, ...).
+    pub by_kind: BTreeMap<String, usize>,
+}
+
 /// Hygiene and requeue-task section of [`Report`].
 ///
 /// Counts `requeue` task rows by status, reason, and vimanam hygiene
@@ -2097,6 +2180,9 @@ pub struct Report {
     pub drop_rate: DropRate,
     /// Evidence-grade mix across kept elements.
     pub evidence_mix: EvidenceMix,
+    /// Declared dependency evidence beyond cited spans (issue #103).
+    #[serde(default)]
+    pub dependencies: DependencyStats,
     /// Hygiene/requeue task statistics.
     pub hygiene: HygieneStats,
     /// Read-only type-mismatch count derived from stored verified schema
@@ -3120,6 +3206,12 @@ impl App {
             };
             (canonical, submit_task_id)
         };
+        // Dependency derivation reads only the claimed canonical task's stored
+        // metadata (adapter-recorded spans), never arbitrary source (#103).
+        let canonical_payload = canonical_task
+            .payload_json
+            .as_deref()
+            .and_then(|raw| TaskPayload::from_json(raw).ok());
 
         // Schema source kind is authoritative from the claimed task's stored
         // payload, never from the submitted fragment: an LLM-drafted schema
@@ -3208,8 +3300,28 @@ impl App {
             "citation-gate conservation violated for task {task_id:?}"
         );
 
-        let kept_elements: Vec<KeptElementRecord> =
-            kept.iter().map(KeptElementRecord::from_verified).collect();
+        // Record the declared dependency set for each kept element from the
+        // claimed task's metadata. The verified `$ref` index is recomputed at
+        // submit time like `next` does, so a schema verified since discovery
+        // still resolves. Kept elements with no derivable entry keep the
+        // backward-compatible empty/unknown set.
+        let fresh_schema_index = {
+            let store = self.require_store()?;
+            schema_index_from_verified_fragments(&store.list_verified_fragments()?)
+        };
+        let dependency_sets =
+            derive_dependencies(fragment, canonical_payload.as_ref(), &fresh_schema_index);
+        let kept_elements: Vec<KeptElementRecord> = kept
+            .iter()
+            .map(|element| {
+                let mut record = KeptElementRecord::from_verified(element);
+                if let Some(dependencies) = dependency_sets.get(&element.pointer) {
+                    record.depends_on = dependencies.depends_on.clone();
+                    record.dependency_status = Some(dependencies.status);
+                }
+                record
+            })
+            .collect();
         let drops: Vec<DropSummary> = dropped.iter().map(DropSummary::from_dropped).collect();
 
         // Atomic store: fragment upsert + drop appends + claim-checked task
@@ -4516,6 +4628,7 @@ impl App {
             inferred: 0,
             observed: 0,
         };
+        let mut dependencies = DependencyStats::default();
         for row in &fragments {
             let evidence: FragmentEvidence =
                 serde_json::from_str(&row.evidence_json).map_err(|err| {
@@ -4537,6 +4650,29 @@ impl App {
                     Evidence::Cited => evidence_mix.cited += 1,
                     Evidence::Inferred => evidence_mix.inferred += 1,
                     Evidence::Observed(_) => evidence_mix.observed += 1,
+                }
+                dependencies.elements += 1;
+                dependencies.total += kept.depends_on.len();
+                for dependency in &kept.depends_on {
+                    *dependencies
+                        .by_kind
+                        .entry(dependency.kind.as_str().to_owned())
+                        .or_default() += 1;
+                }
+                // Three disjoint buckets (with / without / unknown) plus
+                // `partial`, which refines the non-empty bucket instead of
+                // overlapping it (review L7).
+                let status = kept.dependency_state();
+                if kept.depends_on.is_empty() {
+                    match status {
+                        DependencyStatus::Known => dependencies.without_dependencies += 1,
+                        DependencyStatus::Unknown => dependencies.unknown += 1,
+                    }
+                } else {
+                    dependencies.with_dependencies += 1;
+                    if status == DependencyStatus::Unknown {
+                        dependencies.partial += 1;
+                    }
                 }
             }
         }
@@ -4578,6 +4714,7 @@ impl App {
             route_coverage: coverage,
             drop_rate,
             evidence_mix,
+            dependencies,
             hygiene,
             type_mismatches,
             semantic_findings,
@@ -4683,6 +4820,19 @@ pub struct KeptElementRecord {
     /// Verified citation provenance, when the element carries one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub citation: Option<Citation>,
+    /// Source dependencies beyond the cited span that the claim relies on
+    /// (issue #103): referenced type definitions, handler helpers, `$ref`
+    /// targets, serialized-field impls, module declarations. Omitted when
+    /// empty; records written before dependencies existed read as an empty
+    /// set. See [`Self::dependency_state`] to tell "none" from "unknown".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<Dependency>,
+    /// Whether dependency derivation ran with complete task metadata.
+    /// `None` on records written before dependencies existed (and on rows
+    /// whose payload was unavailable): the set is unknown, not provably
+    /// empty, matching issue #102's unknown-vs-none rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_status: Option<DependencyStatus>,
 }
 
 impl KeptElementRecord {
@@ -4692,7 +4842,16 @@ impl KeptElementRecord {
             element_kind: element.element_kind.as_str().to_owned(),
             evidence: element.evidence.as_str(),
             citation: element.citation.clone(),
+            depends_on: Vec::new(),
+            dependency_status: None,
         }
+    }
+
+    /// Derivation status of this element's dependency set: an explicit status
+    /// when recorded, otherwise `Unknown` for backward-compatible legacy rows.
+    #[must_use]
+    pub fn dependency_state(&self) -> DependencyStatus {
+        self.dependency_status.unwrap_or(DependencyStatus::Unknown)
     }
 }
 
@@ -4814,6 +4973,10 @@ pub struct AssembleCounts {
     pub evidence_elements: usize,
 }
 
+/// Stable stale/requeue reason recorded when an element's own citation still
+/// verifies but a declared dependency changed or disappeared (issue #103).
+pub const REASON_DEPENDENCY_STALE: &str = "dependencyStale";
+
 /// One stale citation detected by re-verifying stored fragments against the
 /// working tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4826,9 +4989,12 @@ pub struct StaleCitation {
     pub pointer: String,
     /// Stable model spelling of the element kind.
     pub element_kind: String,
-    /// Exact [`DropReason`] spelling.
+    /// Exact [`DropReason`] spelling, or [`REASON_DEPENDENCY_STALE`] when the
+    /// element's own citation verified but a dependency did not.
     pub drop_reason: String,
-    /// The stored citation that no longer verifies, when present.
+    /// The stored citation that no longer verifies (the element's own
+    /// citation, or the changed dependency's citation when `drop_reason` is
+    /// [`REASON_DEPENDENCY_STALE`]), when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub citation: Option<Citation>,
     /// Bounded/sanitized excerpt of the originally cited snippet.
@@ -4837,6 +5003,14 @@ pub struct StaleCitation {
     /// Bounded/sanitized excerpt of the current source at the cited range.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_snippet: Option<String>,
+    /// The dependency that no longer verifies, when `drop_reason` is
+    /// [`REASON_DEPENDENCY_STALE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency: Option<Dependency>,
+    /// Why that dependency went stale (`fileMissing`, `rangeInvalid`, or
+    /// `contentMismatch`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_reason: Option<String>,
 }
 
 /// Evidence reset caused by a citation that still verifies after its lines
@@ -5291,21 +5465,19 @@ fn parent_pointer(pointer: &str) -> Option<&str> {
         .filter(|parent| !parent.is_empty())
 }
 
-/// Identifier anchor for a schema-level property pointer when the claimed
-/// schema task payload carries typed property metadata.
+/// Typed property metadata for a schema-level property pointer, when the
+/// claimed schema task payload carries it.
 ///
 /// Looks up only direct top-level properties (or their array `/items` chain):
 /// the pointer must be `/components/schemas/{escaped_name}/properties/{wire}`
 /// optionally followed by one or more `/items` tokens. Nested inline fields
 /// keep their own wire/name token anchoring because property metadata is
-/// flat per top-level property. Returns `Some(rust_name)` only when the
-/// metadata exists and `rust_name != wire_name`; equal names fall through to
-/// the pointer-derived identifier identically.
-fn schema_property_anchor_identifier(
+/// flat per top-level property.
+fn adapter_property_for_pointer<'a>(
     pointer: &str,
     schema_name: &str,
-    property_metadata: &BTreeMap<String, AdapterProperty>,
-) -> Option<String> {
+    property_metadata: &'a BTreeMap<String, AdapterProperty>,
+) -> Option<&'a AdapterProperty> {
     let prefix = append_token(&schema_pointer(schema_name), "properties");
     let rest = pointer.strip_prefix(&prefix)?.strip_prefix('/')?;
     let mut tokens = rest.split('/');
@@ -5314,11 +5486,317 @@ fn schema_property_anchor_identifier(
         return None;
     }
     let wire_name = unescape_token(wire_token).ok()?;
-    let property = property_metadata.get(&wire_name)?;
+    property_metadata.get(&wire_name)
+}
+
+/// Identifier anchor for a schema-level property pointer when the claimed
+/// schema task payload carries typed property metadata.
+///
+/// Returns `Some(rust_name)` only when the metadata exists and
+/// `rust_name != wire_name`; equal names fall through to the
+/// pointer-derived identifier identically.
+fn schema_property_anchor_identifier(
+    pointer: &str,
+    schema_name: &str,
+    property_metadata: &BTreeMap<String, AdapterProperty>,
+) -> Option<String> {
+    let wire_name = pointer
+        .strip_prefix(&append_token(&schema_pointer(schema_name), "properties"))?
+        .strip_prefix('/')?
+        .split('/')
+        .next()
+        .and_then(|token| unescape_token(token).ok())?;
+    let property = adapter_property_for_pointer(pointer, schema_name, property_metadata)?;
     if property.rust_name.is_empty() || property.rust_name == wire_name {
         return None;
     }
     Some(property.rust_name.clone())
+}
+
+/// One element's derived dependency set (issue #103).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DerivedDependencies {
+    /// Whether derivation had complete metadata.
+    status: DependencyStatus,
+    /// Declared dependencies, sorted and deduplicated.
+    depends_on: Vec<Dependency>,
+}
+
+/// Shared empty metadata for payload-less derivation (never mutated).
+static EMPTY_PROPERTY_METADATA: LazyLock<BTreeMap<String, AdapterProperty>> =
+    LazyLock::new(BTreeMap::new);
+/// Shared empty span map for payload-less derivation (never mutated).
+static EMPTY_SOURCE_SPANS: LazyLock<BTreeMap<String, SourceSpan>> = LazyLock::new(BTreeMap::new);
+
+/// Task-payload metadata dependency derivation reads.
+///
+/// Nothing here is re-read from source: adapters already recorded these spans
+/// in the claimed task payload, and derivation only maps them onto elements.
+struct DependencyMetadata<'a> {
+    schema_index: &'a [SchemaIndexEntry],
+    property_metadata: &'a BTreeMap<String, AdapterProperty>,
+    nearby_schema_spans: &'a BTreeMap<String, SourceSpan>,
+    handler_span: Option<&'a SourceSpan>,
+    schema_seeds: &'a [String],
+    schema_seed_unknown: Option<bool>,
+}
+
+impl<'a> DependencyMetadata<'a> {
+    /// Read derivation metadata from the claimed task payload. `schema_index`
+    /// is the effective verified `$ref` index: the fresh one computed at
+    /// claim/submit time (mirroring `next`) when non-empty, otherwise the one
+    /// stored in the payload.
+    fn from_payload(
+        payload: Option<&'a TaskPayload>,
+        schema_index: &'a [SchemaIndexEntry],
+    ) -> Self {
+        let stored_index = payload.map(TaskPayload::schema_index).unwrap_or(&[]);
+        let schema_index = if schema_index.is_empty() {
+            stored_index
+        } else {
+            schema_index
+        };
+        match payload {
+            Some(TaskPayload::Schema(schema)) => Self {
+                schema_index,
+                property_metadata: &schema.source_spans.property_metadata,
+                nearby_schema_spans: &schema.source_spans.nearby_schema_spans,
+                handler_span: None,
+                schema_seeds: &[],
+                schema_seed_unknown: None,
+            },
+            Some(TaskPayload::Route(route)) => Self {
+                schema_index,
+                property_metadata: &route.source_spans.property_metadata,
+                nearby_schema_spans: &route.source_spans.nearby_schema_spans,
+                handler_span: route.source_spans.handler_span.as_ref(),
+                schema_seeds: &route.schema_seeds,
+                schema_seed_unknown: route.schema_seed_unknown,
+            },
+            Some(TaskPayload::Requeue(requeue)) => Self {
+                schema_index,
+                property_metadata: &requeue.source_spans.property_metadata,
+                nearby_schema_spans: &requeue.source_spans.nearby_schema_spans,
+                handler_span: requeue.source_spans.handler_span.as_ref(),
+                schema_seeds: &[],
+                schema_seed_unknown: None,
+            },
+            None => Self {
+                schema_index,
+                property_metadata: &EMPTY_PROPERTY_METADATA,
+                nearby_schema_spans: &EMPTY_SOURCE_SPANS,
+                handler_span: None,
+                schema_seeds: &[],
+                schema_seed_unknown: None,
+            },
+        }
+    }
+
+    /// Every recorded span for the named schema: the declaration (with
+    /// `declaration_kind`) plus its kept property declarations. `None` when
+    /// the schema records no span at all, so callers can tell unknown from a
+    /// known-empty set.
+    fn schema_dependencies(
+        &self,
+        name: &str,
+        declaration_kind: DependencyKind,
+    ) -> Option<Vec<Dependency>> {
+        let entry = self.schema_index.iter().find(|entry| entry.name == name)?;
+        let mut dependencies = Vec::new();
+        if let Some(citation) = &entry.citation {
+            dependencies.push(Dependency::from_citation(
+                declaration_kind,
+                Some(name.to_owned()),
+                citation,
+            ));
+        }
+        for (property, citation) in &entry.property_citations {
+            dependencies.push(Dependency::from_citation(
+                DependencyKind::TypeDefinition,
+                Some(format!("{name}.{property}")),
+                citation,
+            ));
+        }
+        (!dependencies.is_empty()).then_some(dependencies)
+    }
+}
+
+/// Derive dependencies for every flattened element of `fragment` from the
+/// claimed task's stored metadata (issue #103).
+///
+/// A `Known` status means the metadata was complete enough to decide (the
+/// element has dependencies or provably none); `Unknown` means metadata was
+/// missing or incomplete and no dependency is fabricated for it.
+fn derive_dependencies(
+    fragment: &DraftFragment,
+    payload: Option<&TaskPayload>,
+    schema_index: &[SchemaIndexEntry],
+) -> BTreeMap<String, DerivedDependencies> {
+    let metadata = DependencyMetadata::from_payload(payload, schema_index);
+    let mut derived = BTreeMap::new();
+    for element in flatten_fragment(fragment) {
+        if element.kind == Some(ElementKind::Description) {
+            derived.insert(
+                element.pointer,
+                DerivedDependencies {
+                    status: DependencyStatus::Known,
+                    depends_on: Vec::new(),
+                },
+            );
+            continue;
+        }
+        let dependencies = match fragment {
+            DraftFragment::Schema(schema) => {
+                schema_element_dependencies(&element, schema, &metadata)
+            }
+            DraftFragment::Route(_) => route_element_dependencies(&element, &metadata),
+        };
+        derived.insert(element.pointer, dependencies);
+    }
+    derived
+}
+
+/// Dependencies of one schema-fragment element: the named types its property
+/// references, resolved to verified schema declarations.
+fn schema_element_dependencies(
+    element: &FragmentElement,
+    schema: &SchemaFragment,
+    metadata: &DependencyMetadata<'_>,
+) -> DerivedDependencies {
+    // The declaration itself is the cited span; no metadata maps further
+    // source onto it.
+    if element.pointer == schema_pointer(&schema.name) {
+        return DerivedDependencies {
+            status: DependencyStatus::Known,
+            depends_on: Vec::new(),
+        };
+    }
+    let Some(property) =
+        adapter_property_for_pointer(&element.pointer, &schema.name, metadata.property_metadata)
+    else {
+        // No typed metadata for this property (legacy payload or nested inline
+        // field): the dependency set is unknown, not provably empty.
+        return DerivedDependencies {
+            status: DependencyStatus::Unknown,
+            depends_on: Vec::new(),
+        };
+    };
+    let mut names: BTreeSet<String> = property.type_refs.iter().cloned().collect();
+    if let Some(type_name) = &property.type_name {
+        names.insert(type_name.clone());
+    }
+    let mut status = DependencyStatus::Known;
+    let mut depends_on = BTreeSet::new();
+    for name in names {
+        match metadata.schema_dependencies(&name, DependencyKind::TypeDefinition) {
+            Some(dependencies) => depends_on.extend(dependencies),
+            None => status = DependencyStatus::Unknown,
+        }
+    }
+    DerivedDependencies {
+        status,
+        depends_on: depends_on.into_iter().collect(),
+    }
+}
+
+/// Dependencies of one route-fragment element: the handler helper, nearby DTO
+/// declarations, handler schema seeds, and `$ref` targets recorded in the
+/// claimed route task payload.
+fn route_element_dependencies(
+    element: &FragmentElement,
+    metadata: &DependencyMetadata<'_>,
+) -> DerivedDependencies {
+    let mut status = DependencyStatus::Known;
+    let mut depends_on = BTreeSet::new();
+
+    if element.kind == Some(ElementKind::Operation)
+        && let Some(handler) = metadata.handler_span
+    {
+        depends_on.insert(Dependency::from_citation(
+            DependencyKind::Helper,
+            handler_helper_name(&handler.snippet),
+            handler,
+        ));
+    }
+
+    // Nearby DTO declarations and handler seeds describe the handler as a
+    // whole; the payload does not map them to finer pointers, so they are
+    // attached to the operation and to elements that carry a `$ref`.
+    let carries_context =
+        element.kind == Some(ElementKind::Operation) || element.ref_target.is_some();
+    if carries_context {
+        let mut covered: BTreeSet<String> = BTreeSet::new();
+        for (name, span) in metadata.nearby_schema_spans {
+            depends_on.insert(Dependency::from_citation(
+                DependencyKind::TypeDefinition,
+                Some(name.clone()),
+                span,
+            ));
+            covered.insert(name.clone());
+        }
+        for seed in metadata.schema_seeds {
+            if covered.contains(seed) {
+                continue;
+            }
+            match metadata.schema_dependencies(seed, DependencyKind::SchemaRef) {
+                Some(dependencies) => depends_on.extend(dependencies),
+                None => status = DependencyStatus::Unknown,
+            }
+        }
+        // No seed analysis recorded (legacy payload) or an explicitly
+        // incomplete one means the referenced DTO set is not knowable, even
+        // when some seeds were found (review M1).
+        if metadata.schema_seed_unknown != Some(false) {
+            status = DependencyStatus::Unknown;
+        }
+    }
+
+    if let Some(target) = &element.ref_target {
+        let name = target
+            .rsplit('/')
+            .next()
+            .and_then(|token| unescape_token(token).ok())
+            .unwrap_or_default();
+        match metadata.schema_dependencies(&name, DependencyKind::SchemaRef) {
+            Some(dependencies) => depends_on.extend(dependencies),
+            None => match metadata.nearby_schema_spans.get(&name) {
+                Some(citation) => {
+                    depends_on.insert(Dependency::from_citation(
+                        DependencyKind::SchemaRef,
+                        Some(name),
+                        citation,
+                    ));
+                }
+                None => status = DependencyStatus::Unknown,
+            },
+        }
+    }
+
+    // Every other route element (parameter, header, inline field, security)
+    // has no per-element metadata mapping: its set is unknown unless we could
+    // prove it has no external type dependencies.
+    if !carries_context
+        && element.ref_target.is_none()
+        && element.kind != Some(ElementKind::Security)
+    {
+        status = DependencyStatus::Unknown;
+    }
+
+    DerivedDependencies {
+        status,
+        depends_on: depends_on.into_iter().collect(),
+    }
+}
+
+/// Best-effort handler name from its declaration snippet (`async fn NAME(`).
+fn handler_helper_name(snippet: &str) -> Option<String> {
+    let rest = snippet.split_once("fn ").map(|(_, rest)| rest)?;
+    let name: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Identifier anchor for a pointer-derived element: the last reference token,
@@ -6414,6 +6892,77 @@ impl ReverifyContext {
     }
 }
 
+/// Outcome of re-checking one kept record's declared dependency set.
+struct DependencyReverify {
+    /// Dependencies with any relocation applied.
+    dependencies: Vec<Dependency>,
+    /// Whether at least one dependency moved.
+    relocated: bool,
+    /// First dependency that no longer verifies, with its reason and the
+    /// current source text at the recorded range.
+    stale: Option<(Dependency, DependencyStaleReason, Option<String>)>,
+}
+
+/// Re-verify every dependency recorded on `record` against the working tree.
+///
+/// Unchanged dependencies are kept, a uniquely relocated declaration updates
+/// its span, and the first stale dependency (changed, removed, ambiguous, or
+/// file missing) stops the check and marks the owning element stale with
+/// [`REASON_DEPENDENCY_STALE`].
+fn reverify_record_dependencies(
+    reader: &CitationReader,
+    record: &KeptElementRecord,
+) -> DependencyReverify {
+    let mut dependencies = record.depends_on.clone();
+    let mut relocated = false;
+    for dependency in &mut dependencies {
+        match reader.verify_dependency(dependency) {
+            DependencyOutcome::Unchanged => {}
+            DependencyOutcome::Relocated(moved) => {
+                *dependency = moved;
+                relocated = true;
+            }
+            DependencyOutcome::Stale { reason, current } => {
+                let stale = dependency.clone();
+                return DependencyReverify {
+                    dependencies,
+                    relocated,
+                    stale: Some((stale, reason, current)),
+                };
+            }
+        }
+    }
+    DependencyReverify {
+        dependencies,
+        relocated,
+        stale: None,
+    }
+}
+
+/// Stale record for an element whose own citation verifies but whose declared
+/// dependency no longer does (issue #103).
+fn dependency_stale_citation(
+    task_id: &str,
+    target_key: &str,
+    record: &KeptElementRecord,
+    dependency: &Dependency,
+    reason: DependencyStaleReason,
+    current: Option<String>,
+) -> StaleCitation {
+    StaleCitation {
+        task_id: task_id.to_owned(),
+        target_key: target_key.to_owned(),
+        pointer: record.pointer.clone(),
+        element_kind: record.element_kind.clone(),
+        drop_reason: REASON_DEPENDENCY_STALE.to_owned(),
+        citation: dependency.citation(),
+        old_snippet: dependency.snippet.as_deref().map(sanitize_excerpt),
+        new_snippet: current.map(|text| sanitize_excerpt(&text)),
+        dependency: Some(dependency.clone()),
+        dependency_reason: Some(reason.as_str().to_owned()),
+    }
+}
+
 /// Re-verify stored rows using a caller-supplied task lookup and a
 /// precomputed [`ReverifyContext`]. Used by both the read-only `verify` path
 /// and the `assemble` snapshot path outside the write transaction.
@@ -6421,6 +6970,7 @@ fn reverify_rows(
     rows: Vec<VerifiedFragment>,
     get_task: &mut dyn FnMut(&str) -> Result<Option<Task>, StoreError>,
     context: &ReverifyContext,
+    schema_index: &[SchemaIndexEntry],
 ) -> Result<ReverifyReport, AppError> {
     let reader = &context.reader;
     let rules = context.rules.rules();
@@ -6445,13 +6995,27 @@ fn reverify_rows(
         // Rows with no recorded verification commit (for example legacy rows
         // migrated from schema v2) are verified in full rather than guessing
         // from `meta.git_commit`.
+        // A row is only skippable when every file its claims rest on is
+        // unchanged: the cited spans *and* the declared dependencies
+        // (issue #103), so a changed type definition or handler cannot hide
+        // behind an untouched citation.
         let base = row.verified_commit.clone();
-        let cited_files: BTreeSet<String> = evidence
-            .kept
-            .iter()
-            .filter_map(|kept| kept.citation.as_ref().map(|citation| citation.file.clone()))
-            .collect();
-        let untouched = if base.is_empty() || cited_files.is_empty() {
+        let mut cited_files: BTreeSet<String> = BTreeSet::new();
+        for kept in &evidence.kept {
+            if let Some(citation) = &kept.citation {
+                cited_files.insert(citation.file.clone());
+            }
+            for dependency in &kept.depends_on {
+                cited_files.insert(dependency.file.clone());
+            }
+        }
+        // A row with unknown-and-empty dependency sets is never skipped: the
+        // verified schema index may have changed without touching its cited
+        // files, and the re-derivation below must get a chance to run.
+        let has_unknown_dependencies = evidence.kept.iter().any(|record| {
+            record.depends_on.is_empty() && record.dependency_state() == DependencyStatus::Unknown
+        });
+        let untouched = if base.is_empty() || cited_files.is_empty() || has_unknown_dependencies {
             false
         } else {
             match context
@@ -6484,23 +7048,49 @@ fn reverify_rows(
             DraftFragment::Schema(schema) => Some(schema.source_kind),
             DraftFragment::Route(_) => None,
         };
-        let metadata = match get_task(&row.task_id)? {
-            Some(task) => task
-                .payload_json
+        let task_payload = get_task(&row.task_id)?.and_then(|task| {
+            task.payload_json
                 .as_deref()
                 .and_then(|raw| TaskPayload::from_json(raw).ok())
-                .and_then(|payload| match payload {
-                    TaskPayload::Schema(schema) => Some(schema.source_spans.property_metadata),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-            None => BTreeMap::new(),
-        };
+        });
+        let metadata = task_payload
+            .as_ref()
+            .and_then(|payload| match payload {
+                TaskPayload::Schema(schema) => Some(schema.source_spans.property_metadata.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
         let mut by_pointer: BTreeMap<String, ProposedElement> =
             build_proposed_elements(&fragment, source_kind, &metadata)
                 .into_iter()
                 .map(|proposal| (proposed_pointer(&proposal).to_owned(), proposal))
                 .collect();
+        // A dependency set that was unknown and empty at submit time (metadata
+        // missing then, or a record written before dependency tracking) is
+        // re-derived here now that the verified index is available. Only
+        // empty sets are replaced: a partially known set is kept for its
+        // recorded evidence (review L8).
+        let mut rederived = false;
+        if evidence.kept.iter().any(|record| {
+            record.depends_on.is_empty() && record.dependency_state() == DependencyStatus::Unknown
+        }) {
+            let derived = derive_dependencies(&fragment, task_payload.as_ref(), schema_index);
+            for record in &mut evidence.kept {
+                if !record.depends_on.is_empty()
+                    || record.dependency_state() != DependencyStatus::Unknown
+                {
+                    continue;
+                }
+                let Some(derived) = derived.get(&record.pointer) else {
+                    continue;
+                };
+                if derived.status == DependencyStatus::Known {
+                    record.depends_on = derived.depends_on.clone();
+                    record.dependency_status = Some(DependencyStatus::Known);
+                    rederived = true;
+                }
+            }
+        }
         let original_kept = evidence.kept.clone();
         let original_count = original_kept.len();
         let mut kept_slots: Vec<Option<KeptElementRecord>> = vec![None; original_count];
@@ -6531,6 +7121,8 @@ fn reverify_rows(
                     citation: None,
                     old_snippet: None,
                     new_snippet: None,
+                    dependency: None,
+                    dependency_reason: None,
                 });
                 continue;
             };
@@ -6546,7 +7138,23 @@ fn reverify_rows(
             });
             let check = check_proposed_citation(reader, &rules, &proposal, &citation);
             if check.passed() {
-                kept_slots[index] = Some(record.clone());
+                let dependencies = reverify_record_dependencies(reader, record);
+                if let Some((dependency, reason, current)) = dependencies.stale {
+                    stale_slots[index] = Some(dependency_stale_citation(
+                        &row.task_id,
+                        &row.target_key,
+                        record,
+                        &dependency,
+                        reason,
+                        current,
+                    ));
+                    continue;
+                }
+                let mut updated = record.clone();
+                if dependencies.relocated {
+                    updated.depends_on = dependencies.dependencies;
+                }
+                kept_slots[index] = Some(updated);
                 structural_surviving.insert(record.pointer.clone());
                 continue;
             }
@@ -6573,8 +7181,23 @@ fn reverify_rows(
                 None
             };
             if let Some(new_citation) = relocated {
+                let dependencies = reverify_record_dependencies(reader, record);
+                if let Some((dependency, reason, current)) = dependencies.stale {
+                    stale_slots[index] = Some(dependency_stale_citation(
+                        &row.task_id,
+                        &row.target_key,
+                        record,
+                        &dependency,
+                        reason,
+                        current,
+                    ));
+                    continue;
+                }
                 let mut updated = record.clone();
                 updated.citation = Some(new_citation.clone());
+                if dependencies.relocated {
+                    updated.depends_on = dependencies.dependencies;
+                }
                 relocated_count += 1;
                 let previous_evidence = updated.evidence.clone();
                 if previous_evidence.starts_with("observed:") {
@@ -6604,6 +7227,8 @@ fn reverify_rows(
                     new_snippet: reader
                         .source_span_text(&citation)
                         .map(|text| sanitize_excerpt(&text)),
+                    dependency: None,
+                    dependency_reason: None,
                 });
             }
         }
@@ -6624,13 +7249,15 @@ fn reverify_rows(
                     citation: record.citation.clone(),
                     old_snippet: None,
                     new_snippet: None,
+                    dependency: None,
+                    dependency_reason: None,
                 });
             }
         }
         let stale: Vec<StaleCitation> = stale_slots.into_iter().flatten().collect();
         let new_kept: Vec<KeptElementRecord> = kept_slots.into_iter().flatten().collect();
-        let changed = new_kept != evidence.kept;
-        if changed {
+        let changed = rederived || new_kept != evidence.kept;
+        if new_kept != evidence.kept {
             evidence.kept = new_kept;
         }
         verify.checked_elements += original_count;
@@ -6661,8 +7288,14 @@ fn reverify_rows(
 /// Re-verify every stored row against the working tree (read-only snapshot).
 fn reverify_stored_rows(store: &Store, repo_root: &Path) -> Result<ReverifyReport, AppError> {
     let rows = store.list_verified_fragments()?;
+    let schema_index = schema_index_from_verified_fragments(&rows);
     let context = ReverifyContext::new(repo_root, &rows)?;
-    reverify_rows(rows, &mut |task_id| store.get_task(task_id), &context)
+    reverify_rows(
+        rows,
+        &mut |task_id| store.get_task(task_id),
+        &context,
+        &schema_index,
+    )
 }
 
 /// Snapshot of the stored rows and workspace metadata that an assembly pass
@@ -6684,11 +7317,13 @@ struct AssemblyPlan {
 fn plan_assembly(store: &Store, repo_root: &Path) -> Result<AssemblyPlan, AppError> {
     let rows = store.list_verified_fragments()?;
     let meta = store.get_meta()?;
+    let schema_index = schema_index_from_verified_fragments(&rows);
     let context = ReverifyContext::new(repo_root, &rows)?;
     let report = reverify_rows(
         rows.clone(),
         &mut |task_id| store.get_task(task_id),
         &context,
+        &schema_index,
     )?;
     Ok(AssemblyPlan {
         snapshot_rows: rows,
@@ -6795,6 +7430,7 @@ fn apply_verification_mutations_tx(
             payload.element_kind = Some(stale.element_kind.clone());
             payload.expected = stale.old_snippet.clone();
             payload.observed = stale.new_snippet.clone();
+            payload.dependency_reason = stale.dependency_reason.clone();
             payload.canonical_task_id = Some(outcome.row.task_id.clone());
             payload.canonical_kind =
                 outcome
@@ -7758,6 +8394,7 @@ fn collect_effective_fragments(report: &ReverifyReport) -> Result<EffectiveFragm
                 pointer: kept.pointer.clone(),
                 evidence: evidence_grade,
                 citation: kept.citation.clone(),
+                depends_on: kept.depends_on.clone(),
             });
         }
         if let Some(pruned) =
@@ -9374,6 +10011,12 @@ fn row_citation_files(
         if let Some(citation) = &kept.citation {
             files.insert(citation.file.clone());
         }
+        // A changed dependency file must put the owning fragment in the
+        // refresh affected set even when its cited spans are untouched
+        // (issue #103).
+        for dependency in &kept.depends_on {
+            files.insert(dependency.file.clone());
+        }
     }
     for drop in drops.iter().filter(|drop| drop.task_id == row.task_id) {
         if let Ok(Some(citation)) = serde_json::from_str::<Option<Citation>>(&drop.citation_json) {
@@ -9702,11 +10345,13 @@ fn plan_refresh(
     }
 
     // -- Re-verify only the affected rows (relocation included) ------------
+    let schema_index = schema_index_from_verified_fragments(&snapshot_rows);
     let context = ReverifyContext::new(&inputs.repo_root, &affected_rows)?;
     let report = reverify_rows(
         affected_rows,
         &mut |task_id| store.get_task(task_id),
         &context,
+        &schema_index,
     )?;
     let mut requeued_ids: BTreeSet<String> =
         report.verify.requeue_task_ids.iter().cloned().collect();
@@ -11250,6 +11895,8 @@ class ApiStatusView(HomeAssistantView):
                     element_kind: "requestField".to_owned(),
                     evidence: "static".to_owned(),
                     citation: None,
+                    depends_on: Vec::new(),
+                    dependency_status: None,
                 })
                 .collect(),
         })
@@ -14809,6 +15456,52 @@ async fn get_runs() -> Json<RunSummary> {
     }
 
     #[test]
+    fn dependency_derivation_treats_explicitly_incomplete_seed_analysis_as_unknown() {
+        let route = t43_minimal_route(
+            cite_t43("src/server.rs", "        .route(\"/api/runs\""),
+            cite_t43("src/server.rs", "Json(summary)"),
+        );
+        let index = schema_index();
+        let payload = TaskPayload::Route(RouteTaskPayload {
+            task_id: route.task_id.clone(),
+            method: route.method,
+            path: route.path.clone(),
+            transport: route.transport,
+            discovery_source: DiscoverySource::AdapterStatic,
+            source_spans: TaskSourceSpans::for_route(
+                route.operation_citation.clone(),
+                Some(route.handler_citation.clone()),
+                BTreeMap::new(),
+            ),
+            schema_index: index.clone(),
+            security: None,
+            view_name: None,
+            path_constraints: BTreeMap::new(),
+            schema_seeds: vec!["RunSummary".to_owned()],
+            schema_seed_unknown: Some(true),
+            excluded_reason: None,
+        });
+        let derived = derive_dependencies(
+            &DraftFragment::Route(Box::new(route)),
+            Some(&payload),
+            &index,
+        );
+        let operation = derived
+            .get(&route_pointer("GET", "/api/runs"))
+            .expect("operation dependencies");
+        // An explicitly incomplete seed analysis is unknown even though one
+        // seed was found (review M1); the found seed is still recorded.
+        assert_eq!(operation.status, DependencyStatus::Unknown);
+        assert!(
+            operation
+                .depends_on
+                .iter()
+                .any(|dependency| dependency.name.as_deref() == Some("RunSummary")),
+            "{operation:?}"
+        );
+    }
+
+    #[test]
     fn submit_rejects_schema_source_kind_mismatch_without_mutating() {
         let (_dir, repo) = t43_axum_repo();
         let mut app = App::init(&repo).expect("init workspace");
@@ -17171,6 +17864,8 @@ mod probe_tests {
             element_kind: kind.as_str().to_owned(),
             evidence: evidence.as_str(),
             citation: Some(citation()),
+            depends_on: Vec::new(),
+            dependency_status: None,
         }
     }
 
@@ -18812,6 +19507,8 @@ mod path_template_tests {
             element_kind: ElementKind::Operation.as_str().to_owned(),
             evidence: Evidence::Cited.as_str(),
             citation: Some(citation()),
+            depends_on: Vec::new(),
+            dependency_status: None,
         }];
         let evidence = FragmentEvidence {
             task_id: route.task_id.clone(),

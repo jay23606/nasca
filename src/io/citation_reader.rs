@@ -54,6 +54,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::core::citation::{CitationFacts, DropReason, SourceKind, VerifyResult, verify_element};
+use crate::core::dependency::Dependency;
 use crate::core::evidence::{ElementKind, Evidence};
 use crate::core::fragment::{description_allowed, is_valid_route_path};
 use crate::core::path_template::normalize_path_template;
@@ -3121,6 +3122,47 @@ impl CitationCheck {
     }
 }
 
+/// Why a declared dependency no longer verifies (issue #103).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DependencyStaleReason {
+    /// The dependency file is missing, unreadable, or escapes the repository.
+    FileMissing,
+    /// The recorded range is malformed or outside the file.
+    RangeInvalid,
+    /// The recorded declaration text changed or disappeared.
+    ContentMismatch,
+}
+
+impl DependencyStaleReason {
+    /// Stable spelling used in stale/requeue reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FileMissing => "fileMissing",
+            Self::RangeInvalid => "rangeInvalid",
+            Self::ContentMismatch => "contentMismatch",
+        }
+    }
+}
+
+/// Outcome of re-verifying one declared dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencyOutcome {
+    /// The recorded file/span still holds the recorded content.
+    Unchanged,
+    /// The exact recorded content moved within the same file: the dependency
+    /// with its updated span.
+    Relocated(Dependency),
+    /// The dependency changed, disappeared, moved ambiguously, or its file is
+    /// gone. `current` is the source text at the recorded range when readable.
+    Stale {
+        /// Why the dependency is stale.
+        reason: DependencyStaleReason,
+        /// Current text at the recorded range, when available.
+        current: Option<String>,
+    },
+}
+
 /// One cited file loaded once per reader and reused across citation checks.
 #[derive(Debug)]
 struct CachedSource {
@@ -3476,6 +3518,123 @@ impl CitationReader {
                 snippet: citation.snippet.clone(),
             })
             .collect()
+    }
+
+    /// Re-verify one declared dependency span against the working tree
+    /// (issue #103).
+    ///
+    /// The dependency is the source outside an element's own citation that its
+    /// claim relies on (a type definition, helper, serialized-field `impl`,
+    /// `$ref` target, or module declaration). Rules:
+    ///
+    /// - the file must be confined to the repository and readable
+    ///   ([`DependencyOutcome::Stale`] with
+    ///   [`DependencyStaleReason::FileMissing`] otherwise);
+    /// - a recorded range must be positive and ordered
+    ///   ([`DependencyStaleReason::RangeInvalid`]);
+    /// - when a snippet was recorded, the source at the range must still equal
+    ///   it. If it no longer does but the exact snippet occurs exactly once
+    ///   elsewhere in the same file, the dependency is
+    ///   [`DependencyOutcome::Relocated`] to the new range (mirroring citation
+    ///   relocation); zero or several occurrences are stale
+    ///   ([`DependencyStaleReason::ContentMismatch`]) rather than guessed;
+    /// - a file-only dependency is unchanged as long as the file exists.
+    ///
+    /// Unlike a model citation, a dependency has no span cap: adapter-recorded
+    /// declarations (a whole struct, a module block) may legitimately be
+    /// longer than the anti-gaming citation cap.
+    #[must_use]
+    pub fn verify_dependency(&self, dependency: &Dependency) -> DependencyOutcome {
+        if !dependency.is_valid() {
+            return DependencyOutcome::Stale {
+                reason: DependencyStaleReason::RangeInvalid,
+                current: None,
+            };
+        }
+        let Ok(cached) = self.load_source(&dependency.file) else {
+            return DependencyOutcome::Stale {
+                reason: DependencyStaleReason::FileMissing,
+                current: None,
+            };
+        };
+        let total = cached.normalized.len();
+        let Some((start, end)) = dependency.span() else {
+            // File-only dependency: existence is all that can be checked.
+            return DependencyOutcome::Unchanged;
+        };
+        let start_index = start as usize - 1;
+        let current = if start_index < total {
+            let bounded_end = (end as usize).min(total).max(start as usize);
+            Some(
+                cached.normalized[start_index..bounded_end]
+                    .iter()
+                    .map(|line| String::from_utf8_lossy(line))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        } else {
+            None
+        };
+        // A recorded range that extends past the end of the file is invalid,
+        // whether or not a snippet was stored (review L3).
+        if end as usize > total {
+            return DependencyOutcome::Stale {
+                reason: DependencyStaleReason::RangeInvalid,
+                current,
+            };
+        }
+        let Some(snippet) = dependency.snippet.as_deref() else {
+            return if current.is_some() {
+                DependencyOutcome::Unchanged
+            } else {
+                DependencyOutcome::Stale {
+                    reason: DependencyStaleReason::RangeInvalid,
+                    current: None,
+                }
+            };
+        };
+        let snippet_lines = normalized_lines(snippet.as_bytes());
+        if snippet_lines.is_empty() {
+            return DependencyOutcome::Stale {
+                reason: DependencyStaleReason::RangeInvalid,
+                current,
+            };
+        }
+        if current.as_deref().is_some_and(|text| {
+            normalized_lines(text.as_bytes())
+                .iter()
+                .eq(snippet_lines.iter())
+        }) {
+            return DependencyOutcome::Unchanged;
+        }
+        let file_lines: Vec<&[u8]> = cached.normalized.iter().map(Vec::as_slice).collect();
+        let span_lines = snippet_lines.len();
+        if span_lines > file_lines.len() {
+            return DependencyOutcome::Stale {
+                reason: DependencyStaleReason::ContentMismatch,
+                current,
+            };
+        }
+        let mut starts: Vec<u32> = (0..=file_lines.len() - span_lines)
+            .filter(|at| file_lines[*at..*at + span_lines] == snippet_lines[..])
+            .map(|at| u32::try_from(at + 1).unwrap_or(u32::MAX))
+            .collect();
+        match starts.len() {
+            1 => {
+                let new_start = starts.pop().unwrap_or(start);
+                let mut relocated = dependency.clone();
+                relocated.start_line = Some(new_start);
+                relocated.end_line =
+                    Some(new_start.saturating_add(u32::try_from(span_lines - 1).unwrap_or(0)));
+                DependencyOutcome::Relocated(relocated)
+            }
+            // Zero occurrences: the declaration changed or disappeared. Several:
+            // ambiguous, so fail closed instead of guessing which one is ours.
+            _ => DependencyOutcome::Stale {
+                reason: DependencyStaleReason::ContentMismatch,
+                current,
+            },
+        }
     }
 
     /// Current normalized source text occupying the citation's original line
@@ -8463,6 +8622,148 @@ status = f\"{d[\"404\"]}\"
             result.drop_record().map(|d| d.drop_reason),
             Some(DropReason::AnchorMismatch)
         );
+    }
+
+    #[test]
+    fn verify_dependency_unchanged_relocated_and_stale() {
+        use crate::core::dependency::{Dependency, DependencyKind};
+
+        let source = "fn helper() {\n    let x = 1;\n}\n\nfn handler() {\n    helper();\n}\n";
+        let (dir, reader) = repo_with_file("src/lib.rs", source);
+        let dependency = Dependency {
+            file: "src/lib.rs".to_owned(),
+            start_line: Some(1),
+            end_line: Some(3),
+            kind: DependencyKind::Helper,
+            name: Some("helper".to_owned()),
+            snippet: Some("fn helper() {\n    let x = 1;\n}".to_owned()),
+        };
+        assert_eq!(
+            reader.verify_dependency(&dependency),
+            DependencyOutcome::Unchanged
+        );
+
+        // Moving the declaration down relocates instead of going stale.
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            format!("// inserted\n// inserted\n{source}"),
+        )
+        .expect("rewrite fixture");
+        reader.clear_cache();
+        let relocated = reader.verify_dependency(&dependency);
+        let DependencyOutcome::Relocated(moved) = relocated else {
+            panic!("expected relocation, got {relocated:?}");
+        };
+        assert_eq!(moved.span(), Some((3, 5)));
+        assert_eq!(moved.snippet, dependency.snippet);
+        assert_eq!(moved.kind, DependencyKind::Helper);
+
+        // Changing the declaration content is stale, not a relocation.
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "fn helper() {\n    let x = 2;\n}\n",
+        )
+        .expect("rewrite fixture");
+        reader.clear_cache();
+        assert!(matches!(
+            reader.verify_dependency(&dependency),
+            DependencyOutcome::Stale {
+                reason: DependencyStaleReason::ContentMismatch,
+                ..
+            }
+        ));
+
+        // A duplicated snippet is ambiguous and fails closed: the recorded
+        // span no longer matches, and two other positions do.
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            format!("// shifted\n{source}{source}"),
+        )
+        .expect("rewrite fixture");
+        reader.clear_cache();
+        assert!(matches!(
+            reader.verify_dependency(&dependency),
+            DependencyOutcome::Stale {
+                reason: DependencyStaleReason::ContentMismatch,
+                ..
+            }
+        ));
+
+        // A missing file is reported as file-missing.
+        fs::remove_file(dir.path().join("src/lib.rs")).expect("remove fixture");
+        reader.clear_cache();
+        assert!(matches!(
+            reader.verify_dependency(&dependency),
+            DependencyOutcome::Stale {
+                reason: DependencyStaleReason::FileMissing,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn verify_dependency_file_only_and_invalid_ranges() {
+        use crate::core::dependency::{Dependency, DependencyKind};
+
+        let (_dir, reader) = repo_with_file("src/router.rs", "Router::new()\n");
+        let file_only = Dependency::file_only(
+            "src/router.rs",
+            DependencyKind::Module,
+            Some("router".to_owned()),
+        );
+        assert_eq!(
+            reader.verify_dependency(&file_only),
+            DependencyOutcome::Unchanged
+        );
+
+        let mut invalid = file_only.clone();
+        invalid.start_line = Some(4);
+        invalid.end_line = Some(2);
+        assert!(matches!(
+            reader.verify_dependency(&invalid),
+            DependencyOutcome::Stale {
+                reason: DependencyStaleReason::RangeInvalid,
+                ..
+            }
+        ));
+
+        // A span beyond the file is range-invalid when no snippet is recorded.
+        let mut beyond = file_only.clone();
+        beyond.start_line = Some(9);
+        beyond.end_line = Some(9);
+        assert!(matches!(
+            reader.verify_dependency(&beyond),
+            DependencyOutcome::Stale {
+                reason: DependencyStaleReason::RangeInvalid,
+                ..
+            }
+        ));
+
+        // An end_line beyond EOF is range-invalid even when the stored snippet
+        // still matches the in-file prefix (review L3).
+        let mut overrun = Dependency {
+            file: "src/router.rs".to_owned(),
+            start_line: Some(1),
+            end_line: Some(4),
+            kind: DependencyKind::Module,
+            name: None,
+            snippet: Some("Router::new()".to_owned()),
+        };
+        assert!(matches!(
+            reader.verify_dependency(&overrun),
+            DependencyOutcome::Stale {
+                reason: DependencyStaleReason::RangeInvalid,
+                ..
+            }
+        ));
+        overrun.snippet = None;
+        assert!(matches!(
+            reader.verify_dependency(&overrun),
+            DependencyOutcome::Stale {
+                reason: DependencyStaleReason::RangeInvalid,
+                ..
+            }
+        ));
     }
 
     #[test]

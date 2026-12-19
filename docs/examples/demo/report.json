@@ -42,6 +42,19 @@
     "inferred": 0,
     "observed": 4
   },
+  "dependencies": {
+    "elements": 14,
+    "with_dependencies": 5,
+    "without_dependencies": 7,
+    "unknown": 2,
+    "partial": 0,
+    "total": 31,
+    "by_kind": {
+      "helper": 2,
+      "schema_ref": 8,
+      "type_definition": 21
+    }
+  },
   "hygiene": {
     "requeue_tasks": 0,
     "pending": 0,
@@ -376,13 +389,13 @@
     "entries": [
       {
         "id": 1,
-        "base_url": "http://127.0.0.1:46369",
-        "started_at": "2026-12-19T03:19:45Z",
-        "finished_at": "2026-12-19T03:19:45Z",
+        "base_url": "http://127.0.0.1:42891",
+        "started_at": "2026-12-19T11:05:01Z",
+        "finished_at": "2026-12-19T11:05:01Z",
         "summary": {
           "all_statuses_matched": true,
           "auth_configured": false,
-          "base_url": "http://127.0.0.1:46369",
+          "base_url": "http://127.0.0.1:42891",
           "has_errors": false,
           "steps": [
             {

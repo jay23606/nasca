@@ -52,7 +52,7 @@
 //! ```json
 //! {
 //!   "openapi": "3.1.0",
-//!   "format_version": "1.0",
+//!   "format_version": "1.1",
 //!   "$schema": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
 //!   "elements": {
 //!     "/components/schemas/RunSummary": {
@@ -61,7 +61,16 @@
 //!         "file": "sim/src/domain.rs",
 //!         "start_line": 120,
 //!         "end_line": 132
-//!       }
+//!       },
+//!       "depends_on": [
+//!         {
+//!           "file": "sim/src/domain.rs",
+//!           "start_line": 98,
+//!           "end_line": 101,
+//!           "kind": "type_definition",
+//!           "name": "RunId"
+//!         }
+//!       ]
 //!     }
 //!   }
 //! }
@@ -73,7 +82,7 @@
 //! ```json
 //! {
 //!   "openapi": "3.1.0",
-//!   "format_version": "1.0",
+//!   "format_version": "1.1",
 //!   "$schema": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
 //!   "provenance": {
 //!     "commit": "<git-sha>",
@@ -173,6 +182,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::dependency::Dependency;
 use crate::core::discovery::{Method, Transport};
 use crate::core::evidence::{ElementKind, Evidence, is_admissible, merge_evidence};
 use crate::core::fragment::{
@@ -200,6 +210,9 @@ pub struct PointerEvidence {
     pub evidence: Evidence,
     /// Verified citation provenance, when the element carries one.
     pub citation: Option<Citation>,
+    /// Source dependencies beyond the citation that the claim relies on
+    /// (issue #103), sorted and deduplicated.
+    pub depends_on: Vec<Dependency>,
 }
 
 impl PointerEvidence {
@@ -210,6 +223,7 @@ impl PointerEvidence {
             pointer: pointer.into(),
             evidence,
             citation: None,
+            depends_on: Vec::new(),
         }
     }
 
@@ -217,6 +231,15 @@ impl PointerEvidence {
     #[must_use]
     pub fn with_citation(mut self, citation: Citation) -> Self {
         self.citation = Some(citation);
+        self
+    }
+
+    /// Attach the element's declared dependency set.
+    #[must_use]
+    pub fn with_dependencies(mut self, depends_on: impl IntoIterator<Item = Dependency>) -> Self {
+        self.depends_on = depends_on.into_iter().collect();
+        self.depends_on.sort();
+        self.depends_on.dedup();
         self
     }
 }
@@ -227,6 +250,7 @@ impl From<&VerifiedElement> for PointerEvidence {
             pointer: element.pointer.clone(),
             evidence: element.evidence,
             citation: element.citation.clone(),
+            depends_on: Vec::new(),
         }
     }
 }
@@ -752,12 +776,15 @@ struct VerifiedAggregate {
     grades: Vec<Evidence>,
     /// Minimum supplied citation across the entries.
     citation: Option<Citation>,
+    /// Union of supplied dependencies across the entries.
+    dependencies: BTreeSet<Dependency>,
 }
 
 #[derive(Debug, Clone)]
 struct RecordedEntry {
     evidence: Evidence,
     citation: Option<Citation>,
+    depends_on: Vec<Dependency>,
 }
 
 /// Deterministic HTTP reason phrase for a response status key, used as the
@@ -844,9 +871,13 @@ fn merge_pointer_evidence(evidence: &[PointerEvidence]) -> BTreeMap<String, Veri
             .or_insert_with(|| VerifiedAggregate {
                 grades: Vec::new(),
                 citation: None,
+                dependencies: BTreeSet::new(),
             });
         aggregate.grades.push(entry.evidence);
         aggregate.citation = min_citation(aggregate.citation.take(), entry.citation.clone());
+        aggregate
+            .dependencies
+            .extend(entry.depends_on.iter().cloned());
     }
     merged
 }
@@ -924,6 +955,7 @@ impl Emitter<'_> {
         }
         let mut evidence = default_evidence;
         let mut citation = default_citation.cloned();
+        let mut depends_on = Vec::new();
         if let Some(verified) = self.verified.get(pointer) {
             // Filter-first admissibility, mirroring `core::merge::assemble_spec`:
             // every supplied entry is checked individually before any merging,
@@ -944,14 +976,21 @@ impl Emitter<'_> {
             if let Some(verified_citation) = &verified.citation {
                 citation = Some(verified_citation.clone());
             }
+            depends_on = verified.dependencies.iter().cloned().collect();
         }
         if self.entries.contains_key(pointer) {
             return Err(EmitError::DuplicatePointer {
                 pointer: pointer.to_owned(),
             });
         }
-        self.entries
-            .insert(pointer.to_owned(), RecordedEntry { evidence, citation });
+        self.entries.insert(
+            pointer.to_owned(),
+            RecordedEntry {
+                evidence,
+                citation,
+                depends_on,
+            },
+        );
         Ok(())
     }
 
@@ -984,6 +1023,9 @@ impl Emitter<'_> {
         if let Some(citation) = &own.citation {
             extension.push(("citation".to_owned(), citation_yaml(citation)));
         }
+        if !own.depends_on.is_empty() {
+            extension.push(("depends_on".to_owned(), dependencies_yaml(&own.depends_on)));
+        }
         let mut child_entries = Vec::new();
         for (key, child_pointer) in children {
             if let Some(child) = self.entries.get(child_pointer) {
@@ -991,6 +1033,12 @@ impl Emitter<'_> {
                     vec![("evidence".to_owned(), Yaml::Str(child.evidence.as_str()))];
                 if let Some(citation) = &child.citation {
                     child_entry.push(("citation".to_owned(), citation_yaml(citation)));
+                }
+                if !child.depends_on.is_empty() {
+                    child_entry.push((
+                        "depends_on".to_owned(),
+                        dependencies_yaml(&child.depends_on),
+                    ));
                 }
                 child_entries.push(((*key).to_owned(), Yaml::Map(child_entry)));
             }
@@ -1657,6 +1705,30 @@ fn citation_yaml(citation: &Citation) -> Yaml {
     ])
 }
 
+/// YAML mapping for one declared dependency, matching `$defs.dependency` in
+/// the published evidence schema (optional fields omitted).
+fn dependency_yaml(dependency: &Dependency) -> Yaml {
+    let mut fields = vec![
+        ("file".to_owned(), Yaml::Str(dependency.file.clone())),
+        (
+            "kind".to_owned(),
+            Yaml::Str(dependency.kind.as_str().to_owned()),
+        ),
+    ];
+    if let Some((start, end)) = dependency.span() {
+        fields.push(("start_line".to_owned(), Yaml::Int(i64::from(start))));
+        fields.push(("end_line".to_owned(), Yaml::Int(i64::from(end))));
+    }
+    if let Some(name) = &dependency.name {
+        fields.push(("name".to_owned(), Yaml::Str(name.clone())));
+    }
+    Yaml::Map(fields)
+}
+
+fn dependencies_yaml(dependencies: &[Dependency]) -> Yaml {
+    Yaml::Seq(dependencies.iter().map(dependency_yaml).collect())
+}
+
 // ---------------------------------------------------------------------------
 // evidence.json
 // ---------------------------------------------------------------------------
@@ -1668,7 +1740,7 @@ fn citation_yaml(citation: &Citation) -> Yaml {
 /// accept any `1.x` document, check the major version, and ignore fields they
 /// do not understand. The matching JSON Schema is
 /// `schemas/evidence-v1.schema.json`, served at [`EVIDENCE_SCHEMA_URL`].
-pub const EVIDENCE_FORMAT_VERSION: &str = "1.0";
+pub const EVIDENCE_FORMAT_VERSION: &str = "1.1";
 
 /// Stable URL of the JSON Schema describing `evidence.json`.
 ///
@@ -1692,6 +1764,11 @@ struct SidecarElementJson {
     evidence: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     citation: Option<SidecarCitationJson>,
+    /// Declared dependencies beyond the citation (issue #103). Snippets are
+    /// omitted like citation snippets: the sidecar records `file:line`
+    /// provenance only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<Dependency>,
 }
 
 #[derive(Serialize)]
@@ -1720,6 +1797,18 @@ fn validate_sidecar_entry(pointer: &str, entry: &RecordedEntry) -> Result<(), Em
         return Err(invalid(
             "observed evidence count must be at least 1".to_owned(),
         ));
+    }
+    for dependency in &entry.depends_on {
+        if dependency.file.is_empty() {
+            return Err(invalid("dependency file must not be empty".to_owned()));
+        }
+        if let Some((start, end)) = dependency.span()
+            && (start < 1 || end < start)
+        {
+            return Err(invalid(format!(
+                "dependency range {start}-{end} is invalid"
+            )));
+        }
     }
     if let Some(citation) = &entry.citation {
         if citation.file.is_empty() {
@@ -1769,6 +1858,15 @@ fn render_evidence_json(
                     start_line: citation.start_line,
                     end_line: citation.end_line,
                 }),
+                depends_on: entry
+                    .depends_on
+                    .iter()
+                    .map(|dependency| {
+                        let mut dependency = dependency.clone();
+                        dependency.snippet = None;
+                        dependency
+                    })
+                    .collect(),
             },
         );
     }
@@ -2381,7 +2479,7 @@ components:
 
         let expected_json = r#"{
   "openapi": "3.1.0",
-  "format_version": "1.0",
+  "format_version": "1.1",
   "$schema": "https://vimanam.dev/nasca/schemas/evidence-v1.schema.json",
   "elements": {
     "/components/schemas/CreateRunRequest": {
@@ -2645,15 +2743,18 @@ components:
         let output = emit(&EmitInput::new(&schemas, &[], &[])).expect("emit sidecar");
         let json: Value = serde_json::from_str(&output.evidence_json).expect("parse sidecar");
         assert_eq!(json["format_version"], EVIDENCE_FORMAT_VERSION);
-        assert_eq!(json["format_version"], "1.0");
+        assert_eq!(json["format_version"], "1.1");
         assert_eq!(json["$schema"], EVIDENCE_SCHEMA_URL);
         assert_eq!(json["openapi"], "3.1.0");
     }
 
     #[test]
     fn runtime_sanity_rejects_invalid_sidecar_entries() {
-        let entry =
-            |evidence: Evidence, citation: Option<Citation>| RecordedEntry { evidence, citation };
+        let entry = |evidence: Evidence, citation: Option<Citation>| RecordedEntry {
+            evidence,
+            citation,
+            depends_on: Vec::new(),
+        };
         let render = |pointer: &str, entry: RecordedEntry| {
             render_evidence_json(&BTreeMap::from([(pointer.to_owned(), entry)]), None)
         };
@@ -2706,6 +2807,34 @@ components:
                     Some(citation("src/server.rs", 9, 4, "line"))
                 )
             ),
+            Err(EmitError::InvalidSidecarEntry { .. })
+        ));
+
+        // Dependency entries are sanity-checked too.
+        let with_dependency = |dependency: Dependency| RecordedEntry {
+            evidence: Evidence::Cited,
+            citation: None,
+            depends_on: vec![dependency],
+        };
+        let valid_dependency = Dependency {
+            file: "src/ids.rs".to_owned(),
+            start_line: Some(1),
+            end_line: Some(3),
+            kind: crate::core::dependency::DependencyKind::TypeDefinition,
+            name: Some("RunId".to_owned()),
+            snippet: None,
+        };
+        assert!(render("/paths/GET ~1x", with_dependency(valid_dependency.clone())).is_ok());
+        let mut empty_file = valid_dependency.clone();
+        empty_file.file = String::new();
+        assert!(matches!(
+            render("/paths/GET ~1x", with_dependency(empty_file)),
+            Err(EmitError::InvalidSidecarEntry { .. })
+        ));
+        let mut inverted = valid_dependency;
+        inverted.end_line = Some(0);
+        assert!(matches!(
+            render("/paths/GET ~1x", with_dependency(inverted)),
             Err(EmitError::InvalidSidecarEntry { .. })
         ));
     }

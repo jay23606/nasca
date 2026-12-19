@@ -471,6 +471,8 @@ fn seed_verified_route(
         element_kind: ElementKind::Operation.as_str().to_owned(),
         evidence: Evidence::Cited.as_str(),
         citation: Some(operation_citation),
+        depends_on: Vec::new(),
+        dependency_status: None,
     }];
     for (index, parameter) in route.parameters.iter().enumerate() {
         records.push(KeptElementRecord {
@@ -478,6 +480,8 @@ fn seed_verified_route(
             element_kind: ElementKind::Param.as_str().to_owned(),
             evidence: Evidence::Cited.as_str(),
             citation: Some(parameter.citation.clone()),
+            depends_on: Vec::new(),
+            dependency_status: None,
         });
     }
     records.push(KeptElementRecord {
@@ -485,6 +489,8 @@ fn seed_verified_route(
         element_kind: ElementKind::StatusCode.as_str().to_owned(),
         evidence: Evidence::Cited.as_str(),
         citation: Some(response_citation),
+        depends_on: Vec::new(),
+        dependency_status: None,
     });
     let draft = DraftFragment::Route(Box::new(route.clone()));
     let evidence = FragmentEvidence {

@@ -824,9 +824,12 @@ fn issue105_stale_schema_still_fans_out_after_discover() {
         strings(&summary, "tasks_requeued").contains(&"requeue:GET /api/runs".to_owned()),
         "{summary}"
     );
+    // Since issue #103 the route also declares the changed RunSummary field
+    // span as a dependency, so its own evidence is stale with the direct
+    // reason `dependencyStale`; the fan-out signal is the requeue itself.
     assert_eq!(
         requeue_reason(&repo, "requeue:GET /api/runs"),
-        "dependency_changed"
+        "dependencyStale"
     );
 }
 
