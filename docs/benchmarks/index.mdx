@@ -1,43 +1,289 @@
 ---
 title: "Benchmarks"
-description: "How the Nasca benchmarks are measured, the repository commits they ran against, what an observed element means, and links to the Kindread, Home Assistant, Express, Accuracy, and Adversarial draft reports."
+description: "Generated benchmark dashboard: measured results, repository and Nasca commits, run dates, contract completeness, known limitations, and a reproduce command for every benchmark."
 ---
 
-import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+import BenchmarkDashboard from '../../../components/BenchmarkDashboard.astro';
 
 Every number in the Nasca benchmarks comes from a recorded end-to-end run;
-nothing is estimated. Five reports are published so far:
+nothing is estimated. This overview is generated from the measured tables and
+summary lines of the reports below by
+`scripts/bench/generate-benchmark-index.mjs`; the site build runs that script
+with `--check` and fails if the reports and this page drift. Edit the reports,
+then regenerate:
 
-<CardGrid>
-  <LinkCard
-    title="Kindread (ai-ville)"
-    href="./kindread/"
-    description="Baseline measured pre-#86 (annotated): 25 of 28 route tasks covered, 156 schemas drafted, 6 citation-gate drops out of 1,976 proposed (0.30%), 257 elements upgraded by live probing, a structural-hygiene check, and a two-commit breaking-change drift comparison; post-#86 re-verified discovery reports 24 production route tasks and no test route by default."
-  />
-  <LinkCard
-    title="Home Assistant (scoped core REST)"
-    href="./home-assistant/"
-    description="12 of 12 scoped routes covered, 18 schemas drafted, 7 drops out of 185 proposed (3.78%), 4 elements upgraded by live probing, a hygiene check, and a downstream Vimanam skill tree."
-  />
-  <LinkCard
-    title="Express (demo-shop-api)"
-    href="./express/"
-    description="The Express TypeScript adapter on a public API: 9 schemas and 9 canonical routes discovered and drafted under resolved /products, /orders, and /health mounts, 0 drops out of 63 proposed elements, and 45 static plus 18 cited elements assembled."
-  />
-  <LinkCard
-    title="Accuracy (hand-written contracts)"
-    href="./accuracy/"
-    description="Assembled contracts scored against hand-written expected contracts on four fixtures: 16 of 16 operations, 21 of 21 response statuses, 10 of 11 schemas, 6 of 8 security requirements, 3 of 3 request bodies, and 77 of 79 evidence pointers; array wrappers, scalar bodies, parked error schemas, nullability, and framework-default auth are documented misses."
-  />
-  <LinkCard
-    title="Adversarial draft scorecard"
-    href="./bad-drafts/"
-    description="Deliberately bad drafts run through the real gate, submission, assembly, re-verification and probe reconciliation: 18 of 21 caught (13 by the citation gate, 4 by later stages, 1 prevented), 3 documented known misses, and 5 valid drafts kept - regenerated from the test run."
-  />
-</CardGrid>
+```sh
+node scripts/bench/generate-benchmark-index.mjs
+```
+
+<BenchmarkDashboard />
+
+## At a glance
+
+| Report | Repository under test | Run date | Nasca | Gate drops | Completeness | Headline |
+| --- | --- | --- | --- | --- | --- | --- |
+| [Kindread](./kindread.mdx) | `ai-ville` @ `b289573` | 2026-12-17 | nasca 0.1.0 @ `ae98d2c` | 6 / 1,976 dropped (0.30%) | 62.02% | 25/28 route tasks covered · 6/1,976 elements dropped (0.30%) |
+| [Home Assistant](./home-assistant.mdx) | `home-assistant/core` @ `974e452` | 2026-12-17 | nasca 0.1.0 @ `219806a` | 7 / 185 dropped (3.78%) | not measured | 12/22 route tasks covered · 7/185 elements dropped (3.78%) |
+| [Express](./express.mdx) | `janikdotzel/demo-shop-api` @ `657d83b` | 2026-12-18 | nasca 0.1.0 working tree (based on @ `cf51d49`) | 0 / 63 dropped (0.00%) | 45.21% | 9/9 route tasks covered · 0/63 elements dropped (0.00%) |
+| [Accuracy](./accuracy.mdx) | `nasca (in-repo fixtures)` | 2026-12-18 | nasca 0.1.1 working tree (commit not recorded) | 0 / 96 dropped (0.00%) | 68.25% | Mean F1 0.973 (operations 1.000, schemas 0.909, security 0.750) |
+| [Adversarial drafts](./bad-drafts.mdx) | `nasca (in-repo fixtures)` | not recorded | not recorded | not recorded | not measured | 22/25 bad drafts caught, 3 known misses, 5/5 valid kept |
+
+Cost and time are not recorded yet for any run. Issue #120 tracks agent-cost
+and extraction-efficiency rows (agent and model, wall time, tokens or cost,
+tool calls, submissions and requeues); the dashboard picks them up
+automatically once a report records them.
+
+## Repositories and commits
+
+| Report | Repository under test | Run date | Nasca | Vimanam (check/drift) | Report |
+| --- | --- | --- | --- | --- | --- |
+| Kindread | Kindread (`ai-ville`) at commit `b2895739f575935fedf0779d819f536673036874` (bench copy at `/tmp/opencode/kindread-bench`) | 2026-12-17 | nasca 0.1.0 @ `ae98d2c` | vimanam 2.7.1 @ `b0cab19` | [Read](./kindread.mdx) |
+| Home Assistant | `home-assistant/core` at commit `974e452dfbf6fea1a497b79173a9abb4c988dcf7`, scoped to the eight component directories (bench copy at `/tmp/opencode/home-assistant-core`) | 2026-12-17 | nasca 0.1.0 @ `219806a` | vimanam 2.7.1 @ `b0cab19` | [Read](./home-assistant.mdx) |
+| Express | `janikdotzel/demo-shop-api` at commit `657d83ba73e735e0abe7e417da1580fc66fd2e8f` (isolated clone; the workspace was not retained after the run) | 2026-12-18 | nasca 0.1.0 working tree (based on @ `cf51d49`) | not used | [Read](./express.mdx) |
+| Accuracy | `tests/fixtures/accuracy/<case>/` | 2026-12-18 | nasca 0.1.1 working tree (commit not recorded) | not used | [Read](./accuracy.mdx) |
+| Adversarial drafts | `tests/fixtures/bad-drafts/` | not recorded | not recorded | not used | [Read](./bad-drafts.mdx) |
+
+Working-tree runs are marked as such; the base commit is shown when the report
+records one, and a bare working tree says so instead of guessing. Dates are the
+report's recorded run date.
 
 What those numbers do and do not guarantee is stated in the
-[trust model](../trust-model.mdx).
+[trust model](../trust-model.mdx); each report's own limitations are linked
+below. Where an assembled spec was retained it is also validated independently
+against the official OpenAPI 3.1 JSON Schema: the [Express report](./express.mdx)
+records that result and its path-template findings, while no assembled spec
+artifact existed for the Kindread or Home Assistant runs, so those reports
+record no validation result rather than claiming one.
+
+## Accuracy and adversarial scorecards
+
+### Accuracy aggregate
+
+Assembled contracts scored against hand-written expected contracts on
+4 fixtures ([full report](./accuracy.mdx)):
+
+| Metric | Aggregate |
+| --- | --- |
+| Ops P | 1.000 |
+| Ops R | 1.000 |
+| Ops F1 | 1.000 |
+| Params R | 1.000 |
+| ReqBody R | 1.000 |
+| Responses R | 1.000 |
+| Schemas R | 0.909 |
+| Props R | 1.000 |
+| Security R | 0.750 |
+| Evidence | 0.975 |
+| Mean F1 | 0.973 |
+
+### Adversarial drafts
+
+Deliberately bad drafts through the real gate, submission, assembly,
+re-verification and probe reconciliation ([full scorecard](./bad-drafts.mdx)):
+
+| Outcome | Count |
+| --- | --- |
+| Bad drafts caught by the citation gate | 13 |
+| Caught by a later stage | 8 |
+| Prevented before it could be trusted | 1 |
+| Known misses (kept and not flagged) | 3 |
+| Total bad drafts | 25 |
+| Valid drafts kept | 5 of 5 |
+
+## Contract completeness
+
+`known` counts capabilities with evidence, `unknown` counts ones that are
+missing or cannot be determined, `absent` counts positively established
+non-elements, and `not applicable` counts capabilities that cannot apply. The
+denominator is `known + unknown`.
+
+| Report | Measured | Known | Absent | Unknown | Not applicable | Denominator | Documented |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Kindread | 2026-12-19 | 289 | 147 | 177 | 26 | 466 | 62.02% |
+| Home Assistant | not measured | — | — | — | — | — | — |
+| Express | 2026-12-19 | 33 | 9 | 40 | 9 | 73 | 45.21% |
+| Accuracy | 2026-12-19 | 86 | 4 | 40 | 20 | 126 | 68.25% |
+| Adversarial drafts | not measured | — | — | — | — | — | — |
+
+## Reproduce this row
+
+Every recipe below is copied from the report itself (its reproduction
+section, or its method when that is where the commands are recorded).
+
+### Kindread
+
+The full recorded recipe:
+
+```sh
+# 1. Build Nasca and record its version
+cd /home/nryn/work/nasca
+cargo build --locked
+./target/debug/nasca --version    # nasca 0.1.0
+# 2. Copy Kindread without build artifacts or git metadata
+mkdir -p /tmp/opencode/kindread-bench
+(cd /home/nryn/work/ai-ville && \
+  tar --exclude=target --exclude=.git --exclude=node_modules -cf - .) \
+  | tar -xf - -C /tmp/opencode/kindread-bench
+# 3. Inspect/init/discover, then drive drafting over MCP stdio
+./target/debug/nasca --repo /tmp/opencode/kindread-bench --json init
+./target/debug/nasca --repo /tmp/opencode/kindread-bench --json discover
+./target/debug/nasca mcp --repo /tmp/opencode/kindread-bench
+#   NDJSON JSON-RPC 2.0: initialize, then tools/call for
+#   nasca_next / nasca_submit (schema tasks first, then route tasks),
+#   nasca_assemble, and nasca_report.
+# 4. Assemble and print the measured scorecard
+./target/debug/nasca --repo /tmp/opencode/kindread-bench --json assemble
+./target/debug/nasca --repo /tmp/opencode/kindread-bench report --json
+# 5. Confirm the measured artifacts
+ls -l /tmp/opencode/kindread-bench/openapi.yaml \
+      /tmp/opencode/kindread-bench/evidence.json
+# 6. Structural hygiene with the configured vimanam (observed 2.7.1 at that path;
+#    the path is this run's explicit --vimanam selection, not a Nasca requirement;
+#    version is read dynamically from --version)
+./target/debug/nasca --repo /tmp/opencode/kindread-bench --json check \
+  --vimanam /home/nryn/work/vimanam/target/debug/vimanam
+```
+
+### Home Assistant
+
+The full recorded recipe:
+
+```sh
+# 1. Build Nasca and record its version
+cd /home/nryn/work/nasca
+cargo build --locked
+./target/debug/nasca --version    # nasca 0.1.0
+# 2. Sparse clone home-assistant/core under /tmp only
+git clone --depth 1 --filter=blob:none --sparse \
+  https://github.com/home-assistant/core /tmp/opencode/home-assistant-core
+cd /tmp/opencode/home-assistant-core
+git sparse-checkout set \
+  homeassistant/components/api homeassistant/components/history \
+  homeassistant/components/logbook homeassistant/components/config \
+  homeassistant/components/calendar homeassistant/components/camera \
+  homeassistant/components/intent homeassistant/components/search \
+  homeassistant/helpers
+# 3. Drive the stdio MCP server (NDJSON JSON-RPC 2.0)
+/home/nryn/work/nasca/target/debug/nasca mcp \
+  --repo /tmp/opencode/home-assistant-core
+#   initialize -> tools/call:
+#   nasca_init {}, nasca_discover {"include":["homeassistant/components/{api,history,logbook,config,calendar,camera,intent,search}/**"]},
+#   nasca_next / nasca_submit (schema tasks first, then route tasks; retry drops with same claim_id),
+#   nasca_assemble {}, nasca_report {}
+# 4. Re-read the scorecard with the co-equal CLI
+/home/nryn/work/nasca/target/debug/nasca \
+  --repo /tmp/opencode/home-assistant-core --json report
+# 5. Generate the downstream agent skill tree with the configured vimanam
+#    (observed 2.7.1 at that path; the path is this run's explicit selection,
+#     not a Nasca requirement)
+cd /tmp/opencode/home-assistant-core
+/home/nryn/work/vimanam/target/debug/vimanam openapi.yaml \
+  --output-mode skill -o ./ha-skill
+```
+
+### Express
+
+The full recorded recipe:
+
+```sh
+# isolated public clone pinned to the measured commit (the remote is untouched)
+mkdir -p .scratch/express-bench
+git -C .scratch/express-bench init -q
+git -C .scratch/express-bench fetch --depth 1 \
+  https://github.com/janikdotzel/demo-shop-api.git \
+  657d83ba73e735e0abe7e417da1580fc66fd2e8f
+git -C .scratch/express-bench checkout -q FETCH_HEAD
+cd .scratch/express-bench
+git rev-parse HEAD   # 657d83ba73e735e0abe7e417da1580fc66fd2e8f
+# build the issue #98 working tree binary and run discovery
+cargo build --locked --manifest-path /path/to/nasca/Cargo.toml
+NASCA=/path/to/nasca/target/debug/nasca
+$NASCA --repo . init --json
+$NASCA --repo . discover --json
+# claim schema/route batches, draft fragments from source_spans, and submit:
+# $NASCA --repo . next --kind schema --batch 100 --json
+# $NASCA --repo . submit fragment.json --claim-id "$CLAIM_ID" --json
+# (repeat for route tasks; retry under the same claim id on any drop)
+$NASCA --repo . assemble --json --title "Demo Shop API"
+$NASCA --repo . verify --json
+$NASCA --repo . report --json
+```
+
+### Accuracy
+
+One-line entry point: `scripts/bench/score`. The full recorded recipe:
+
+```sh
+scripts/bench/score          # fast suite with floors, prints the table
+scripts/bench/score --full   # per-metric JSON dump for recording in docs
+# equivalent direct invocations
+cargo test --locked --test accuracy
+cargo test --locked --test accuracy accuracy_full_report -- --ignored --nocapture
+```
+
+### Adversarial drafts
+
+One-line entry point: `cargo test --locked --test bad_drafts`. The full recorded recipe:
+
+```sh
+cargo test --locked --test bad_drafts          # cases, pinned sets, docs drift
+scripts/bench/bad-drafts --report             # print the full table
+scripts/bench/bad-drafts                      # regenerate the block above
+```
+
+## Known limitations
+
+The titles are the report's own limitation headings; follow the link for the
+measured detail and caveats.
+
+### Kindread
+
+[6 documented limits](./kindread.mdx#honest-limits-and-caveats) in the report:
+
+- Whole-repo scan added a test route (baseline, pre-#86).
+- Exclusion accounting.
+- Streaming transports.
+- MCP endpoint auth.
+- Schema depth.
+- The baseline had no probing.
+
+### Home Assistant
+
+[9 documented limits](./home-assistant.mdx#honest-limits-and-caveats) in the report:
+
+- Constant-URL views are not resolved.
+- Helper-based views fall outside the include scope.
+- Span-cap and anchor exclusions.
+- String-literal query keys are not anchorable.
+- Raw JSON POST bodies are unmodelled.
+- Array responses.
+- WebSocket API is out of scope.
+- Auth model is simplified.
+- Schemas are static dataclass inventory.
+
+### Express
+
+[5 documented limits](./express.mdx#honest-limits-and-caveats) in the report:
+
+- Static mount resolution only.
+- Path syntax normalization (#99).
+- Minimal route drafts.
+- No runtime or live checks.
+- Type completeness.
+
+### Accuracy
+
+[1 documented limit](./accuracy.mdx#honest-limits) in the report:
+
+- These are small, hand-written fixtures, not production repositories: they exercise the contract surface (paths, parameters, bodies, statuses, schemas, security, evidence) but not scale, cross-file inheritance depth, or live probing.
+
+### Adversarial drafts
+
+[3 documented limits](./bad-drafts.mdx#known-misses) in the report:
+
+- Semantic claims the anchor cannot see.
+- Numeric status literals.
+- Anchor presence without position semantics.
 
 ## Method
 
@@ -60,29 +306,6 @@ describe:
 The reports quote the verbatim `nasca report --json` scorecards, the probe
 plans, the requeue payloads, and the caveats. `proposed = kept + dropped` holds
 in every run, and the drop rate is `dropped / proposed` in basis points.
-
-## Repositories and commits
-
-| Report | Repository under test | Nasca binary | Vimanam binary (check/drift) |
-|---|---|---|---|
-| Kindread (ai-ville) | `ai-ville` at `b2895739f575935fedf0779d819f536673036874` | `nasca 0.1.0`, `noemaforge/nasca` `ae98d2c` | 2.7.1, `noemaforge/vimanam` `main` at `b0cab19` |
-| Home Assistant | `home-assistant/core` at `974e452dfbf6fea1a497b79173a9abb4c988dcf7` | `nasca 0.1.0`, `noemaforge/nasca` `219806a` | 2.7.1, `noemaforge/vimanam` `main` at `b0cab19` |
-| Express (demo-shop-api) | `janikdotzel/demo-shop-api` at `657d83ba73e735e0abe7e417da1580fc66fd2e8f` | `nasca 0.1.0`, issue #98 working tree on `cf51d49` | not run (discovery/drafting/assembly/verify only) |
-| Accuracy fixtures | In-repository fixtures under `tests/fixtures/accuracy/` | `nasca 0.1.1` working tree | not run (in-process pipeline only) |
-| Adversarial draft fixtures | In-repository fixtures under `tests/fixtures/bad-drafts/` | `nasca 0.1.1` working tree | not run (in-process gate/App stages; probe reconciliation is pure) |
-
-The Kindread and Home Assistant runs were measured on 2026-12-17; the
-Express run was measured on 2026-12-18 UTC. Vimanam is selected explicitly
-(`--vimanam PATH`) in these runs; Nasca does not hardcode a path or version and
-reads the reported version from `--version` at runtime.
-
-Assembled benchmark specs are also validated independently against the
-official OpenAPI 3.1 JSON Schema (`jsonschema` dev-dependency, schema vendored
-from `spec.openapis.org`). At issue #99 validation time only the Express
-assembled spec was present under `.scratch`; its result is recorded in the
-Express report (structurally valid, with path-template findings listed there).
-No assembled spec artifact existed for the Kindread or Home Assistant runs, so
-those reports record no validation result rather than claiming one.
 
 ## What "observed" means
 
@@ -108,21 +331,11 @@ report totals and exclude the extra cited security-scheme element that
 
 ## Reading the reports
 
-- [Kindread benchmark](./kindread.mdx) — baseline drafting and assembly,
-  probing, hygiene, and drift.
-- [Home Assistant benchmark](./home-assistant.mdx) — scoped discovery and
-  drafting, probing, hygiene, and the generated Vimanam skill tree.
-- [Express benchmark](./express.mdx) — TypeScript interface schemas and
-  Express route discovery/drafting/assembly, with cross-file router factories
-  resolved under their mount prefixes and a before/after comparison.
-- [Accuracy benchmark](./accuracy.mdx) — assembled contracts scored against
-  hand-written expected contracts on four fixtures, with operation, parameter,
-  response, schema, security, and evidence precision/recall and the known
-  misses recorded.
-- [Adversarial draft scorecard](./bad-drafts.mdx) — deliberately bad drafts
-  through the real gate, submission, assembly, re-verification and probe
-  reconciliation, with the exact reason for every caught case and the known
-  misses listed instead of omitted.
+- [Kindread Benchmark](./kindread.mdx) - Measured Nasca discovery, MCP drafting, citation-gate, assembly, live probing, structural-hygiene, and two-commit breaking-change drift results against Kindread (ai-ville).
+- [Home Assistant Benchmark](./home-assistant.mdx) - Measured Nasca scoped discovery, MCP drafting, citation-gate, assembly, live-probe, and skill-tree results against the Home Assistant core REST API (HomeAssistantView components).
+- [Express Benchmark](./express.mdx) - Measured Nasca Express-adapter discovery, schema and route drafting, citation-gate, and assembly results against the public Express TypeScript API demo-shop-api, before and after cross-file router-mount resolution.
+- [Accuracy Benchmark](./accuracy.mdx) - Measured precision and recall of assembled Nasca contracts against hand-written expected contracts for axum, Express, Home Assistant, and an edge case, with the misses documented.
+- [Adversarial Draft Scorecard](./bad-drafts.mdx) - Deliberately bad drafts run through Nasca's real citation, submission, assembly, re-verification and probe-reconciliation stages, with the measured caught/missed outcome for each case - including the cases Nasca does not catch.
 
 Each report ends with a reproduction section and an honest-limits section.
 Where a number is a limitation of the draft or of discovery, the report says so

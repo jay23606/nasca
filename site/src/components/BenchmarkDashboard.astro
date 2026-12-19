@@ -1,0 +1,625 @@
+---
+// Benchmark dashboard (issue #124).
+//
+// Every value comes from src/data/benchmarks.json, which
+// scripts/bench/sync-benchmark-data.mjs parses out of the measured tables in
+// docs/benchmarks/*.mdx. This component only presents that data: it never
+// computes a score, drop rate, or percentage of its own beyond formatting the
+// numbers the reports already state.
+import benchmarks from '../data/benchmarks.json';
+
+const reports = benchmarks.reports;
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+const reportHref = (report: (typeof reports)[number]) => `${base}benchmarks/${report.id}/`;
+
+const kindOf = (report: (typeof reports)[number]) =>
+  report.target.commit ? 'repo' : 'suite';
+
+const shortCommit = (commit: string | null) => (commit ? commit.slice(0, 7) : null);
+
+const targetLabel = (target: (typeof reports)[number]['target']) => {
+  if (target.repo && target.commit) return `${target.repo} @ ${shortCommit(target.commit)}`;
+  return target.repo ?? 'not recorded';
+};
+
+const nascaLabel = (nasca: (typeof reports)[number]['nasca']) => {
+  const version = nasca.version ? `nasca ${nasca.version}` : null;
+  const commit = nasca.commit ? `@ ${shortCommit(nasca.commit)}` : null;
+  if (nasca.workingTree) {
+    return [version, 'working tree', commit ? `(based on ${commit})` : '(commit not recorded)']
+      .filter(Boolean)
+      .join(' ');
+  }
+  if (version && commit) return `${version} ${commit}`;
+  return version ?? commit ?? 'not recorded';
+};
+
+const vimanamLabel = (vimanam: (typeof reports)[number]['vimanam']) => {
+  if (!vimanam) return 'not used';
+  const commit = vimanam.commit ? ` @ ${shortCommit(vimanam.commit)}` : '';
+  return `vimanam ${vimanam.version}${commit}`;
+};
+
+const gateLabel = (gate: (typeof reports)[number]['gate']) =>
+  gate ? `${gate.dropped.toLocaleString('en-US')}/${gate.proposed.toLocaleString('en-US')} (${gate.percent.toFixed(2)}%)` : 'not recorded';
+
+const completenessLabel = (completeness: (typeof reports)[number]['completeness']) =>
+  completeness ? `${completeness.documented.toFixed(2)}%` : 'not measured';
+
+const costLabel = (cost: (typeof reports)[number]['cost']) =>
+  'items' in cost ? cost.items.map((item) => item.metric).join(', ') : 'not recorded yet (#120)';
+
+const routesLabel = (routes: (typeof reports)[number]['routes']) =>
+  routes ? `${routes.covered}/${routes.total}` : null;
+
+const sortValue = (value: number | string | null | undefined) =>
+  value === null || value === undefined ? '' : String(value);
+---
+
+<section
+  class="bench-dashboard not-content"
+  data-bench-dashboard
+  aria-labelledby="bench-dashboard-title"
+>
+  <header class="bench-header">
+    <p class="bench-kicker">Generated from the measured reports</p>
+    <h2 id="bench-dashboard-title">Benchmark dashboard</h2>
+    <p class="bench-intro">
+      One row per report: what was measured, against which commit, when, with which Nasca
+      build, how much of the contract is documented, and how to reproduce it. Numbers are
+      parsed from <code>docs/benchmarks/*.mdx</code>; nothing on this page is estimated.
+    </p>
+  </header>
+
+  <div class="bench-controls" data-bench-controls hidden>
+    <div class="bench-filters" role="group" aria-label="Filter benchmarks">
+      <button type="button" class="bench-filter" data-filter="all" aria-pressed="true">All</button>
+      <button type="button" class="bench-filter" data-filter="repo" aria-pressed="false">
+        Repository runs
+      </button>
+      <button type="button" class="bench-filter" data-filter="suite" aria-pressed="false">
+        In-repo suites
+      </button>
+    </div>
+    <label class="bench-sort">
+      <span>Sort</span>
+      <select data-sort>
+        <option value="order">Report order</option>
+        <option value="name">Name</option>
+        <option value="completeness">Completeness</option>
+        <option value="drop">Drop rate</option>
+        <option value="date">Run date</option>
+      </select>
+    </label>
+    <p class="bench-status" role="status" aria-live="polite" data-bench-status></p>
+  </div>
+
+  <div class="bench-cards" data-bench-cards>
+    {reports.map((report, index) => (
+      <article
+        class="bench-card"
+        data-report-card
+        data-report={report.id}
+        data-kind={kindOf(report)}
+        data-order={index}
+        data-name={report.title}
+        data-completeness={sortValue(report.completeness?.documented)}
+        data-drop={sortValue(report.gate?.percent)}
+        data-date={sortValue(report.runDate)}
+      >
+        <header class="bench-card-head">
+          <p class="bench-kind">{kindOf(report) === 'repo' ? 'Repository run' : 'In-repo suite'}</p>
+          <h3>
+            <a href={reportHref(report)}>{report.title}</a>
+          </h3>
+        </header>
+
+        <p class="bench-headline">{report.headline || 'See the report'}</p>
+
+        <dl class="bench-meta">
+          <div>
+            <dt>Target</dt>
+            <dd>{targetLabel(report.target)}</dd>
+          </div>
+          <div>
+            <dt>Run date</dt>
+            <dd>{report.runDate ?? 'not recorded'}</dd>
+          </div>
+          <div>
+            <dt>Nasca</dt>
+            <dd>{nascaLabel(report.nasca)}</dd>
+          </div>
+          <div>
+            <dt>Vimanam</dt>
+            <dd>{vimanamLabel(report.vimanam)}</dd>
+          </div>
+        </dl>
+
+        <ul class="bench-figures">
+          {routesLabel(report.routes) && (
+            <li>
+              <span class="bench-figure-label">Routes</span>
+              <span class="bench-figure-value">{routesLabel(report.routes)}</span>
+            </li>
+          )}
+          <li>
+            <span class="bench-figure-label">Gate drops</span>
+            <span class="bench-figure-value">{gateLabel(report.gate)}</span>
+          </li>
+          <li>
+            <span class="bench-figure-label">Completeness</span>
+            <span class="bench-figure-value">{completenessLabel(report.completeness)}</span>
+          </li>
+          <li>
+            <span class="bench-figure-label">Cost &amp; time</span>
+            <span class="bench-figure-value">{costLabel(report.cost)}</span>
+          </li>
+        </ul>
+
+        {report.limitations.length > 0 && (
+          <div class="bench-limits">
+            <p>
+              <strong>Known limitations ({report.limitations.length})</strong>
+              {report.limitationsAnchor && (
+                <a href={`${reportHref(report)}#${report.limitationsAnchor}`}>details</a>
+              )}
+            </p>
+            <ul>
+              {report.limitations.slice(0, 3).map((limitation) => (
+                <li>{limitation.title}</li>
+              ))}
+            </ul>
+            {report.limitations.length > 3 && (
+              <p class="bench-more">and {report.limitations.length - 3} more in the report</p>
+            )}
+          </div>
+        )}
+
+        <details class="bench-reproduce">
+          <summary>Reproduce this row</summary>
+          {report.reproduce.short && <p><code>{report.reproduce.short}</code></p>}
+          {report.reproduce.lines.length > 0 ? (
+            <pre><code>{report.reproduce.lines.join('\n')}</code></pre>
+          ) : (
+            <p>The report does not record a reproduction recipe.</p>
+          )}
+        </details>
+      </article>
+    ))}
+  </div>
+
+  <div class="bench-comparison">
+    <h3 id="bench-comparison-title">Comparison</h3>
+    <div class="bench-table-wrap" role="region" aria-labelledby="bench-comparison-title" tabindex="0">
+      <table>
+        <caption>Measured benchmarks, one row per report</caption>
+        <thead>
+          <tr>
+            <th scope="col">Report</th>
+            <th scope="col">Target</th>
+            <th scope="col">Run date</th>
+            <th scope="col">Nasca</th>
+            <th scope="col">Gate drops</th>
+            <th scope="col">Completeness</th>
+            <th scope="col">Headline</th>
+            <th scope="col">Reproduce</th>
+          </tr>
+        </thead>
+        <tbody data-bench-rows>
+          {reports.map((report, index) => (
+            <tr
+              data-report-row
+              data-report={report.id}
+              data-kind={kindOf(report)}
+              data-order={index}
+              data-name={report.title}
+              data-completeness={sortValue(report.completeness?.documented)}
+              data-drop={sortValue(report.gate?.percent)}
+              data-date={sortValue(report.runDate)}
+            >
+              <th scope="row"><a href={reportHref(report)}>{report.title}</a></th>
+              <td>{targetLabel(report.target)}</td>
+              <td>{report.runDate ?? 'not recorded'}</td>
+              <td>{nascaLabel(report.nasca)}</td>
+              <td>{gateLabel(report.gate)}</td>
+              <td>{completenessLabel(report.completeness)}</td>
+              <td>{report.headline || 'see the report'}</td>
+              <td>
+                <details class="bench-row-reproduce">
+                  <summary>{report.reproduce.short ?? 'Full recipe'}</summary>
+                  {report.reproduce.lines.length > 0 ? (
+                    <pre><code>{report.reproduce.lines.join('\n')}</code></pre>
+                  ) : (
+                    <p>No recipe recorded.</p>
+                  )}
+                </details>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<script>
+  const root = document.querySelector('[data-bench-dashboard]');
+  const controls = root?.querySelector('[data-bench-controls]');
+  if (root && controls) {
+    const buttons = [...root.querySelectorAll('[data-filter]')];
+    const sort = root.querySelector('[data-sort]');
+    const status = root.querySelector('[data-bench-status]');
+    const cards = [...root.querySelectorAll('[data-report-card]')];
+    const rows = [...root.querySelectorAll('[data-report-row]')];
+    const cardsGrid = root.querySelector('[data-bench-cards]');
+    const rowsBody = root.querySelector('[data-bench-rows]');
+    let filter = 'all';
+
+    const number = (element, key) => {
+      const raw = element.dataset[key];
+      return raw === undefined || raw === '' ? Number.NEGATIVE_INFINITY : Number(raw);
+    };
+
+    const compare = (key) => (a, b) => {
+      if (key === 'order') return number(a, 'order') - number(b, 'order');
+      if (key === 'name') return (a.dataset.name ?? '').localeCompare(b.dataset.name ?? '');
+      if (key === 'date') {
+        const left = a.dataset.date ?? '';
+        const right = b.dataset.date ?? '';
+        if (left === right) return 0;
+        if (!left) return 1;
+        if (!right) return -1;
+        return right.localeCompare(left);
+      }
+      return number(b, key) - number(a, key);
+    };
+
+    const apply = () => {
+      const sortKey = sort?.value ?? 'order';
+      const comparator = compare(sortKey);
+      for (const element of [...cards, ...rows]) {
+        element.hidden = filter !== 'all' && element.dataset.kind !== filter;
+      }
+      cards.sort(comparator);
+      rows.sort(comparator);
+      for (const card of cards) cardsGrid?.append(card);
+      for (const row of rows) rowsBody?.append(row);
+      const visible = cards.filter((card) => !card.hidden).length;
+      if (status) status.textContent = `Showing ${visible} of ${cards.length} benchmarks`;
+    };
+
+    buttons.forEach((button) => {
+      button.addEventListener('click', () => {
+        filter = button.dataset.filter ?? 'all';
+        for (const candidate of buttons) {
+          candidate.setAttribute('aria-pressed', String(candidate === button));
+        }
+        apply();
+      });
+    });
+    sort?.addEventListener('change', apply);
+    controls.hidden = false;
+    apply();
+  }
+</script>
+
+<style>
+  .bench-dashboard {
+    --bench-border: var(--sl-color-hairline, var(--sl-color-gray-5));
+    --bench-surface: var(--sl-color-bg-nav, var(--sl-color-bg));
+    margin-block: 2rem;
+  }
+
+  .bench-header h2 {
+    margin: 0.25rem 0 0.5rem;
+    font-size: var(--sl-text-h3, 1.5rem);
+    line-height: 1.2;
+  }
+
+  .bench-kicker {
+    margin: 0;
+    color: var(--sl-color-text-accent);
+    font-size: var(--sl-text-xs, 0.8rem);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .bench-intro {
+    max-width: 60rem;
+    margin: 0;
+    color: var(--sl-color-gray-3, inherit);
+    font-size: var(--sl-text-sm, 0.95rem);
+    line-height: 1.6;
+  }
+
+  .bench-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem 1.25rem;
+    align-items: center;
+    margin-block: 1.25rem 1rem;
+  }
+
+  .bench-controls[hidden] {
+    display: none;
+  }
+
+  .bench-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .bench-filter {
+    padding: 0.35rem 0.8rem;
+    border: 1px solid var(--bench-border);
+    border-radius: 999px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: var(--sl-text-sm, 0.9rem);
+    cursor: pointer;
+  }
+
+  .bench-filter[aria-pressed='true'] {
+    border-color: var(--sl-color-text-accent);
+    background: var(--sl-color-text-accent);
+    color: var(--sl-color-bg);
+  }
+
+  .bench-filter:focus-visible,
+  .bench-sort select:focus-visible,
+  .bench-reproduce summary:focus-visible,
+  .bench-card a:focus-visible {
+    outline: 2px solid var(--sl-color-text-accent);
+    outline-offset: 2px;
+  }
+
+  .bench-sort {
+    display: inline-flex;
+    gap: 0.4rem;
+    align-items: center;
+    font-size: var(--sl-text-sm, 0.9rem);
+  }
+
+  .bench-sort select {
+    padding: 0.3rem 0.5rem;
+    border: 1px solid var(--bench-border);
+    border-radius: 0.4rem;
+    background: var(--bench-surface);
+    color: inherit;
+    font: inherit;
+  }
+
+  .bench-status {
+    margin: 0;
+    color: var(--sl-color-gray-3, inherit);
+    font-size: var(--sl-text-xs, 0.8rem);
+  }
+
+  .bench-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+    gap: 1rem;
+    margin-block: 1rem 2rem;
+  }
+
+  .bench-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    padding: 1rem 1.1rem;
+    border: 1px solid var(--bench-border);
+    border-radius: 0.75rem;
+    background: var(--bench-surface);
+  }
+
+  .bench-card[hidden],
+  tr[hidden] {
+    display: none;
+  }
+
+  .bench-card-head h3 {
+    margin: 0.15rem 0 0;
+    font-size: var(--sl-text-lg, 1.05rem);
+    line-height: 1.3;
+  }
+
+  .bench-card-head h3 a {
+    color: var(--sl-color-text);
+    text-decoration: none;
+  }
+
+  .bench-card-head h3 a:hover {
+    color: var(--sl-color-text-accent);
+    text-decoration: underline;
+  }
+
+  .bench-kind {
+    margin: 0;
+    color: var(--sl-color-gray-3, inherit);
+    font-size: var(--sl-text-2xs, 0.7rem);
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+
+  .bench-headline {
+    margin: 0;
+    padding-left: 0.6rem;
+    border-left: 3px solid var(--sl-color-text-accent);
+    font-size: var(--sl-text-sm, 0.9rem);
+    font-weight: 600;
+    line-height: 1.45;
+  }
+
+  .bench-meta {
+    display: grid;
+    gap: 0.3rem;
+    margin: 0;
+    font-size: var(--sl-text-xs, 0.8rem);
+  }
+
+  .bench-meta div {
+    display: grid;
+    grid-template-columns: 5.5rem 1fr;
+    gap: 0.5rem;
+  }
+
+  .bench-meta dt {
+    color: var(--sl-color-gray-3, inherit);
+  }
+
+  .bench-meta dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .bench-figures {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+    gap: 0.5rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .bench-figures li {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    padding: 0.45rem 0.55rem;
+    border-radius: 0.45rem;
+    background: var(--sl-color-bg, transparent);
+  }
+
+  .bench-figure-label {
+    color: var(--sl-color-gray-3, inherit);
+    font-size: var(--sl-text-2xs, 0.7rem);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .bench-figure-value {
+    font-size: var(--sl-text-sm, 0.9rem);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .bench-limits {
+    font-size: var(--sl-text-xs, 0.8rem);
+  }
+
+  .bench-limits p {
+    margin: 0 0 0.3rem;
+  }
+
+  .bench-limits ul {
+    margin: 0;
+    padding-left: 1.1rem;
+    color: var(--sl-color-gray-3, inherit);
+  }
+
+  .bench-limits a {
+    margin-left: 0.4rem;
+    font-weight: 400;
+  }
+
+  .bench-more {
+    color: var(--sl-color-gray-3, inherit);
+  }
+
+  .bench-reproduce {
+    margin-top: auto;
+    font-size: var(--sl-text-xs, 0.8rem);
+  }
+
+  .bench-reproduce summary,
+  .bench-row-reproduce summary {
+    cursor: pointer;
+    font-weight: 600;
+  }
+
+  .bench-reproduce pre,
+  .bench-row-reproduce pre {
+    max-height: 16rem;
+    margin: 0.5rem 0 0;
+    padding: 0.6rem;
+    overflow: auto;
+    border: 1px solid var(--bench-border);
+    border-radius: 0.4rem;
+    background: var(--sl-color-bg-inline-code, var(--sl-color-bg));
+    font-size: var(--sl-text-2xs, 0.72rem);
+    line-height: 1.5;
+  }
+
+  .bench-row-reproduce pre {
+    max-width: 24rem;
+    max-height: 10rem;
+  }
+
+  .bench-comparison {
+    margin-top: 2rem;
+  }
+
+  .bench-comparison h3 {
+    margin: 0 0 0.6rem;
+    font-size: var(--sl-text-h4, 1.15rem);
+  }
+
+  .bench-table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--bench-border);
+    border-radius: 0.6rem;
+  }
+
+  .bench-table-wrap:focus-visible {
+    outline: 2px solid var(--sl-color-text-accent);
+    outline-offset: 2px;
+  }
+
+  .bench-table-wrap table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--sl-text-xs, 0.8rem);
+  }
+
+  .bench-table-wrap caption {
+    padding: 0.6rem 0.75rem;
+    color: var(--sl-color-gray-3, inherit);
+    text-align: left;
+    caption-side: top;
+  }
+
+  .bench-table-wrap th,
+  .bench-table-wrap td {
+    padding: 0.5rem 0.65rem;
+    border-top: 1px solid var(--bench-border);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .bench-table-wrap thead th {
+    background: var(--bench-surface);
+    font-size: var(--sl-text-2xs, 0.72rem);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .bench-table-wrap tbody th {
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .bench-table-wrap td {
+    min-width: 6rem;
+  }
+
+  @media (max-width: 40rem) {
+    .bench-meta div {
+      grid-template-columns: 4.5rem 1fr;
+    }
+  }
+</style>

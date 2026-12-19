@@ -1,0 +1,630 @@
+{
+  "generatedFrom": [
+    "docs/benchmarks/kindread.mdx",
+    "docs/benchmarks/home-assistant.mdx",
+    "docs/benchmarks/express.mdx",
+    "docs/benchmarks/accuracy.mdx",
+    "docs/benchmarks/bad-drafts.mdx"
+  ],
+  "reports": [
+    {
+      "id": "kindread",
+      "source": "docs/benchmarks/kindread.mdx",
+      "title": "Kindread Benchmark",
+      "description": "Measured Nasca discovery, MCP drafting, citation-gate, assembly, live probing, structural-hygiene, and two-commit breaking-change drift results against Kindread (ai-ville).",
+      "target": {
+        "repo": "ai-ville",
+        "detail": "Kindread (`ai-ville`) at commit `b2895739f575935fedf0779d819f536673036874` (bench copy at `/tmp/opencode/kindread-bench`)",
+        "commit": "b2895739f575935fedf0779d819f536673036874"
+      },
+      "runDate": "2026-12-17",
+      "nasca": {
+        "version": "0.1.0",
+        "commit": "ae98d2c",
+        "workingTree": false,
+        "detail": "nasca 0.1.0 (./target/debug/nasca --version), built from noemaforge/nasca commit ae98d2c with cargo build --locked (baseline)."
+      },
+      "vimanam": {
+        "version": "2.7.1",
+        "commit": "b0cab19"
+      },
+      "scorecard": [
+        {
+          "metric": "Target",
+          "result": "Kindread (`ai-ville`) at commit `b2895739f575935fedf0779d819f536673036874` (bench copy at `/tmp/opencode/kindread-bench`)"
+        },
+        {
+          "metric": "Routes covered / total (baseline, pre-#86)",
+          "result": "25 covered / 28 route tasks (`25 done`, `0 pending`, `0 claimed`, `3 excluded`); 25 operations across 24 paths"
+        },
+        {
+          "metric": "Re-verified discovery (post-#86 default)",
+          "result": "`routes_enqueued: 24` (23 `paths` operations + `GET /*` fallback task), `schemas_enqueued: 156`, `exclusions: 2`, `exclusions_by_reason.test_code: 52`, `tasks_total: 182`; no `POST /chat/completions`; `--include-tests` restores 25 routes / 3 exclusions / 184 tasks"
+        },
+        {
+          "metric": "Re-verified discovery (post-#90 default)",
+          "result": "`routes_enqueued: 24`, `schemas_discovered: 156`, `schemas_reachable: 107`, `schemas_enqueued: 107`, `schemas_parked: 49`, `unknown_seed_routes: []`, `schema_fallback_all: false`, `tasks_total: 182`; `--schemas all` restores `schemas_enqueued: 156` / 0 parked"
+        },
+        {
+          "metric": "Schemas",
+          "result": "156 discovered / 156 drafted and `done`; 14 distinct component schemas referenced by route `$ref`s (16 operations)"
+        },
+        {
+          "metric": "Citation-gate drops",
+          "result": "proposed 1,976; kept 1,970; dropped 6 (0.30%, 30 basis points); all `anchorMismatch`"
+        },
+        {
+          "metric": "Evidence mix",
+          "result": "Baseline (report total 1,970): 1,693 `static`, 251 `cited`, 26 `inferred`, 0 `observed`; after live probing: 1,467 `static`, 220 `cited`, 26 `inferred`, 257 `observed`"
+        },
+        {
+          "metric": "Probed operations / observed count",
+          "result": "7 of 25 operations probed live across 2 probe runs; 257 of 1,970 report elements at `observed:1`"
+        },
+        {
+          "metric": "Hygiene findings",
+          "result": "145 in the hygiene check (`unused-component-schema` 142, `missing-response-schema` 3); `requeues_enqueued: 145`; 0 `missing-operation-description`, 0 `unresolved-ref`"
+        },
+        {
+          "metric": "Headline caveat (baseline, pre-#86)",
+          "result": "Live probing used `dry_run: true` and never called `/start` (no model/MockBrain turns ran); schemas are flat object/type fragments; the baseline whole-repo scan included one test-fixture `POST /chat/completions` route (now excluded by default as `test_code`) and emitted the fallback as `paths[\"/*\"]` (now `x-static-fallback`); 142 of the 145 hygiene findings are unreferenced whole-repo schema inventory, and 3 are real missing-response-schema gaps"
+        }
+      ],
+      "routes": {
+        "covered": 25,
+        "total": 28,
+        "excluded": 3,
+        "metric": "Routes covered / total (baseline, pre-#86)",
+        "result": "25 covered / 28 route tasks (`25 done`, `0 pending`, `0 claimed`, `3 excluded`); 25 operations across 24 paths"
+      },
+      "schemas": {
+        "discovered": 156,
+        "drafted": 156,
+        "result": "156 discovered / 156 drafted and `done`; 14 distinct component schemas referenced by route `$ref`s (16 operations)"
+      },
+      "gate": {
+        "proposed": 1976,
+        "kept": 1970,
+        "dropped": 6,
+        "percent": 0.3
+      },
+      "observed": {
+        "count": 257,
+        "total": 1970
+      },
+      "completeness": {
+        "known": 289,
+        "absent": 147,
+        "unknown": 177,
+        "notApplicable": 26,
+        "denominator": 466,
+        "documented": 62.02,
+        "date": "2026-12-19"
+      },
+      "accuracy": null,
+      "adversarial": null,
+      "cost": {
+        "recorded": false,
+        "note": "not recorded yet (issue #120)"
+      },
+      "headlineCaveat": "Live probing used `dry_run: true` and never called `/start` (no model/MockBrain turns ran); schemas are flat object/type fragments; the baseline whole-repo scan included one test-fixture `POST /chat/completions` route (now excluded by default as `test_code`) and emitted the fallback as `paths[\"/*\"]` (now `x-static-fallback`); 142 of the 145 hygiene findings are unreferenced whole-repo schema inventory, and 3 are real missing-response-schema gaps",
+      "limitations": [
+        {
+          "title": "Whole-repo scan added a test route (baseline, pre-#86).",
+          "detail": "The baseline discovery scanned the whole copy, so the 24 operations in sim/src were accompanied by one test-fixture POST /chat/completions in sim/tests/agentlooptests.rs. Both the 24 production operations and the test route are covered in the baseline numbers. Current default discovery excludes test code by default (testcode exclusion), so the re-verified default surface is 24 production route tasks (23 ordinary operations + the GET / fallback task) with no /chat/completions; --include-tests restores it. The fallback now assembles into top-level x-static-fallback rather than paths[\"/\"]."
+        },
+        {
+          "title": "Exclusion accounting.",
+          "detail": ".routeservice(\"/operator\") yields exclusions for GET /operator and GET /operator.html (the /operator/ call canonicalizes to /operator and deduplicates). The baseline third exclusion is a test-fixture POST /chat/completions whose operation citation exceeds the adapter's 16-line span cap; under current default discovery that test code is skipped and recorded in exclusionsbyreason.testcode instead of an excluded route task."
+        },
+        {
+          "title": "Streaming transports.",
+          "detail": "GET /api/runs/{id}/replay/stream is discovered and drafted with transport http (not sse): the handler returns an NDJSON streaming HTTP body (application/x-ndjson), not an SSE response. Its response status is modelled as default with a ReplayStreamFrame $ref because the handler contains no anchorable 200 literal or implicit-OK marker (intoresponse() does not match the IntoResponse anchor token). GET /ws/runs/{id} similarly uses a default response (status 101 has no adapter status-symbol spelling in the handler and no numeric literal). The static fallback GET / uses default for the served asset plus explicit 404 and 405 in the baseline drafting; assembly now places that fragment under top-level x-static-fallback (/x-static-fallback)."
+        },
+        {
+          "title": "MCP endpoint auth.",
+          "detail": "POST /mcp and POST /mcp/{turntoken} model the turntoken path/query parameter and JsonRpcRequest body, but they do not declare an OpenAPI security scheme: extracttoken is a token extractor and does not match the citation gate's security anchor vocabulary (require, authenticate, middleware, etc.). Operator write routes do declare gatePasscode (apikey, header x-gate-passcode) citing requiregate; the actual guard also accepts Authorization: Bearer."
+        },
+        {
+          "title": "Schema depth.",
+          "detail": "All 156 schema tasks were drafted as flat object/component fragments from the deterministic-static payloads. Nested struct/enum fields are represented by their type tag rather than nested $refs (the DraftFragment property contract has no nested $ref). Arrays returned by GET /api/runs and GET /api/runs/{id}/lives reference the item component schema directly (RunSummary, LifeRecord) because the route response body contract has no array wrapper."
+        },
+        {
+          "title": "The baseline had no probing.",
+          "detail": "The discovery + MCP drafting baseline had observed: 0 because no live probe plan was run, and hygiene was not run (all hygiene counters were 0). Live probing against the same copy upgrades 257 elements to observed:1 and leaves one requeue:RunMetrics task; see Probing above."
+        }
+      ],
+      "limitationsAnchor": "honest-limits-and-caveats",
+      "limitationsHeading": "Honest limits and caveats",
+      "reproduce": {
+        "lines": [
+          "# 1. Build Nasca and record its version",
+          "cd /home/nryn/work/nasca",
+          "cargo build --locked",
+          "./target/debug/nasca --version    # nasca 0.1.0",
+          "# 2. Copy Kindread without build artifacts or git metadata",
+          "mkdir -p /tmp/opencode/kindread-bench",
+          "(cd /home/nryn/work/ai-ville && \\",
+          "  tar --exclude=target --exclude=.git --exclude=node_modules -cf - .) \\",
+          "  | tar -xf - -C /tmp/opencode/kindread-bench",
+          "# 3. Inspect/init/discover, then drive drafting over MCP stdio",
+          "./target/debug/nasca --repo /tmp/opencode/kindread-bench --json init",
+          "./target/debug/nasca --repo /tmp/opencode/kindread-bench --json discover",
+          "./target/debug/nasca mcp --repo /tmp/opencode/kindread-bench",
+          "#   NDJSON JSON-RPC 2.0: initialize, then tools/call for",
+          "#   nasca_next / nasca_submit (schema tasks first, then route tasks),",
+          "#   nasca_assemble, and nasca_report.",
+          "# 4. Assemble and print the measured scorecard",
+          "./target/debug/nasca --repo /tmp/opencode/kindread-bench --json assemble",
+          "./target/debug/nasca --repo /tmp/opencode/kindread-bench report --json",
+          "# 5. Confirm the measured artifacts",
+          "ls -l /tmp/opencode/kindread-bench/openapi.yaml \\",
+          "      /tmp/opencode/kindread-bench/evidence.json",
+          "# 6. Structural hygiene with the configured vimanam (observed 2.7.1 at that path;",
+          "#    the path is this run's explicit --vimanam selection, not a Nasca requirement;",
+          "#    version is read dynamically from --version)",
+          "./target/debug/nasca --repo /tmp/opencode/kindread-bench --json check \\",
+          "  --vimanam /home/nryn/work/vimanam/target/debug/vimanam"
+        ],
+        "short": null
+      },
+      "headline": "25/28 route tasks covered · 6/1,976 elements dropped (0.30%)"
+    },
+    {
+      "id": "home-assistant",
+      "source": "docs/benchmarks/home-assistant.mdx",
+      "title": "Home Assistant Benchmark",
+      "description": "Measured Nasca scoped discovery, MCP drafting, citation-gate, assembly, live-probe, and skill-tree results against the Home Assistant core REST API (HomeAssistantView components).",
+      "target": {
+        "repo": "home-assistant/core",
+        "detail": "`home-assistant/core` at commit `974e452dfbf6fea1a497b79173a9abb4c988dcf7`, scoped to the eight component directories (bench copy at `/tmp/opencode/home-assistant-core`)",
+        "commit": "974e452dfbf6fea1a497b79173a9abb4c988dcf7"
+      },
+      "runDate": "2026-12-17",
+      "nasca": {
+        "version": "0.1.0",
+        "commit": "219806a",
+        "workingTree": false,
+        "detail": "nasca 0.1.0 (./target/debug/nasca --version), built from noemaforge/nasca commit 219806a with cargo build --locked."
+      },
+      "vimanam": {
+        "version": "2.7.1",
+        "commit": "b0cab19"
+      },
+      "scorecard": [
+        {
+          "metric": "Target",
+          "result": "`home-assistant/core` at commit `974e452dfbf6fea1a497b79173a9abb4c988dcf7`, scoped to the eight component directories (bench copy at `/tmp/opencode/home-assistant-core`)"
+        },
+        {
+          "metric": "Routes covered / total",
+          "result": "12 covered / 22 route tasks (`12 done`, `0 pending`, `0 claimed`, `10 excluded`); all `http`"
+        },
+        {
+          "metric": "Schemas",
+          "result": "18 discovered / 18 drafted and `done`; 1 referenced by a route (`CalendarEvent`); 92 static schema elements (18 declarations + 74 properties)"
+        },
+        {
+          "metric": "Citation-gate drops",
+          "result": "proposed 185; kept 178; dropped 7 (3.78%, 378 basis points); all `param`/`anchorMismatch`"
+        },
+        {
+          "metric": "Evidence mix",
+          "result": "Baseline (report total 178): 92 `static`, 73 `cited`, 13 `inferred`, 0 `observed`; after live probing: 92 `static`, 69 `cited`, 13 `inferred`, 4 `observed`"
+        },
+        {
+          "metric": "Probed operations / observed count",
+          "result": "8 of 12 drafted routes probed live across 10 plan steps (9 reconciled, 1 bootstrap step skipped); 4 of 178 report elements at `observed:1`; 8 probe requeues"
+        },
+        {
+          "metric": "Hygiene findings",
+          "result": "24 in the post-probe `nasca check` (`missing-response-schema` 7, `unused-component-schema` 17), `requeues_enqueued: 24`; 27 pending requeues after probe + check (`typeMismatch` 3, `missing-response-schema` 7, `unused-component-schema` 17)"
+        },
+        {
+          "metric": "Headline caveat",
+          "result": "Scoped include globs miss helper-based flow views and constant-URL core API views; empty JSON response schemas and list-vs-item cardinality produce live `typeMismatch` requeues; the probe was a local `demo:` instance without `--check-unauthenticated`; the docs spot-check is light"
+        }
+      ],
+      "routes": {
+        "covered": 12,
+        "total": 22,
+        "excluded": 10,
+        "metric": "Routes covered / total",
+        "result": "12 covered / 22 route tasks (`12 done`, `0 pending`, `0 claimed`, `10 excluded`); all `http`"
+      },
+      "schemas": {
+        "discovered": 18,
+        "drafted": 18,
+        "result": "18 discovered / 18 drafted and `done`; 1 referenced by a route (`CalendarEvent`); 92 static schema elements (18 declarations + 74 properties)"
+      },
+      "gate": {
+        "proposed": 185,
+        "kept": 178,
+        "dropped": 7,
+        "percent": 3.78
+      },
+      "observed": {
+        "count": 4,
+        "total": 178
+      },
+      "completeness": null,
+      "accuracy": null,
+      "adversarial": null,
+      "cost": {
+        "recorded": false,
+        "note": "not recorded yet (issue #120)"
+      },
+      "headlineCaveat": "Scoped include globs miss helper-based flow views and constant-URL core API views; empty JSON response schemas and list-vs-item cardinality produce live `typeMismatch` requeues; the probe was a local `demo:` instance without `--check-unauthenticated`; the docs spot-check is light",
+      "limitations": [
+        {
+          "title": "Constant-URL views are not resolved.",
+          "detail": "Home Assistant's core API classes assign url = URLAPI constants imported from homeassistant.const; the adapter treats non-literal url values as dynamicurl, collapsing 10 documented core operations (/api/, /api/config, /api/core/state, /api/states, /api/events, /api/services, /api/components, /api/stream, /api/errorlog, /api/template) into two exclusion rows."
+        },
+        {
+          "title": "Helper-based views fall outside the include scope.",
+          "detail": "The FlowManager base views live in homeassistant/helpers/dataentryflow.py, which was not included in the discovery globs; their config/option/subentry subclasses in config/configentries.py therefore resolve no HomeAssistantView base chain and are missed (10 operations). The generic BaseEditConfigView header also is not parsed as a view."
+        },
+        {
+          "title": "Span-cap and anchor exclusions.",
+          "detail": "APIEntityStateView POST/DELETE on /api/states/{entityid} exceed the 16-line operation citation span cap; LogbookView, IntentHandleView, and the inherited CameraView handlers fail the operation anchor (5 operationanchorunavailable exclusions). CameraView itself has no url (missingurl exclusion GET /)."
+        },
+        {
+          "title": "String-literal query keys are not anchorable.",
+          "detail": "The Python identifier anchor accepts code identifiers and \"name\": dict keys, not request.query.get(\"name\") string accesses. Seven query parameters were dropped for this reason; filterentityid (required by the docs), skipinitialstate, type, and returnresponse remain absent from the assembled spec. endtime was anchorable only because a span of at most 16 lines also contains the endtime local variable assignment."
+        },
+        {
+          "title": "Raw JSON POST bodies are unmodelled.",
+          "detail": "POST /api/events/{eventtype} and POST /api/services/{domain}/{service} parse arbitrary JSON without a field schema in the handler, so no requestBody was drafted (no schema could be cited without inventing fields)."
+        },
+        {
+          "title": "Array responses.",
+          "detail": "GET /api/calendars models inline item fields (name, entityid) and GET /api/calendars/{entityid} references CalendarEvent directly; the fragment contract's responses have no array wrapper, so list-vs-item cardinality is not expressed."
+        },
+        {
+          "title": "WebSocket API is out of scope.",
+          "detail": "/api/websocket lives in homeassistant/components/http/ and component WebSocket commands are decorated functions, not HomeAssistantView subclasses."
+        },
+        {
+          "title": "Auth model is simplified.",
+          "detail": "Every requiresauth = True view gets the same bearer scheme homeAssistantToken; @requireadmin is reflected only in the citation, not as a distinct permission requirement, and global 401/403 wrapper responses are not emitted because handlers do not cite HTTPStatus.UNAUTHORIZED/FORBIDDEN status symbols (except the one explicit 403 in the reload handler)."
+        },
+        {
+          "title": "Schemas are static dataclass inventory.",
+          "detail": "The 18 discovered schemas are internal dataclasses from the scoped files, not a curated REST response model; only CalendarEvent is referenced by a route. No live probing was run in the baseline; the live run observed 4 of 178 report elements (observed:1 on both GET /api/states/{entityid} statuses, POST /api/config/core/checkconfig status 200, and its result field), leaving the other 174 static/cited/inferred."
+        }
+      ],
+      "limitationsAnchor": "honest-limits-and-caveats",
+      "limitationsHeading": "Honest limits and caveats",
+      "reproduce": {
+        "lines": [
+          "# 1. Build Nasca and record its version",
+          "cd /home/nryn/work/nasca",
+          "cargo build --locked",
+          "./target/debug/nasca --version    # nasca 0.1.0",
+          "# 2. Sparse clone home-assistant/core under /tmp only",
+          "git clone --depth 1 --filter=blob:none --sparse \\",
+          "  https://github.com/home-assistant/core /tmp/opencode/home-assistant-core",
+          "cd /tmp/opencode/home-assistant-core",
+          "git sparse-checkout set \\",
+          "  homeassistant/components/api homeassistant/components/history \\",
+          "  homeassistant/components/logbook homeassistant/components/config \\",
+          "  homeassistant/components/calendar homeassistant/components/camera \\",
+          "  homeassistant/components/intent homeassistant/components/search \\",
+          "  homeassistant/helpers",
+          "# 3. Drive the stdio MCP server (NDJSON JSON-RPC 2.0)",
+          "/home/nryn/work/nasca/target/debug/nasca mcp \\",
+          "  --repo /tmp/opencode/home-assistant-core",
+          "#   initialize -> tools/call:",
+          "#   nasca_init {}, nasca_discover {\"include\":[\"homeassistant/components/{api,history,logbook,config,calendar,camera,intent,search}/**\"]},",
+          "#   nasca_next / nasca_submit (schema tasks first, then route tasks; retry drops with same claim_id),",
+          "#   nasca_assemble {}, nasca_report {}",
+          "# 4. Re-read the scorecard with the co-equal CLI",
+          "/home/nryn/work/nasca/target/debug/nasca \\",
+          "  --repo /tmp/opencode/home-assistant-core --json report",
+          "# 5. Generate the downstream agent skill tree with the configured vimanam",
+          "#    (observed 2.7.1 at that path; the path is this run's explicit selection,",
+          "#     not a Nasca requirement)",
+          "cd /tmp/opencode/home-assistant-core",
+          "/home/nryn/work/vimanam/target/debug/vimanam openapi.yaml \\",
+          "  --output-mode skill -o ./ha-skill"
+        ],
+        "short": null
+      },
+      "headline": "12/22 route tasks covered · 7/185 elements dropped (3.78%)"
+    },
+    {
+      "id": "express",
+      "source": "docs/benchmarks/express.mdx",
+      "title": "Express Benchmark",
+      "description": "Measured Nasca Express-adapter discovery, schema and route drafting, citation-gate, and assembly results against the public Express TypeScript API demo-shop-api, before and after cross-file router-mount resolution.",
+      "target": {
+        "repo": "janikdotzel/demo-shop-api",
+        "detail": "`janikdotzel/demo-shop-api` at commit `657d83ba73e735e0abe7e417da1580fc66fd2e8f` (isolated clone; the workspace was not retained after the run)",
+        "commit": "657d83ba73e735e0abe7e417da1580fc66fd2e8f"
+      },
+      "runDate": "2026-12-18",
+      "nasca": {
+        "version": "0.1.0",
+        "commit": "cf51d49eacc61d1c457cc81b7e244d31706b32ed",
+        "workingTree": true,
+        "detail": "nasca 0.1.0 built from the issue #98 working tree with cargo build --locked (./target/debug/nasca). The working tree is based on commit cf51d49eacc61d1c457cc81b7e244d31706b32ed (cf51d49); the adapter changes for #98 were measured uncommitted (this task does not commit or push)."
+      },
+      "vimanam": null,
+      "scorecard": [
+        {
+          "metric": "Target",
+          "result": "`janikdotzel/demo-shop-api` at commit `657d83ba73e735e0abe7e417da1580fc66fd2e8f` (isolated clone; the workspace was not retained after the run)"
+        },
+        {
+          "metric": "Adapter",
+          "result": "`adapters_used: [\"express\"]`"
+        },
+        {
+          "metric": "Route tasks",
+          "result": "`routes_enqueued: 9`, `exclusions: 0`, `exclusions_by_reason.test_code: 4`; report `route_coverage`: 9 done / 9 total, 0 excluded, 0 pending, 0 claimed"
+        },
+        {
+          "metric": "Schema tasks",
+          "result": "9 TypeScript interfaces discovered (`schemas_discovered: 9`, `schemas_enqueued: 9`, `schemas_parked: 0`); `schema_fallback_all: true` with 9 unknown-seed routes"
+        },
+        {
+          "metric": "Citation-gate drops",
+          "result": "proposed 63; kept 63; dropped 0 (0 basis points); 18 submission attempts, 0 retries required"
+        },
+        {
+          "metric": "Evidence mix",
+          "result": "45 `static`, 18 `cited`, 0 `inferred`, 0 `observed` (63 report elements)"
+        },
+        {
+          "metric": "Assembly",
+          "result": "`paths: 6`, `operations: 9`, `schemas: 9`, `evidence_elements: 63`; `openapi.yaml` 3,770 bytes (191 lines), `evidence.json` 13,092 bytes (514 lines)"
+        },
+        {
+          "metric": "Verification",
+          "result": "`nasca verify --json`: 63 checked, 63 valid, 0 stale, 0 observed resets, 0 requeued"
+        },
+        {
+          "metric": "Honest caveats",
+          "result": "Paths in this run still use Express `/:id` syntax because it predates issue #99; current Nasca normalizes them to `{id}` and enforces `in: path` parameters (see Honest limits). Route fragments are minimal (operation, handler fallback, status-only response; no request bodies, parameters, or `$ref`s), and inline JS handlers have no `Request`/`Response` generics so `schema_seed_unknown` triggers reachable-mode fail-open. Mount resolution is static and bounded; dynamic prefixes, computed factories, and package imports stay fail-closed."
+        }
+      ],
+      "routes": {
+        "covered": 9,
+        "total": 9,
+        "excluded": 0,
+        "metric": "Route tasks",
+        "result": "`routes_enqueued: 9`, `exclusions: 0`, `exclusions_by_reason.test_code: 4`; report `route_coverage`: 9 done / 9 total, 0 excluded, 0 pending, 0 claimed"
+      },
+      "schemas": {
+        "discovered": 9,
+        "drafted": null,
+        "result": "9 TypeScript interfaces discovered (`schemas_discovered: 9`, `schemas_enqueued: 9`, `schemas_parked: 0`); `schema_fallback_all: true` with 9 unknown-seed routes"
+      },
+      "gate": {
+        "proposed": 63,
+        "kept": 63,
+        "dropped": 0,
+        "percent": 0
+      },
+      "observed": null,
+      "completeness": {
+        "known": 33,
+        "absent": 9,
+        "unknown": 40,
+        "notApplicable": 9,
+        "denominator": 73,
+        "documented": 45.21,
+        "date": "2026-12-19"
+      },
+      "accuracy": null,
+      "adversarial": null,
+      "cost": {
+        "recorded": false,
+        "note": "not recorded yet (issue #120)"
+      },
+      "headlineCaveat": "Paths in this run still use Express `/:id` syntax because it predates issue #99; current Nasca normalizes them to `{id}` and enforces `in: path` parameters (see Honest limits). Route fragments are minimal (operation, handler fallback, status-only response; no request bodies, parameters, or `$ref`s), and inline JS handlers have no `Request`/`Response` generics so `schema_seed_unknown` triggers reachable-mode fail-open. Mount resolution is static and bounded; dynamic prefixes, computed factories, and package imports stay fail-closed.",
+      "limitations": [
+        {
+          "title": "Static mount resolution only.",
+          "detail": "The adapter resolves relative import/require bindings, default/named/CommonJS exports, and router factories that statically return a router (including nested mounts across files). It does not follow package imports, dynamic require() expressions, dynamic mount prefixes, or factories whose return value cannot be determined. Those stay fail-closed: an unresolved mount emits a mountedrouterunresolved exclusion with its known prefix, and a router exported directly or through an exported factory is never emitted at the root. Resolution is cycle-safe, depth-bounded, and keeps at most 16 prefixes per router."
+        },
+        {
+          "title": "Path syntax normalization (#99).",
+          "detail": "Adapter discovery keeps the raw Express spelling as task identity (route:GET /products/:id) so operation anchors match the source; assembly normalizes the emitted OpenAPI path (/products/{id}) and enforces in: path parameters. The run above predates that enforcement, so its 5 operations whose paths carry placeholders (GET /orders/:id, POST /orders/:id/cancel, and GET/PATCH/DELETE /products/:id) - drafted without path parameters - would now be skipped and requeued with missing-path-parameter until the drafts declare them; the 4 static operations (GET /health, POST /orders/, GET/POST /products/) still emit. The resolved mount prefixes remain part of the raw identity, so distinct canonical keys are not regressed."
+        },
+        {
+          "title": "Minimal route drafts.",
+          "detail": "Route fragments contain the verified operation citation, handler citation (operation fallback for inline handlers), and one status-only response. They intentionally omit request bodies, path parameters, security, and response $refs (the repository has no Request<...>/Response<...> handler annotations). Consequently the 9 discovered schemas are present in components/schemas but not referenced by routes, and unknownseedroutes lists all 9 routes."
+        },
+        {
+          "title": "No runtime or live checks.",
+          "detail": "This benchmark did not start the Express app, run live probes, run nasca check/Vimanam hygiene, or compare commits with vimanam diff. It measures the adapter's discovery, citation gate, assembly, and verification path only."
+        },
+        {
+          "title": "Type completeness.",
+          "detail": "TypeScript interface/type discovery, optional fields/unions, arrays, and extends inheritance are covered by the adapter's unit fixtures and exercised here on 9 real interfaces. JSDoc @typedef and runtime validators such as zod are not interpreted by the adapter."
+        }
+      ],
+      "limitationsAnchor": "honest-limits-and-caveats",
+      "limitationsHeading": "Honest limits and caveats",
+      "reproduce": {
+        "lines": [
+          "# isolated public clone pinned to the measured commit (the remote is untouched)",
+          "mkdir -p .scratch/express-bench",
+          "git -C .scratch/express-bench init -q",
+          "git -C .scratch/express-bench fetch --depth 1 \\",
+          "  https://github.com/janikdotzel/demo-shop-api.git \\",
+          "  657d83ba73e735e0abe7e417da1580fc66fd2e8f",
+          "git -C .scratch/express-bench checkout -q FETCH_HEAD",
+          "cd .scratch/express-bench",
+          "git rev-parse HEAD   # 657d83ba73e735e0abe7e417da1580fc66fd2e8f",
+          "# build the issue #98 working tree binary and run discovery",
+          "cargo build --locked --manifest-path /path/to/nasca/Cargo.toml",
+          "NASCA=/path/to/nasca/target/debug/nasca",
+          "$NASCA --repo . init --json",
+          "$NASCA --repo . discover --json",
+          "# claim schema/route batches, draft fragments from source_spans, and submit:",
+          "# $NASCA --repo . next --kind schema --batch 100 --json",
+          "# $NASCA --repo . submit fragment.json --claim-id \"$CLAIM_ID\" --json",
+          "# (repeat for route tasks; retry under the same claim id on any drop)",
+          "$NASCA --repo . assemble --json --title \"Demo Shop API\"",
+          "$NASCA --repo . verify --json",
+          "$NASCA --repo . report --json"
+        ],
+        "short": null
+      },
+      "headline": "9/9 route tasks covered · 0/63 elements dropped (0.00%)"
+    },
+    {
+      "id": "accuracy",
+      "source": "docs/benchmarks/accuracy.mdx",
+      "title": "Accuracy Benchmark",
+      "description": "Measured precision and recall of assembled Nasca contracts against hand-written expected contracts for axum, Express, Home Assistant, and an edge case, with the misses documented.",
+      "target": {
+        "repo": "nasca (in-repo fixtures)",
+        "detail": "tests/fixtures/accuracy/<case>/",
+        "commit": null
+      },
+      "runDate": "2026-12-18",
+      "nasca": {
+        "version": "0.1.1",
+        "commit": null,
+        "workingTree": true,
+        "detail": null
+      },
+      "vimanam": null,
+      "scorecard": [],
+      "routes": null,
+      "schemas": null,
+      "gate": {
+        "proposed": 96,
+        "kept": 96,
+        "dropped": 0,
+        "percent": 0
+      },
+      "observed": null,
+      "completeness": {
+        "known": 86,
+        "absent": 4,
+        "unknown": 40,
+        "notApplicable": 20,
+        "denominator": 126,
+        "documented": 68.25,
+        "date": "2026-12-19"
+      },
+      "accuracy": {
+        "metrics": {
+          "Case": "aggregate",
+          "Ops P": "1.000",
+          "Ops R": "1.000",
+          "Ops F1": "1.000",
+          "Params R": "1.000",
+          "ReqBody R": "1.000",
+          "Responses R": "1.000",
+          "Schemas R": "0.909",
+          "Props R": "1.000",
+          "Security R": "0.750",
+          "Evidence": "0.975",
+          "Mean F1": "0.973"
+        },
+        "cases": 4,
+        "meanF1": "0.973",
+        "operationF1": "1.000",
+        "schemaRecall": "0.909",
+        "securityRecall": "0.750",
+        "evidence": "0.975"
+      },
+      "adversarial": null,
+      "cost": {
+        "recorded": false,
+        "note": "not recorded yet (issue #120)"
+      },
+      "headlineCaveat": null,
+      "limitations": [
+        {
+          "title": "These are small, hand-written fixtures, not production repositories: they exercise the contract surface (paths, parameters, bodies, statuses, schemas, security, evidence) but not scale, cross-file inheritance depth, or live probing.",
+          "detail": "These are small, hand-written fixtures, not production repositories: they exercise the contract surface (paths, parameters, bodies, statuses, schemas, security, evidence) but not scale, cross-file inheritance depth, or live probing. Request body scoring checks presence, content type, and schema shape ($ref/type/property names and types); it does not evaluate JSON Schema validation keywords. The scripted drafter is a bounded stand-in for an agent, so the scores measure discovery, the citation gate, and assembly given careful drafting -- not an LLM's drafting quality. Evidence coverage counts pointer presence in evidence.json, not whether a human would agree the cited span supports the claim (that is the hand-labelled semantic check from issue #100's proposal, not yet done). A case's README records the exact misses for that case."
+        }
+      ],
+      "limitationsAnchor": "honest-limits",
+      "limitationsHeading": "Honest limits",
+      "reproduce": {
+        "lines": [
+          "scripts/bench/score          # fast suite with floors, prints the table",
+          "scripts/bench/score --full   # per-metric JSON dump for recording in docs",
+          "# equivalent direct invocations",
+          "cargo test --locked --test accuracy",
+          "cargo test --locked --test accuracy accuracy_full_report -- --ignored --nocapture"
+        ],
+        "short": "scripts/bench/score"
+      },
+      "headline": "Mean F1 0.973 (operations 1.000, schemas 0.909, security 0.750)"
+    },
+    {
+      "id": "bad-drafts",
+      "source": "docs/benchmarks/bad-drafts.mdx",
+      "title": "Adversarial Draft Scorecard",
+      "description": "Deliberately bad drafts run through Nasca's real citation, submission, assembly, re-verification and probe-reconciliation stages, with the measured caught/missed outcome for each case - including the cases Nasca does not catch.",
+      "target": {
+        "repo": "nasca (in-repo fixtures)",
+        "detail": "tests/fixtures/bad-drafts/",
+        "commit": null
+      },
+      "runDate": null,
+      "nasca": {
+        "version": null,
+        "commit": null,
+        "workingTree": false,
+        "detail": null
+      },
+      "vimanam": null,
+      "scorecard": [],
+      "routes": null,
+      "schemas": null,
+      "gate": null,
+      "observed": null,
+      "completeness": null,
+      "accuracy": null,
+      "adversarial": {
+        "caught": 22,
+        "badTotal": 25,
+        "gate": 13,
+        "downstream": 8,
+        "prevented": 1,
+        "missed": 3,
+        "validKept": 5,
+        "validTotal": 5
+      },
+      "cost": {
+        "recorded": false,
+        "note": "not recorded yet (issue #120)"
+      },
+      "headlineCaveat": null,
+      "limitations": [
+        {
+          "title": "Semantic claims the anchor cannot see.",
+          "detail": "An identifier anchor proves the token is present, not that the type, direction (request vs response), or status meaning is right. Schema types are compared downstream as report-only findings (#89); nullability, renames, status-code consistency and request/response swaps are flagged downstream as report-only #101 findings (error/review), while the gate-level miss remains because the anchor is still lexical."
+        },
+        {
+          "title": "Numeric status literals.",
+          "detail": "Any 200 in the span anchors a 200 status citation, even when it is an unrelated constant. The anchor is lexical, not a data-flow analysis."
+        },
+        {
+          "title": "Anchor presence without position semantics.",
+          "detail": "A span can contain the right token in the wrong role; the gate checks the span, not the claim attached to it. Every miss row above links to one of these limits or its tracking issue. Changing any of them should turn the corresponding row from MISSED (known) into caught, which the pinned sets and the published-table check will force into this page deliberately."
+        }
+      ],
+      "limitationsAnchor": "known-misses",
+      "limitationsHeading": "Known misses",
+      "reproduce": {
+        "lines": [
+          "cargo test --locked --test bad_drafts          # cases, pinned sets, docs drift",
+          "scripts/bench/bad-drafts --report             # print the full table",
+          "scripts/bench/bad-drafts                      # regenerate the block above"
+        ],
+        "short": "cargo test --locked --test bad_drafts"
+      },
+      "headline": "22/25 bad drafts caught, 3 known misses, 5/5 valid kept"
+    }
+  ]
+}
