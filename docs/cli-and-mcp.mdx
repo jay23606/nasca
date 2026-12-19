@@ -32,7 +32,7 @@ Exit codes:
 | Code | Meaning |
 |---|---|
 | `0` | Success, including clean degradation from `nasca check` and probe mismatch results from `nasca probe`. `nasca doctor` also exits `0` when every check is `ok` or `warn`. |
-| `1` | Runtime or application error (`AppError` or CLI I/O failure). Human mode prints `nasca: <message>` to stderr; with `--json`, stdout stays empty and stderr receives one JSON object. `nasca doctor` also exits `1` when a check is a hard failure, after printing its full report (no error envelope). |
+| `1` | Runtime or application error (`AppError` or CLI I/O failure). Human mode prints `nasca: <message>` to stderr; with `--json`, stdout stays empty and stderr receives one JSON object. `nasca doctor` also exits `1` when a check is a hard failure, after printing its full report (no error envelope). `nasca policy check` and `nasca verify --policy` exit `1` on policy violations, also after printing the full `PolicyReport` (no error envelope). |
 | `2` | Clap usage/validation error: unknown flag or subcommand, missing required argument, invalid `--kind`, `--batch` below 1, `--lease-secs` outside `1..=86400`, `--timeout-secs` below 1, invalid `--transport`, partial handler citation flags, an unknown `completions` shell, and so on. |
 
 The JSON error envelope on stderr (CLI) and in MCP tool errors is:
@@ -54,7 +54,8 @@ With `--json`, usage errors use the code `usage_error` alongside exit code
 `invalid_stored_fragment`, `register_route_error`, `probe_error`,
 `probe_run_error`, `check_error`, `stale_citations`, `concurrent_modification`,
 `foreign_output`, `output_exists`, `invalid_server_url`, `refresh_base_missing`,
-`invalid_git_ref`, `task_retired`, and `invalid_arguments` (blank
+`invalid_git_ref`, `task_retired`, `policy_io`, `invalid_policy`,
+`invalid_baseline`, and `invalid_arguments` (blank
 `--title`/`--api-version` on assemble). The `mcp` entrypoint maps transport
 startup failures to `mcp_error`. Error messages never echo submitted fragment
 payloads or environment secrets.
@@ -593,7 +594,7 @@ lease expires: 2026-12-17T04:09:00Z
 }
 ```
 
-### `nasca verify`
+### `nasca verify [--policy PATH [--baseline PATH]]`
 
 Re-verify every stored kept element against the working tree without writing
 any store rows, drops, requeues, or output files.
@@ -667,6 +668,12 @@ requeue tasks: requeue:RunSummary
 
 Old/new snippets are bounded and sanitized (control characters stripped,
 excerpt capped).
+
+With `--policy PATH`, verify instead prints a `PolicyReport` (see the
+`nasca policy` section below) built from this verification plan plus the
+workspace report, and exits `1` when the policy fails. `--baseline PATH`
+overrides the baseline configured in the policy. Without `--policy`, verify
+remains a read-only report and exits `0` even when citations are stale.
 
 ### `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]`
 
@@ -856,11 +863,14 @@ Fields: `task_id`, uppercase `method`, `path`, `transport`,
 `discovery_source` (always `agent_registered`), and `status` (always
 `pending` on success).
 
-### `nasca report`
+### `nasca report [--write-baseline [--policy PATH] [--baseline PATH]]`
 
-Print the deterministic workspace scorecard from `.nasca/state.db`. It reads
-the store only and has no subcommand-specific flags beyond the global
-`--repo` and `--json`.
+Print the deterministic workspace scorecard from `.nasca/state.db`. With no
+flags it reads the store only. `--write-baseline` (issue #106) additionally
+records the current metrics as the policy baseline after printing the report;
+the output payload is unchanged (the ordinary `Report`, also with `--json`),
+and the baseline path comes from `--baseline`, then `[policy].baseline` in the
+policy file (`--policy`, default `nasca.toml`), then `.nasca/baseline.json`.
 
 **Human output:**
 
@@ -1278,6 +1288,170 @@ probes: runs=0 finished=0 unfinished=0
   store-id order with optional `id`, `base_url`, `started_at`, optional
   `finished_at`, and optional parsed `summary` (malformed stored JSON is
   preserved as a string).
+
+### `nasca policy check|show|baseline`
+
+Evaluate policy thresholds against the current workspace, inspect the
+effective configuration, or record a baseline (issue #106). The policy is the
+`[policy]` table of `nasca.toml` at the repository root by default;
+`--policy PATH` and `--baseline PATH` resolve against the repository root
+unless absolute.
+
+| Subcommand | Flags |
+| --- | --- |
+| `nasca policy check` | `--policy PATH`, `--baseline PATH` |
+| `nasca policy show` | `--policy PATH` |
+| `nasca policy baseline` | `--policy PATH`, `--baseline PATH` |
+
+```toml
+# nasca.toml
+[policy]
+fail_on_stale = true
+fail_on_type_mismatch = true
+fail_on_unresolved_mounts = true
+max_drop_rate_bps = 100
+min_route_coverage = 95
+min_response_schema_coverage = 85
+# Optional extensions:
+max_type_mismatches = 0
+max_semantic_findings = 0
+max_unknown_completeness = 10
+max_hygiene_requeues = 0
+require_probe_observed = false
+# Baseline: fail only on regressions against it.
+baseline = ".nasca/baseline.json"
+allow_regressions_vs_baseline = false
+```
+
+Every key is optional; unknown keys and out-of-range values are rejected.
+Percent limits are `0..=100`, basis-point limits `0..=10000`.
+
+| Rule (JSON `rule`) | Policy key | Unit | Fails when |
+| --- | --- | --- | --- |
+| `route_coverage` | `min_route_coverage` | basis points | `done / (done + pending + claimed)` is below |
+| `drop_rate` | `max_drop_rate_bps` | basis points | `dropped / (kept + dropped)` is above |
+| `response_schema_coverage` | `min_response_schema_coverage` | basis points | `response_schema` completeness `known / (known + unknown)` is below |
+| `type_mismatches` | `fail_on_type_mismatch` / `max_type_mismatches` | count | above |
+| `semantic_findings` | `max_semantic_findings` | count | above |
+| `unknown_completeness` | `max_unknown_completeness` | count | above |
+| `hygiene_requeues` | `max_hygiene_requeues` | count | open (`pending + claimed`) requeues above |
+| `probe_observed` | `require_probe_observed` | count | `observed` evidence is below 1 |
+| `stale_citations` | `fail_on_stale` | count | stored citations that no longer verify are above 0 |
+| `unresolved_mounts` | `fail_on_unresolved_mounts` | count | route exclusions with a mount reason are above 0 |
+
+`fail_on_type_mismatch` is `max_type_mismatches = 0` and wins when both are
+set. All rates use `Rate::from_counts` (exact counts plus rounded basis
+points); `unresolved_mounts` covers `mounted_router_unresolved`,
+`mount_prefix_too_long`, `mount_prefix_budget_exhausted`,
+`mount_prefix_limit_exceeded`, and `mounted_router_cycle`.
+
+**Baseline.** `nasca policy baseline` writes:
+
+```json
+{
+  "format_version": 1,
+  "commit": "83b4d05...",
+  "generated_at": "2026-12-19T10:55:44Z",
+  "nasca_version": "0.1.1",
+  "metrics": {
+    "route_coverage": { "numerator": 2, "denominator": 2, "basis_points": 10000 },
+    "drop_rate": { "numerator": 2, "denominator": 16, "basis_points": 1250 },
+    "response_schema_coverage": { "numerator": 1, "denominator": 2, "basis_points": 5000 },
+    "type_mismatches": 0,
+    "semantic_findings": 0,
+    "unknown_completeness": 4,
+    "hygiene_requeues": 0,
+    "observed_evidence": 4,
+    "stale_citations": 0,
+    "unresolved_mounts": 0
+  }
+}
+```
+
+When a baseline is loaded, its value becomes the limit for that metric: the
+absolute policy limit is not additionally enforced. A metric already out of
+policy is grandfathered, and a value better than the baseline may not regress
+past it. A baseline rate with a zero denominator is not a measurement and
+yields no baseline limit, so the policy limit still applies. A configured
+baseline that is missing is a `baseline` violation (fail closed);
+`allow_regressions_vs_baseline = true` ignores it without failing (a loaded
+baseline is still echoed in the report, just not compared). A default-path
+`.nasca/baseline.json` is used only when it exists. Commit the baseline to
+share it in CI (`.nasca/` is usually gitignored, so point `baseline` at a
+tracked path).
+
+**Human output (`check`):**
+
+```text
+policy: nasca.toml
+baseline: commit 83b4d05... at 2026-12-19T10:55:44Z
+status: fail
+violations: 1
+  - drop_rate [baseline]: drop rate 1250 bps (12.5%) exceeds the limit 1000 bps (10.0%) (baseline at commit 83b4d05...)
+current: route_coverage=10000bp drop_rate=1250bp response_schema_coverage=5000bp type_mismatches=0 semantic_findings=0 unknown_completeness=4 hygiene_requeues=0 observed_evidence=4 stale_citations=0 unresolved_mounts=0
+```
+
+**`--json` payload (`PolicyReport`):**
+
+```json
+{
+  "passed": false,
+  "violations": [
+    {
+      "rule": "drop_rate",
+      "limit": 1000,
+      "actual": 1250,
+      "source": "baseline",
+      "message": "drop rate 1250 bps (12.5%) exceeds the limit 1000 bps (10.0%) (baseline at commit 83b4d05...)"
+    }
+  ],
+  "baseline": {
+    "format_version": 1,
+    "commit": "83b4d05...",
+    "generated_at": "2026-12-19T10:55:44Z",
+    "nasca_version": "0.1.1",
+    "metrics": {
+      "route_coverage": { "numerator": 2, "denominator": 2, "basis_points": 10000 },
+      "drop_rate": { "numerator": 1, "denominator": 10, "basis_points": 1000 },
+      "response_schema_coverage": { "numerator": 1, "denominator": 2, "basis_points": 5000 },
+      "type_mismatches": 0,
+      "semantic_findings": 0,
+      "unknown_completeness": 4,
+      "hygiene_requeues": 0,
+      "observed_evidence": 4,
+      "stale_citations": 0,
+      "unresolved_mounts": 0
+    }
+  },
+  "current": { "...": "..." }
+}
+```
+
+`passed` is true exactly when `violations` is empty. `baseline` is omitted when
+no baseline was loaded. `source` is `policy`, `baseline`, or `config` (for the
+missing-baseline violation). Each recorded rate must be self-consistent
+(`basis_points == Rate::from_counts(numerator, denominator).basis_points`) or
+the baseline is rejected with `invalid_baseline`.
+
+**Exit codes:** `0` pass; `1` violations (the full report is still printed) or
+a runtime error (error envelope: `policy_io` for a missing/unreadable file,
+`invalid_policy` for bad TOML/values, `invalid_baseline` for bad or
+self-inconsistent baseline JSON); `2` clap usage error (for example
+`verify --baseline` without `--policy`, or `report --policy` without
+`--write-baseline`).
+
+`nasca verify --policy PATH [--baseline PATH]` prints the same `PolicyReport`
+instead of `VerifyResult` and exits `1` on violations. `nasca policy show`
+prints the effective `[policy]` table as TOML (or as `PolicyConfig` JSON with
+`--json`). There is no MCP tool for the policy gate.
+
+**CI example:**
+
+```yaml
+- name: Nasca policy
+  run: |
+    nasca policy check --policy nasca.toml --json > policy.json
+```
 
 ### `nasca explain <TARGET> [--kind KIND]`
 

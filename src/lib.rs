@@ -9,6 +9,7 @@
 //! - [`adapters`]: framework-specific static discovery
 //! - [`io`]: storage, citation checks, OpenAPI emission, probing, Vimanam CLI
 //! - [`app`]: shared service layer over `.nasca/state.db`
+//! - [`policy`]: policy thresholds, stable violation reasons, and baselines
 //! - [`doctor`]: read-only repository and integration readiness checks
 //! - [`cli`] and [`mcp`]: co-equal interfaces over [`app::App`]
 
@@ -24,5 +25,6 @@ pub mod explain;
 pub mod io;
 pub mod mcp;
 pub mod path_parameters;
+pub mod policy;
 pub mod semantic_checks;
 pub mod type_mismatch;

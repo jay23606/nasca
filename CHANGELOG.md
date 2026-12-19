@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nasca policy check|show|baseline`, `nasca verify --policy PATH`, and
+  `nasca report --write-baseline` (issue #106): CI policy thresholds with
+  machine-readable failure reasons and a baseline. The `[policy]` table of
+  `nasca.toml` expresses drop-rate, route-coverage, response-schema coverage,
+  type-mismatch, semantic-finding, unknown-completeness, hygiene-requeue,
+  observed-probe, stale-citation, and unresolved-mount rules. `policy check`
+  prints a `PolicyReport { passed, violations[], baseline?, current }` where
+  each violation carries its stable rule name, limit, actual value, source
+  (`policy`/`baseline`), and message, and exits `1` on violations. A recorded
+  baseline (commit, timestamp, metric snapshot) grandfathers existing
+  imperfections while blocking regressions.
 - `nasca refresh [--since REF] [--dry-run] [--repin]` (issue #105, MCP
   `nasca_refresh`): incremental contract maintenance after source changes.
   One run combines the git diff since a ref (default: the workspace pin),

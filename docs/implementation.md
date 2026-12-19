@@ -707,11 +707,12 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, refresh `claimed_at` with the task's lease, return counts + `task_status` + `lease_expires_at` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
 | Renew claim | `nasca renew --claim-id ID [--lease-secs N]` | `nasca_renew` (`claim_id`, `lease_secs`) | Refresh `claimed_at` for tasks still claimed under `ID`; optional `--lease-secs`/`lease_secs` (`1..=86400`) replaces the TTL; returns `task_ids`, `claimed_at`, `lease_ttl_secs`, `lease_expires_at`; fails with `claim_not_active` when none are claimed |
-| Verify citations | `nasca verify` | — | Re-verify stored kept elements against the working tree without writing; report stale citations, observed resets, and tasks that would be requeued |
+| Verify citations | `nasca verify [--policy PATH [--baseline PATH]]` | — | Re-verify stored kept elements against the working tree without writing; report stale citations, observed resets, and tasks that would be requeued. With `--policy`, also evaluate the policy (issue #106) and exit `1` on violations |
 | Assemble spec | `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]` | `nasca_assemble` (`inline_evidence`, `strict`, `out`, `title`, `api_version`, `server` string-or-array, `force`) | Re-verify citations, drop/requeue stale elements by default (fail with `--strict`), skip/requeue routes with path-template or path-parameter findings (`path_findings`), refuse foreign `openapi.yaml`/`evidence.json` unless `--force`/`force`, emit OpenAPI 3.1.0 `openapi.yaml` + `evidence.json` with provenance and configured title/version/servers |
 | Hygiene check | `nasca check [--spec PATH] [--vimanam PATH]` | `nasca_check` | Run `vimanam surface`, ingest Contract v2 JSON, append local `type-mismatch` and path-template findings, enqueue `requeue` tasks |
 | Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`; `nasca probe --plan-from-spec [--out PATH] [--force]` | `nasca_probe` (`config`, `allow_remote`, `confirm_remote`, `check_unauthenticated`, `timeout_secs`; or `plan_from_spec`, `out`, `force`) | Execute probe plan, persist `probe_runs`, upgrade kept `cited`/`static` → `observed(n)`, enqueue mismatches; `--plan-from-spec`/`plan_from_spec: true` instead generates a `nasca.probe.toml` skeleton from the assembled spec (mutually exclusive with plan execution; existing output fails with `output_exists` unless forced) |
-| Scorecard | `nasca report` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene, completeness & probe stats |
+| Scorecard | `nasca report [--write-baseline [--policy PATH] [--baseline PATH]]` | `nasca_report` | Output route coverage, drop rate, evidence mix, hygiene, completeness & probe stats; `--write-baseline` records the policy baseline (issue #106) |
+| Policy gate | `nasca policy check [--policy PATH] [--baseline PATH]`, `nasca policy show [--policy PATH]`, `nasca policy baseline [--policy PATH] [--baseline PATH]` | — | Evaluate `[policy]` thresholds from `nasca.toml` (and the baseline) against the workspace; print stable violation reasons; exit `1` on violations (issue #106) |
 | Explain provenance | `nasca explain <TARGET> [--kind KIND]` | `nasca_explain` (`target`, `kind`, `json`) | Explain one operation, schema, property, task, or drop from stored state: evidence grade + stored citation, source stage, probe runs, drops, findings, completeness, requeue chain |
 | Run bundled demo | `nasca demo [--keep]` | — | Offline end-to-end tutorial over an embedded axum fixture in a temporary workspace: real init/discover/next/submit/assemble/report/verify/explain with prerecorded typed drafts, two deliberately invalid drafts rejected with exact `DropReason`s, one loopback probe reaching `observed:N`, and a stale-citation report of the tasks assemble would requeue after a source edit; deterministic staged narration (`--json` for the structured report), workspace removed unless `--keep` |
 | Diagnose readiness | `nasca doctor [--vimanam PATH]` | — | Read-only checklist of git state, workspace schema/meta/pin/tasks, detected and unsupported adapters, Vimanam availability, probe plan + auth env names, assembled-output hashes, and the MCP config snippet; exits `1` only on hard failures |
@@ -970,6 +971,93 @@ never re-read: a citation's snippet is quoted from the stored citation.
   the same structured payload (or the human text with `json: false`). Explain is
   read-only: it never claims, submits, verifies, or writes.
 
+### Policy gates and baselines (issue #106)
+
+`nasca policy check [--policy PATH] [--baseline PATH]`, `nasca policy show
+[--policy PATH]`, `nasca policy baseline [--policy PATH] [--baseline PATH]`,
+`nasca verify --policy PATH`, and
+`nasca report --write-baseline` turn the workspace scorecard into explicit
+pass/fail gates. The policy is the `[policy]` table of `nasca.toml` at the
+repository root (or `--policy PATH`, resolved against the repository root).
+Every key is optional; unknown keys and out-of-range values are rejected when
+the file is loaded.
+
+```toml
+# nasca.toml
+[policy]
+fail_on_stale = true
+fail_on_type_mismatch = true
+fail_on_unresolved_mounts = true
+max_drop_rate_bps = 100
+min_route_coverage = 95
+min_response_schema_coverage = 85
+max_unknown_completeness = 10
+max_semantic_findings = 0
+max_hygiene_requeues = 0
+require_probe_observed = false
+baseline = ".nasca/baseline.json"
+allow_regressions_vs_baseline = false
+```
+
+- **Metrics.** `route_coverage` is `done / (done + pending + claimed)` over route
+  tasks (adapter exclusions are out of scope); `drop_rate` is the report's
+  `dropped / (kept + dropped)` [`Rate`]; `response_schema_coverage` is the
+  completeness `response_schema` capability `known / (known + unknown)`;
+  `type_mismatches`, `semantic_findings`, `unknown_completeness`
+  (`completeness.by_status.unknown`), `hygiene_requeues` (open, i.e.
+  `pending + claimed` requeue tasks), and `observed_evidence`
+  (`evidence_mix.observed`) come from `App::report`; `stale_citations` comes
+  from the read-only `App::verify` plan; `unresolved_mounts` sums route
+  exclusions with a mount reason (`mounted_router_unresolved`,
+  `mount_prefix_too_long`, `mount_prefix_budget_exhausted`,
+  `mount_prefix_limit_exceeded`, `mounted_router_cycle`). Every rate uses
+  [`Rate::from_counts`] (exact counts plus rounded basis points), never
+  floating point.
+- **Rules and JSON reasons.** `PolicyReport { passed, violations[], baseline?,
+  current }` is the value returned by `PolicyConfig::evaluate` and printed by
+  `--json`. Each violation is `{ rule, limit, actual, source, message }` with a
+  stable `rule` name (`route_coverage`, `drop_rate`,
+  `response_schema_coverage`, `type_mismatches`, `semantic_findings`,
+  `unknown_completeness`, `hygiene_requeues`, `probe_observed`,
+  `stale_citations`, `unresolved_mounts`, or `baseline`), numeric `limit` and
+  `actual` in the rule's unit (basis points for the three rates, counts
+  otherwise), `source` = `policy` or `baseline` (or `config` for a missing
+  baseline), and a human message. `min_route_coverage` /
+  `min_response_schema_coverage` are percentages converted to basis points;
+  `fail_on_type_mismatch` is `max_type_mismatches = 0` and wins when both are
+  set.
+- **Exit codes.** `0` when every rule passes; `1` when any rule fails (the
+  report is still printed in full, like `doctor`); `2` for clap usage errors;
+  `1` plus the usual `{"error":{"code":"<kind>","message":"..."}}` envelope
+  for a runtime failure (missing policy file `policy_io`, invalid policy
+  `invalid_policy`, invalid baseline `invalid_baseline`).
+- **Baseline.** `nasca policy baseline` (or `nasca report --write-baseline`)
+  writes `{ format_version, commit, generated_at, nasca_version, metrics }` to
+  the baseline path: `--baseline`, then `[policy].baseline`, then
+  `.nasca/baseline.json`. When a baseline is loaded, its value becomes the
+  limit for that metric (the absolute policy limit is not additionally
+  enforced): a metric already out of policy is grandfathered, and a value
+  better than the baseline may not regress past it ("fail only on
+  regressions"). A baseline rate with a zero denominator is not a measurement
+  and yields no baseline limit, so the policy limit still applies. An
+  explicitly configured baseline that is missing is a `baseline` violation
+  (fail closed) unless `allow_regressions_vs_baseline = true`, which ignores
+  it without failing (a loaded baseline is always echoed in the report, just
+  not compared). A default-path baseline is optional and used only when it
+  exists. Baseline commits are the working tree's git `HEAD`.
+- **CI.** A policy example runs against a benchmark-shaped workspace in this
+  repository's own suite (`tests/issue106.rs`), and a typical CI step is:
+
+  ```yaml
+  - name: Nasca policy
+    run: |
+      cargo run --locked --quiet -- policy check --policy nasca.toml --json
+  ```
+
+  Record the baseline once (`nasca policy baseline`) and commit it if CI must
+  compare against it; note `.nasca/` is usually gitignored, so point
+  `baseline` at a tracked path for shared baselines.
+
 ### Why Stdio Is Default (and How HTTP Remains Additive)
 
 - **Zero daemon lifecycle:** Nexus spawns `nasca mcp --repo .` on session start and closes it on exit — no background processes or port collisions across repos.
@@ -1001,7 +1089,9 @@ Nasca integrates with the external **Vimanam** CLI through runtime capability pr
    - **Local semantic findings (issue #101):** when the surface check is ready, `App::check` also appends `nullability-mismatch`, `rename-mismatch`, `status-code-mismatch`, and `request-response-swap` findings re-derived read-only from stored verified schema/route fragments (same requeue grouping/reopen semantics; status evidence comes from the canonical route task's handler span, swap derives from nearby schema spans and schema-index citations). `SubmitResult.semantic_findings` and `Report.semantic_findings` expose the same findings; `PropertyDraft.nullable` is emitted as a JSON Schema 2020-12 type array.
    - **Local path-template findings (issue #99):** when the surface check is ready, `App::check` also appends `missing-path-parameter`, `undeclared-path-parameter`, `duplicate-path-parameter`, `duplicate-path-template`, and `unsupported-path-template` findings re-derived read-only from stored verified route fragments (same requeue grouping/reopen semantics, canonical raw route task id/target key, pointer at the stored raw operation base). Surface-derived findings for the normalized spec path (`/users/{id}`) are mapped back to the stored raw route identity (`route:GET /users/:id`, `/paths/GET ~1users~1:id`) before requeueing, so `canonical_task_id` names a real task row and its source spans are copied. Assembly derives the same findings, skips the affected operations, and enqueues the requeues in its apply transaction; the emitter independently rejects any invalid path/parameter pair.
    - **Real-binary integration test:** `tests/vimanam_real_binary.rs` runs `App::check` against a real `vimanam` binary selected by the `NASCA_TEST_VIMANAM_BIN` environment variable (never a hardcoded path or expected version). When the variable is unset or blank the test returns early as a skipped pass; when set it asserts ready status, a non-empty dynamically parsed version, a `missing-operation-description` finding for a bare operation, and at least one hygiene requeue. CI runs the test suite without `NASCA_TEST_VIMANAM_BIN` set (so this test is a skipped pass); real-binary verification is run locally with `NASCA_TEST_VIMANAM_BIN=<path-to-vimanam> cargo test --locked`.
-3. **Downstream deliverables (external `vimanam` CLI commands, not Nasca tools):**
+3. **Policy gate for CI (`nasca policy`, issue #106):** `nasca policy check` evaluates the `[policy]` thresholds from `nasca.toml` against the workspace report, the read-only `verify` plan (stale citations), and mount exclusions, with an optional baseline for gradual adoption. `nasca verify --policy PATH` folds the same evaluation into verification, and `nasca report --write-baseline` records the baseline. Exit `0` passes, exit `1` reports violations as stable JSON reasons (`rule`, `limit`, `actual`, `source`, `message`) so a CI job can gate on the same numbers the docs publish. There is no MCP tool for the policy gate; MCP callers use `nasca_report` for the metrics.
+
+4. **Downstream deliverables (external `vimanam` CLI commands, not Nasca tools):**
    - **Agent skill tree (`#239`):** `vimanam openapi.yaml --output-mode skill -o ./<skill-out>` writes an agent-navigable `SKILL.md` tree into that output directory from Nasca's verified spec (for example `-o ./ha-skill` for the Home Assistant skill). It uses the same configured `vimanam` binary as `nasca check` (explicit `--vimanam` / MCP `vimanam` argument > `NASCA_VIMANAM_BIN` > `PATH`); Nasca does not hardcode its path or version.
    - **Breaking-change diff (`#246` + `#209`):** `vimanam diff <old> <new>` compares two spec files and classifies changes as breaking, non-breaking, or needing review; `--fail-on-breaking` exits 3 when non-accepted breaking changes exist, and `--accept <FILE>` (or `.vimanam/accept.toml`) accepts known changes. In vimanam 2.7.x the Git-ref form is `vimanam diff --from-ref <old-ref> --to-ref <new-ref> --spec <path>`. For a dated timeline across refs with per-step changes and first-seen refs, use `vimanam history --from-ref <ref> --to-ref <ref> --spec <path>` (JSON contract 2 in 2.7.x; `--refs commits` walks commits touching the spec, `--refs tags` is the default), not `vimanam diff`. Run Nasca on two historical commits (for example via `git worktree`) and feed the two `openapi.yaml` files or refs to these commands.
 

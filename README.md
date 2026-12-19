@@ -248,6 +248,7 @@ nasca next --kind schema --batch 1   # prints a claim_id and self-contained sour
 nasca submit - --claim-id "$CLAIM_ID" < fragment.json
 nasca assemble                  # writes openapi.yaml + evidence.json
 nasca report                    # coverage, drop rate, evidence mix, hygiene, completeness, probes
+nasca policy check --policy nasca.toml   # gate CI on thresholds + a recorded baseline
 ```
 
 If `submit` reports drops, the task stays claimed under the same `claim_id`:

@@ -12,11 +12,13 @@
 //! - `nasca next [--kind schema|route|requeue] [--batch N] [--lease-secs N]`
 //! - `nasca submit <FILE|-> --claim-id ID`
 //! - `nasca renew --claim-id ID [--lease-secs N]`
-//! - `nasca verify`
+//! - `nasca verify [--policy PATH [--baseline PATH]]`
 //! - `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]`
 //! - `nasca check [--spec PATH] [--vimanam PATH]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
-//! - `nasca report`
+//! - `nasca report [--write-baseline] [--policy PATH] [--baseline PATH]`
+//! - `nasca policy check|show|baseline` (`check`/`baseline` take
+//!   `[--policy PATH] [--baseline PATH]`; `show` takes `[--policy PATH]`)
 //! - `nasca explain <TARGET> [--kind KIND]`
 //! - `nasca demo [--keep]`
 //! - `nasca doctor [--vimanam PATH]`
@@ -73,8 +75,12 @@ use crate::explain::{ExplainQuery, Explanation};
 use crate::io::probe_runner::{BaseUrlPolicy, RunOptions};
 use crate::io::store::{
     DEFAULT_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS, StoreError, TaskKind,
+    format_timestamp, unix_now,
 };
 use crate::io::vimanam::VimanamOptions;
+use crate::policy::{
+    Baseline, BaselineState, PolicyConfig, PolicyError, PolicyMetrics, PolicyReport, git_head,
+};
 
 /// Top-level `nasca` command line.
 #[derive(Debug, Parser)]
@@ -123,6 +129,8 @@ pub enum Command {
     RegisterRoute(RegisterRouteArgs),
     /// Print route coverage, drop rate, evidence mix, hygiene, completeness, and probe stats.
     Report(ReportArgs),
+    /// Evaluate policy thresholds and baselines, or record a baseline.
+    Policy(PolicyArgs),
     /// Explain stored provenance for one operation, schema, property, task, or drop.
     Explain(ExplainArgs),
     /// Run a bundled end-to-end example offline with prerecorded drafts.
@@ -313,9 +321,19 @@ pub struct RenewArgs {
     pub lease_secs: Option<i64>,
 }
 
-/// Arguments for `nasca verify`.
+/// Arguments for `nasca verify [--policy PATH [--baseline PATH]]`.
 #[derive(Debug, Args)]
-pub struct VerifyArgs {}
+pub struct VerifyArgs {
+    /// Evaluate a policy (and optionally a baseline) against the verification
+    /// plan and the workspace report; prints a PolicyReport and exits 1 on
+    /// violations. Without it, verify only reports the plan.
+    #[arg(long = "policy", value_name = "PATH")]
+    pub policy: Option<PathBuf>,
+
+    /// Override the baseline path from the policy (requires --policy).
+    #[arg(long = "baseline", value_name = "PATH", requires = "policy")]
+    pub baseline: Option<PathBuf>,
+}
 
 /// Arguments for `nasca assemble`.
 #[derive(Debug, Args)]
@@ -467,9 +485,75 @@ pub struct RegisterRouteArgs {
     pub transport: TransportArg,
 }
 
-/// Arguments for `nasca report`.
+/// Arguments for `nasca report [--write-baseline] [--policy PATH] [--baseline PATH]`.
 #[derive(Debug, Args)]
-pub struct ReportArgs {}
+pub struct ReportArgs {
+    /// Record the current metrics as the policy baseline after printing the
+    /// report (the baseline path comes from --baseline, the policy, or
+    /// `.nasca/baseline.json`).
+    #[arg(long = "write-baseline")]
+    pub write_baseline: bool,
+
+    /// Policy file used to locate the baseline path (requires --write-baseline).
+    #[arg(long = "policy", value_name = "PATH", requires = "write_baseline")]
+    pub policy: Option<PathBuf>,
+
+    /// Baseline output path override (requires --write-baseline).
+    #[arg(long = "baseline", value_name = "PATH", requires = "write_baseline")]
+    pub baseline: Option<PathBuf>,
+}
+
+/// Arguments for `nasca policy <check|show|baseline>`.
+#[derive(Debug, Args)]
+pub struct PolicyArgs {
+    /// Policy subcommand.
+    #[command(subcommand)]
+    pub command: PolicyCommand,
+}
+
+/// `nasca policy` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Evaluate the policy (and baseline) against the current workspace.
+    Check(PolicyCheckArgs),
+    /// Print the effective policy configuration.
+    Show(PolicyShowArgs),
+    /// Record the current metrics as the baseline.
+    Baseline(PolicyBaselineArgs),
+}
+
+/// Arguments for `nasca policy check`.
+#[derive(Debug, Args)]
+pub struct PolicyCheckArgs {
+    /// Policy file (default: `nasca.toml` at the repository root).
+    #[arg(long = "policy", value_name = "PATH")]
+    pub policy: Option<PathBuf>,
+
+    /// Override the baseline path from the policy.
+    #[arg(long = "baseline", value_name = "PATH")]
+    pub baseline: Option<PathBuf>,
+}
+
+/// Arguments for `nasca policy show`.
+#[derive(Debug, Args)]
+pub struct PolicyShowArgs {
+    /// Policy file (default: `nasca.toml` at the repository root).
+    #[arg(long = "policy", value_name = "PATH")]
+    pub policy: Option<PathBuf>,
+}
+
+/// Arguments for `nasca policy baseline`.
+#[derive(Debug, Args)]
+pub struct PolicyBaselineArgs {
+    /// Policy file used for thresholds and the baseline path (optional;
+    /// defaults to the empty policy + `.nasca/baseline.json`).
+    #[arg(long = "policy", value_name = "PATH")]
+    pub policy: Option<PathBuf>,
+
+    /// Baseline output path override.
+    #[arg(long = "baseline", value_name = "PATH")]
+    pub baseline: Option<PathBuf>,
+}
 
 /// Arguments for `nasca explain <TARGET> [--kind KIND]`.
 #[derive(Debug, Args)]
@@ -830,13 +914,35 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 print_renew_human(&result)?;
             }
         }
-        Command::Verify(_args) => {
+        Command::Verify(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
-            let result = run_verify(&repo)?;
-            if json {
-                print_json(&result)?;
-            } else {
-                print_verify_human(&result)?;
+            match &args.policy {
+                Some(policy_path) => {
+                    let (policy, path) =
+                        PolicyConfig::load(&repo, Some(policy_path)).map_err(policy_cli_error)?;
+                    let app = App::open(&repo)?;
+                    let verify = app.verify()?;
+                    let report = app.report()?;
+                    let metrics = PolicyMetrics::from_report(&report, verify.stale.len());
+                    let policy_report =
+                        evaluate_policy(&repo, &policy, args.baseline.as_deref(), metrics)?;
+                    if json {
+                        print_json(&policy_report)?;
+                    } else {
+                        print_policy_human(&policy_report, &path)?;
+                    }
+                    if !policy_report.passed {
+                        return Ok(1);
+                    }
+                }
+                None => {
+                    let result = run_verify(&repo)?;
+                    if json {
+                        print_json(&result)?;
+                    } else {
+                        print_verify_human(&result)?;
+                    }
+                }
             }
         }
         Command::Assemble(args) => {
@@ -874,15 +980,68 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 print_register_route_human(&result)?;
             }
         }
-        Command::Report(_args) => {
+        Command::Report(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
-            let report = run_report(&repo)?;
+            let app = App::open(&repo)?;
+            let report = app.report()?;
             if json {
                 print_json(&report)?;
             } else {
                 print_report_human(&report)?;
             }
+            if args.write_baseline {
+                let (policy, _) = PolicyConfig::load_optional(&repo, args.policy.as_deref())
+                    .map_err(policy_cli_error)?;
+                let verify = app.verify()?;
+                let metrics = PolicyMetrics::from_report(&report, verify.stale.len());
+                let location = policy.baseline_location(&repo, args.baseline.as_deref());
+                let baseline = Baseline::new(
+                    git_head(app.repo_root().unwrap_or(&repo)),
+                    format_timestamp(unix_now()),
+                    env!("CARGO_PKG_VERSION"),
+                    metrics,
+                );
+                baseline.write(&location.path).map_err(policy_cli_error)?;
+                if !json {
+                    write_stdout(&format!("baseline written: {}\n", location.path.display()))?;
+                }
+            }
         }
+        Command::Policy(args) => match args.command {
+            PolicyCommand::Check(args) => {
+                let repo = resolve_repo(global_repo.as_deref(), None);
+                let (report, path) =
+                    run_policy_check(&repo, args.policy.as_deref(), args.baseline.as_deref())?;
+                if json {
+                    print_json(&report)?;
+                } else {
+                    print_policy_human(&report, &path)?;
+                }
+                if !report.passed {
+                    return Ok(1);
+                }
+            }
+            PolicyCommand::Show(args) => {
+                let repo = resolve_repo(global_repo.as_deref(), None);
+                let (policy, path) =
+                    PolicyConfig::load(&repo, args.policy.as_deref()).map_err(policy_cli_error)?;
+                if json {
+                    print_json(&policy)?;
+                } else {
+                    print_policy_show_human(&policy, &path)?;
+                }
+            }
+            PolicyCommand::Baseline(args) => {
+                let repo = resolve_repo(global_repo.as_deref(), None);
+                let (baseline, path) =
+                    run_policy_baseline(&repo, args.policy.as_deref(), args.baseline.as_deref())?;
+                if json {
+                    print_json(&baseline)?;
+                } else {
+                    print_policy_baseline_human(&baseline, &path)?;
+                }
+            }
+        },
         Command::Explain(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
             let mut query = ExplainQuery::new(args.target.join(" "));
@@ -1128,14 +1287,71 @@ fn run_register_route(
     Ok(app.register_route(input)?)
 }
 
-fn run_report(repo: &Path) -> Result<Report, CliError> {
-    let app = App::open(repo)?;
-    Ok(app.report()?)
-}
-
 fn run_explain(repo: &Path, query: &ExplainQuery) -> Result<Explanation, CliError> {
     let app = App::open(repo)?;
     Ok(app.explain(query)?)
+}
+
+fn policy_cli_error(err: PolicyError) -> CliError {
+    CliError::new(err.code(), err.to_string())
+}
+
+/// Evaluate a policy against `metrics`, reading the baseline when one exists.
+fn evaluate_policy(
+    repo: &Path,
+    policy: &PolicyConfig,
+    baseline_override: Option<&Path>,
+    metrics: PolicyMetrics,
+) -> Result<PolicyReport, CliError> {
+    let location = policy.baseline_location(repo, baseline_override);
+    let baseline = match Baseline::read(&location.path) {
+        Ok(baseline) => Some(baseline),
+        Err(PolicyError::NotFound { .. }) => None,
+        Err(err) => return Err(policy_cli_error(err)),
+    };
+    let state = match &baseline {
+        Some(baseline) => BaselineState::Loaded(baseline),
+        None if location.required => BaselineState::Missing {
+            path: &location.path,
+        },
+        None => BaselineState::NotConfigured,
+    };
+    Ok(policy.evaluate(&metrics, state))
+}
+
+fn run_policy_check(
+    repo: &Path,
+    policy_path: Option<&Path>,
+    baseline: Option<&Path>,
+) -> Result<(PolicyReport, PathBuf), CliError> {
+    let (policy, path) = PolicyConfig::load(repo, policy_path).map_err(policy_cli_error)?;
+    let app = App::open(repo)?;
+    let report = app.report()?;
+    let verify = app.verify()?;
+    let metrics = PolicyMetrics::from_report(&report, verify.stale.len());
+    let policy_report = evaluate_policy(repo, &policy, baseline, metrics)?;
+    Ok((policy_report, path))
+}
+
+fn run_policy_baseline(
+    repo: &Path,
+    policy_path: Option<&Path>,
+    baseline: Option<&Path>,
+) -> Result<(Baseline, PathBuf), CliError> {
+    let (policy, _) = PolicyConfig::load_optional(repo, policy_path).map_err(policy_cli_error)?;
+    let app = App::open(repo)?;
+    let report = app.report()?;
+    let verify = app.verify()?;
+    let metrics = PolicyMetrics::from_report(&report, verify.stale.len());
+    let location = policy.baseline_location(repo, baseline);
+    let baseline = Baseline::new(
+        git_head(app.repo_root().unwrap_or(repo)),
+        format_timestamp(unix_now()),
+        env!("CARGO_PKG_VERSION"),
+        metrics,
+    );
+    baseline.write(&location.path).map_err(policy_cli_error)?;
+    Ok((baseline, location.path))
 }
 
 fn run_probe(
@@ -1693,6 +1909,57 @@ fn format_breakdown(breakdown: &std::collections::BTreeMap<String, usize>) -> St
         .map(|(key, count)| format!("{key}={count}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn print_policy_human(report: &PolicyReport, policy_path: &Path) -> Result<(), CliError> {
+    let mut out = format!("policy: {}\n", policy_path.display());
+    match &report.baseline {
+        Some(baseline) => {
+            let commit = if baseline.commit.is_empty() {
+                "(none)"
+            } else {
+                baseline.commit.as_str()
+            };
+            out.push_str(&format!(
+                "baseline: commit {commit} at {}\n",
+                baseline.generated_at
+            ));
+        }
+        None => out.push_str("baseline: (none)\n"),
+    }
+    out.push_str(&format!(
+        "status: {}\nviolations: {}\n",
+        if report.passed { "pass" } else { "fail" },
+        report.violations.len(),
+    ));
+    for violation in &report.violations {
+        out.push_str(&format!(
+            "  - {} [{}]: {}\n",
+            violation.rule, violation.source, violation.message
+        ));
+    }
+    out.push_str(&format!("current: {}\n", report.current.summary_line()));
+    write_stdout(&out)
+}
+
+fn print_policy_show_human(policy: &PolicyConfig, policy_path: &Path) -> Result<(), CliError> {
+    let rendered = policy.to_toml().map_err(policy_cli_error)?;
+    write_stdout(&format!("policy: {}\n{rendered}", policy_path.display()))
+}
+
+fn print_policy_baseline_human(baseline: &Baseline, path: &Path) -> Result<(), CliError> {
+    let commit = if baseline.commit.is_empty() {
+        "(none)"
+    } else {
+        baseline.commit.as_str()
+    };
+    write_stdout(&format!(
+        "baseline written: {}\ncommit: {commit}\ngenerated at: {}\nnasca version: {}\nmetrics: {}\n",
+        path.display(),
+        baseline.generated_at,
+        baseline.nasca_version,
+        baseline.metrics.summary_line(),
+    ))
 }
 
 fn print_report_human(report: &Report) -> Result<(), CliError> {
