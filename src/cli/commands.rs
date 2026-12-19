@@ -15,6 +15,8 @@
 //! - `nasca submit <FILE|-> --claim-id ID`
 //! - `nasca renew --claim-id ID [--lease-secs N]`
 //! - `nasca verify [--policy PATH [--baseline PATH]]`
+//! - `nasca verify --spec PATH [--evidence PATH] [--strict]` (portable
+//!   verification of an assembled pair without a workspace)
 //! - `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]`
 //! - `nasca check [--spec PATH] [--vimanam PATH]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
@@ -123,7 +125,12 @@ pub enum Command {
     Submit(SubmitArgs),
     /// Refresh `claimed_at` for tasks still claimed under a claim id.
     Renew(RenewArgs),
-    /// Re-verify stored citations against the working tree without writing.
+    /// Re-verify stored citations, or an assembled spec/evidence pair, without writing.
+    ///
+    /// Workspace mode (default, or `--policy`) re-checks `.nasca/state.db`
+    /// rows against the working tree. Portable mode (`--spec`, optionally
+    /// `--evidence`/`--strict`) checks an emitted `openapi.yaml` +
+    /// `evidence.json` pair against the checkout without opening a workspace.
     Verify(VerifyArgs),
     /// Emit OpenAPI 3.1 `openapi.yaml` + `evidence.json` from verified fragments.
     Assemble(AssembleArgs),
@@ -351,18 +358,35 @@ pub struct RenewArgs {
     pub lease_secs: Option<i64>,
 }
 
-/// Arguments for `nasca verify [--policy PATH [--baseline PATH]]`.
+/// Arguments for `nasca verify [--policy PATH [--baseline PATH]]` or
+/// `nasca verify --spec PATH [--evidence PATH] [--strict]`.
 #[derive(Debug, Args)]
 pub struct VerifyArgs {
     /// Evaluate a policy (and optionally a baseline) against the verification
     /// plan and the workspace report; prints a PolicyReport and exits 1 on
     /// violations. Without it, verify only reports the plan.
-    #[arg(long = "policy", value_name = "PATH")]
+    #[arg(long = "policy", value_name = "PATH", conflicts_with = "spec")]
     pub policy: Option<PathBuf>,
 
     /// Override the baseline path from the policy (requires --policy).
     #[arg(long = "baseline", value_name = "PATH", requires = "policy")]
     pub baseline: Option<PathBuf>,
+
+    /// Verify an assembled OpenAPI document and its evidence sidecar against
+    /// this checkout without opening `.nasca/state.db` (portable mode).
+    #[arg(long = "spec", value_name = "PATH")]
+    pub spec: Option<PathBuf>,
+
+    /// Evidence sidecar for `--spec` (default: `evidence.json` next to the
+    /// spec).
+    #[arg(long = "evidence", value_name = "PATH", requires = "spec")]
+    pub evidence: Option<PathBuf>,
+
+    /// In portable mode, exit `1` when a claim is stale, an evidence pointer
+    /// is missing or orphaned, or the recorded commit differs from HEAD
+    /// (without it these are only reported).
+    #[arg(long = "strict", requires = "spec")]
+    pub strict: bool,
 }
 
 /// Arguments for `nasca assemble`.
@@ -963,6 +987,25 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
         }
         Command::Verify(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
+            if let Some(spec) = &args.spec {
+                let evidence = args
+                    .evidence
+                    .clone()
+                    .unwrap_or_else(|| spec.with_file_name(crate::app::EVIDENCE_FILENAME));
+                let report = crate::standalone::run(&crate::standalone::StandaloneOptions {
+                    spec: spec.clone(),
+                    evidence,
+                    repo,
+                    strict: args.strict,
+                })
+                .map_err(|err| CliError::new("standalone_verify_error", err.to_string()))?;
+                if json {
+                    print_json(&report)?;
+                } else {
+                    print_standalone_human(&report)?;
+                }
+                return Ok(report.exit_code);
+            }
             match &args.policy {
                 Some(policy_path) => {
                     let (policy, path) =
@@ -1817,6 +1860,100 @@ fn print_assemble_human(result: &crate::app::AssembleResult) -> Result<(), CliEr
             result.requeued_tasks.join(", ")
         );
     }
+    write_stdout(&out)
+}
+
+fn print_standalone_human(report: &crate::standalone::StandaloneReport) -> Result<(), CliError> {
+    let mut out = String::new();
+    out.push_str("standalone verification (no workspace)\n");
+    out.push_str(&format!(
+        "  spec: {} (sha256 {})\n",
+        report.spec.display(),
+        report.spec_sha256
+    ));
+    out.push_str(&format!(
+        "  evidence: {} (sha256 {})\n",
+        report.evidence.display(),
+        report.evidence_sha256
+    ));
+    out.push_str(&format!("  repo: {}\n", report.repo.display()));
+    match (
+        &report.provenance.recorded_commit,
+        &report.provenance.head,
+        report.provenance.matches_head,
+    ) {
+        (Some(recorded), Some(_), Some(true)) => {
+            out.push_str(&format!("  provenance: {recorded} (matches HEAD)\n"));
+        }
+        (Some(recorded), Some(head), _) => {
+            out.push_str(&format!(
+                "  provenance: {recorded} (HEAD is {head}; claims may be stale)\n"
+            ));
+        }
+        (Some(recorded), None, _) => {
+            out.push_str(&format!(
+                "  provenance: {recorded} (checkout is not a git repository)\n"
+            ));
+        }
+        _ => out.push_str("  provenance: not recorded\n"),
+    }
+    out.push_str(&format!("  checked: {}\n", report.checked));
+    out.push_str(&format!("  valid: {}\n", report.valid));
+    out.push_str(&format!("  stale: {}\n", report.stale.len()));
+    for stale in &report.stale {
+        out.push_str(&format!(
+            "    {} [{}] {}: {}\n",
+            stale.pointer, stale.element_kind, stale.evidence, stale.reason
+        ));
+        if let Some(detail) = &stale.detail {
+            out.push_str(&format!("      {detail}\n"));
+        }
+    }
+    out.push_str(&format!(
+        "  missing evidence: {}\n",
+        report.missing_evidence.len()
+    ));
+    for pointer in &report.missing_evidence {
+        out.push_str(&format!("    {pointer}\n"));
+    }
+    out.push_str(&format!(
+        "  orphan evidence: {}\n",
+        report.orphan_evidence.len()
+    ));
+    for pointer in &report.orphan_evidence {
+        out.push_str(&format!("    {pointer}\n"));
+    }
+    out.push_str(&format!(
+        "  observed resets: {}\n",
+        report.observed_resets.len()
+    ));
+    for reset in &report.observed_resets {
+        match &reset.new_evidence {
+            Some(retained) => out.push_str(&format!(
+                "    {} [{}] {} -> {} ({})\n",
+                reset.pointer, reset.element_kind, reset.previous_evidence, retained, reset.reason
+            )),
+            None => out.push_str(&format!(
+                "    {} [{}] {} ({})\n",
+                reset.pointer, reset.element_kind, reset.previous_evidence, reset.reason
+            )),
+        }
+    }
+    out.push_str(&format!(
+        "  evidence errors: {}\n",
+        report.evidence_errors.len()
+    ));
+    for error in &report.evidence_errors {
+        out.push_str(&format!("    {error}\n"));
+    }
+    let result = if report.exit_code != 0 {
+        "fail"
+    } else if report.has_findings() || report.provenance.matches_head == Some(false) {
+        "findings (pass --strict to fail)"
+    } else {
+        "pass"
+    };
+    out.push_str(&format!("result: {result} (exit {})\n", report.exit_code));
     write_stdout(&out)
 }
 

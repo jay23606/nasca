@@ -256,6 +256,30 @@ report-only), do not re-run probes, and do not detect missing elements.
 `observed:N` survives re-verification unless the citation itself was
 relocated.
 
+### Portable verification from a spec + evidence pair (issue #110)
+
+`nasca verify --spec openapi.yaml --evidence evidence.json --repo .` re-checks
+the pair with no workspace, so it establishes a different (smaller) set of
+facts than workspace verification:
+
+| Established | How |
+| --- | --- |
+| The sidecar is structurally well-formed | Runtime mirror of `evidence-v1.schema.json`: format major 1, `$schema`, pointer and grade grammar, closed shapes, citation shape, `end_line >= start_line`, 16-line span cap. |
+| Spec and sidecar describe the same elements | The emitted document is walked and every operation/parameter/body/response/header/inline field/schema property/item/security element/scheme must have an entry; every entry must name a real element. |
+| Each cited range still exists and anchors | `CitationReader` re-checks repo confinement, range, span cap, and the rule-5 anchor for the pointer's element kind over the checkout's detected adapter rules. |
+| The pair came from this commit (if said so) | `provenance.commit` is compared with `HEAD`; a mismatch is reported, and `--strict` fails it. |
+
+**What it does not establish:** the sidecar has no snippets, so the text in the
+cited range is not compared - a range that still exists and still contains the
+anchor passes even if the surrounding lines changed. `observed:N` grades are
+runtime facts and are demoted to `cited` for this gate (reported with their
+counts in `observed_resets[]`). Identifiers come from the emitted document, so
+an arbitrary rename (beyond the common `rename_all` spellings retried) can
+mismatch, and claims that depend on stored facts absent from the sidecar (draft
+text, task payloads, probe transcripts) are not rechecked. A clean standalone
+result is therefore necessary but not sufficient for a clean workspace
+verification.
+
 ## Contract change reports: what `nasca changes` establishes
 
 `nasca changes` (issue #107) compares two committed revisions and joins each

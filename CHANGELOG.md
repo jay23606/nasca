@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nasca verify --spec openapi.yaml --evidence evidence.json [--strict]`
+  (issue #110): portable verification of an assembled contract pair with no
+  `.nasca/state.db`. The standalone report validates the evidence sidecar
+  against the published schema invariants, cross-checks 100 % pointer coverage
+  of the emitted OpenAPI elements in both directions
+  (`missing_evidence`/`orphan_evidence`), re-verifies every citation's file,
+  line range, span cap and element anchor against the checkout, compares the
+  recorded provenance commit with `HEAD`, and reports `observed:N` grades it
+  cannot reproduce with their recorded counts. Exit `0` reports findings;
+  `--strict` exits `1` on stale, missing/orphan, or commit-mismatched claims.
 - `nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]` (issue
   #107): an evidence-aware contract change report between two committed git
   revisions. Each structural change (operation added/removed/moved,

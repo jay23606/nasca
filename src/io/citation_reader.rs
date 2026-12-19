@@ -46,7 +46,7 @@
 //! string literals is deliberate; comment text never survives as code
 //! evidence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -56,6 +56,7 @@ use std::sync::{Arc, Mutex};
 use crate::core::citation::{CitationFacts, DropReason, SourceKind, VerifyResult, verify_element};
 use crate::core::evidence::{ElementKind, Evidence};
 use crate::core::fragment::{description_allowed, is_valid_route_path};
+use crate::core::path_template::normalize_path_template;
 use crate::io::js_lex::JsLexTracker;
 use crate::io::store::DropRecord;
 
@@ -104,8 +105,12 @@ pub enum AnchorLanguage {
     JavaScript,
 }
 
-/// Internal language-aware anchor predicate used by `CitationReader::check`.
-type LanguageAnchorPredicate<'a> = &'a dyn Fn(&str, AnchorLanguage) -> bool;
+/// Language-aware anchor predicate used by [`CitationReader::check`] and
+/// [`CitationReader::verify_citation_without_snippet`].
+///
+/// Receives the comment-stripped span text and the source-language context
+/// selected from the cited file extension.
+pub type LanguageAnchorPredicate<'a> = &'a dyn Fn(&str, AnchorLanguage) -> bool;
 
 /// Framework-supplied rule-5 anchor tables.
 ///
@@ -617,6 +622,51 @@ pub struct ElementBatchResult {
 #[must_use]
 pub fn operation_anchor_matches(text: &str, method: &str, path: &str) -> bool {
     operation_anchor_matches_in(text, method, path, AnchorLanguage::Rust)
+}
+
+/// Operation anchor for an emitted OpenAPI path template.
+///
+/// The assembled document stores the normalized template (`/users/{id}`)
+/// while the cited route declaration keeps the framework spelling
+/// (`/users/:id`, `/users/<id>`, ...) and, for a mounted router, only the
+/// suffix it declares (`/:id`). This matches the exact template first (via
+/// [`operation_anchor_matches_in`]), then tries every string literal in the
+/// span whose normalized form
+/// ([`normalize_path_template`](crate::core::path_template::normalize_path_template))
+/// equals `template` or is a non-root suffix of it. The method scoping rules
+/// of the exact match still apply to every candidate literal, so a path from
+/// one declaration can never combine with a method from another.
+#[must_use]
+pub fn operation_anchor_matches_template(
+    text: &str,
+    method: &str,
+    template: &str,
+    language: AnchorLanguage,
+) -> bool {
+    if operation_anchor_matches_in(text, method, template, language) {
+        return true;
+    }
+    let mut seen = BTreeSet::new();
+    for span in find_string_spans(text, language) {
+        let Some(literal) = text.get(span.content_start..span.content_end) else {
+            continue;
+        };
+        if !seen.insert(literal) {
+            continue;
+        }
+        let normalized = normalize_path_template(literal).path;
+        // A mounted router declares `/:id` (or `/`) while the assembled
+        // document spells the full `/products/{id}` path, so a non-root
+        // normalized suffix also anchors the operation.
+        let path_matches = normalized == template
+            || (normalized.starts_with('/')
+                && normalized != "/"
+                && template.ends_with(&normalized));
+        if path_matches && operation_anchor_matches_in(text, method, literal, language) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Language-aware [`operation_anchor_matches`] using `language` string-scanning
@@ -3180,7 +3230,7 @@ impl CitationReader {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn verify_facts(&self, citation: &Citation) -> CitationCheck {
-        self.check(citation, None)
+        self.check(citation, None, true)
     }
 
     /// Verify the full citation gate: rules 1–4 plus the rule-5 anchor
@@ -3196,7 +3246,27 @@ impl CitationReader {
         anchor: AnchorPredicate<'_>,
     ) -> CitationCheck {
         let language_anchor = |text: &str, _language: AnchorLanguage| anchor(text);
-        self.check(citation, Some(&language_anchor))
+        self.check(citation, Some(&language_anchor), true)
+    }
+
+    /// Verify the citation gate without a source snippet: repository
+    /// confinement, line range, span cap, and (when an anchor predicate is
+    /// supplied) rule 5 over the comment-stripped span text.
+    ///
+    /// `evidence.json` intentionally omits citation snippets (the sidecar
+    /// contract keeps only `file`/`start_line`/`end_line`), so portable
+    /// verification cannot compare source text. The returned
+    /// [`CitationCheck::facts`] reports `snippet_matches: true` vacuously:
+    /// no snippet was available to contradict. This proves the cited range
+    /// exists and the anchor matches, not that the span text is unchanged
+    /// since the citation was recorded.
+    #[must_use]
+    pub fn verify_citation_without_snippet(
+        &self,
+        citation: &Citation,
+        anchor: Option<LanguageAnchorPredicate<'_>>,
+    ) -> CitationCheck {
+        self.check(citation, anchor, false)
     }
 
     /// Verify one element against the full citation gate (rules 1–5).
@@ -3296,7 +3366,7 @@ impl CitationReader {
         let anchor = |text: &str, language: AnchorLanguage| {
             rules.matches_in(element.kind, &element.target, text, language)
         };
-        let check = self.check(citation, Some(&anchor));
+        let check = self.check(citation, Some(&anchor), true);
         let outcome = if is_description && !description_gate_ok {
             // The Description parent gate is enforced for every source kind,
             // overriding the DeterministicStatic exemption. An earlier rule
@@ -3463,6 +3533,7 @@ impl CitationReader {
         &self,
         citation: &Citation,
         anchor: Option<LanguageAnchorPredicate<'_>>,
+        verify_snippet: bool,
     ) -> CitationCheck {
         // Rule 1: repo confinement (absolute paths, `..` traversal,
         // escaping symlinks, existence and regular-file check), cached per
@@ -3526,23 +3597,27 @@ impl CitationReader {
             };
         }
 
-        // Rule 3: snippet normalization and verbatim comparison.
+        // Rule 3: snippet normalization and verbatim comparison. Portable
+        // verification has no snippet (the sidecar omits it), so it skips
+        // this rule and reports `snippet_matches` vacuously true.
         let span = &file_lines[(start - 1) as usize..end as usize];
-        let snippet_lines = normalized_lines(citation.snippet.as_bytes());
-        if span != snippet_lines.as_slice() {
-            return CitationCheck {
-                facts: CitationFacts {
-                    file_exists: true,
-                    range_valid: true,
-                    span_within_cap: true,
-                    snippet_matches: false,
-                    anchor_matches: false,
-                },
-                failure: Some(CitationFailure::SnippetMismatch {
-                    start_line: start,
-                    end_line: end,
-                }),
-            };
+        if verify_snippet {
+            let snippet_lines = normalized_lines(citation.snippet.as_bytes());
+            if span != snippet_lines.as_slice() {
+                return CitationCheck {
+                    facts: CitationFacts {
+                        file_exists: true,
+                        range_valid: true,
+                        span_within_cap: true,
+                        snippet_matches: false,
+                        anchor_matches: false,
+                    },
+                    failure: Some(CitationFailure::SnippetMismatch {
+                        start_line: start,
+                        end_line: end,
+                    }),
+                };
+            }
         }
 
         // Rule 5 extension point (owned by the anchor layer): evaluate the
@@ -5013,6 +5088,41 @@ mod tests {
     }
 
     #[test]
+    fn no_snippet_mode_skips_text_comparison_but_keeps_range_and_anchor() {
+        let (_dir, reader) = repo_with_file("main.rs", SAMPLE);
+        // The snippet does not match the file text, but portable verification
+        // has no snippet at all: only the range and the anchor are checked.
+        let cited = cite("main.rs", 1, 2, "not the file text");
+        let check = reader.verify_citation_without_snippet(
+            &cited,
+            Some(&|text, _language| text.contains("handler")),
+        );
+        assert!(check.facts.file_exists);
+        assert!(check.facts.range_valid);
+        assert!(check.facts.span_within_cap);
+        assert!(check.facts.snippet_matches, "vacuously true: no snippet");
+        assert!(check.facts.anchor_matches);
+        assert_eq!(check.failure, None);
+
+        let mismatched = reader.verify_citation_without_snippet(
+            &cited,
+            Some(&|text, _language| text.contains("StatusCode::CREATED")),
+        );
+        assert_eq!(mismatched.failure, Some(CitationFailure::AnchorMismatch));
+        assert_eq!(mismatched.drop_reason(), Some(DropReason::AnchorMismatch));
+
+        let out_of_range = cite("main.rs", 40, 40, "");
+        let check = reader.verify_citation_without_snippet(&out_of_range, None);
+        assert_eq!(check.drop_reason(), Some(DropReason::RangeInvalid));
+
+        let long = "line\n".repeat(20);
+        let (_long_dir, long_reader) = repo_with_file("long.rs", &long);
+        let too_wide = cite("long.rs", 1, 20, "");
+        let check = long_reader.verify_citation_without_snippet(&too_wide, None);
+        assert_eq!(check.drop_reason(), Some(DropReason::SpanTooWide));
+    }
+
+    #[test]
     fn comment_only_anchor_does_not_count() {
         // The snippet matches verbatim, but the identifier lives only in a
         // comment, which rule 4 strips before the anchor check.
@@ -5445,6 +5555,65 @@ let app = Router::new()
             result.drop_record().map(|d| d.drop_reason),
             Some(DropReason::AnchorMismatch)
         );
+    }
+
+    #[test]
+    fn operation_anchor_matches_template_accepts_framework_path_spellings() {
+        // Axum-style template in source, normalized template in the spec.
+        let rust = "    .route(\"/users/:id\", get(get_user))";
+        assert!(operation_anchor_matches_template(
+            rust,
+            "GET",
+            "/users/{id}",
+            AnchorLanguage::Rust
+        ));
+        assert!(!operation_anchor_matches_template(
+            rust,
+            "POST",
+            "/users/{id}",
+            AnchorLanguage::Rust
+        ));
+        assert!(!operation_anchor_matches_template(
+            rust,
+            "GET",
+            "/users/{other}",
+            AnchorLanguage::Rust
+        ));
+        // Exact templates still match without the normalization fallback.
+        assert!(operation_anchor_matches_template(
+            "    .route(\"/users/{id}\", get(get_user))",
+            "GET",
+            "/users/{id}",
+            AnchorLanguage::Rust
+        ));
+        // Express spelling under JavaScript scanning.
+        let js = "app.get('/users/:id', getUser);";
+        assert!(operation_anchor_matches_template(
+            js,
+            "GET",
+            "/users/{id}",
+            AnchorLanguage::JavaScript
+        ));
+        // A mounted router declares only its suffix.
+        let mounted = "router.get(\"/:id\", (req, res) => res.json({}));";
+        assert!(operation_anchor_matches_template(
+            mounted,
+            "GET",
+            "/products/{id}",
+            AnchorLanguage::JavaScript
+        ));
+        assert!(!operation_anchor_matches_template(
+            mounted,
+            "POST",
+            "/products/{id}",
+            AnchorLanguage::JavaScript
+        ));
+        assert!(!operation_anchor_matches_template(
+            "router.get(\"/other\", handler);",
+            "GET",
+            "/products/{id}",
+            AnchorLanguage::JavaScript
+        ));
     }
 
     #[test]

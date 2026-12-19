@@ -708,7 +708,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, refresh `claimed_at` with the task's lease, return counts + `task_status` + `lease_expires_at` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
 | Renew claim | `nasca renew --claim-id ID [--lease-secs N]` | `nasca_renew` (`claim_id`, `lease_secs`) | Refresh `claimed_at` for tasks still claimed under `ID`; optional `--lease-secs`/`lease_secs` (`1..=86400`) replaces the TTL; returns `task_ids`, `claimed_at`, `lease_ttl_secs`, `lease_expires_at`; fails with `claim_not_active` when none are claimed |
-| Verify citations | `nasca verify [--policy PATH [--baseline PATH]]` | — | Re-verify stored kept elements against the working tree without writing; report stale citations, observed resets, and tasks that would be requeued. With `--policy`, also evaluate the policy (issue #106) and exit `1` on violations |
+| Verify citations | `nasca verify [--policy PATH [--baseline PATH]]`; portable: `nasca verify --spec PATH [--evidence PATH] [--strict]` | — | Workspace mode re-verifies stored kept elements against the working tree without writing; reports stale citations, observed resets, and tasks that would be requeued (with `--policy`, evaluates the policy and exits `1` on violations). Portable mode (issue #110) checks an assembled `openapi.yaml` + `evidence.json` pair against the checkout with no `.nasca/state.db`: sidecar structure, spec↔evidence coverage, citations/spans/anchors, and provenance commit vs `HEAD`; `--strict` exits `1` on stale, missing/orphan evidence, or a commit mismatch |
 | Assemble spec | `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]` | `nasca_assemble` (`inline_evidence`, `strict`, `out`, `title`, `api_version`, `server` string-or-array, `force`) | Re-verify citations, drop/requeue stale elements by default (fail with `--strict`), skip/requeue routes with path-template or path-parameter findings (`path_findings`), refuse foreign `openapi.yaml`/`evidence.json` unless `--force`/`force`, emit OpenAPI 3.1.0 `openapi.yaml` + `evidence.json` with provenance and configured title/version/servers |
 | Hygiene check | `nasca check [--spec PATH] [--vimanam PATH]` | `nasca_check` | Run `vimanam surface`, ingest Contract v2 JSON, append local `type-mismatch` and path-template findings, enqueue `requeue` tasks |
 | Live probe | `nasca probe --config nasca.probe.toml [--allow-remote] [--confirm-remote] [--check-unauthenticated] [--timeout-secs N]`; `nasca probe --plan-from-spec [--out PATH] [--force]` | `nasca_probe` (`config`, `allow_remote`, `confirm_remote`, `check_unauthenticated`, `timeout_secs`; or `plan_from_spec`, `out`, `force`) | Execute probe plan, persist `probe_runs`, upgrade kept `cited`/`static` → `observed(n)`, enqueue mismatches; `--plan-from-spec`/`plan_from_spec: true` instead generates a `nasca.probe.toml` skeleton from the assembled spec (mutually exclusive with plan execution; existing output fails with `output_exists` unless forced) |
@@ -731,6 +731,51 @@ workflow. Human-mode `init` and
 `clap_complete::Shell` and writes the script to stdout, so it can be redirected
 into a shell's completion directory; release archives do not bundle the
 scripts.
+
+### Portable verification (`nasca verify --spec --evidence`, issue #110)
+
+`nasca verify --spec openapi.yaml --evidence evidence.json --repo .` re-checks a
+contract pair without opening `.nasca/state.db`: `--evidence` defaults to
+`evidence.json` beside `--spec`, and `--repo` is the checkout citations are
+confined to. It is implemented by `src/standalone.rs` over the same
+`CitationReader` gate as workspace verification.
+
+- **Sidecar structure:** mirrors `schemas/evidence-v1.schema.json` at runtime
+  (the full schema stays test-only): required root fields, `openapi: 3.1.0`,
+  `format_version` major `1`, the `$schema` URL, pointer grammar, grade
+  grammar (`observed:N`, `N >= 1`), closed object shapes, citation
+  `file`/`start_line`/`end_line`, `end_line >= start_line`, and the 16-line span
+  cap.
+- **Spec↔evidence coverage:** walks the emitted OpenAPI document
+  (`paths` operations and their parameters/request bodies/responses/headers/
+  inline fields/security, `components.schemas` declarations and their
+  property/item trees, `components.securitySchemes`, and `x-static-fallback`)
+  and reports `missing_evidence[]` for emitted elements with no entry and
+  `orphan_evidence[]` for entries that name no element.
+- **Citation re-verification:** every cited entry is checked for repo
+  confinement, range validity, span cap, and the element-aware anchor derived
+  from its pointer (operation, identifier, status code, security, or
+  description parent) using the anchor tables of the adapters detected in the
+  checkout. Failures land in `stale[]` with the exact reason
+  (`fileMissing`, `rangeInvalid`, `spanTooWide`, `anchorMismatch`, or
+  `missingCitation`/`inadmissibleEvidence`).
+- **Provenance:** the sidecar's recorded commit is compared with `HEAD`
+  (`matches_head`), and both file hashes are reported.
+- **Observed grades:** `observed:N` cannot be reproduced without a new probe;
+  each is listed in `observed_resets[]` with its recorded count, demoted to
+  `cited` when its citation still verifies, and flagged `staleCitation` or
+  `missingCitation` otherwise.
+- **Exit codes:** an unreadable input or an invalid evidence document exits
+  `1`. Otherwise findings are reported with exit `0` (matching workspace
+  `verify`); `--strict` exits `1` on any stale claim, missing/orphan pointer,
+  or provenance mismatch.
+
+Because the sidecar omits snippets, portable verification proves the cited
+range exists and the anchor matches - not that the cited text is unchanged.
+Identifiers come from the emitted document (wire names); the common serde
+`rename_all` spellings are retried, but an arbitrary rename can still make an
+anchor mismatch. Operation anchors also retry route literals whose normalized
+template equals the emitted path (or a non-root suffix for mounted routers).
 
 ### MCP tool behavior (T4.6)
 
@@ -1318,6 +1363,18 @@ and `--timeout-secs` conflict with `--plan-from-spec` (CLI exit `2`; MCP
   - Body-level mismatches that requeue the `/responses/{status}` pointer — invalid/empty JSON when a body is expected, non-object JSON bodies, and dangling `$ref` responses — emit **no** status `EvidenceUpdate` for that pointer (a mismatch never also confirms it).
 - **Non-JSON routes:** `sse` (`text/event-stream`) and binary responses (e.g. `image/jpeg`) are verified on status code + `Content-Type` header only, without attempting JSON parsing.
 - **Consumed by change reports:** `nasca changes` (§7) reads the evidence sidecar, so a probe-confirmed element appears in a contract change report with its upgraded `observed:N` grade and the original `file:line` citation preserved by reconciliation.
+
+### Portable verification of observation claims (`#110`)
+
+`observed:N` is a runtime fact: it says a live probe confirmed the element `N`
+times. A sidecar plus checkout cannot reproduce it, so portable verification
+(`nasca verify --spec --evidence`) never claims to. It reports every observed
+entry in `observed_resets[]` with its recorded count and demotes it to `cited`
+for the standalone gate when the recorded citation still verifies (a stale or
+absent citation is flagged instead). The grade and count remain in
+`evidence.json`; only the report's trust classification changes. Reproducing
+the observation requires the original workspace or a new probe run against a
+live server (`nasca probe`, above).
 
 ---
 

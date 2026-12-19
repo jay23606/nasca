@@ -174,6 +174,12 @@ it from the emitted spec, records it in `drops`, and leaves
 `stale_citations` failure instead, and a relocated citation updates to its new
 lines while resetting `observed:N` to `cited`.
 
+Someone who receives only the checkout plus the assembled pair can run the same
+check without a workspace: `nasca verify --spec openapi.yaml --evidence
+evidence.json --repo .` re-validates the sidecar, checks that spec and evidence
+cover the same elements, and re-verifies every citation's file, range and
+anchor against the tree (add `--strict` for a failing exit code).
+
 ## Trust boundary: Lean 4 proofs
 
 The deterministic core is mirrored by Lean 4.37.0 proofs (no Mathlib) under

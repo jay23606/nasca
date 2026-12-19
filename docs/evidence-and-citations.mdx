@@ -782,6 +782,43 @@ The full pointer contract is in
 [`src/io/pointer.rs`](https://github.com/noemaforge/nasca/blob/main/src/io/pointer.rs)
 and the [canonical pointer scheme](#canonical-pointer-scheme) above.
 
+## Standalone verification (issue #110)
+
+`nasca verify --spec openapi.yaml --evidence evidence.json --repo .` re-checks
+an emitted pair without the workspace that produced it. Nothing under
+`.nasca/` is opened. The verifier:
+
+1. validates the sidecar against the invariants of
+   [`evidence-v1.schema.json`](#format-versioning-and-json-schema) (the full
+   schema remains test-enforced);
+2. walks the OpenAPI document and requires an evidence entry for every
+   emitted element (operations, parameters, request bodies, responses,
+   headers, inline fields, schema declarations/properties/items, security
+   requirements and schemes, `x-static-fallback`), reporting
+   `missing_evidence[]` and `orphan_evidence[]`;
+3. re-reads every citation from the checkout with `CitationReader`: file
+   confined to the repository, range within the file, span at most 16 lines,
+   and the element anchor for the pointer's kind (operation, identifier,
+   status code, security) over the detected adapters' rules;
+4. compares `provenance.commit` with the checkout's `HEAD` and reports
+   `matches_head`;
+5. reports `observed:N` entries with their recorded counts in
+   `observed_resets[]` and demotes them to `cited` for this gate (a probe
+   cannot be reproduced from two files).
+
+Because the sidecar omits the snippet, the gate proves the cited range exists
+and anchors correctly - it does **not** prove the text in the range is
+unchanged. Identifiers are taken from the emitted document (wire names);
+common serde `rename_all` spellings are retried, but an arbitrary rename can
+still make an anchor mismatch even when the citation is sound. Operation
+anchors retry route literals whose normalized template equals the emitted path
+(or a non-root suffix, for a mounted router), so `:id`/`{id}`/`<id>`
+framework spellings still anchor the normalized OpenAPI path.
+
+Findings are reported with exit `0` by default (like workspace `verify`);
+`--strict` exits `1` on stale claims, missing/orphan evidence, or a provenance
+mismatch. An invalid evidence document exits `1` in either mode.
+
 ## Worked examples
 
 ### A passing citation

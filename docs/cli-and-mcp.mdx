@@ -819,6 +819,91 @@ workspace report, and exits `1` when the policy fails. `--baseline PATH`
 overrides the baseline configured in the policy. Without `--policy`, verify
 remains a read-only report and exits `0` even when citations are stale.
 
+#### Portable verification: `nasca verify --spec PATH [--evidence PATH] [--strict]`
+
+Re-checks an assembled `openapi.yaml` + `evidence.json` pair against the
+checkout **without opening `.nasca/state.db`** (issue #110). `--evidence`
+defaults to `evidence.json` next to `--spec`; the global `--repo` is the
+checkout citations are confined to. It is mutually exclusive with `--policy`.
+
+What it establishes:
+
+- **Sidecar structure** - the evidence document satisfies the invariants of
+  `schemas/evidence-v1.schema.json`: required fields, `openapi: 3.1.0`,
+  `format_version` major `1`, the `$schema` URL, canonical pointer grammar,
+  grade grammar (`observed:N`, `N >= 1`), closed object shapes, citation
+  `file`/`start_line`/`end_line`, `end_line >= start_line`, and the 16-line
+  span cap.
+- **Spec-to-evidence consistency** - every element the emitted document
+  expresses has an entry (`missing_evidence[]` is empty) and every entry names
+  a real element (`orphan_evidence[]` is empty). The walk covers operations,
+  parameters, request bodies, responses, headers, inline fields, schema
+  declarations/properties/items, security requirements and schemes, and
+  `x-static-fallback`. Response descriptions are optional entries because the
+  YAML always carries a reason phrase.
+- **Citations** - each cited entry is re-checked for repository confinement,
+  line range, span cap, and the rule-5 anchor for the element kind derived
+  from its pointer, using the anchor tables of the adapters detected in the
+  checkout. Failures are reported in `stale[]` with their exact reason.
+
+What it cannot establish: the sidecar intentionally omits snippets, so text
+equality is not checked - the gate proves the range exists and the anchor
+matches, not that the cited text is unchanged. `observed:N` grades are runtime
+facts; they are reported with their recorded counts in `observed_resets[]` and
+demoted to `cited` for this gate when their citation verifies.
+
+**`--json` payload (`StandaloneReport`):**
+
+```json
+{
+  "mode": "standalone",
+  "spec": "openapi.yaml",
+  "evidence": "evidence.json",
+  "repo": ".",
+  "strict": false,
+  "spec_sha256": "…",
+  "evidence_sha256": "…",
+  "provenance": {
+    "recorded_commit": "…",
+    "head": "…",
+    "matches_head": true,
+    "nasca_version": "0.2.0",
+    "generated_at": "2026-12-17T04:00:21Z"
+  },
+  "checked": 14,
+  "valid": 13,
+  "stale": [
+    {
+      "pointer": "/paths/GET ~1users~1{id}",
+      "element_kind": "operation",
+      "evidence": "cited",
+      "reason": "anchorMismatch",
+      "detail": "cited span does not contain the expected element anchor after comment stripping",
+      "citation": { "file": "src/main.rs", "start_line": 18, "end_line": 18 }
+    }
+  ],
+  "missing_evidence": [],
+  "orphan_evidence": [],
+  "observed_resets": [
+    {
+      "pointer": "/paths/GET ~1users~1{id}/responses/200",
+      "element_kind": "response",
+      "previous_evidence": "observed:2",
+      "new_evidence": "cited",
+      "reason": "probeNotReproduced"
+    }
+  ],
+  "evidence_errors": [],
+  "exit_code": 0
+}
+```
+
+Exit codes: unreadable inputs or an invalid evidence document exit `1`. By
+default stale claims, missing/orphan evidence, and a provenance mismatch are
+reported with exit `0` (matching workspace verify); `--strict` exits `1` on
+any of them.
+
+
 ### `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]`
 
 Emit OpenAPI `3.1.0` `openapi.yaml` plus the `evidence.json` sidecar from all
