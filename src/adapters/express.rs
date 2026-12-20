@@ -82,20 +82,31 @@
 //! (`string`, `number`, `boolean`, `array`, `object`, `null`; optional `?`
 //! and `| undefined` / `| null` mark properties not required; named types are
 //! retained as `type_name`/`type_refs`; interface `extends` chains are
-//! merged). Handler annotations `Request<Params, ResBody, ReqBody, Query>`
-//! and `Response<Body>` seed the named schemas they reference. Plain
-//! JavaScript handlers with no type annotations set `schema_seed_unknown` so
-//! reachable-only schema selection fails open. JSDoc `@typedef` and runtime
-//! validators such as zod are not interpreted (documented limitation).
+//! merged). Named non-object aliases are resolved first, so a property typed
+//! by a union alias (`type OrderStatus = "placed" | "cancelled"`) maps to its
+//! underlying primitive (`string`) instead of an opaque object with a
+//! dangling `type_name`; a union whose members share a primitive keeps that
+//! primitive. Handler annotations `Request<Params, ResBody, ReqBody, Query>`
+//! and `Response<Body>` seed the named schemas they reference. Handler bodies
+//! are also typed: parameter and local annotations, `as` assertions
+//! (`req.body as CreateOrder`), and the declared return types of called
+//! functions and class methods (resolved through relative imports) seed the
+//! schemas they carry. A handler whose response values cannot be typed sets
+//! `schema_seed_unknown` so reachable-only schema selection fails open; a
+//! handler whose response is a literal or otherwise fully analyzed is known
+//! with no seeds. JSDoc `@typedef` and runtime validators such as zod are not
+//! interpreted (documented limitation).
 //!
 //! ## Test-code exclusion
 //!
 //! By default files under `tests/`, `test/`, or `__tests__/` directory
 //! segments and `*.test.*` / `*.spec.*` files are skipped and reported as
-//! [`AdapterExclusion::test_code`] entries; `DiscoverOptions { include_tests:
-//! true }` scans them normally. Hidden names and build/dependency directories
-//! (`node_modules`, `vendor`, `dist`, `build`, `coverage`, `target`,
-//! `__pycache__`, `.venv`) are skipped by both detection and discovery.
+//! [`AdapterExclusion::test_code`] entries (counted in the discovery exclusion
+//! total and its per-reason breakdown, but creating no task rows);
+//! `DiscoverOptions { include_tests: true }` scans them normally. Hidden
+//! names and build/dependency directories (`node_modules`, `vendor`, `dist`,
+//! `build`, `coverage`, `target`, `__pycache__`, `.venv`) are skipped by both
+//! detection and discovery.
 //!
 //! ## Status symbols & implicit-OK markers
 //!
@@ -1049,6 +1060,10 @@ struct TsTypeInfo {
     type_refs: Vec<String>,
 }
 
+/// Named TypeScript type aliases resolved to their underlying shape
+/// (`type OrderStatus = "placed" | "cancelled"` -> string).
+type TsAliases = HashMap<String, TsTypeInfo>;
+
 impl TsTypeInfo {
     fn new(schema_type: SchemaType) -> Self {
         Self {
@@ -1089,6 +1104,10 @@ struct TsPropertyInfo {
     item_type: Option<SchemaType>,
     type_name: Option<String>,
     type_refs: Vec<String>,
+    /// File that declared this property, which resolves class names in its
+    /// type (not necessarily the file of the derived schema when inherited
+    /// from a cross-file base interface).
+    declaring_file: usize,
 }
 
 impl TsPropertyInfo {
@@ -1114,7 +1133,13 @@ struct TsSchemaDraft {
     properties: Vec<TsPropertyInfo>,
 }
 
-fn scan_ts_schemas(lex: &Lexed, lines: &LineMap, rel: &str) -> Vec<TsSchemaDraft> {
+fn scan_ts_schemas(
+    lex: &Lexed,
+    lines: &LineMap,
+    rel: &str,
+    aliases: &TsAliases,
+    file_index: usize,
+) -> Vec<TsSchemaDraft> {
     let bytes = lex.masked.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -1136,9 +1161,9 @@ fn scan_ts_schemas(lex: &Lexed, lines: &LineMap, rel: &str) -> Vec<TsSchemaDraft
             continue;
         }
         let parsed = if word == "interface" {
-            parse_interface_decl(lex, lines, rel, start, i)
+            parse_interface_decl(lex, lines, rel, start, i, aliases, file_index)
         } else {
-            parse_type_alias_decl(lex, lines, rel, start, i)
+            parse_type_alias_decl(lex, lines, rel, start, i, aliases, file_index)
         };
         if let Some((draft, decl_end)) = parsed {
             out.push(draft);
@@ -1154,6 +1179,8 @@ fn parse_interface_decl(
     rel: &str,
     start: usize,
     keyword_end: usize,
+    aliases: &TsAliases,
+    file_index: usize,
 ) -> Option<(TsSchemaDraft, usize)> {
     let masked = &lex.masked;
     let bytes = masked.as_bytes();
@@ -1208,7 +1235,7 @@ fn parse_interface_decl(
         return None;
     }
     let close = find_matching_masked(masked, pos, b'{', b'}')?;
-    let properties = parse_ts_members(lex, lines, rel, pos + 1, close);
+    let properties = parse_ts_members(lex, lines, rel, pos + 1, close, aliases, file_index);
     let citation = lines.citation(rel, lines.line_index(start), lines.line_index(close));
     Some((
         TsSchemaDraft {
@@ -1227,6 +1254,8 @@ fn parse_type_alias_decl(
     rel: &str,
     start: usize,
     keyword_end: usize,
+    aliases: &TsAliases,
+    file_index: usize,
 ) -> Option<(TsSchemaDraft, usize)> {
     let masked = &lex.masked;
     let bytes = masked.as_bytes();
@@ -1265,7 +1294,7 @@ fn parse_type_alias_decl(
         }
         Some(_) => return None,
     }
-    let properties = parse_ts_members(lex, lines, rel, pos + 1, close);
+    let properties = parse_ts_members(lex, lines, rel, pos + 1, close, aliases, file_index);
     let citation = lines.citation(rel, lines.line_index(start), lines.line_index(close));
     Some((
         TsSchemaDraft {
@@ -1309,6 +1338,8 @@ fn parse_ts_members(
     rel: &str,
     body_start: usize,
     body_end: usize,
+    aliases: &TsAliases,
+    file_index: usize,
 ) -> Vec<TsPropertyInfo> {
     let text = &lex.no_comments;
     let bytes = text.as_bytes();
@@ -1396,7 +1427,15 @@ fn parse_ts_members(
             j += 1;
         }
         let member_end = j;
-        if let Some(prop) = parse_ts_member(lex, lines, rel, member_start, member_end) {
+        if let Some(prop) = parse_ts_member(
+            lex,
+            lines,
+            rel,
+            member_start,
+            member_end,
+            aliases,
+            file_index,
+        ) {
             props.push(prop);
         }
         if j <= i {
@@ -1434,6 +1473,8 @@ fn parse_ts_member(
     rel: &str,
     start: usize,
     end: usize,
+    aliases: &TsAliases,
+    file_index: usize,
 ) -> Option<TsPropertyInfo> {
     let text = &lex.no_comments;
     let (start, end) = trim_range(text, start, end);
@@ -1482,7 +1523,7 @@ fn parse_ts_member(
         return None;
     }
     let type_start = start + k;
-    let ty = parse_ts_type(&text[type_start..end]);
+    let ty = parse_ts_type(&text[type_start..end], aliases);
     let required = !field_optional && !ty.optional;
     let citation = lines.citation(rel, lines.line_index(start), lines.line_index(end - 1));
     Some(TsPropertyInfo {
@@ -1494,6 +1535,7 @@ fn parse_ts_member(
         item_type: ty.item_type,
         type_name: ty.type_name,
         type_refs: ty.type_refs,
+        declaring_file: file_index,
     })
 }
 
@@ -1617,7 +1659,7 @@ fn find_ts_generic(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse_ts_union(parts: &[&str]) -> TsTypeInfo {
+fn parse_ts_union(parts: &[&str], aliases: &TsAliases) -> TsTypeInfo {
     let mut optional = false;
     let mut nullable = false;
     let mut parsed = Vec::new();
@@ -1636,7 +1678,7 @@ fn parse_ts_union(parts: &[&str]) -> TsTypeInfo {
             optional = true;
             continue;
         }
-        let ty = parse_ts_type(part);
+        let ty = parse_ts_type(part, aliases);
         for name in &ty.type_refs {
             if !refs.contains(name) {
                 refs.push(name.clone());
@@ -1669,7 +1711,7 @@ fn parse_ts_union(parts: &[&str]) -> TsTypeInfo {
     result.with_refs(refs)
 }
 
-fn parse_ts_type(text: &str) -> TsTypeInfo {
+fn parse_ts_type(text: &str, aliases: &TsAliases) -> TsTypeInfo {
     let trimmed = strip_outer_parens_ts(text);
     if trimmed.is_empty() {
         return TsTypeInfo::new(SchemaType::Object);
@@ -1682,13 +1724,13 @@ fn parse_ts_type(text: &str) -> TsTypeInfo {
     }
     let union_parts = split_top_level_ts(trimmed, b'|');
     if union_parts.len() > 1 {
-        return parse_ts_union(&union_parts);
+        return parse_ts_union(&union_parts, aliases);
     }
     let intersection_parts = split_top_level_ts(trimmed, b'&');
     if intersection_parts.len() > 1 {
         let mut refs = Vec::new();
         for part in intersection_parts {
-            let ty = parse_ts_type(part);
+            let ty = parse_ts_type(part, aliases);
             for name in ty.type_refs {
                 if !refs.contains(&name) {
                     refs.push(name);
@@ -1698,7 +1740,7 @@ fn parse_ts_type(text: &str) -> TsTypeInfo {
         return TsTypeInfo::new(SchemaType::Object).with_refs(refs);
     }
     if let Some(base) = trimmed.strip_suffix("[]") {
-        let inner = parse_ts_type(base);
+        let inner = parse_ts_type(base, aliases);
         let mut info = TsTypeInfo::new(SchemaType::Array);
         info.item_type = Some(inner.schema_type);
         return info.with_refs(inner.type_refs);
@@ -1714,7 +1756,7 @@ fn parse_ts_type(text: &str) -> TsTypeInfo {
             "Array" | "ReadonlyArray" | "Set" | "ReadonlySet" | "Iterable" | "IterableIterator" => {
                 let mut info = TsTypeInfo::new(SchemaType::Array);
                 if let Some(first) = generic_args.first() {
-                    let inner = parse_ts_type(first);
+                    let inner = parse_ts_type(first, aliases);
                     info.item_type = Some(inner.schema_type);
                     return info.with_refs(inner.type_refs);
                 }
@@ -1722,14 +1764,14 @@ fn parse_ts_type(text: &str) -> TsTypeInfo {
             }
             "Promise" | "Readonly" | "Partial" | "Required" | "Awaited" => {
                 if let Some(first) = generic_args.first() {
-                    return parse_ts_type(first);
+                    return parse_ts_type(first, aliases);
                 }
                 return TsTypeInfo::new(SchemaType::Object);
             }
             "Record" | "Map" | "ReadonlyMap" | "WeakMap" | "Redis" | "Object" => {
                 let mut refs = Vec::new();
                 for arg in &generic_args {
-                    for name in parse_ts_type(arg).type_refs {
+                    for name in parse_ts_type(arg, aliases).type_refs {
                         if !refs.contains(&name) {
                             refs.push(name);
                         }
@@ -1741,7 +1783,7 @@ fn parse_ts_type(text: &str) -> TsTypeInfo {
                 let mut info = TsTypeInfo::named(last.to_owned());
                 let mut refs = info.type_refs.clone();
                 for arg in &generic_args {
-                    for name in parse_ts_type(arg).type_refs {
+                    for name in parse_ts_type(arg, aliases).type_refs {
                         if !refs.contains(&name) {
                             refs.push(name);
                         }
@@ -1773,9 +1815,176 @@ fn parse_ts_type(text: &str) -> TsTypeInfo {
         {
             TsTypeInfo::new(SchemaType::Number)
         }
-        _ if is_simple_js_ident(trimmed) => TsTypeInfo::named(trimmed),
+        _ if is_simple_js_ident(trimmed) => match aliases.get(trimmed) {
+            Some(alias) => alias.clone(),
+            None => TsTypeInfo::named(trimmed),
+        },
         _ => TsTypeInfo::new(SchemaType::Object),
     }
+}
+
+/// One raw `type Name = <rhs>` declaration (object aliases excluded: they are
+/// discovered as schemas by [`scan_ts_schemas`]).
+struct RawTsAlias {
+    name: String,
+    rhs: String,
+}
+
+/// Collect non-object TypeScript type aliases from one file.
+///
+/// Generic aliases are skipped: their right-hand side may reference type
+/// parameters that cannot be resolved without substitution.
+fn collect_ts_alias_decls(lex: &Lexed) -> Vec<RawTsAlias> {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if &masked[start..i] != "type" || (start > 0 && bytes[start - 1] == b'.') {
+            continue;
+        }
+        let name_start = skip_ws(masked, i);
+        if name_start >= bytes.len() || !is_js_ident_start(bytes[name_start]) {
+            continue;
+        }
+        let mut name_end = name_start + 1;
+        while name_end < bytes.len() && is_js_ident_byte(bytes[name_end]) {
+            name_end += 1;
+        }
+        let name = masked[name_start..name_end].to_owned();
+        let mut pos = skip_ws(masked, name_end);
+        if bytes.get(pos) == Some(&b'<') {
+            // Generic alias: skip the whole declaration.
+            let Some(close) = find_matching_ts_angle_masked(masked, pos) else {
+                continue;
+            };
+            pos = skip_ws(masked, close + 1);
+            if bytes.get(pos) != Some(&b'=') {
+                continue;
+            }
+            i = skip_ws(masked, pos + 1);
+            continue;
+        }
+        if bytes.get(pos) != Some(&b'=') {
+            continue;
+        }
+        pos = skip_ws(masked, pos + 1);
+        if bytes.get(pos) == Some(&b'{') {
+            // Object alias: already discovered as a schema.
+            continue;
+        }
+        let rhs_start = pos;
+        let mut depth = 0i32;
+        while pos < bytes.len() {
+            let byte = bytes[pos];
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b'<' => depth += 1,
+                b'>' if pos > 0 && bytes[pos - 1] == b'=' => {}
+                b'>' if depth > 0 => depth -= 1,
+                b';' if depth == 0 => break,
+                b'\n' | b'\r' if depth == 0 => {
+                    let before = trim_whitespace_slice(&lex.no_comments, rhs_start, pos);
+                    let mut next = pos;
+                    while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                        next += 1;
+                    }
+                    let continues = before.ends_with('|')
+                        || before.ends_with('&')
+                        || before.ends_with(',')
+                        || before.ends_with('<')
+                        || before.ends_with('(')
+                        || before.ends_with('[')
+                        || matches!(bytes.get(next), Some(b'|' | b'&'));
+                    if !continues {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+        let rhs = trim_whitespace_slice(&lex.no_comments, rhs_start, pos);
+        if !rhs.is_empty() {
+            out.push(RawTsAlias {
+                name,
+                rhs: rhs.to_owned(),
+            });
+        }
+        i = pos.max(i);
+    }
+    out
+}
+
+/// Resolve raw aliases to their parsed shapes, following alias-to-alias
+/// references to a fixed point (bounded by the alias count, so cycles simply
+/// keep their last named form and terminate).
+fn resolve_ts_aliases(raw: &[RawTsAlias]) -> TsAliases {
+    // First declaration wins, matching schema dedupe order (files are scanned
+    // in sorted order).
+    let mut unique: Vec<&RawTsAlias> = Vec::new();
+    let mut seen = HashSet::new();
+    for alias in raw {
+        if seen.insert(alias.name.as_str()) {
+            unique.push(alias);
+        }
+    }
+    let mut aliases = TsAliases::new();
+    for _ in 0..=unique.len() {
+        let mut changed = false;
+        for alias in &unique {
+            let info = parse_ts_type(&alias.rhs, &aliases);
+            if aliases.get(&alias.name) != Some(&info) {
+                aliases.insert(alias.name.clone(), info);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // A pure alias cycle (`type F = G; type G = F;`) has no underlying schema:
+    // drop the dangling name instead of reporting it as a type_name. Cyclic
+    // names are collected before any is cleared, so the result does not depend
+    // on map iteration order.
+    let names: Vec<String> = aliases.keys().cloned().collect();
+    let mut cyclic_names = HashSet::new();
+    for name in &names {
+        let mut seen = HashSet::new();
+        let mut path = Vec::new();
+        let mut current = name.clone();
+        loop {
+            if !seen.insert(current.clone()) {
+                cyclic_names.extend(path);
+                break;
+            }
+            path.push(current.clone());
+            match aliases
+                .get(&current)
+                .and_then(|info| info.type_name.clone())
+            {
+                Some(next) => current = next,
+                None => break,
+            }
+        }
+    }
+    for name in cyclic_names {
+        if let Some(info) = aliases.get_mut(&name) {
+            info.type_name = None;
+            info.type_refs.clear();
+        }
+    }
+    aliases
 }
 
 fn resolve_ts_schema_drafts(drafts: &[TsSchemaDraft]) -> Vec<TsSchemaDraft> {
@@ -3068,6 +3277,13 @@ fn parse_esm_import_clause(
     out: &mut HashMap<String, ImportBinding>,
 ) {
     let mut rest = clause.trim();
+    // `import type { Foo } from ...` / `import type Foo from ...`: the
+    // declaration-level `type` modifier applies to every binding.
+    if let Some(after) = rest.strip_prefix("type")
+        && after.starts_with(char::is_whitespace)
+    {
+        rest = after.trim();
+    }
     if rest.is_empty() {
         return;
     }
@@ -3381,7 +3597,22 @@ fn record_export_locals(binding: &ExportBinding, locals: &mut HashSet<String>) {
 // Handler schema seeds
 // ---------------------------------------------------------------------------
 
+/// Outcome of the legacy `Request<...>`/`Response<...>` generic scan.
+struct LegacyHandlerSeeds {
+    seeds: Vec<String>,
+    /// A typed `Request<...>`/`Response<...>` generic was actually seen.
+    saw_typed_generic: bool,
+    /// One of that generic's type arguments could not be resolved.
+    unresolved: bool,
+}
+
+#[cfg(test)]
 fn extract_handler_seeds(text: &str, known_schemas: &HashSet<String>) -> (Vec<String>, bool) {
+    let legacy = scan_handler_seeds(text, known_schemas);
+    (legacy.seeds, legacy.saw_typed_generic && !legacy.unresolved)
+}
+
+fn scan_handler_seeds(text: &str, known_schemas: &HashSet<String>) -> LegacyHandlerSeeds {
     let bytes = text.as_bytes();
     let mut seeds = BTreeSet::new();
     let mut saw_typed_generic = false;
@@ -3455,10 +3686,11 @@ fn extract_handler_seeds(text: &str, known_schemas: &HashSet<String>) -> (Vec<St
         i = close + 1;
         tracker.on_literal();
     }
-    (
-        seeds.into_iter().collect(),
-        saw_typed_generic && !unresolved,
-    )
+    LegacyHandlerSeeds {
+        seeds: seeds.into_iter().collect(),
+        saw_typed_generic,
+        unresolved,
+    }
 }
 
 fn is_ts_builtin_type(word: &str) -> bool {
@@ -3642,8 +3874,2208 @@ fn find_matching_angle_ts(text: &str, open: usize) -> Option<usize> {
 }
 
 // ---------------------------------------------------------------------------
-// Route and mount scanning
+// Handler type inference (issue #157)
+//
+// The handler seed pass resolves named types through the project's own
+// declarations instead of only reading `Request<...>`/`Response<...>`
+// generics: parameter and local annotations, `as` assertions, and the
+// declared return types of functions and class methods called from the
+// handler. Resolution is static and bounded; anything it cannot follow fails
+// open as `schema_seed_unknown`.
 // ---------------------------------------------------------------------------
+
+const MAX_TYPE_INFER_DEPTH: usize = 8;
+
+/// Declared parameter/return types of one function, method, or arrow.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TypeSig {
+    params: Vec<(String, String)>,
+    ret: Option<String>,
+}
+
+/// Methods and fields declared by one class, plus its base classes.
+#[derive(Debug, Clone, Default)]
+struct ClassTypes {
+    bases: Vec<String>,
+    /// Declared type parameters (`class Repository<Order>` -> `["Order"]`).
+    type_params: Vec<String>,
+    methods: HashMap<String, Vec<TypeSig>>,
+    fields: HashMap<String, Vec<String>>,
+}
+
+/// Typed parameter pairs `(name, type text)`.
+type TypedParams = Vec<(String, String)>;
+
+/// `(body start, body end, params)` of a function or block-arrow scope.
+type TypeScope = (usize, usize, TypedParams);
+
+/// `(declaring file, type_name, type_refs)` of one schema property.
+type SchemaFieldShape = (usize, Option<String>, Vec<String>);
+
+/// Property shapes of every discovered schema, keyed by schema then property.
+type SchemaFields = HashMap<String, HashMap<String, SchemaFieldShape>>;
+
+/// Type declarations of one scanned file.
+#[derive(Debug, Clone, Default)]
+struct FileTypes {
+    functions: HashMap<String, Vec<TypeSig>>,
+    classes: HashMap<String, ClassTypes>,
+    /// Every function or block arrow body scope.
+    scopes: Vec<TypeScope>,
+}
+
+/// A value's statically inferred shape: the schema names it can carry, the
+/// nominal type used to resolve member calls, and whether it was understood.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TypeBinding {
+    refs: BTreeSet<String>,
+    nominal: Option<String>,
+    known: bool,
+    /// Generic arguments of a nominal annotation, e.g.
+    /// `Request<Params, ResBody, ReqBody, Query>` keeps all four parts.
+    type_args: Vec<String>,
+    /// File whose module scope resolves `nominal` and `type_args`. Member
+    /// types carried across files keep the declaring file rather than the
+    /// handler file so their imports resolve where they were written.
+    origin_file: Option<usize>,
+}
+
+impl TypeBinding {
+    fn known_no_schema() -> Self {
+        Self {
+            known: true,
+            ..Self::default()
+        }
+    }
+
+    fn known_nominal(name: &str) -> Self {
+        Self {
+            nominal: Some(name.to_owned()),
+            known: true,
+            ..Self::default()
+        }
+    }
+
+    fn unknown() -> Self {
+        Self::default()
+    }
+
+    fn merge(&mut self, other: &TypeBinding) {
+        self.refs.extend(other.refs.iter().cloned());
+        if self.nominal.is_none() {
+            self.nominal = other.nominal.clone();
+            if other.nominal.is_some() {
+                self.origin_file = other.origin_file;
+            }
+        }
+        if self.type_args.is_empty() {
+            self.type_args = other.type_args.clone();
+            if self.origin_file.is_none() {
+                self.origin_file = other.origin_file;
+            }
+        }
+        self.known &= other.known;
+    }
+}
+
+/// One `const`/`let`/`var` declaration inside a handler body, with the block
+/// scope it belongs to and its position in the handler text.
+struct LocalDecl {
+    name: String,
+    annotation: Option<String>,
+    init: String,
+    pos: usize,
+    scope: (usize, usize),
+    /// Property key bound by an unannotated object destructuring
+    /// (`const { cache } = store`), so its type can be looked up on the
+    /// initializer's nominal class/schema instead of binding the whole object.
+    property: Option<String>,
+}
+
+/// A local binding active only inside its enclosing block scope.
+struct ScopedBinding {
+    name: String,
+    scope: (usize, usize),
+    pos: usize,
+    binding: TypeBinding,
+}
+
+/// Environment visible at `pos`: base bindings overlaid with local
+/// declarations already made in an enclosing block.
+fn scoped_env(
+    base: &HashMap<String, TypeBinding>,
+    bindings: &[ScopedBinding],
+    pos: usize,
+) -> HashMap<String, TypeBinding> {
+    let mut env = base.clone();
+    for binding in bindings {
+        if binding.pos < pos && binding.scope.0 <= pos && pos < binding.scope.1 {
+            env.insert(binding.name.clone(), binding.binding.clone());
+        }
+    }
+    env
+}
+
+/// Memoized state for one class-reference traversal.
+///
+/// `done` caches completed subtrees keyed by `(declaring file, class, depth)`.
+/// A subtree whose result depended on an active cycle ancestor (or on this
+/// class being blocked by a descendant back-edge) is not cached, so a later
+/// path that does not share that ancestor recomputes it correctly. Direct
+/// self-edges are safe to cache, keeping dense DAGs with self-fields linear.
+#[derive(Default)]
+struct ClassRefTraversal {
+    active: Vec<(usize, String)>,
+    done: HashMap<(usize, String, usize), (BTreeSet<String>, bool)>,
+}
+
+/// Lowest active-stack position reached by a cycle edge in a subtree, and
+/// whether every cycle edge at that position was a direct self-edge of the
+/// class sitting there (rather than a back-edge from a descendant).
+#[derive(Clone, Copy)]
+struct CycleHit {
+    min_pos: usize,
+    min_direct_self: bool,
+}
+
+impl CycleHit {
+    fn merge_opt(current: Option<CycleHit>, next: Option<CycleHit>) -> Option<CycleHit> {
+        match (current, next) {
+            (None, other) | (other, None) => other,
+            (Some(left), Some(right)) => Some(left.merge(right)),
+        }
+    }
+
+    fn merge(self, other: CycleHit) -> CycleHit {
+        if other.min_pos < self.min_pos {
+            other
+        } else if other.min_pos > self.min_pos {
+            self
+        } else {
+            CycleHit {
+                min_pos: self.min_pos,
+                min_direct_self: self.min_direct_self && other.min_direct_self,
+            }
+        }
+    }
+}
+
+/// Project-wide type information used to seed Express handler schemas.
+struct HandlerTypeIndex<'a> {
+    files: &'a [ScannedFile],
+    file_types: &'a [FileTypes],
+    models: &'a [FileModel],
+    by_path: &'a HashMap<String, usize>,
+    known_schemas: &'a HashSet<String>,
+    aliases: &'a TsAliases,
+    /// Names the scanner can resolve to a declaration (schemas, aliases,
+    /// classes, functions); anything else in a type position is unresolved.
+    resolvable: &'a HashSet<String>,
+    /// Every class name declared anywhere in the project.
+    known_classes: &'a HashSet<String>,
+    /// Property shapes of discovered interface/object schemas.
+    schema_fields: &'a SchemaFields,
+}
+
+impl HandlerTypeIndex<'_> {
+    /// Analyze one handler source slice and return its seed set with whether
+    /// the analysis was complete.
+    fn infer_handler(&self, file: usize, start: usize, end: usize) -> (BTreeSet<String>, bool) {
+        let text = &self.files[file].lex.no_comments;
+        let end = end.min(text.len());
+        if start >= end {
+            return (BTreeSet::new(), false);
+        }
+        let handler = &text[start..end];
+        let masked_handler = &self.files[file].lex.masked[start..end];
+        // Only a function or arrow expression itself can be analyzed. A
+        // handler that merely names one (`controller.list`,
+        // `asyncHandler(controller.list)`) or wraps a body inside call
+        // arguments (`decorate(controller, () => 1)`) does not show the real
+        // handler body: fail open instead of claiming an empty known result
+        // (issue #157).
+        let Some((handler, masked_handler)) = handler_function_view(handler, masked_handler) else {
+            return (BTreeSet::new(), false);
+        };
+        let params = parse_leading_params(handler).unwrap_or_default();
+        // A typed `Request<...>`/`Response<...>` generic keeps the handler
+        // known (the legacy pass seeds its type arguments), including handlers
+        // whose only write is a redirect/sendFile/write with no JSON body.
+        let has_typed_generic = params.iter().any(|(_, ty)| {
+            matches!(
+                nominal_type_name(ty).as_deref(),
+                Some("Request" | "Response")
+            ) && !nominal_type_args(ty).is_empty()
+        });
+        let mut base_env: HashMap<String, TypeBinding> = HashMap::new();
+        let mut unknown = false;
+        for (name, ty) in params {
+            let binding = self.binding_from_type(file, &ty);
+            // A `Request`/`Response` annotation is structural: it says
+            // nothing about the response value, so a bare name is not itself
+            // a reason to give up. An unresolved argument type still is.
+            if !binding.known {
+                unknown = true;
+            }
+            base_env.insert(name, binding);
+        }
+        if let Some(params) = self.enclosing_scope(file, start, end) {
+            for (name, ty) in params {
+                let binding = self.binding_from_type(file, ty);
+                if !binding.known {
+                    unknown = true;
+                }
+                base_env.entry(name.clone()).or_insert(binding);
+            }
+        }
+        // Keep a typed Request/Response parameter binding (it carries the
+        // generic arguments for `req.body`/`req.query`/`req.params` and the
+        // Response nominal); only fill in defaults for untyped/any params.
+        let req_binding = base_env
+            .get("req")
+            .filter(|binding| binding.nominal.as_deref() == Some("Request"))
+            .cloned()
+            .unwrap_or_else(|| TypeBinding::known_nominal("Request"));
+        base_env.insert("req".to_owned(), req_binding);
+        let res_binding = base_env
+            .get("res")
+            .filter(|binding| binding.nominal.as_deref() == Some("Response"))
+            .cloned()
+            .unwrap_or_else(|| TypeBinding::known_nominal("Response"));
+        base_env.insert("res".to_owned(), res_binding);
+        base_env.insert("next".to_owned(), TypeBinding::known_no_schema());
+
+        let mut sink = BTreeSet::new();
+        let mut bindings: Vec<ScopedBinding> = Vec::new();
+        for decl in local_decls(handler, masked_handler) {
+            let env = scoped_env(&base_env, &bindings, decl.pos);
+            let binding = if let Some(annotation) = &decl.annotation {
+                let binding = self.binding_from_type(file, annotation);
+                if !binding.known {
+                    unknown = true;
+                }
+                sink.extend(binding.refs.iter().cloned());
+                binding
+            } else if let Some(key) = decl.property.as_deref() {
+                // Type the bound property from the initializer's nominal
+                // class/schema; do not seed every field of the whole object.
+                let mut init_sink = BTreeSet::new();
+                let inferred = self.infer_expr(file, &decl.init, &env, &mut init_sink, 0);
+                let binding = self.destructured_member_binding(file, &inferred, key, &mut sink);
+                if !binding.known {
+                    unknown = true;
+                }
+                sink.extend(binding.refs.iter().cloned());
+                binding
+            } else {
+                let binding = self.infer_expr(file, &decl.init, &env, &mut sink, 0);
+                sink.extend(binding.refs.iter().cloned());
+                binding
+            };
+            bindings.push(ScopedBinding {
+                name: decl.name,
+                scope: decl.scope,
+                pos: decl.pos,
+                binding,
+            });
+        }
+        let mut saw_response_write = false;
+        for (receiver, arg, type_args, call_pos, method) in response_calls(handler) {
+            let env = scoped_env(&base_env, &bindings, call_pos);
+            // Only a call on the response object is a response write: a
+            // `.send(...)` on some other receiver (a mailer, a queue) must not
+            // seed the route (issue #157).
+            let mut receiver_sink = BTreeSet::new();
+            let receiver_binding = self.infer_expr(file, receiver, &env, &mut receiver_sink, 0);
+            if !is_response_receiver(&receiver_binding, receiver) {
+                continue;
+            }
+            // `redirect`/`sendFile`/`write` are recognized writes for a typed
+            // Request/Response handler (preserving the legacy-known generic
+            // contract); an untyped handler with only those still fails open.
+            let is_aux_write = matches!(method, "redirect" | "sendFile" | "write");
+            if is_aux_write && !has_typed_generic {
+                continue;
+            }
+            saw_response_write = true;
+            if let Some(type_args) = type_args {
+                let binding = self.binding_from_type(file, type_args);
+                sink.extend(binding.refs.iter().cloned());
+                if !binding.known {
+                    unknown = true;
+                }
+            }
+            if !arg.is_empty() {
+                let binding = self.infer_expr(file, arg, &env, &mut sink, 0);
+                sink.extend(binding.refs.iter().cloned());
+                // A redirect target / sendFile path / write chunk is not a
+                // schema-bearing JSON body: a typed handler stays known.
+                if !binding.known && !is_aux_write {
+                    unknown = true;
+                }
+            }
+        }
+        // An inline body with no recognized response write (delegating to a
+        // helper, `res.write`, `res.render`, ...) does not show what the route
+        // returns: fail open instead of claiming an empty known result.
+        if !saw_response_write {
+            unknown = true;
+        }
+        (sink, !unknown)
+    }
+
+    fn enclosing_scope(
+        &self,
+        file: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<&Vec<(String, String)>> {
+        self.file_types[file]
+            .scopes
+            .iter()
+            .filter(|(scope_start, scope_end, _)| *scope_start <= start && end <= *scope_end)
+            .min_by_key(|(scope_start, scope_end, _)| scope_end - scope_start)
+            .map(|(_, _, params)| params)
+    }
+
+    /// Parse a type annotation into a binding, collecting schema names.
+    fn binding_from_type(&self, file: usize, ty: &str) -> TypeBinding {
+        let mut refs = BTreeSet::new();
+        let known = self.collect_type_refs_following_classes(file, ty, &mut refs);
+        let nominal = nominal_type_name(ty);
+        let type_args = nominal_type_args(ty);
+        TypeBinding {
+            refs,
+            nominal,
+            known,
+            type_args,
+            origin_file: Some(file),
+        }
+    }
+
+    /// Follow one user class name into the schema refs its declared fields and
+    /// constructor parameters carry. A class in scope shadows a same-named
+    /// schema or alias; known schema/alias names are a no-op returning true;
+    /// false means the name could not be resolved or the class could not be
+    /// followed completely (unresolved type or bound).
+    fn follow_class_refs(&self, file: usize, name: &str, refs: &mut BTreeSet<String>) -> bool {
+        if self.resolve_class(file, name).is_none() {
+            return self.known_schemas.contains(name) || self.aliases.contains_key(name);
+        }
+        let mut traversal = ClassRefTraversal::default();
+        let (child_refs, known, _) = self.collect_class_refs(file, name, &mut traversal, 0);
+        refs.extend(child_refs);
+        known
+    }
+
+    /// Collect schema refs from a type annotation and follow any user classes
+    /// it names (its nominal type, generic arguments, and base applications)
+    /// into the schemas those classes carry, instead of claiming a known empty
+    /// result (issue #157).
+    fn collect_type_refs_following_classes(
+        &self,
+        file: usize,
+        ty: &str,
+        out: &mut BTreeSet<String>,
+    ) -> bool {
+        let mut traversal = ClassRefTraversal::default();
+        self.collect_type_refs_following_classes_inner(file, ty, out, &mut traversal, 0)
+            .0
+    }
+
+    /// Returns `(known, cycle)`: `cycle` reports the lowest active-stack
+    /// position reached by a cycle edge in this subtree, used to decide
+    /// whether a class result may be memoized.
+    fn collect_type_refs_following_classes_inner(
+        &self,
+        file: usize,
+        ty: &str,
+        out: &mut BTreeSet<String>,
+        traversal: &mut ClassRefTraversal,
+        depth: usize,
+    ) -> (bool, Option<CycleHit>) {
+        let mut known = self.collect_type_refs(file, ty, out);
+        let mut cycle: Option<CycleHit> = None;
+        for ident in type_identifier_names(ty) {
+            if is_ts_builtin_type(&ident) {
+                continue;
+            }
+            if self.resolve_class(file, &ident).is_some() {
+                // A class in scope shadows a same-named schema or alias.
+                let (child_refs, child_known, child_cycle) =
+                    self.collect_class_refs(file, &ident, traversal, depth + 1);
+                out.extend(child_refs);
+                known &= child_known;
+                cycle = CycleHit::merge_opt(cycle, child_cycle);
+            } else if self.known_schemas.contains(&ident) || self.aliases.contains_key(&ident) {
+                continue;
+            } else if self.known_classes.contains(&ident) {
+                // A class declared elsewhere but not imported in this file is
+                // not followable here: fail open instead of claiming known.
+                known = false;
+            }
+        }
+        (known, cycle)
+    }
+
+    /// Collect schema refs reachable through a user class's declared fields
+    /// (constructor parameter properties are recorded as fields) and bases.
+    /// Returns `(refs, known, cycle)`; `known` is false when a referenced
+    /// type could not be resolved or the recursion bound was reached, and
+    /// `cycle` reports cycle edges back to the active stack so results that
+    /// depend on an external ancestor are not memoized.
+    fn collect_class_refs(
+        &self,
+        file: usize,
+        class: &str,
+        traversal: &mut ClassRefTraversal,
+        depth: usize,
+    ) -> (BTreeSet<String>, bool, Option<CycleHit>) {
+        let Some((class_file, class_types)) = self.resolve_class(file, class) else {
+            return (BTreeSet::new(), false, None);
+        };
+        let key = (class_file, class.to_owned());
+        if let Some(pos) = traversal.active.iter().position(|active| active == &key) {
+            let direct_self = traversal.active.last() == Some(&key);
+            return (
+                BTreeSet::new(),
+                true,
+                Some(CycleHit {
+                    min_pos: pos,
+                    min_direct_self: direct_self,
+                }),
+            );
+        }
+        if depth > MAX_TYPE_INFER_DEPTH {
+            return (BTreeSet::new(), false, None);
+        }
+        let memo_key = (class_file, class.to_owned(), depth);
+        if let Some((refs, known)) = traversal.done.get(&memo_key) {
+            return (refs.clone(), *known, None);
+        }
+        let entry_depth = traversal.active.len();
+        traversal.active.push(key);
+        let mut out = BTreeSet::new();
+        let mut known = true;
+        let mut cycle: Option<CycleHit> = None;
+        let type_params = class_types.type_params.clone();
+        let field_types: Vec<String> = class_types.fields.values().flatten().cloned().collect();
+        let bases = class_types.bases.clone();
+        for ty in field_types {
+            let mentions_param = type_params
+                .iter()
+                .any(|param| mentions_ident(&ty, std::slice::from_ref(param)));
+            let mut field_refs = BTreeSet::new();
+            let field_known = self.collect_type_refs(class_file, &ty, &mut field_refs);
+            out.extend(field_refs);
+            if !mentions_param && !field_known {
+                known = false;
+            }
+            for ident in type_identifier_names(&ty) {
+                if type_params.iter().any(|param| param == &ident) || is_ts_builtin_type(&ident) {
+                    continue;
+                }
+                if self.resolve_class(class_file, &ident).is_some() {
+                    // A class in scope shadows a same-named schema or alias.
+                    let (child_refs, child_known, child_cycle) =
+                        self.collect_class_refs(class_file, &ident, traversal, depth + 1);
+                    out.extend(child_refs);
+                    known &= child_known;
+                    cycle = CycleHit::merge_opt(cycle, child_cycle);
+                } else if self.known_schemas.contains(&ident) || self.aliases.contains_key(&ident) {
+                    continue;
+                } else if self.known_classes.contains(&ident) {
+                    known = false;
+                }
+            }
+        }
+        for base in bases {
+            let (base_known, base_cycle) = self.collect_type_refs_following_classes_inner(
+                class_file, &base, &mut out, traversal, depth,
+            );
+            known &= base_known;
+            cycle = CycleHit::merge_opt(cycle, base_cycle);
+        }
+        traversal.active.pop();
+        // A result is context-independent unless a cycle edge targets an
+        // external ancestor (or a descendant returns to this class, meaning
+        // this class is in a nontrivial SCC). A direct self-edge does not make
+        // the result depend on the caller, so self-recursive classes memoize.
+        let memoize = match cycle {
+            None => true,
+            Some(hit) => {
+                hit.min_pos > entry_depth || (hit.min_pos == entry_depth && hit.min_direct_self)
+            }
+        };
+        if memoize {
+            traversal.done.insert(memo_key, (out.clone(), known));
+        }
+        (out, known, cycle)
+    }
+
+    /// Resolve a member access (`req.body`, `store.cache`, `order.totals`)
+    /// against a binding's nominal type. `None` means the member's type could
+    /// not be followed and the caller should fail open.
+    fn member_binding(
+        &self,
+        file: usize,
+        base: &TypeBinding,
+        field: &str,
+        sink: &mut BTreeSet<String>,
+    ) -> Option<TypeBinding> {
+        let nominal = base.nominal.as_deref()?;
+        let context_file = base.origin_file.unwrap_or(file);
+        if let Some(ty) = request_member_type(base, field) {
+            let binding = self.binding_from_type(context_file, ty);
+            sink.extend(binding.refs.iter().cloned());
+            return Some(binding);
+        }
+        if let Some((class_file, ty)) = self.field_type(context_file, nominal, field) {
+            let binding = self.binding_from_type(class_file, &ty);
+            sink.extend(binding.refs.iter().cloned());
+            return Some(binding);
+        }
+        // A resolved class fully shadows a same-named schema: member access on
+        // the class must not fall through to the unrelated schema's fields.
+        if self.resolve_class(context_file, nominal).is_none()
+            && let Some(fields) = self.schema_fields.get(nominal)
+            && let Some((schema_file, type_name, type_refs)) = fields.get(field)
+        {
+            let mut refs = BTreeSet::new();
+            let mut names: Vec<&str> = Vec::new();
+            if let Some(name) = type_name.as_deref() {
+                names.push(name);
+            }
+            for reference in type_refs {
+                if !names.contains(&reference.as_str()) {
+                    names.push(reference.as_str());
+                }
+            }
+            // The member's type may name user classes (directly, as generic
+            // arguments, or inside arrays): follow every name from the
+            // schema's declaring file so the member does not claim a known
+            // empty result, and fail open on any unresolved name (issue #157).
+            let mut known = true;
+            for name in names {
+                // A class in scope shadows a same-named schema or alias: do not
+                // seed the shadowed schema/alias name before following the
+                // class.
+                if self.resolve_class(*schema_file, name).is_none() {
+                    self.expand_alias_ref(name, &mut refs, &mut HashSet::new());
+                }
+                if !self.follow_class_refs(*schema_file, name, &mut refs) {
+                    known = false;
+                }
+            }
+            sink.extend(refs.iter().cloned());
+            return Some(TypeBinding {
+                refs,
+                nominal: type_name.clone(),
+                known,
+                origin_file: Some(*schema_file),
+                ..TypeBinding::default()
+            });
+        }
+        None
+    }
+
+    /// Type a destructured property from the initializer's nominal class,
+    /// schema, or typed Request. When property typing is unavailable on a
+    /// nominal value, fail open rather than binding the whole object.
+    fn destructured_member_binding(
+        &self,
+        file: usize,
+        base: &TypeBinding,
+        key: &str,
+        sink: &mut BTreeSet<String>,
+    ) -> TypeBinding {
+        if let Some(binding) = self.member_binding(file, base, key, sink) {
+            return binding;
+        }
+        if base.nominal.is_some() {
+            return TypeBinding::unknown();
+        }
+        base.clone()
+    }
+
+    /// Collect schema names referenced by a type annotation; returns false
+    /// when an unresolvable name appears. A class in scope shadows a
+    /// same-named schema or alias, so its name is not seeded here.
+    fn collect_type_refs(&self, file: usize, ty: &str, out: &mut BTreeSet<String>) -> bool {
+        let mut names = BTreeSet::new();
+        let unresolved = scan_ts_type_arg(ty, self.resolvable, &mut names, true);
+        for name in names {
+            if self.resolve_class(file, &name).is_some() {
+                continue;
+            }
+            self.expand_alias_ref(&name, out, &mut HashSet::new());
+        }
+        !unresolved
+    }
+
+    fn expand_alias_ref(
+        &self,
+        name: &str,
+        out: &mut BTreeSet<String>,
+        visiting: &mut HashSet<String>,
+    ) {
+        if self.known_schemas.contains(name) {
+            out.insert(name.to_owned());
+        }
+        if !visiting.insert(name.to_owned()) {
+            return;
+        }
+        if let Some(alias) = self.aliases.get(name) {
+            for reference in &alias.type_refs {
+                self.expand_alias_ref(reference, out, visiting);
+            }
+        }
+        visiting.remove(name);
+    }
+
+    fn resolve_module_import(&self, file: usize, name: &str) -> Option<(usize, ImportedName)> {
+        let binding = self.models[file].imports.get(name)?;
+        let target = resolve_module_path(self.by_path, &self.files[file].rel, &binding.specifier)?;
+        Some((target, binding.imported.clone()))
+    }
+
+    fn resolve_function(&self, file: usize, name: &str) -> Option<(usize, TypeSig)> {
+        if let Some(sig) = self.file_types[file]
+            .functions
+            .get(name)
+            .and_then(|sigs| sigs.first())
+        {
+            return Some((file, sig.clone()));
+        }
+        let (target, imported) = self.resolve_module_import(file, name)?;
+        let imported_name = match imported {
+            ImportedName::Named(imported) => imported,
+            ImportedName::Default => name.to_owned(),
+            ImportedName::Namespace => return None,
+        };
+        self.file_types[target]
+            .functions
+            .get(&imported_name)
+            .and_then(|sigs| sigs.first())
+            .map(|sig| (target, sig.clone()))
+    }
+
+    fn resolve_class(&self, file: usize, name: &str) -> Option<(usize, &ClassTypes)> {
+        self.resolve_class_inner(file, name, 0)
+    }
+
+    fn resolve_class_inner(
+        &self,
+        file: usize,
+        name: &str,
+        depth: usize,
+    ) -> Option<(usize, &ClassTypes)> {
+        if depth > MAX_TYPE_INFER_DEPTH {
+            return None;
+        }
+        resolve_class_decl(
+            self.file_types,
+            self.files,
+            self.models,
+            self.by_path,
+            file,
+            name,
+        )
+    }
+
+    /// Declared signature of `method`, with the type parameters of the class
+    /// that declared it (a return type mentioning one of them cannot be
+    /// resolved without substituting the receiver's type arguments).
+    fn method_sig(
+        &self,
+        file: usize,
+        class: &str,
+        method: &str,
+        depth: usize,
+    ) -> Option<(usize, TypeSig, Vec<String>)> {
+        if depth > MAX_TYPE_INFER_DEPTH {
+            return None;
+        }
+        let (class_file, class_types) = self.resolve_class(file, class)?;
+        if let Some(sig) = class_types
+            .methods
+            .get(method)
+            .and_then(|sigs| sigs.first())
+        {
+            return Some((class_file, sig.clone(), class_types.type_params.clone()));
+        }
+        for base in &class_types.bases {
+            let Some(base_name) = base_type_name(base) else {
+                continue;
+            };
+            if let Some(found) = self.method_sig(class_file, &base_name, method, depth + 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn field_type(&self, file: usize, class: &str, field: &str) -> Option<(usize, String)> {
+        self.field_type_inner(file, class, field, 0)
+    }
+
+    fn field_type_inner(
+        &self,
+        file: usize,
+        class: &str,
+        field: &str,
+        depth: usize,
+    ) -> Option<(usize, String)> {
+        if depth > MAX_TYPE_INFER_DEPTH {
+            return None;
+        }
+        let (class_file, class_types) = self.resolve_class(file, class)?;
+        if let Some(types) = class_types.fields.get(field) {
+            return types.first().cloned().map(|ty| (class_file, ty));
+        }
+        for base in &class_types.bases {
+            let Some(base_name) = base_type_name(base) else {
+                continue;
+            };
+            if let Some(ty) = self.field_type_inner(class_file, &base_name, field, depth + 1) {
+                return Some(ty);
+            }
+        }
+        None
+    }
+
+    fn infer_expr(
+        &self,
+        file: usize,
+        text: &str,
+        env: &HashMap<String, TypeBinding>,
+        sink: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> TypeBinding {
+        if depth > MAX_TYPE_INFER_DEPTH {
+            return TypeBinding::unknown();
+        }
+        let text = strip_outer_parens_ts(text);
+        if let Some((inner, asserted)) = split_top_level_as(text) {
+            let mut binding = self.infer_expr(file, inner, env, sink, depth + 1);
+            if asserted == "const" {
+                return binding;
+            }
+            if matches!(asserted, "any" | "unknown") {
+                // Asserting `any`/`unknown` erases the type: fail open.
+                return TypeBinding::unknown();
+            }
+            // The assertion supplies the value's type: follow classes it names
+            // (not just collect their bare names) and let its known-ness be
+            // authoritative, so an unresolved asserted type fails open even
+            // when the inner value was known (issue #157).
+            let asserted_binding = self.binding_from_type(file, asserted);
+            sink.extend(asserted_binding.refs.iter().cloned());
+            binding.refs.extend(asserted_binding.refs);
+            if asserted_binding.nominal.is_some() {
+                binding.nominal = asserted_binding.nominal;
+                binding.type_args = asserted_binding.type_args;
+            }
+            binding.known = asserted_binding.known;
+            return binding;
+        }
+        if text.is_empty() {
+            return TypeBinding::unknown();
+        }
+        if starts_with_keyword(text, 0, "await") {
+            return self.infer_expr(file, &text["await".len()..], env, sink, depth + 1);
+        }
+        if let Some(inner) = text.strip_suffix('!') {
+            return self.infer_expr(file, inner, env, sink, depth + 1);
+        }
+        let bytes = text.as_bytes();
+        if matches!(bytes[0], b'\'' | b'"' | b'`') && skip_local_quoted(text, 0) == Some(text.len())
+        {
+            return TypeBinding::known_no_schema();
+        }
+        if matches!(text, "true" | "false" | "null" | "undefined")
+            || bytes[0].is_ascii_digit()
+            || (bytes[0] == b'-' && bytes.get(1).is_some_and(|b| b.is_ascii_digit()))
+        {
+            return TypeBinding::known_no_schema();
+        }
+        if bytes[0] == b'{' && find_matching_masked(text, 0, b'{', b'}') == Some(text.len() - 1) {
+            let mut binding = TypeBinding {
+                known: true,
+                ..TypeBinding::default()
+            };
+            for entry in split_top_level_ts(&text[1..text.len() - 1], b',') {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                let value = if let Some(rest) = entry.strip_prefix("...") {
+                    rest.trim()
+                } else if let Some(colon) = top_level_colon(entry) {
+                    entry[colon + 1..].trim()
+                } else {
+                    entry
+                };
+                let inferred = self.infer_expr(file, value, env, sink, depth + 1);
+                binding.merge(&inferred);
+            }
+            return binding;
+        }
+        if bytes[0] == b'[' && find_matching_masked(text, 0, b'[', b']') == Some(text.len() - 1) {
+            let mut binding = TypeBinding {
+                known: true,
+                ..TypeBinding::default()
+            };
+            for entry in split_top_level_ts(&text[1..text.len() - 1], b',') {
+                let inferred = self.infer_expr(file, entry, env, sink, depth + 1);
+                binding.merge(&inferred);
+            }
+            return binding;
+        }
+        if starts_with_keyword(text, 0, "new") {
+            let rest_start = skip_ws(text, "new".len());
+            let rest = &text[rest_start..];
+            let name_end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .unwrap_or(rest.len());
+            let name = &rest[..name_end];
+            let mut after_name = rest_start + name_end;
+            let maybe_angle = skip_ws(text, after_name);
+            let mut constructor_type_args = None;
+            if bytes.get(maybe_angle) == Some(&b'<')
+                && let Some(angle_close) = find_matching_angle_ts(text, maybe_angle)
+            {
+                constructor_type_args = Some(&text[maybe_angle + 1..angle_close]);
+                after_name = angle_close + 1;
+            }
+            let open = skip_ws(text, after_name);
+            if bytes.get(open) == Some(&b'(')
+                && let Some(close) = find_matching_masked(text, open, b'(', b')')
+                && skip_ws(text, close + 1) == text.len()
+            {
+                // An unresolved constructor must not claim a known result; a
+                // class constructor keeps the schemas carried by its type
+                // arguments and constructor arguments (issue #157).
+                let mut binding = self.binding_from_type(file, name);
+                if let Some(type_args) = constructor_type_args {
+                    let mut arg_refs = BTreeSet::new();
+                    let args_known =
+                        self.collect_type_refs_following_classes(file, type_args, &mut arg_refs);
+                    binding.refs.extend(arg_refs);
+                    binding.known &= args_known;
+                }
+                let args_text = &text[open + 1..close];
+                if !args_text.trim().is_empty() {
+                    for arg in split_top_level_ts(args_text, b',') {
+                        if arg.trim().is_empty() {
+                            continue;
+                        }
+                        let arg_binding = self.infer_expr(file, arg, env, sink, depth + 1);
+                        binding.refs.extend(arg_binding.refs.iter().cloned());
+                        binding.known &= arg_binding.known;
+                    }
+                }
+                sink.extend(binding.refs.iter().cloned());
+                return binding;
+            }
+            // `new X().method()`: the constructor call is the receiver of a
+            // trailing member access, not the whole expression.
+        }
+        if let Some((callee, args)) = top_level_call(text) {
+            let arg_texts = if args.trim().is_empty() {
+                Vec::new()
+            } else {
+                split_top_level_ts(args, b',')
+            };
+            let mut arg_bindings = Vec::new();
+            for arg in &arg_texts {
+                arg_bindings.push(self.infer_expr(file, arg, env, sink, depth + 1));
+            }
+            if let Some(dot) = callee.rfind('.') {
+                // `res?.json(...)` / `res!.json(...)`: the chain operator is
+                // not part of the receiver expression.
+                let receiver = callee[..dot].trim().trim_end_matches(['?', '!']);
+                let method = callee[dot + 1..].trim();
+                let receiver_binding = self.infer_expr(file, receiver, env, sink, depth + 1);
+                if let Some(class) = receiver_binding.nominal.as_deref() {
+                    let context_file = receiver_binding.origin_file.unwrap_or(file);
+                    if let Some((decl_file, sig, type_params)) =
+                        self.method_sig(context_file, class, method, 0)
+                    {
+                        // A generic class resolves its method return without
+                        // substituting the receiver's type arguments
+                        // (`Repository<Item>.find(): Order`): the declared
+                        // parameter name says nothing about the result.
+                        if sig
+                            .ret
+                            .as_deref()
+                            .is_some_and(|ret| mentions_ident(ret, &type_params))
+                        {
+                            return TypeBinding::unknown();
+                        }
+                        return self.binding_from_sig(decl_file, &sig, &arg_bindings, sink);
+                    }
+                    if matches!(class, "Request" | "Response") {
+                        let mut binding = TypeBinding::known_nominal("Response");
+                        for arg in &arg_bindings {
+                            binding.refs.extend(arg.refs.iter().cloned());
+                        }
+                        return binding;
+                    }
+                }
+                // The result type of a call is the method's return type, not
+                // the receiver's: an unresolved method on an otherwise known
+                // receiver is still unresolved (issue #157).
+                return TypeBinding::unknown();
+            }
+            let name = callee.trim();
+            if let Some((target, sig)) = self.resolve_function(file, name) {
+                return self.binding_from_sig(target, &sig, &arg_bindings, sink);
+            }
+            if matches!(
+                name,
+                "Number" | "String" | "Boolean" | "parseInt" | "parseFloat" | "require"
+            ) {
+                let mut binding = TypeBinding::known_no_schema();
+                for arg in arg_bindings {
+                    binding.refs.extend(arg.refs);
+                }
+                return binding;
+            }
+            let mut binding = TypeBinding::unknown();
+            for arg in arg_bindings {
+                binding.refs.extend(arg.refs);
+            }
+            return binding;
+        }
+        if is_simple_js_ident(text) {
+            if let Some(binding) = env.get(text) {
+                return binding.clone();
+            }
+            if matches!(text, "req" | "res" | "next") {
+                return TypeBinding::known_nominal(text);
+            }
+            return TypeBinding::unknown();
+        }
+        if let Some(dot) = top_level_member_dot(text) {
+            let base = text[..dot].trim().trim_end_matches(['?', '!']);
+            let field = text[dot + 1..].trim();
+            let base_binding = self.infer_expr(file, base, env, sink, depth + 1);
+            if let Some(binding) = self.member_binding(file, &base_binding, field, sink) {
+                return binding;
+            }
+            return TypeBinding::unknown();
+        }
+        TypeBinding::unknown()
+    }
+
+    fn binding_from_sig(
+        &self,
+        file: usize,
+        sig: &TypeSig,
+        arg_bindings: &[TypeBinding],
+        sink: &mut BTreeSet<String>,
+    ) -> TypeBinding {
+        let mut binding = match &sig.ret {
+            Some(ret) => self.binding_from_type(file, ret),
+            // A function with no declared return type cannot be followed:
+            // fail open instead of claiming it returns nothing (issue #157).
+            None => TypeBinding::unknown(),
+        };
+        for ((_, param_type), arg_binding) in sig.params.iter().zip(arg_bindings.iter()) {
+            binding.refs.extend(arg_binding.refs.iter().cloned());
+            if !param_type.is_empty() && !matches!(param_type.as_str(), "any" | "unknown") {
+                let param_binding = self.binding_from_type(file, param_type);
+                binding.refs.extend(param_binding.refs);
+            }
+        }
+        sink.extend(binding.refs.iter().cloned());
+        binding
+    }
+}
+
+/// Leading parameter list of a handler expression (`(req, res) => ...`,
+/// `async (req: Request) => ...`, `function h(req, res)`); `Some` (possibly
+/// with zero parameters) means the text really was a function or arrow header.
+fn parse_leading_params(handler: &str) -> Option<Vec<(String, String)>> {
+    let bytes = handler.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let close = find_matching_masked(handler, i, b'(', b')')?;
+            let after = skip_ws(handler, close + 1);
+            if bytes.get(after) == Some(&b':')
+                || bytes.get(after) == Some(&b'=')
+                || bytes.get(after) == Some(&b'{')
+                || handler[after..].starts_with("=>")
+            {
+                return Some(parse_type_params(handler, i, close));
+            }
+            return None;
+        }
+        if !is_js_ident_byte(bytes[i]) && !bytes[i].is_ascii_whitespace() {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse `(name: Type, ...)` into typed parameter pairs. Parameters without an
+/// annotation keep an empty type string.
+fn parse_type_params(text: &str, open: usize, close: usize) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for part in split_top_level_ts(&text[open + 1..close], b',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some(colon) = top_level_colon(part) else {
+            let name = part.trim_start_matches("...").trim();
+            if is_simple_js_ident(name.trim_end_matches('?')) {
+                out.push((name.trim_end_matches('?').to_owned(), String::new()));
+            }
+            continue;
+        };
+        let mut name = part[..colon].trim();
+        for modifier in [
+            "public",
+            "private",
+            "protected",
+            "readonly",
+            "override",
+            "static",
+        ] {
+            if let Some(rest) = name.strip_prefix(modifier)
+                && rest.starts_with(char::is_whitespace)
+            {
+                name = rest.trim();
+            }
+        }
+        let name = name.trim_start_matches("...").trim().trim_end_matches('?');
+        let ty = part[colon + 1..].trim();
+        if is_simple_js_ident(name) {
+            out.push((name.to_owned(), ty.to_owned()));
+        }
+    }
+    out
+}
+
+/// End of a type expression starting at `start`: stops at a top-level body
+/// brace, arrow, semicolon, comma, initializer `=`, or non-continued newline.
+fn scan_type_text_end(masked: &str, text: &str, start: usize) -> usize {
+    scan_type_text_end_in(masked, text, start, true)
+}
+
+/// [`scan_type_text_end`] with control over a top-level `=>`: a return
+/// annotation ends there (an expression body follows), while a declaration
+/// annotation keeps it (a function type) and ends at the initializer `=`.
+fn scan_type_text_end_in(masked: &str, text: &str, start: usize, stop_at_arrow: bool) -> usize {
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            b'{' if depth == 0 => {
+                // A type may itself start with an object literal
+                // (`): { items: Product[] } {`): only the leading balanced
+                // group is part of the type, a later brace starts the body.
+                if i == start
+                    && let Some(close) = find_matching_masked(masked, i, b'{', b'}')
+                {
+                    i = close + 1;
+                    continue;
+                }
+                break;
+            }
+            b'}' if depth == 0 => break,
+            b'<' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'=' => {}
+            b'>' if depth > 0 => depth -= 1,
+            b'=' if depth == 0 => {
+                let next = bytes.get(i + 1);
+                if next == Some(&b'>') {
+                    if stop_at_arrow {
+                        break;
+                    }
+                } else if next != Some(&b'=') {
+                    // A plain `=` starts an initializer, not a type.
+                    break;
+                }
+            }
+            b';' | b',' if depth == 0 => break,
+            b'\n' | b'\r' if depth == 0 => {
+                let before = trim_whitespace_slice(text, start, i);
+                let mut next = i;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                let continues = before.ends_with('|')
+                    || before.ends_with('&')
+                    || before.ends_with(',')
+                    || before.ends_with('<')
+                    || before.ends_with('(')
+                    || before.ends_with('[')
+                    || matches!(bytes.get(next), Some(b'|' | b'&'));
+                if !continues {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    trim_range(text, start, i).1
+}
+
+/// Return annotation after a parameter list: `: Type`, or nothing.
+fn parse_return_annotation(text: &str, masked: &str, from: usize) -> (Option<String>, usize) {
+    let p = skip_ws(masked, from);
+    if masked.as_bytes().get(p) != Some(&b':') {
+        return (None, from);
+    }
+    let start = skip_ws(masked, p + 1);
+    let end = scan_type_text_end(masked, text, start);
+    (Some(text[start..end].trim().to_owned()), end)
+}
+
+/// Parse a `class Name ... { ... }` declaration starting after the `class`
+/// keyword; fills `types` and returns the body brace range.
+fn scan_class_decl(lex: &Lexed, types: &mut FileTypes, from: usize) -> Option<(usize, usize)> {
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let mut p = skip_ws(masked, from);
+    let (name, name_end) = parse_ident_at(masked, p)?;
+    p = skip_ws(masked, name_end);
+    let mut type_params = Vec::new();
+    if bytes.get(p) == Some(&b'<')
+        && let Some(close) = find_matching_ts_angle_masked(masked, p)
+    {
+        for part in split_top_level_ts(&masked[p + 1..close], b',') {
+            let part = part.trim();
+            let param_end = part
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .unwrap_or(part.len());
+            let param = part[..param_end].trim();
+            if is_simple_js_ident(param) {
+                type_params.push(param.to_owned());
+            }
+        }
+        p = skip_ws(masked, close + 1);
+    }
+    let mut bases = Vec::new();
+    let heritage_len = if starts_with_keyword(masked, p, "extends") {
+        Some("extends".len())
+    } else if starts_with_keyword(masked, p, "implements") {
+        Some("implements".len())
+    } else {
+        None
+    };
+    if let Some(kw_len) = heritage_len {
+        let ext_start = skip_ws(masked, p + kw_len);
+        let mut depth = 0i32;
+        let mut i = ext_start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'<' | b'(' | b'[' => depth += 1,
+                b'>' | b')' | b']' => depth -= 1,
+                b'{' if depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        for part in split_top_level_ts(&masked[ext_start..i], b',') {
+            let part = part.trim();
+            if !part.is_empty() {
+                // Keep the full base application (`Base<Store>`) so class
+                // reference following can see its type arguments; consumers
+                // that need a bare class name apply `base_type_name`.
+                bases.push(part.to_owned());
+            }
+        }
+        p = i;
+    }
+    if bytes.get(p) != Some(&b'{') {
+        return None;
+    }
+    let close = find_matching_masked(masked, p, b'{', b'}')?;
+    let class = types.classes.entry(name).or_default();
+    class.bases = bases;
+    class.type_params = type_params;
+    scan_class_body(lex, class, p + 1, close);
+    Some((p, close))
+}
+
+fn scan_class_body(lex: &Lexed, class: &mut ClassTypes, start: usize, end: usize) {
+    let text = &lex.no_comments;
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let mut i = start;
+    while i < end {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let word_start = i;
+        i += 1;
+        while i < end && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &masked[word_start..i];
+        if matches!(
+            word,
+            "public"
+                | "private"
+                | "protected"
+                | "readonly"
+                | "static"
+                | "async"
+                | "abstract"
+                | "override"
+                | "declare"
+                | "accessor"
+        ) {
+            continue;
+        }
+        let mut after = skip_ws(masked, i);
+        if bytes.get(after) == Some(&b'<')
+            && let Some(close) = find_matching_ts_angle_masked(masked, after)
+        {
+            after = skip_ws(masked, close + 1);
+        }
+        if bytes.get(after) == Some(&b'(') {
+            let Some(close) = find_matching_masked(masked, after, b'(', b')') else {
+                i = after + 1;
+                continue;
+            };
+            let params = parse_type_params(text, after, close);
+            let (ret, next) = parse_return_annotation(text, masked, close + 1);
+            if word == "constructor" {
+                for (name, ty) in params {
+                    if !ty.is_empty() {
+                        class.fields.entry(name).or_default().push(ty);
+                    }
+                }
+            } else {
+                class
+                    .methods
+                    .entry(word.to_owned())
+                    .or_default()
+                    .push(TypeSig { params, ret });
+            }
+            i = next;
+            if let Some(body_open) = find_body_open(masked, next)
+                && let Some(body_close) = find_matching_masked(masked, body_open, b'{', b'}')
+            {
+                i = body_close + 1;
+            }
+            continue;
+        }
+        if bytes.get(after) == Some(&b':') {
+            let type_start = skip_ws(masked, after + 1);
+            // A field annotation may be a function type (`(x: A) => B`), so
+            // only the initializer `=` ends it.
+            let type_end = scan_type_text_end_in(masked, text, type_start, false);
+            if type_end > type_start {
+                class
+                    .fields
+                    .entry(word.to_owned())
+                    .or_default()
+                    .push(text[type_start..type_end].trim().to_owned());
+            }
+            i = type_end;
+            continue;
+        }
+        if bytes.get(after) == Some(&b'=') {
+            // Field initializer: skip to the statement end at depth zero.
+            i = return_expr_range(masked, after + 1, end).2;
+            continue;
+        }
+        i = after;
+    }
+}
+
+/// Index type declarations of one file: functions, classes, and block scopes.
+fn scan_file_types(lex: &Lexed) -> FileTypes {
+    let mut types = FileTypes::default();
+    let text = &lex.no_comments;
+    let masked = &lex.masked;
+    let bytes = masked.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &masked[start..i];
+        if start > 0 && bytes[start - 1] == b'.' {
+            continue;
+        }
+        match word {
+            "class" => {
+                if let Some((_, close)) = scan_class_decl(lex, &mut types, i) {
+                    i = close + 1;
+                }
+            }
+            "function" => {
+                let mut p = skip_ws(masked, i);
+                if bytes.get(p) == Some(&b'*') {
+                    p = skip_ws(masked, p + 1);
+                }
+                let Some((name, name_end)) = parse_ident_at(masked, p) else {
+                    continue;
+                };
+                p = skip_ws(masked, name_end);
+                if bytes.get(p) == Some(&b'<')
+                    && let Some(close) = find_matching_ts_angle_masked(masked, p)
+                {
+                    p = skip_ws(masked, close + 1);
+                }
+                if bytes.get(p) != Some(&b'(') {
+                    continue;
+                }
+                let Some(close) = find_matching_masked(masked, p, b'(', b')') else {
+                    continue;
+                };
+                let params = parse_type_params(text, p, close);
+                let (ret, next) = parse_return_annotation(text, masked, close + 1);
+                types.functions.entry(name).or_default().push(TypeSig {
+                    params: params.clone(),
+                    ret,
+                });
+                if let Some(body_open) = find_body_open(masked, next)
+                    && let Some(body_close) = find_matching_masked(masked, body_open, b'{', b'}')
+                {
+                    types.scopes.push((body_open, body_close + 1, params));
+                    i = body_close + 1;
+                    continue;
+                }
+                i = next;
+            }
+            "const" | "let" | "var" => {
+                let Some((name, name_end)) = parse_ident_at(masked, skip_ws(masked, i)) else {
+                    continue;
+                };
+                let mut p = skip_ws(masked, name_end);
+                if bytes.get(p) == Some(&b':') {
+                    let type_start = skip_ws(masked, p + 1);
+                    let type_end = scan_type_text_end_in(masked, text, type_start, false);
+                    p = skip_ws(masked, type_end);
+                }
+                if bytes.get(p) != Some(&b'=') {
+                    i = p;
+                    continue;
+                }
+                let init = skip_ws(masked, p + 1);
+                let mut is_function = false;
+                let mut params = Vec::new();
+                let mut ret = None;
+                let mut body = None;
+                let mut q = init;
+                if starts_with_keyword(masked, q, "async") {
+                    q = skip_ws(masked, q + "async".len());
+                }
+                if bytes.get(q) == Some(&b'(')
+                    && let Some(close) = find_matching_masked(masked, q, b'(', b')')
+                {
+                    let after = skip_ws(masked, close + 1);
+                    let (parsed_ret, next) = parse_return_annotation(text, masked, after);
+                    let arrow_pos = skip_ws(masked, next);
+                    if masked[arrow_pos..].starts_with("=>") || bytes.get(arrow_pos) == Some(&b'{')
+                    {
+                        is_function = true;
+                        params = parse_type_params(text, q, close);
+                        ret = parsed_ret;
+                        let arrow = skip_ws(masked, next).max(next);
+                        let body_start = if masked[arrow..].starts_with("=>") {
+                            skip_ws(masked, arrow + 2)
+                        } else {
+                            arrow
+                        };
+                        if bytes.get(body_start) == Some(&b'{')
+                            && let Some(body_close) =
+                                find_matching_masked(masked, body_start, b'{', b'}')
+                        {
+                            body = Some((body_start, body_close + 1));
+                        }
+                    }
+                } else if starts_with_keyword(masked, q, "function") {
+                    let mut r = skip_ws(masked, q + "function".len());
+                    if let Some((_, end)) = parse_ident_at(masked, r) {
+                        r = skip_ws(masked, end);
+                    }
+                    if bytes.get(r) == Some(&b'(')
+                        && let Some(close) = find_matching_masked(masked, r, b'(', b')')
+                    {
+                        let (parsed_ret, _) = parse_return_annotation(text, masked, close + 1);
+                        is_function = true;
+                        params = parse_type_params(text, r, close);
+                        ret = parsed_ret;
+                        if let Some(body_open) = find_body_open(masked, close + 1)
+                            && let Some(body_close) =
+                                find_matching_masked(masked, body_open, b'{', b'}')
+                        {
+                            body = Some((body_open, body_close + 1));
+                        }
+                    }
+                }
+                if is_function {
+                    types.functions.entry(name).or_default().push(TypeSig {
+                        params: params.clone(),
+                        ret,
+                    });
+                    if let Some((body_start, body_end)) = body {
+                        types.scopes.push((body_start, body_end, params));
+                        i = body_end;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    types
+}
+
+/// Top-level `callee(args)` at the end of an expression.
+fn top_level_call(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut candidate: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(text, i) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                if depth == 0 {
+                    candidate = Some(i);
+                }
+                depth += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    if i == bytes.len() - 1 {
+                        let open = candidate?;
+                        return Some((text[..open].trim(), &text[open + 1..i]));
+                    }
+                    candidate = None;
+                }
+            }
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Dot of the last top-level member access (`a.b.c` -> dot before `c`).
+fn top_level_member_dot(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut last = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(text, i) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'.' if depth == 0 => last = Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    last
+}
+
+/// Byte index of the `as` keyword of a top-level `expr as Type`.
+fn top_level_as_index(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(text, i) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0
+            && i > 0
+            && (bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b')' | b']' | b'}'))
+            && starts_with_keyword(text, i, "as")
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split `expr as Type` at the top level into `(expr, Type)`. Chained
+/// assertions (`x as unknown as Order`) split at the last `as`, so the final
+/// asserted type is the one that names the value.
+fn split_top_level_as(text: &str) -> Option<(&str, &str)> {
+    let mut last = None;
+    let mut offset = 0usize;
+    let mut rest = text;
+    while let Some(i) = top_level_as_index(rest) {
+        last = Some(offset + i);
+        offset += i + 2;
+        rest = &text[offset..];
+    }
+    let i = last?;
+    let asserted = text[i + 2..].trim();
+    if asserted.is_empty() {
+        return None;
+    }
+    Some((text[..i].trim(), asserted))
+}
+
+/// Whether the handler expression itself is a function or arrow (possibly
+/// wrapped in balanced parentheses or a trailing `as` assertion). Returns the
+/// unwrapped handler and masked handler slices. Tokens inside call arguments
+/// do not count: `decorate(controller, () => 1)` is not function-shaped.
+fn handler_function_view<'a, 'b>(handler: &'a str, masked: &'b str) -> Option<(&'a str, &'b str)> {
+    let mut handler = strip_outer_parens_ts(handler);
+    let mut masked = strip_outer_parens_ts(masked);
+    loop {
+        if parse_leading_params(handler).is_some()
+            || starts_with_keyword(masked, 0, "function")
+            || is_async_function_prefix(masked)
+            || has_top_level_arrow(masked)
+        {
+            return Some((handler, masked));
+        }
+        let as_idx = top_level_as_index(masked)?;
+        handler = strip_outer_parens_ts(&handler[..as_idx]);
+        masked = strip_outer_parens_ts(&masked[..as_idx]);
+    }
+}
+
+fn is_async_function_prefix(masked: &str) -> bool {
+    if !starts_with_keyword(masked, 0, "async") {
+        return false;
+    }
+    let after = skip_ws(masked, "async".len());
+    starts_with_keyword(masked, after, "function")
+}
+
+/// Whether a `=>` appears at top level (not inside call arguments, blocks, or
+/// parentheses).
+fn has_top_level_arrow(masked: &str) -> bool {
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 && bytes.get(i + 1) == Some(&b'>') => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Range of one local declarator initializer starting at `from`: stops at a
+/// top-level comma, semicolon, or non-continued newline. Returns
+/// `(start, end, next, comma_terminated)`.
+fn local_init_range(masked: &str, from: usize, end: usize) -> (usize, usize, usize, bool) {
+    let bytes = masked.as_bytes();
+    let mut i = skip_ws(masked, from);
+    let start = i;
+    let mut depth = 0i32;
+    while i < end {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                return (start, i, skip_ws(masked, i + 1), true);
+            }
+            b';' if depth == 0 => {
+                return (start, i, skip_ws(masked, i + 1), false);
+            }
+            b'\n' | b'\r' if depth == 0 => {
+                let next = skip_ws(masked, i + 1);
+                let continues = bytes.get(next).is_some_and(|byte| {
+                    matches!(
+                        *byte,
+                        b'.' | b'?'
+                            | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'/'
+                            | b'|'
+                            | b'&'
+                            | b','
+                            | b')'
+                            | b']'
+                            | b'}'
+                    )
+                });
+                if !continues {
+                    return (start, i, i, false);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (start, i, i, false)
+}
+
+/// Type of property `key` in an object-literal type annotation
+/// (`{ cache: Order }` -> `Order`).
+fn extract_object_type_property(ty: &str, key: &str) -> Option<String> {
+    let trimmed = ty.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let close = find_matching_masked(trimmed, 0, b'{', b'}')?;
+    if close != trimmed.len() - 1 {
+        return None;
+    }
+    let inner = &trimmed[1..close];
+    let ib = inner.as_bytes();
+    let mut members = Vec::new();
+    let mut depth = 0i32;
+    let mut angle = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < ib.len() {
+        if let Some(after) = skip_local_quoted(inner, i) {
+            i = after;
+            continue;
+        }
+        match ib[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'<' => angle += 1,
+            b'>' if i > 0 && ib[i - 1] == b'=' => {}
+            b'>' if angle > 0 => angle -= 1,
+            b';' | b',' if depth == 0 && angle == 0 => {
+                members.push(&inner[start..i]);
+                start = i + 1;
+            }
+            b'\n' | b'\r' if depth == 0 && angle == 0 => {
+                members.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    members.push(&inner[start..]);
+    for member in members {
+        let mut member = member.trim();
+        if member.is_empty() {
+            continue;
+        }
+        if starts_with_keyword(member, 0, "readonly") {
+            member = member["readonly".len()..].trim_start();
+        }
+        let member_bytes = member.as_bytes();
+        let (member_key, rest) = match member_bytes.first().copied() {
+            Some(quote @ (b'\'' | b'"')) => {
+                let close = closing_local_quote(member, 1, quote)?;
+                (member[1..close].to_owned(), &member[close + 1..])
+            }
+            Some(byte) if is_js_ident_start(byte) => {
+                let (name, end) = parse_ident_at(member, 0)?;
+                (name, &member[end..])
+            }
+            _ => continue,
+        };
+        let mut rest = rest.trim_start();
+        if let Some(after_optional) = rest.strip_prefix('?') {
+            rest = after_optional.trim_start();
+        }
+        if let Some(type_text) = rest.strip_prefix(':')
+            && member_key.as_str() == key
+        {
+            return Some(type_text.trim().to_owned());
+        }
+    }
+    None
+}
+
+/// Parse one `const`/`let`/`var` declarator (possibly a destructuring pattern)
+/// and its initializer; returns the declarations, next position, and whether
+/// a top-level comma continues the declaration list.
+fn parse_local_declarator(
+    text: &str,
+    masked: &str,
+    start: usize,
+    pos: usize,
+    scope: (usize, usize),
+) -> Option<(Vec<LocalDecl>, usize, bool)> {
+    let bytes = text.as_bytes();
+    let pattern_start = skip_ws(text, start);
+    if pattern_start >= bytes.len() {
+        return None;
+    }
+    if matches!(bytes.get(pattern_start), Some(b'{' | b'[')) {
+        let open = bytes[pattern_start];
+        let close_byte = if open == b'{' { b'}' } else { b']' };
+        let close = find_matching_masked(text, pattern_start, open, close_byte)?;
+        let mut q = skip_ws(text, close + 1);
+        let mut annotation = None;
+        if bytes.get(q) == Some(&b':') {
+            let type_start = skip_ws(text, q + 1);
+            let type_end = scan_type_text_end_in(masked, text, type_start, false);
+            annotation = Some(text[type_start..type_end].trim().to_owned());
+            q = skip_ws(text, type_end);
+        }
+        if bytes.get(q) != Some(&b'=') {
+            return Some((Vec::new(), q, false));
+        }
+        let (init_start, init_end, next, comma) = local_init_range(masked, q + 1, text.len());
+        let init = text[init_start..init_end].trim().to_owned();
+        let mut decls = Vec::new();
+        for raw_entry in split_top_level_ts(&text[pattern_start + 1..close], b',') {
+            let raw = raw_entry.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let rest = raw.starts_with("...");
+            let entry = raw.trim_start_matches("...").trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (key, bound_part) = match top_level_colon(entry) {
+                Some(colon) => (entry[..colon].trim(), entry[colon + 1..].trim()),
+                None => (entry, entry),
+            };
+            let bound = bound_part
+                .split_once('=')
+                .map_or(bound_part, |(name, _)| name)
+                .trim();
+            if !is_simple_js_ident(bound) {
+                continue;
+            }
+            let property = if annotation.is_none() && open == b'{' && !rest {
+                Some(key.to_owned())
+            } else {
+                None
+            };
+            let decl_annotation = annotation.as_ref().map(|annotation| {
+                if open == b'{' && !rest {
+                    extract_object_type_property(annotation, key)
+                        .unwrap_or_else(|| annotation.clone())
+                } else {
+                    annotation.clone()
+                }
+            });
+            decls.push(LocalDecl {
+                name: bound.to_owned(),
+                annotation: decl_annotation,
+                init: init.clone(),
+                pos,
+                scope,
+                property,
+            });
+        }
+        return Some((decls, next, comma));
+    }
+    let (name, name_end) = parse_ident_at(text, pattern_start)?;
+    let mut p = skip_ws(text, name_end);
+    let mut annotation = None;
+    if bytes.get(p) == Some(&b':') {
+        let type_start = skip_ws(text, p + 1);
+        let type_end = scan_type_text_end_in(masked, text, type_start, false);
+        annotation = Some(text[type_start..type_end].trim().to_owned());
+        p = skip_ws(text, type_end);
+    }
+    if bytes.get(p) != Some(&b'=') {
+        return Some((Vec::new(), p, false));
+    }
+    let (init_start, init_end, next, comma) = local_init_range(masked, p + 1, text.len());
+    let decl = LocalDecl {
+        name,
+        annotation,
+        init: text[init_start..init_end].trim().to_owned(),
+        pos,
+        scope,
+        property: None,
+    };
+    Some((vec![decl], next, comma))
+}
+
+/// Local `const`/`let`/`var` declarations with an optional annotation.
+/// `masked` is the same slice with strings/templates/regexes blanked, used to
+/// find annotation ends without stopping at a `=` inside a literal.
+fn local_decls(text: &str, masked: &str) -> Vec<LocalDecl> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut block_stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(text, i) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => {
+                block_stack.push(i);
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                block_stack.pop();
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if !matches!(&text[start..i], "const" | "let" | "var") {
+            continue;
+        }
+        let scope = if let Some(&open) = block_stack.last() {
+            let end = find_matching_masked(masked, open, b'{', b'}')
+                .map(|close| close + 1)
+                .unwrap_or(text.len());
+            (open, end)
+        } else {
+            (0, text.len())
+        };
+        let mut p = skip_ws(text, i);
+        loop {
+            let Some((decls, next, comma)) = parse_local_declarator(text, masked, p, start, scope)
+            else {
+                i = p.max(start + 1);
+                break;
+            };
+            out.extend(decls);
+            if comma {
+                p = next;
+                continue;
+            }
+            i = next;
+            break;
+        }
+    }
+    out
+}
+
+/// `(receiver, argument, explicit type arguments, call position, method)` of
+/// response-write calls anywhere in a handler.
+type ResponseCall<'a> = (&'a str, &'a str, Option<&'a str>, usize, &'a str);
+
+/// Member access at `i`: `.json` or `['json']`, returning
+/// `(method, end of access, start of access)`.
+fn response_member_at(text: &str, i: usize) -> Option<(&str, usize, usize)> {
+    let bytes = text.as_bytes();
+    match bytes.get(i)? {
+        b'.' => {
+            let mut p = i + 1;
+            while p < bytes.len() && is_js_ident_byte(bytes[p]) {
+                p += 1;
+            }
+            (p > i + 1).then(|| (&text[i + 1..p], p, i))
+        }
+        b'[' => {
+            let q = skip_ws(text, i + 1);
+            let quote = *bytes.get(q)?;
+            if quote != b'\'' && quote != b'"' {
+                return None;
+            }
+            let close_quote = closing_local_quote(text, q + 1, quote)?;
+            let after = skip_ws(text, close_quote + 1);
+            if bytes.get(after) != Some(&b']') {
+                return None;
+            }
+            Some((&text[q + 1..close_quote], after + 1, i))
+        }
+        _ => None,
+    }
+}
+
+fn response_calls(text: &str) -> Vec<ResponseCall<'_>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(text, i) {
+            i = after;
+            continue;
+        }
+        if let Some((method, method_end, access_pos)) = response_member_at(text, i) {
+            if matches!(
+                method,
+                "json" | "send" | "end" | "sendStatus" | "redirect" | "sendFile" | "write"
+            ) {
+                let mut open = skip_ws(text, method_end);
+                // Optional call: `res.json?.(value)` / `res.json?.<T>(value)`.
+                if text[open..].starts_with("?.") {
+                    open = skip_ws(text, open + 2);
+                }
+                let mut type_args = None;
+                // `res.json<T>(value)` / `res.json <T>(value)`: record and
+                // skip an explicit type argument list.
+                if bytes.get(open) == Some(&b'<')
+                    && let Some(close) = find_matching_angle_ts(text, open)
+                {
+                    type_args = Some(&text[open + 1..close]);
+                    open = skip_ws(text, close + 1);
+                }
+                if bytes.get(open) == Some(&b'(')
+                    && let Some(close) = find_matching_masked(text, open, b'(', b')')
+                {
+                    let arg = text[open + 1..close].trim();
+                    // `res!.json` / `res?.json`: the chain operator is not
+                    // part of the receiver.
+                    let dot = if access_pos > 0 && matches!(bytes[access_pos - 1], b'?' | b'!') {
+                        access_pos - 1
+                    } else {
+                        access_pos
+                    };
+                    let start = call_receiver_start(text, dot);
+                    out.push((text[start..dot].trim(), arg, type_args, dot, method));
+                    i = close + 1;
+                    continue;
+                }
+            }
+            i = method_end.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Start of the receiver expression that ends at the member dot `dot`.
+fn call_receiver_start(text: &str, dot: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = dot;
+    while i > 0 {
+        match bytes[i - 1] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            b';' | b',' | b'=' | b'!' | b'?' | b':' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/'
+            | b'%' | b'<' | b'>'
+                if depth == 0 =>
+            {
+                // A chain operator next to the dot (`res?.json`,
+                // `res!.json`) is part of the receiver expression.
+                if !(matches!(bytes[i - 1], b'?' | b'!') && bytes.get(i) == Some(&b'.')) {
+                    break;
+                }
+            }
+            b'\n' | b'\r' if depth == 0 => break,
+            b' ' | b'\t' if depth == 0 => {
+                // Whitespace only continues a member chain next to a dot
+                // (`res . json`); otherwise it ends the receiver.
+                let left_is_dot = bytes[..i]
+                    .iter()
+                    .rposition(|b| !b.is_ascii_whitespace())
+                    .is_some_and(|pos| bytes[pos] == b'.');
+                let right_is_dot = bytes.get(i) == Some(&b'.');
+                if !left_is_dot && !right_is_dot {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i -= 1;
+    }
+    while i < dot && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Whether a call receiver is the Express response: either its inferred type
+/// is the `Response` nominal, or it is a bare conventional response name.
+/// Compound receivers (`client.res`, `response.body`) are not the response.
+fn is_response_receiver(binding: &TypeBinding, receiver: &str) -> bool {
+    if binding.nominal.as_deref() == Some("Response") {
+        return true;
+    }
+    // A known non-response type wins over the conventional name: a
+    // block-shadowed `const res = new Mailer()` is not the Express response.
+    if binding.nominal.is_some() {
+        return false;
+    }
+    let receiver = receiver.trim();
+    is_simple_js_ident(receiver) && matches!(receiver, "res" | "reply" | "response")
+}
+
+/// Whether `ty` mentions one of `names` as a whole identifier.
+fn mentions_ident(ty: &str, names: &[String]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let bytes = ty.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(ty, i) {
+            i = after;
+            continue;
+        }
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if names.iter().any(|name| name == &ty[start..i]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Generic arguments of a nominal annotation (`Request<A, B, C, D>` ->
+/// `["A", "B", "C", "D"]`); empty when the annotation is not generic.
+fn nominal_type_args(ty: &str) -> Vec<String> {
+    let trimmed = ty.trim();
+    for part in split_top_level_ts(trimmed, b'|') {
+        let part = part.trim();
+        if matches!(part, "null" | "undefined" | "void") {
+            continue;
+        }
+        if let Some((base, args)) = find_ts_generic(part)
+            && is_simple_js_ident(base)
+            && !is_non_nominal_builtin(base)
+        {
+            return split_top_level_ts(args, b',')
+                .into_iter()
+                .map(|arg| arg.trim().to_owned())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// The generic argument type of a `Request<Params, ResBody, ReqBody, Query>`
+/// member (`params`, `body`, `query`).
+fn request_member_type<'a>(base: &'a TypeBinding, field: &str) -> Option<&'a str> {
+    if base.nominal.as_deref() != Some("Request") {
+        return None;
+    }
+    let index = match field {
+        "params" => 0,
+        "body" => 2,
+        "query" => 3,
+        _ => return None,
+    };
+    base.type_args
+        .get(index)
+        .map(String::as_str)
+        .filter(|ty| !ty.trim().is_empty())
+}
+
+/// Identifiers appearing in a type annotation (used to follow class fields
+/// that name another user class, including through arrays/unions).
+fn type_identifier_names(ty: &str) -> Vec<String> {
+    let bytes = ty.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_local_quoted(ty, i) {
+            i = after;
+            continue;
+        }
+        if !is_js_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        out.push(ty[start..i].to_owned());
+    }
+    out
+}
+
+/// First simple type name of an annotation (`Order | undefined` -> `Order`,
+/// `Repository<Order>` -> `Repository`).
+fn nominal_type_name(ty: &str) -> Option<String> {
+    let trimmed = ty.trim();
+    for part in split_top_level_ts(trimmed, b'|') {
+        let part = part.trim();
+        if matches!(part, "null" | "undefined" | "void") {
+            continue;
+        }
+        if is_simple_js_ident(part) {
+            if is_non_nominal_builtin(part) {
+                continue;
+            }
+            return Some(part.to_owned());
+        }
+        // A generic application names its base type; the arguments are
+        // resolved separately as schema references.
+        if let Some(open) = part.find('<') {
+            let base = part[..open].trim();
+            if is_simple_js_ident(base)
+                && find_matching_ts_angle_masked(part, open) == Some(part.len() - 1)
+            {
+                if is_non_nominal_builtin(base) {
+                    continue;
+                }
+                return Some(base.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// TypeScript builtin names that are not nominal types (`any`, `unknown`,
+/// primitives, utility types, ...). `Request`/`Response` stay nominal because
+/// the handler pass recognizes them as the Express response receiver.
+fn is_non_nominal_builtin(name: &str) -> bool {
+    is_ts_builtin_type(name) && !matches!(name, "Request" | "Response")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PathArg {
@@ -4431,6 +6863,33 @@ fn routerish_name(name: &str) -> bool {
         || lower.contains("route")
         || lower.contains("api")
         || lower.contains("controller")
+}
+
+/// Resolve a class declared in `file` or imported by it from another scanned
+/// module. Shared by handler type inference and schema property parsing, which
+/// needs to know whether a class shadows a same-named global type alias.
+fn resolve_class_decl<'a>(
+    file_types: &'a [FileTypes],
+    files: &[ScannedFile],
+    models: &[FileModel],
+    by_path: &HashMap<String, usize>,
+    file: usize,
+    name: &str,
+) -> Option<(usize, &'a ClassTypes)> {
+    if let Some(class) = file_types[file].classes.get(name) {
+        return Some((file, class));
+    }
+    let binding = models[file].imports.get(name)?;
+    let target = resolve_module_path(by_path, &files[file].rel, &binding.specifier)?;
+    let imported_name = match &binding.imported {
+        ImportedName::Named(imported) => imported.as_str(),
+        ImportedName::Default => name,
+        ImportedName::Namespace => return None,
+    };
+    file_types[target]
+        .classes
+        .get(imported_name)
+        .map(|class| (target, class))
 }
 
 /// Resolve a relative module specifier against the scanned repo files.
@@ -5484,10 +7943,12 @@ fn select_operation_citation(
 
 fn resolve_handler(
     file: &ScannedFile,
+    file_index: usize,
     raw: &RawRoute,
     handlers: &HashMap<String, HandlerDecl>,
     known_schemas: &HashSet<String>,
     operation: &Citation,
+    types: &HandlerTypeIndex<'_>,
 ) -> (Citation, Vec<String>, bool) {
     let Some((s, e)) = raw.handler else {
         return (operation.clone(), Vec::new(), true);
@@ -5501,8 +7962,15 @@ fn resolve_handler(
                 .no_comments
                 .get(decl.start..decl.body_end.min(file.lex.no_comments.len()))
                 .unwrap_or("");
-            let (seeds, known) = extract_handler_seeds(slice, known_schemas);
-            return (decl.citation.clone(), seeds, !known);
+            let legacy = scan_handler_seeds(slice, known_schemas);
+            let (inferred, inferred_known) =
+                types.infer_handler(file_index, decl.start, decl.body_end);
+            let unknown = handler_unknown(&legacy, inferred_known);
+            return (
+                decl.citation.clone(),
+                merge_handler_seeds(legacy.seeds, inferred),
+                unknown,
+            );
         }
         return (operation.clone(), Vec::new(), true);
     }
@@ -5511,8 +7979,28 @@ fn resolve_handler(
         .no_comments
         .get(s..e.min(file.lex.no_comments.len()))
         .unwrap_or("");
-    let (seeds, known) = extract_handler_seeds(slice, known_schemas);
-    (operation.clone(), seeds, !known)
+    let legacy = scan_handler_seeds(slice, known_schemas);
+    let (inferred, inferred_known) = types.infer_handler(file_index, s, e);
+    let unknown = handler_unknown(&legacy, inferred_known);
+    (
+        operation.clone(),
+        merge_handler_seeds(legacy.seeds, inferred),
+        unknown,
+    )
+}
+
+/// Combine the legacy generic scan with the typed inference pass: an unknown
+/// from either wins. The legacy scan only has an opinion when it actually saw
+/// a typed `Request`/`Response` generic; with none it neither confirms nor
+/// denies (issue #157).
+fn handler_unknown(legacy: &LegacyHandlerSeeds, inferred_known: bool) -> bool {
+    !inferred_known || (legacy.saw_typed_generic && legacy.unresolved)
+}
+
+fn merge_handler_seeds(seeds: Vec<String>, inferred: BTreeSet<String>) -> Vec<String> {
+    let mut merged: BTreeSet<String> = seeds.into_iter().collect();
+    merged.extend(inferred);
+    merged.into_iter().collect()
 }
 
 fn exclusion_for_mount(prefix: &Prefix) -> (Method, String, &'static str) {
@@ -5559,28 +8047,8 @@ fn discover_repo(
         scanned.push(ScannedFile { rel, lex, lines });
     }
 
-    // Phase 1.5 schemas first so handler seed extraction can filter by
-    // discovered interface/type names.
-    let mut raw_drafts = Vec::new();
-    let mut seen_schema_names = HashSet::new();
-    for file in &scanned {
-        for draft in scan_ts_schemas(&file.lex, &file.lines, &file.rel) {
-            if seen_schema_names.insert(draft.name.clone()) {
-                raw_drafts.push(draft);
-            }
-        }
-    }
-    let resolved_drafts = resolve_ts_schema_drafts(&raw_drafts);
-    let known_schemas: HashSet<String> = resolved_drafts
-        .iter()
-        .map(|draft| draft.name.clone())
-        .collect();
-    let mut schemas: Vec<AdapterSchema> = resolved_drafts
-        .into_iter()
-        .map(TsSchemaDraft::into_adapter_schema)
-        .collect();
-    schemas.sort_by(|left, right| left.name.cmp(&right.name));
-
+    // Index per-file declarations first: schema property parsing needs class
+    // declarations and imports to tell when a class shadows a same-named alias.
     let mut models = Vec::with_capacity(scanned.len());
     for file in &scanned {
         let analysis = collect_decls(&file.lex);
@@ -5601,6 +8069,104 @@ fn discover_repo(
         .enumerate()
         .map(|(index, file)| (file.rel.clone(), index))
         .collect();
+    let file_types: Vec<FileTypes> = scanned
+        .iter()
+        .map(|file| scan_file_types(&file.lex))
+        .collect();
+
+    // Phase 1.5 schemas first so handler seed extraction can filter by
+    // discovered interface/type names.
+    // Named type aliases (string-literal unions and other non-object aliases)
+    // are resolved first so interface properties can map them to their
+    // underlying schema type instead of an opaque object (issue #157).
+    let mut raw_aliases = Vec::new();
+    for file in &scanned {
+        raw_aliases.extend(collect_ts_alias_decls(&file.lex));
+    }
+    let aliases = resolve_ts_aliases(&raw_aliases);
+    // A class in the declaring file shadows a same-named global alias, so
+    // schema property parsing uses a per-file alias map with those names
+    // suppressed (issue #157).
+    let file_aliases: Vec<TsAliases> = (0..scanned.len())
+        .map(|file_index| {
+            let mut scoped = aliases.clone();
+            scoped.retain(|name, _| {
+                resolve_class_decl(&file_types, &scanned, &models, &by_path, file_index, name)
+                    .is_none()
+            });
+            scoped
+        })
+        .collect();
+    let mut raw_drafts = Vec::new();
+    let mut seen_schema_names = HashSet::new();
+    for (file_index, file) in scanned.iter().enumerate() {
+        for draft in scan_ts_schemas(
+            &file.lex,
+            &file.lines,
+            &file.rel,
+            &file_aliases[file_index],
+            file_index,
+        ) {
+            if seen_schema_names.insert(draft.name.clone()) {
+                raw_drafts.push(draft);
+            }
+        }
+    }
+    let resolved_drafts = resolve_ts_schema_drafts(&raw_drafts);
+    let known_schemas: HashSet<String> = resolved_drafts
+        .iter()
+        .map(|draft| draft.name.clone())
+        .collect();
+    // Field shapes keyed by schema name, for member access on a typed value
+    // (`order.totals`). Each property keeps the file that declared its schema
+    // so class names in its type resolve through that file's imports.
+    let schema_fields: SchemaFields = resolved_drafts
+        .iter()
+        .map(|draft| {
+            (
+                draft.name.clone(),
+                draft
+                    .properties
+                    .iter()
+                    .map(|prop| {
+                        (
+                            prop.name.clone(),
+                            (
+                                prop.declaring_file,
+                                prop.type_name.clone(),
+                                prop.type_refs.clone(),
+                            ),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    let mut schemas: Vec<AdapterSchema> = resolved_drafts
+        .into_iter()
+        .map(TsSchemaDraft::into_adapter_schema)
+        .collect();
+    schemas.sort_by(|left, right| left.name.cmp(&right.name));
+
+    let mut resolvable = known_schemas.clone();
+    resolvable.extend(aliases.keys().cloned());
+    let mut known_classes = HashSet::new();
+    for types in &file_types {
+        resolvable.extend(types.functions.keys().cloned());
+        resolvable.extend(types.classes.keys().cloned());
+        known_classes.extend(types.classes.keys().cloned());
+    }
+    let type_index = HandlerTypeIndex {
+        files: &scanned,
+        file_types: &file_types,
+        models: &models,
+        by_path: &by_path,
+        known_schemas: &known_schemas,
+        aliases: &aliases,
+        resolvable: &resolvable,
+        known_classes: &known_classes,
+        schema_fields: &schema_fields,
+    };
 
     let mut routes = Vec::new();
     let mut seen_routes = HashSet::new();
@@ -5860,8 +8426,15 @@ fn discover_repo(
                     if !seen_routes.insert(route_key(*method, &path)) {
                         continue;
                     }
-                    let (handler_citation, seeds, seed_unknown) =
-                        resolve_handler(file, raw, handlers, &known_schemas, &operation_citation);
+                    let (handler_citation, seeds, seed_unknown) = resolve_handler(
+                        file,
+                        file_index,
+                        raw,
+                        handlers,
+                        &known_schemas,
+                        &operation_citation,
+                        &type_index,
+                    );
                     routes.push(
                         AdapterRoute::new(
                             *method,
@@ -6463,11 +9036,17 @@ app.get('/inline', (req, res) => { res.json({}); });
         );
 
         let plain = find_route(&discovery, Method::Get, "/plain");
-        assert!(plain.schema_seed_unknown);
+        assert!(
+            !plain.schema_seed_unknown,
+            "a literal send is fully analyzed: no schema is involved"
+        );
         assert!(plain.schema_seeds.is_empty());
 
         let inline = find_route(&discovery, Method::Get, "/inline");
-        assert!(inline.schema_seed_unknown);
+        assert!(
+            !inline.schema_seed_unknown,
+            "an object-literal json body is fully analyzed"
+        );
         assert_eq!(inline.handler_citation, inline.operation_citation);
         assert_all_citations(&repo, &discovery);
     }
@@ -6801,9 +9380,11 @@ app.get('/regex-reflection', regexHandler);
         assert_eq!(summary.schemas_enqueued, 2);
         assert_eq!(summary.schemas_parked, 0);
         assert!(
-            summary
+            !summary
                 .unknown_seed_routes
-                .contains(&"route:GET /bare".to_owned())
+                .contains(&"route:GET /bare".to_owned()),
+            "a literal response is fully analyzed: {:?}",
+            summary.unknown_seed_routes
         );
         assert!(
             summary
@@ -6811,9 +9392,11 @@ app.get('/regex-reflection', regexHandler);
                 .contains(&"route:GET /unresolved".to_owned())
         );
         assert!(
-            summary
+            !summary
                 .unknown_seed_routes
-                .contains(&"route:GET /regex-reflection".to_owned())
+                .contains(&"route:GET /regex-reflection".to_owned()),
+            "a regex literal is not a type annotation: {:?}",
+            summary.unknown_seed_routes
         );
 
         let typed_source = r#"import express from 'express';
@@ -6932,7 +9515,10 @@ app.get('/missing', importedHandler);
         let discovery = discover(&repo, &[]);
         let sync = find_route(&discovery, Method::Get, "/sync");
         assert!(sync.handler_citation.snippet.contains("const syncHandler"));
-        assert!(sync.schema_seed_unknown);
+        assert!(
+            !sync.schema_seed_unknown,
+            "an object-literal json body is fully analyzed"
+        );
         let missing = find_route(&discovery, Method::Get, "/missing");
         assert_eq!(missing.handler_citation, missing.operation_citation);
         assert!(missing.schema_seed_unknown);
@@ -7558,6 +10144,143 @@ app.use('/mid', require('./m10'));
             discovery.routes.iter().all(|route| route.path != "/deep"),
             "depth-truncated router leaked at the root: {:?}",
             discovery.routes
+        );
+    }
+
+    #[test]
+    fn string_literal_union_alias_maps_property_metadata_to_string() {
+        let source = r#"import express from 'express';
+export type OrderStatus = "placed" | "cancelled";
+export type RetryCount = 1 | 2 | 3;
+export interface Order {
+  status: OrderStatus;
+  statuses: OrderStatus[];
+  retries: RetryCount;
+  label: "a" | "b";
+}
+const app = express();
+app.get('/orders', (req, res) => res.json({}));
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.ts", source)]);
+        let discovery = discover(&repo, &[]);
+        let order = discovery
+            .schemas
+            .iter()
+            .find(|schema| schema.name == "Order")
+            .expect("Order schema");
+
+        let status = &order.property_metadata["status"];
+        assert_eq!(status.schema_type, SchemaType::String);
+        assert_eq!(status.type_name, None);
+        assert!(status.type_refs.is_empty());
+
+        let statuses = &order.property_metadata["statuses"];
+        assert_eq!(statuses.schema_type, SchemaType::Array);
+        assert_eq!(statuses.item_type, Some(SchemaType::String));
+
+        assert_eq!(
+            order.property_metadata["retries"].schema_type,
+            SchemaType::Number
+        );
+        assert_eq!(
+            order.property_metadata["label"].schema_type,
+            SchemaType::String
+        );
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn handler_seeds_resolve_req_body_assertions_and_route_locals() {
+        let source = r#"import express from 'express';
+interface CreateOrder { item: string; }
+interface Order { id: string; }
+interface Unused { note: string; }
+function place(body: CreateOrder): Order { return { id: 'x' }; }
+const app = express();
+app.post('/orders', (req, res) => {
+  const body = req.body as CreateOrder;
+  const order = place(body);
+  res.json(order);
+});
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.ts", source)]);
+        let discovery = discover(&repo, &[]);
+        let route = find_route(&discovery, Method::Post, "/orders");
+        assert_eq!(
+            route.schema_seeds,
+            ["CreateOrder".to_owned(), "Order".to_owned()]
+        );
+        assert!(!route.schema_seed_unknown);
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn handler_seeds_follow_imported_class_method_return_types() {
+        let routes = r#"import express, { Router } from 'express';
+import type { OrderService } from './order.service.js';
+export function orderRouter(orders: OrderService): Router {
+  const router = Router();
+  router.get('/orders/:id', (req, res) => {
+    res.json(orders.get(req.params.id));
+  });
+  router.post('/orders', (req, res) => {
+    res.status(201).json(orders.place(req.body as CreateOrder));
+  });
+  return router;
+}
+const app = express();
+app.use(orderRouter({} as OrderService));
+"#;
+        let service = r#"export interface Order { id: string; }
+export interface CreateOrder { item: string; }
+export class OrderService {
+  get(id: string): Order { return { id }; }
+  place(input: CreateOrder): Order { return { id: 'x' }; }
+}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/orders/order.routes.ts", routes),
+            ("src/orders/order.service.ts", service),
+        ]);
+        let discovery = discover(&repo, &[]);
+        let get = find_route(&discovery, Method::Get, "/orders/:id");
+        assert_eq!(get.schema_seeds, ["Order".to_owned()]);
+        assert!(!get.schema_seed_unknown);
+        let place = find_route(&discovery, Method::Post, "/orders");
+        assert_eq!(
+            place.schema_seeds,
+            ["CreateOrder".to_owned(), "Order".to_owned()]
+        );
+        assert!(!place.schema_seed_unknown);
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn handler_seeds_stay_unknown_for_unresolved_response_values() {
+        let source = r#"import express from 'express';
+const app = express();
+function getOrders() { return []; }
+app.get('/mystery', (req, res) => { res.json(mysteryValue); });
+app.get('/unannotated', (req, res) => { res.json(getOrders()); });
+app.get('/erased', (req, res) => { res.json(req.body as any); });
+"#;
+        let (_dir, repo) = write_repo(&[("src/app.ts", source)]);
+        let discovery = discover(&repo, &[]);
+        let route = find_route(&discovery, Method::Get, "/mystery");
+        assert!(route.schema_seeds.is_empty());
+        assert!(
+            route.schema_seed_unknown,
+            "an unbound response value must fail open"
+        );
+        let unannotated = find_route(&discovery, Method::Get, "/unannotated");
+        assert!(
+            unannotated.schema_seed_unknown,
+            "a function with no declared return type must fail open"
+        );
+        let erased = find_route(&discovery, Method::Get, "/erased");
+        assert!(
+            erased.schema_seed_unknown,
+            "an `as any` assertion erases the type and must fail open"
         );
     }
 

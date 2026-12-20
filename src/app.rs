@@ -1832,7 +1832,9 @@ pub struct DiscoverSummary {
     pub unknown_seed_routes: Vec<String>,
     /// Phase 2 route tasks discovered (and enqueued/upserted).
     pub routes_enqueued: usize,
-    /// Excluded routes recorded as `excluded` task rows.
+    /// Total adapter-reported exclusions (route exclusions plus skipped
+    /// test-code sources). Equals the sum of `exclusions_by_reason` values;
+    /// only non-test-code exclusions become `excluded` task rows.
     pub exclusions: usize,
     /// All adapter-reported exclusions (route exclusions plus skipped
     /// test-code sources) counted by machine-readable reason.
@@ -2798,7 +2800,7 @@ impl App {
             schema_fallback_all,
             unknown_seed_routes,
             routes_enqueued: route_tasks.len(),
-            exclusions: exclusion_tasks.len(),
+            exclusions: discovery.exclusions.len(),
             exclusions_by_reason,
             title: discovery.title.clone(),
             version: discovery.version.clone(),
@@ -17943,9 +17945,14 @@ async fn test_route() {}
         let mut app = App::init(&repo).expect("init workspace");
         let summary = app.discover(&[]).expect("discover");
         assert_eq!(summary.routes_enqueued, 1);
-        assert_eq!(summary.exclusions, 1);
+        assert_eq!(summary.exclusions, 2);
         assert_eq!(summary.exclusions_by_reason.get("test_code"), Some(&1));
         assert_eq!(summary.exclusions_by_reason.get("route_service"), Some(&1));
+        assert_eq!(
+            summary.exclusions,
+            summary.exclusions_by_reason.values().sum::<usize>(),
+            "exclusion count must agree with the per-reason breakdown"
+        );
         assert!(
             app.store()
                 .expect("store")
