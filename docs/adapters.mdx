@@ -70,6 +70,10 @@ pub struct AdapterDiscovery {
     pub routes: Vec<AdapterRoute>,
     pub schemas: Vec<AdapterSchema>,
     pub exclusions: Vec<AdapterExclusion>,
+    /// OpenAPI `info.title` declared by the framework app itself, when known.
+    pub title: Option<String>,
+    /// OpenAPI `info.version` declared by the framework app itself, when known.
+    pub version: Option<String>,
 }
 ```
 
@@ -103,6 +107,12 @@ pub struct AdapterDiscovery {
   `DiscoverSummary.exclusions_by_reason`; they create no task rows.
 - `AdapterError` is a string error type. An adapter failure aborts the whole
   registry discovery with a message naming the adapter.
+- `title` / `version` are optional OpenAPI metadata seeds declared by the
+  framework application (currently FastAPI). The registry keeps the first
+  adapter's value in registration order; `App::discover` persists a seed into
+  workspace metadata only when `meta.spec_title` / `meta.spec_version` is
+  empty, so `assemble --title` / `--api-version` still win and re-running
+  discovery never clobbers a persisted value.
 
 ## Registry and detection
 
@@ -807,6 +817,28 @@ hidden names plus `target`, `node_modules`, `vendor`, `__pycache__`, `.venv`,
 - **Routers:** `app = FastAPI(...)` and `router = APIRouter(...)` assignments
   (a `prefix=` keyword is read; `dependencies=[Depends(...)]` is kept for the
   security hint).
+- **App metadata (issue #135):** `FastAPI(title=..., version=...)` seeds the
+  assembled `info.title` / `info.version`. The constructor may be dotted
+  (`fastapi.FastAPI(...)`), annotated (`app: FastAPI = ...`), or assigned
+  through a variable, and each value resolves when it is a string literal, a
+  uniquely bound dotted constant (`version=__version__`,
+  `title=settings.TITLE`), or a static f-string. Dynamic, blank
+  (`title=""`, `title=None`), or ambiguous values are dropped (no guess), and
+  disagreeing app declarations cancel each other.
+  Seeds are reported on `AdapterDiscovery.title` / `.version` and persisted by
+  `App::discover` only when workspace metadata is empty: an explicit
+  `assemble --title` / `--api-version` always wins, then persisted metadata,
+  then the seed, then the default. The four tiers are conceptual: an assemble
+  with no flag persists whatever it resolved (including the default title), so
+  run `discover` before the first `assemble` for the seed to apply.
+- **Hidden operations (issue #135):** FastAPI omits an operation from its
+  OpenAPI schema when `include_in_schema=False` is set on the route decorator,
+  on `add_api_route`/`add_route`, on `APIRouter(...)`/`FastAPI(...)`, or on an
+  `include_router(...)` call (the flags combine with `and` along the mount
+  path). Such routes become `hidden_from_schema` exclusions instead of tasks.
+  For decorator routes `include_in_schema=True` (the default) still emits the
+  route; `add_api_route`/`add_route` registrations are only surfaced when
+  hidden (a visible one produces neither a task nor an exclusion).
 - **Prefix composition:** `router.include_router(child, prefix=...)` edges are
   followed transitively, and each router's own prefix plus every include
   prefix up the chain is prepended to the decorator path, in FastAPI's order
@@ -846,7 +878,8 @@ hidden names plus `target`, `node_modules`, `vendor`, `__pycache__`, `.venv`,
 - **Exclusions:** `dynamic_url` (computed decorator path), `invalid_url`,
   `unsupported_path_template`, `router_unresolved`, `router_prefix_unresolved`
   (known prefix plus a `<router-prefix-unresolved>` segment), `websocket_route`,
-  `dynamic_methods`, and the citation span-cap/anchor reasons.
+  `dynamic_methods`, `hidden_from_schema` (`include_in_schema=False`), and the
+  citation span-cap/anchor reasons.
 
 ### Handler facts
 

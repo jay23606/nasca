@@ -5894,6 +5894,7 @@ fn discover_repo(
         routes,
         schemas,
         exclusions,
+        ..AdapterDiscovery::empty()
     })
 }
 

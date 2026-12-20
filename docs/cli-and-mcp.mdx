@@ -199,6 +199,18 @@ schemas: discovered=1 reachable=1 parked=0 (mode reachable)
 tasks total: 3
 ```
 
+When a framework adapter declares OpenAPI app metadata (for example
+`FastAPI(title="Poocha API", version="0.5.0")`), one more optional line is
+printed between the exclusion and schema lines:
+
+```text
+app metadata seed: title=Poocha API version=0.5.0
+```
+
+The seed is persisted into workspace metadata only when `meta.spec_title` /
+`meta.spec_version` is empty; `assemble --title` / `--api-version` still win,
+and `(none)` stands in for a missing half.
+
 **`--json` payload (`DiscoverSummary`):**
 
 ```json
@@ -216,6 +228,8 @@ tasks total: 3
   "exclusions_by_reason": {
     "route_service": 1
   },
+  "title": null,
+  "version": null,
   "tasks_total": 3
 }
 ```
@@ -227,7 +241,9 @@ pending; equals `schemas_discovered` in `all` mode), `schemas_discovered`,
 (route task ids whose handler seeds were unknown), `routes_enqueued`,
 `exclusions` (route-exclusion task rows), `exclusions_by_reason` (every
 adapter-reported exclusion entry counted by reason, including `test_code`
-source exclusions and route exclusions), and `tasks_total` (total task rows in
+source exclusions and route exclusions), `title` / `version` (OpenAPI
+`info.title` / `info.version` declared by the framework app itself, `null`
+when no adapter found one), and `tasks_total` (total task rows in
 the workspace after discovery, including route exclusions and parked schema
 rows but not test-code exclusions).
 

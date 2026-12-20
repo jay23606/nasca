@@ -78,6 +78,8 @@ fn discover(repo: &std::path::Path) -> AdapterDiscovery {
             .collect(),
         schemas: discovery.schemas.clone(),
         exclusions: discovery.exclusions.clone(),
+        title: discovery.title.clone(),
+        version: discovery.version.clone(),
     }
 }
 

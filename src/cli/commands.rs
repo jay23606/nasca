@@ -1869,6 +1869,13 @@ fn print_discover_human(summary: &crate::app::DiscoverSummary) -> Result<(), Cli
             .collect();
         out.push_str(&format!("exclusions by reason: {}\n", reasons.join(", ")));
     }
+    if summary.title.is_some() || summary.version.is_some() {
+        out.push_str(&format!(
+            "app metadata seed: title={} version={}\n",
+            summary.title.as_deref().unwrap_or("(none)"),
+            summary.version.as_deref().unwrap_or("(none)"),
+        ));
+    }
     out.push_str(&format!(
         "schemas: discovered={} reachable={} parked={} (mode {})\n",
         summary.schemas_discovered,

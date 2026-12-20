@@ -1838,6 +1838,16 @@ pub struct DiscoverSummary {
     /// test-code sources) counted by machine-readable reason.
     #[serde(default)]
     pub exclusions_by_reason: BTreeMap<String, usize>,
+    /// OpenAPI `info.title` seed declared by the discovered framework app
+    /// (for example `FastAPI(title="...")`), when statically known. Persisted
+    /// into workspace metadata only when it has no non-blank title yet; an
+    /// explicit `assemble --title` still wins.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// OpenAPI `info.version` seed declared by the discovered framework app,
+    /// when statically known (same precedence as [`Self::title`]).
+    #[serde(default)]
+    pub version: Option<String>,
     /// Total number of task rows in the workspace after discovery.
     pub tasks_total: usize,
 }
@@ -2790,11 +2800,18 @@ impl App {
             routes_enqueued: route_tasks.len(),
             exclusions: exclusion_tasks.len(),
             exclusions_by_reason,
+            title: discovery.title.clone(),
+            version: discovery.version.clone(),
             tasks_total: 0,
         };
 
         let store = self.require_store_mut()?;
         store.with_transaction(|tx| {
+            Self::persist_discovery_metadata_tx(
+                tx,
+                discovery.title.as_deref(),
+                discovery.version.as_deref(),
+            )?;
             for task in schema_tasks.iter().chain(route_tasks.iter()) {
                 if task.kind == TaskKind::Schema
                     && let Some(existing) = tx.get_task(&task.id)?
@@ -2850,6 +2867,54 @@ impl App {
             tasks_total,
             ..summary
         })
+    }
+
+    /// Persist adapter-declared OpenAPI metadata seeds when the workspace has
+    /// none.
+    ///
+    /// Precedence (see `resolve_assemble_metadata`): an explicit assemble
+    /// flag (`--title`, `--api-version`) always wins, then persisted
+    /// workspace metadata, then a fresh adapter seed, then the built-in
+    /// default. Seeds therefore only fill empty fields: re-running discovery
+    /// never clobbers a value an earlier assemble (or flag) persisted.
+    ///
+    /// Blank seeds are ignored and an existing blank persisted value counts
+    /// as empty (and is repaired): assemble rejects blank metadata, so a
+    /// blank value could only poison the workspace.
+    fn persist_discovery_metadata_tx(
+        tx: &mut StoreTx<'_>,
+        title: Option<&str>,
+        version: Option<&str>,
+    ) -> crate::io::store::StoreResult<()> {
+        let title = title.filter(|value| !value.trim().is_empty());
+        let version = version.filter(|value| !value.trim().is_empty());
+        if title.is_none() && version.is_none() {
+            return Ok(());
+        }
+        let Some(mut meta) = tx.get_meta()? else {
+            return Ok(());
+        };
+        let title_empty = meta
+            .spec_title
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty());
+        let version_empty = meta
+            .spec_version
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty());
+        let mut changed = false;
+        if title_empty && let Some(title) = title {
+            meta.spec_title = Some(title.to_owned());
+            changed = true;
+        }
+        if version_empty && let Some(version) = version {
+            meta.spec_version = Some(version.to_owned());
+            changed = true;
+        }
+        if changed {
+            tx.set_meta(&meta)?;
+        }
+        Ok(())
     }
 
     /// Claim the next batch of tasks using the default five-minute lease and
@@ -11311,6 +11376,27 @@ class ApiStatusView(HomeAssistantView):
         write_repo(&[("homeassistant/components/api/views.py", PYTHON_HA_SOURCE)])
     }
 
+    const FASTAPI_SOURCE: &str = r#"from fastapi import FastAPI
+
+__version__ = "0.5.0"
+
+app = FastAPI(title="Poocha API", version=__version__)
+
+
+@app.get("/")
+async def root() -> dict:
+    return {}
+
+
+@app.get("/internal", include_in_schema=False)
+async def internal() -> dict:
+    return {}
+"#;
+
+    fn fastapi_repo() -> (tempfile::TempDir, PathBuf) {
+        write_repo(&[("proxy/app.py", FASTAPI_SOURCE)])
+    }
+
     fn span(file: &str, line: u32, snippet: &str) -> SourceSpan {
         SourceSpan {
             file: file.to_owned(),
@@ -13324,6 +13410,125 @@ class ApiStatusView(HomeAssistantView):
         };
         assert_eq!(requeue.reason, "route_service");
         assert_eq!(requeue.target_key, "GET /operator");
+    }
+
+    #[test]
+    fn discover_persists_adapter_declared_title_and_version() {
+        let (_dir, repo) = fastapi_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        let summary = app.discover(&[]).expect("discover");
+        assert_eq!(summary.title.as_deref(), Some("Poocha API"));
+        assert_eq!(summary.version.as_deref(), Some("0.5.0"));
+        // The hidden route is a recorded exclusion, not a task.
+        assert_eq!(summary.routes_enqueued, 1);
+        assert_eq!(summary.exclusions, 1);
+        assert_eq!(
+            summary.exclusions_by_reason.get("hidden_from_schema"),
+            Some(&1)
+        );
+
+        let meta = app
+            .store()
+            .expect("store")
+            .get_meta()
+            .expect("meta")
+            .expect("row");
+        assert_eq!(meta.spec_title.as_deref(), Some("Poocha API"));
+        assert_eq!(meta.spec_version.as_deref(), Some("0.5.0"));
+
+        let assembled = app.assemble(false).expect("assemble");
+        assert_eq!(assembled.title, "Poocha API");
+        assert_eq!(assembled.api_version, "0.5.0");
+    }
+
+    #[test]
+    fn assemble_flags_override_adapter_declared_metadata() {
+        let (_dir, repo) = fastapi_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        let assembled = app
+            .assemble_with_options(&AssembleOptions {
+                title: Some("Flag API".to_owned()),
+                api_version: Some("9.9.9".to_owned()),
+                ..AssembleOptions::default()
+            })
+            .expect("assemble with flags");
+        assert_eq!(assembled.title, "Flag API");
+        assert_eq!(assembled.api_version, "9.9.9");
+    }
+
+    #[test]
+    fn rediscovery_does_not_clobber_persisted_metadata() {
+        let (_dir, repo) = fastapi_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        app.discover(&[]).expect("discover");
+        // An assemble flag persists its override into meta...
+        app.assemble_with_options(&AssembleOptions {
+            title: Some("Flag API".to_owned()),
+            ..AssembleOptions::default()
+        })
+        .expect("assemble with flag");
+        // ...and a later discovery leaves the persisted value alone.
+        let summary = app.discover(&[]).expect("discover again");
+        assert_eq!(summary.title.as_deref(), Some("Poocha API"));
+        let meta = app
+            .store()
+            .expect("store")
+            .get_meta()
+            .expect("meta")
+            .expect("row");
+        assert_eq!(meta.spec_title.as_deref(), Some("Flag API"));
+        let assembled = app.assemble(false).expect("assemble again");
+        assert_eq!(assembled.title, "Flag API");
+    }
+
+    #[test]
+    fn blank_app_metadata_seed_does_not_poison_the_workspace() {
+        let (_dir, repo) = write_repo(&[(
+            "proxy/app.py",
+            "from fastapi import FastAPI\n\napp = FastAPI(title=\"\", version=\"\")\n",
+        )]);
+        let mut app = App::init(&repo).expect("init workspace");
+        let summary = app.discover(&[]).expect("discover");
+        assert_eq!(summary.title, None);
+        assert_eq!(summary.version, None);
+        let meta = app
+            .store()
+            .expect("store")
+            .get_meta()
+            .expect("meta")
+            .expect("row");
+        assert_eq!(meta.spec_title, None);
+        assert_eq!(meta.spec_version, None);
+        // A blank seed must not make assemble fail validation or emit blanks.
+        let assembled = app.assemble(false).expect("assemble");
+        assert!(!assembled.title.trim().is_empty(), "{assembled:?}");
+        assert_eq!(assembled.api_version, "0.1.0");
+    }
+
+    #[test]
+    fn discovery_repairs_blank_persisted_metadata() {
+        let (_dir, repo) = fastapi_repo();
+        let mut app = App::init(&repo).expect("init workspace");
+        {
+            let store = app.store_mut().expect("store");
+            let mut meta = store.get_meta().expect("meta").expect("row");
+            meta.spec_title = Some(String::new());
+            meta.spec_version = Some("   ".to_owned());
+            store.set_meta(&meta).expect("set blank meta");
+        }
+        app.discover(&[]).expect("discover");
+        let meta = app
+            .store()
+            .expect("store")
+            .get_meta()
+            .expect("meta")
+            .expect("row");
+        assert_eq!(meta.spec_title.as_deref(), Some("Poocha API"));
+        assert_eq!(meta.spec_version.as_deref(), Some("0.5.0"));
+        let assembled = app.assemble(false).expect("assemble");
+        assert_eq!(assembled.title, "Poocha API");
+        assert_eq!(assembled.api_version, "0.5.0");
     }
 
     #[test]

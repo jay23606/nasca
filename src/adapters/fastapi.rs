@@ -92,9 +92,22 @@
 //! (wildcards/optional segments), `router_unresolved` (decorator owner cannot
 //! be resolved), `router_prefix_unresolved` (dynamic prefix or unresolved
 //! include chain; the known prefix is kept with a `<router-prefix-unresolved>`
-//! segment), and `operation_citation_exceeds_span_cap` /
+//! segment), `hidden_from_schema` (`include_in_schema=False` on the route,
+//! its router, or an `include_router` along the mount path), and
+//! `operation_citation_exceeds_span_cap` /
 //! `operation_anchor_unavailable` / `handler_citation_exceeds_span_cap` for
 //! citation failures. `websocket_route` marks a websocket decorator.
+//!
+//! # App metadata
+//!
+//! `FastAPI(title=..., version=...)` (dotted, annotated, or via a variable)
+//! seeds the assembled OpenAPI `info.title` / `info.version`. Values resolve
+//! through the tree-wide constant index (a literal, a uniquely bound dotted
+//! constant such as `__version__` or `settings.TITLE`, or a static f-string);
+//! dynamic, blank, or ambiguous values are dropped and disagreeing
+//! declarations cancel. Seeds are carried on [`AdapterDiscovery::title`] /
+//! [`AdapterDiscovery::version`] and only fill empty workspace metadata at
+//! the App layer, so `assemble --title` / `--api-version` always win.
 //!
 //! By default (issue #86) `.py` files under any `tests/` directory segment and
 //! files named `test_*.py`, `*_test.py`, or `conftest.py` are skipped and
@@ -136,6 +149,7 @@ const REASON_DYNAMIC_METHODS: &str = "dynamic_methods";
 const REASON_OPERATION_SPAN_CAP: &str = "operation_citation_exceeds_span_cap";
 const REASON_OPERATION_ANCHOR: &str = "operation_anchor_unavailable";
 const REASON_HANDLER_SPAN_CAP: &str = "handler_citation_exceeds_span_cap";
+const REASON_HIDDEN_FROM_SCHEMA: &str = "hidden_from_schema";
 
 /// Wildcard exclusion path used when nothing better is known.
 const UNKNOWN_PATH: &str = "/*";
@@ -1534,6 +1548,18 @@ struct RouterDecl {
     prefix_expr: Option<String>,
     prefix: PrefixValue,
     dependencies: Vec<String>,
+    /// `title=` expression (`FastAPI(title=...)`), resolved after the
+    /// tree-wide constant index exists.
+    title_expr: Option<String>,
+    /// Resolved `title=` value, when statically known.
+    title: Option<String>,
+    /// `version=` expression (`FastAPI(version=__version__)`).
+    version_expr: Option<String>,
+    /// Resolved `version=` value, when statically known.
+    version: Option<String>,
+    /// `include_in_schema=` on the router constructor (`None` when absent or
+    /// not statically known).
+    include_in_schema: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -1543,6 +1569,23 @@ struct IncludeCall {
     prefix_expr: Option<String>,
     prefix: PrefixValue,
     dependencies: Vec<String>,
+    /// `include_in_schema=` on the `include_router` call (`None` when absent
+    /// or not statically known). Inherited by every route below the mount.
+    include_in_schema: Option<bool>,
+}
+
+/// One `<owner>.add_api_route(...)` registration.
+///
+/// Only hidden registrations are reported (as [`REASON_HIDDEN_FROM_SCHEMA`]
+/// exclusions): `include_in_schema=False` on the call, on the owner router, or
+/// on an `include_router` along the mount path. Visible `add_api_route` calls
+/// are not part of the supported discovery surface and produce no task.
+#[derive(Debug, Clone)]
+struct ApiRouteCall {
+    owner: String,
+    path: PathArg,
+    methods: Vec<Method>,
+    include_in_schema: Option<bool>,
 }
 
 /// One static or dynamic route path from a decorator.
@@ -1587,6 +1630,9 @@ struct DecoratorRoute {
     response_schema_refs: Vec<String>,
     dependencies: Vec<String>,
     name: Option<String>,
+    /// `include_in_schema=` on the decorator (`None` when absent or not
+    /// statically known). `Some(false)` hides the operation from the schema.
+    include_in_schema: Option<bool>,
 }
 
 /// One handler parameter with its annotation and default text.
@@ -1640,6 +1686,7 @@ struct ParsedFile {
     imports: Vec<ImportDecl>,
     routers: Vec<RouterDecl>,
     includes: Vec<IncludeCall>,
+    api_route_calls: Vec<ApiRouteCall>,
     routes: Vec<RouteDecl>,
     route_exclusions: Vec<AdapterExclusion>,
     schemas: Vec<SchemaClassDecl>,
@@ -1687,6 +1734,7 @@ fn parse_file(rel: &str, source: &str) -> ParsedFile {
     let imports = scan_imports(&masked);
     let routers = scan_routers(&masked, &lines);
     let includes = scan_includes(&masked, &lines);
+    let api_route_calls = scan_api_route_calls(&masked, &lines);
     let (routes, route_exclusions) = scan_route_decorators(&masked, &lines);
     let aliases = scan_annotation_aliases(&masked, &lines);
     let auth_names = scan_auth_names(&masked, &lines);
@@ -1701,6 +1749,7 @@ fn parse_file(rel: &str, source: &str) -> ParsedFile {
         imports,
         routers,
         includes,
+        api_route_calls,
         routes,
         route_exclusions,
         schemas: Vec::new(),
@@ -2152,16 +2201,46 @@ fn scan_routers(masked: &[MaskedLine], lines: &[String]) -> Vec<RouterDecl> {
             }
         };
         let (prefix_expr, dependencies) = parse_router_constructor_args(args);
+        let keywords = call_keywords(args);
         out.push(RouterDecl {
             name: name.to_owned(),
             kind,
             prefix_expr,
             prefix: PrefixValue::Static(String::new()),
             dependencies,
+            title_expr: keyword_value(&keywords, "title").map(str::to_owned),
+            title: None,
+            version_expr: keyword_value(&keywords, "version").map(str::to_owned),
+            version: None,
+            include_in_schema: static_bool_arg(&keywords, "include_in_schema"),
         });
         i = end + 1;
     }
     out
+}
+
+/// Top-level `key=value` keywords of a call argument list.
+fn call_keywords(args: &str) -> Vec<(String, String)> {
+    let mut keywords = Vec::new();
+    for arg in split_top_level_py(args, b',') {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            continue;
+        }
+        if let Some(eq) = find_top_level_byte(arg, b'=') {
+            keywords.push((arg[..eq].trim().to_owned(), arg[eq + 1..].trim().to_owned()));
+        }
+    }
+    keywords
+}
+
+/// Static `True`/`False` keyword value (`None` when absent or dynamic).
+fn static_bool_arg(keywords: &[(String, String)], key: &str) -> Option<bool> {
+    match keyword_value(keywords, key)?.trim() {
+        "True" => Some(true),
+        "False" => Some(false),
+        _ => None,
+    }
 }
 
 /// Extract `prefix=` and `dependencies=` from a `FastAPI(...)`/`APIRouter(...)`
@@ -2169,19 +2248,11 @@ fn scan_routers(masked: &[MaskedLine], lines: &[String]) -> Vec<RouterDecl> {
 fn parse_router_constructor_args(args: &str) -> (Option<String>, Vec<String>) {
     let mut prefix = None;
     let mut dependencies = Vec::new();
-    for arg in split_top_level_py(args, b',') {
-        let arg = arg.trim();
-        if arg.is_empty() {
-            continue;
-        }
-        if let Some(eq) = find_top_level_byte(arg, b'=') {
-            let key = arg[..eq].trim();
-            let value = arg[eq + 1..].trim();
-            match key {
-                "prefix" => prefix = Some(value.to_owned()),
-                "dependencies" => dependencies.extend(extract_depends(value)),
-                _ => {}
-            }
+    for (key, value) in call_keywords(args) {
+        match key.as_str() {
+            "prefix" => prefix = Some(value),
+            "dependencies" => dependencies.extend(extract_depends(&value)),
+            _ => {}
         }
     }
     (prefix, dependencies)
@@ -2295,12 +2366,14 @@ fn scan_includes(masked: &[MaskedLine], lines: &[String]) -> Vec<IncludeCall> {
             if let Some(target) = target
                 && !owner.is_empty()
             {
+                let keywords = call_keywords(args_text);
                 out.push(IncludeCall {
                     owner,
                     target,
                     prefix_expr,
                     prefix: PrefixValue::Static(String::new()),
                     dependencies,
+                    include_in_schema: static_bool_arg(&keywords, "include_in_schema"),
                 });
             }
             search = if close_line == line_idx {
@@ -2308,6 +2381,83 @@ fn scan_includes(masked: &[MaskedLine], lines: &[String]) -> Vec<IncludeCall> {
             } else {
                 line.text.len()
             };
+        }
+    }
+    out
+}
+
+/// `<owner>.add_api_route(...)` / `<owner>.add_route(...)` registrations.
+///
+/// Unlike decorators, these are only surfaced when they hide an operation
+/// (`include_in_schema=False`, or a hidden owner router/mount): visible
+/// registrations are outside the supported discovery surface and produce no
+/// task. Hidden ones become `hidden_from_schema` exclusions in
+/// [`discover_repo`].
+fn scan_api_route_calls(masked: &[MaskedLine], lines: &[String]) -> Vec<ApiRouteCall> {
+    let mut out = Vec::new();
+    for (line_idx, line) in masked.iter().enumerate() {
+        if !line.statement {
+            continue;
+        }
+        for token in [".add_api_route", ".add_route"] {
+            let mut search = 0usize;
+            while let Some(offset) = line.text[search..].find(token) {
+                let dot = search + offset;
+                let token_end = dot + token.len();
+                if line
+                    .text
+                    .as_bytes()
+                    .get(token_end)
+                    .is_some_and(|byte| is_ident_byte(*byte))
+                {
+                    search = token_end;
+                    continue;
+                }
+                let receiver_start = scan_dotted_chain_start(&line.text, dot);
+                let owner = line.text[receiver_start..dot].trim().to_owned();
+                let open = skip_ws(&line.text, token_end);
+                if line.text.as_bytes().get(open) != Some(&b'(') {
+                    search = token_end;
+                    continue;
+                }
+                let Some((close_line, close_col)) =
+                    find_matching_bracket(masked, line_idx, open, b'(', b')')
+                else {
+                    break;
+                };
+                let joined_orig = lines[line_idx..=close_line].join("\n");
+                let clean_orig = strip_py_comments_preserve_len(&joined_orig);
+                let start_off = masked_joined_offset(masked, line_idx, line_idx, open + 1);
+                let end_off = masked_joined_offset(masked, line_idx, close_line, close_col);
+                let args_text = &clean_orig[start_off..end_off];
+                let keywords = call_keywords(args_text);
+                let positional: Vec<&str> = split_top_level_py(args_text, b',')
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|arg| !arg.is_empty() && find_top_level_byte(arg, b'=').is_none())
+                    .collect();
+                let path_text = keyword_value(&keywords, "path")
+                    .or_else(|| positional.first().copied())
+                    .unwrap_or("");
+                let path = parse_path_arg(path_text, &joined_orig, line_idx, 0);
+                let methods = match keyword_value(&keywords, "methods") {
+                    Some(methods_text) => static_methods_list(methods_text),
+                    None => vec![Method::Get],
+                };
+                if !owner.is_empty() {
+                    out.push(ApiRouteCall {
+                        owner,
+                        path,
+                        methods,
+                        include_in_schema: static_bool_arg(&keywords, "include_in_schema"),
+                    });
+                }
+                search = if close_line == line_idx {
+                    close_col + 1
+                } else {
+                    line.text.len()
+                };
+            }
         }
     }
     out
@@ -2507,6 +2657,7 @@ fn parse_route_decorator(
             .map(|(value, _)| value)
             .unwrap_or_else(|| text.to_owned())
     });
+    let include_in_schema = static_bool_arg(&keywords, "include_in_schema");
     let mut routes = Vec::new();
     for method in methods {
         routes.push(DecoratorRoute {
@@ -2519,6 +2670,7 @@ fn parse_route_decorator(
             response_schema_refs: response_schema_refs.clone(),
             dependencies: dependencies.clone(),
             name: name.clone(),
+            include_in_schema,
         });
     }
     (routes, exclusions)
@@ -3490,6 +3642,10 @@ struct NodeId {
 struct Mount {
     prefix: String,
     resolved: bool,
+    /// Whether every `include_in_schema` flag along the mount path (router
+    /// constructors and `include_router` calls) is true. FastAPI hides a
+    /// route when any of them is false.
+    include_in_schema: bool,
 }
 
 fn join_route_paths(prefix: &str, path: &str) -> String {
@@ -3510,8 +3666,9 @@ fn join_route_paths(prefix: &str, path: &str) -> String {
 }
 
 /// One `include_router` mount edge: the child router, the include prefix
-/// (`None` when dynamic), and the include-level dependencies.
-type MountEdge = (NodeId, Option<String>, Vec<String>);
+/// (`None` when dynamic), the include-level dependencies, and the
+/// `include_in_schema` argument (`None` when absent or not static).
+type MountEdge = (NodeId, Option<String>, Vec<String>, Option<bool>);
 
 struct PrefixGraph {
     /// Parent router -> mount edges.
@@ -3575,6 +3732,7 @@ fn build_prefix_graph(
                         },
                         prefix,
                         include.dependencies.clone(),
+                        include.include_in_schema,
                     ));
                 }
                 None => {
@@ -3624,6 +3782,7 @@ fn propagate_mounts(files: &[ParsedFile], graph: &PrefixGraph) -> Vec<Vec<Mount>
         node_idx: usize,
         prefix: &str,
         resolved: bool,
+        include_in_schema: bool,
         depth: usize,
         visiting: &mut HashSet<usize>,
         mounts: &mut Vec<Vec<Mount>>,
@@ -3635,6 +3794,7 @@ fn propagate_mounts(files: &[ParsedFile], graph: &PrefixGraph) -> Vec<Vec<Mount>
                 Mount {
                     prefix: prefix.to_owned(),
                     resolved: false,
+                    include_in_schema,
                 },
             );
             return;
@@ -3645,18 +3805,24 @@ fn propagate_mounts(files: &[ParsedFile], graph: &PrefixGraph) -> Vec<Vec<Mount>
             Mount {
                 prefix: prefix.to_owned(),
                 resolved,
+                include_in_schema,
             },
         );
         let node = &graph.nodes[node_idx];
         let own_prefix = &files[node.file].routers[node.router].prefix;
         let own_known = own_prefix.known();
-        for (child, edge_prefix, _) in &graph.edges[node_idx] {
+        for (child, edge_prefix, _, edge_include) in &graph.edges[node_idx] {
             let child_idx = index[&(child.file, child.router)];
             let child_prefix = match edge_prefix {
                 Some(edge) => join_route_paths(&join_route_paths(prefix, own_known), edge),
                 None => join_route_paths(prefix, own_known),
             };
             let child_resolved = resolved && edge_prefix.is_some() && own_prefix.is_static();
+            let child_include = include_in_schema
+                && edge_include.unwrap_or(true)
+                && files[child.file].routers[child.router]
+                    .include_in_schema
+                    .unwrap_or(true);
             if child_prefix.len() > MAX_PREFIX_BYTES {
                 // Truncate on a character boundary: the prefix can contain
                 // multi-byte characters and slicing at a fixed byte would
@@ -3670,6 +3836,7 @@ fn propagate_mounts(files: &[ParsedFile], graph: &PrefixGraph) -> Vec<Vec<Mount>
                     Mount {
                         prefix: child_prefix[..cut].to_owned(),
                         resolved: false,
+                        include_in_schema: child_include,
                     },
                 );
                 continue;
@@ -3680,6 +3847,7 @@ fn propagate_mounts(files: &[ParsedFile], graph: &PrefixGraph) -> Vec<Vec<Mount>
                     Mount {
                         prefix: child_prefix,
                         resolved: false,
+                        include_in_schema: child_include,
                     },
                 );
                 continue;
@@ -3691,6 +3859,7 @@ fn propagate_mounts(files: &[ParsedFile], graph: &PrefixGraph) -> Vec<Vec<Mount>
                 child_idx,
                 &child_prefix,
                 child_resolved,
+                child_include,
                 depth + 1,
                 visiting,
                 mounts,
@@ -3702,6 +3871,9 @@ fn propagate_mounts(files: &[ParsedFile], graph: &PrefixGraph) -> Vec<Vec<Mount>
 
     for (seed_node, seed_prefix, seed_resolved) in &graph.seeds {
         let node_idx = index[&(seed_node.file, seed_node.router)];
+        let seed_include = files[seed_node.file].routers[seed_node.router]
+            .include_in_schema
+            .unwrap_or(true);
         let mut visiting = HashSet::new();
         visiting.insert(node_idx);
         walk(
@@ -3711,6 +3883,7 @@ fn propagate_mounts(files: &[ParsedFile], graph: &PrefixGraph) -> Vec<Vec<Mount>
             node_idx,
             seed_prefix,
             *seed_resolved,
+            seed_include,
             0,
             &mut visiting,
             &mut mounts,
@@ -3725,6 +3898,7 @@ fn propagate_mounts(files: &[ParsedFile], graph: &PrefixGraph) -> Vec<Vec<Mount>
             node_mounts.push(Mount {
                 prefix: String::new(),
                 resolved: false,
+                include_in_schema: true,
             });
         }
         node_mounts.sort();
@@ -3734,6 +3908,7 @@ fn propagate_mounts(files: &[ParsedFile], graph: &PrefixGraph) -> Vec<Vec<Mount>
             node_mounts.push(Mount {
                 prefix: String::new(),
                 resolved: false,
+                include_in_schema: true,
             });
             node_mounts.sort();
             node_mounts.dedup();
@@ -3770,7 +3945,7 @@ fn propagate_dependencies(files: &[ParsedFile], graph: &PrefixGraph) -> Vec<Vec<
     for _ in 0..max_rounds {
         let mut changed = false;
         for (parent_idx, edges) in graph.edges.iter().enumerate() {
-            for (child, _, edge_deps) in edges {
+            for (child, _, edge_deps, _) in edges {
                 let child_idx = index[&(child.file, child.router)];
                 let incoming: Vec<String> = deps[parent_idx]
                     .iter()
@@ -3822,6 +3997,12 @@ fn discover_repo(
             if let Some(expr) = &router.prefix_expr {
                 router.prefix = consts.resolve_prefix(expr);
             }
+            if let Some(expr) = &router.title_expr {
+                router.title = resolve_static_string(expr, &consts);
+            }
+            if let Some(expr) = &router.version_expr {
+                router.version = resolve_static_string(expr, &consts);
+            }
         }
         for include in &mut file.includes {
             if let Some(expr) = &include.prefix_expr {
@@ -3829,6 +4010,7 @@ fn discover_repo(
             }
         }
     }
+    let (title, version) = declared_app_metadata(&parsed);
     resolve_route_paths(&mut parsed, &consts);
     let modules = ModuleIndex::new(&parsed);
     let aliases = AliasIndex::new(&parsed);
@@ -3911,6 +4093,23 @@ fn discover_repo(
         }
     }
 
+    // `add_api_route` / `add_route` registrations: only hidden ones surface,
+    // as `hidden_from_schema` exclusions.
+    for (file_idx, file) in parsed.iter().enumerate() {
+        for call in &file.api_route_calls {
+            collect_api_route_exclusions(
+                &parsed,
+                &modules,
+                file_idx,
+                &mounts,
+                &node_index,
+                call,
+                &mut exclusions,
+                &mut seen_exclusions,
+            );
+        }
+    }
+
     // A discovered route wins over a route exclusion for the same canonical
     // key; test-code source exclusions are path records, not route keys.
     exclusions.retain(|exclusion| {
@@ -3922,7 +4121,161 @@ fn discover_repo(
         routes,
         schemas,
         exclusions,
+        title,
+        version,
     })
+}
+
+/// OpenAPI title/version declared by `FastAPI(...)` constructors.
+///
+/// Only values that are statically known, non-blank, and unambiguous survive:
+/// a value is dropped when it is dynamic, blank (`title=""`, `title=None`), or
+/// when different app declarations disagree, so the assembled spec never
+/// guesses (and a blank seed can never poison persisted metadata, which
+/// assemble rejects). Returns `(title, version)`.
+fn declared_app_metadata(files: &[ParsedFile]) -> (Option<String>, Option<String>) {
+    let mut titles = BTreeSet::new();
+    let mut versions = BTreeSet::new();
+    for file in files {
+        for router in &file.routers {
+            if router.kind != RouterKind::App {
+                continue;
+            }
+            if let Some(title) = &router.title
+                && !title.trim().is_empty()
+            {
+                titles.insert(title.clone());
+            }
+            if let Some(version) = &router.version
+                && !version.trim().is_empty()
+            {
+                versions.insert(version.clone());
+            }
+        }
+    }
+    let unique = |values: BTreeSet<String>| match values.len() {
+        1 => values.into_iter().next(),
+        _ => None,
+    };
+    (unique(titles), unique(versions))
+}
+
+/// Resolve a metadata expression (a literal, a unique dotted constant such as
+/// `settings.TITLE` or `__version__`, or a static f-string).
+fn resolve_static_string(expr: &str, consts: &ConstIndex) -> Option<String> {
+    static_string_expr(expr.trim(), consts, &[]).or_else(|| consts.resolve_name(expr))
+}
+
+/// Report `hidden_from_schema` exclusions for `add_api_route` / `add_route`
+/// registrations the OpenAPI schema does not include.
+///
+/// The registration is hidden when it sets `include_in_schema=False`, when
+/// its owner router was constructed with `include_in_schema=False`, or when
+/// every mount of its owner router is hidden by an `include_router` edge (or
+/// ancestor router). Visible registrations are ignored: Nasca discovers
+/// routes from decorators, so a visible `add_api_route` call produces neither
+/// a task nor an exclusion (its path or owner are not validated either).
+#[allow(clippy::too_many_arguments)]
+fn collect_api_route_exclusions(
+    files: &[ParsedFile],
+    modules: &ModuleIndex,
+    file_idx: usize,
+    mounts: &[Vec<Mount>],
+    node_index: &HashMap<(usize, usize), usize>,
+    call: &ApiRouteCall,
+    exclusions: &mut Vec<AdapterExclusion>,
+    seen_exclusions: &mut HashSet<RouteKey>,
+) {
+    let methods = if call.methods.is_empty() {
+        vec![Method::Get]
+    } else {
+        call.methods.clone()
+    };
+    let owner = resolve_router_ref(files, modules, file_idx, &call.owner);
+    let hidden = match owner {
+        Some(owner) => {
+            let owner_router = &files[owner.0].routers[owner.1];
+            call.include_in_schema == Some(false)
+                || owner_router.include_in_schema == Some(false)
+                || !mounts[node_index[&owner]]
+                    .iter()
+                    .any(|mount| mount.include_in_schema)
+        }
+        // Without a resolved owner only the call's own flag can hide it.
+        None => call.include_in_schema == Some(false),
+    };
+    if !hidden {
+        return;
+    }
+    let declared = match &call.path {
+        PathArg::Static { value, .. } => value.clone(),
+        PathArg::Dynamic { .. } => {
+            for method in methods {
+                push_exclusion(
+                    exclusions,
+                    seen_exclusions,
+                    method,
+                    DYNAMIC_PATH,
+                    REASON_DYNAMIC_URL,
+                );
+            }
+            return;
+        }
+        PathArg::Missing { .. } => {
+            for method in methods {
+                push_exclusion(
+                    exclusions,
+                    seen_exclusions,
+                    method,
+                    UNKNOWN_PATH,
+                    REASON_INVALID_URL,
+                );
+            }
+            return;
+        }
+    };
+    if !declared.is_empty() && !is_valid_route_path(&declared) {
+        for method in methods {
+            push_exclusion(
+                exclusions,
+                seen_exclusions,
+                method,
+                &declared,
+                REASON_INVALID_URL,
+            );
+        }
+        return;
+    }
+    let Some(owner) = resolve_router_ref(files, modules, file_idx, &call.owner) else {
+        let path = join_route_paths(UNRESOLVED_ROUTER_PATH, &declared);
+        for method in methods {
+            push_exclusion(
+                exclusions,
+                seen_exclusions,
+                method,
+                &path,
+                REASON_ROUTER_UNRESOLVED,
+            );
+        }
+        return;
+    };
+    let owner_router = &files[owner.0].routers[owner.1];
+    for mount in &mounts[node_index[&owner]] {
+        let base = join_route_paths(&mount.prefix, owner_router.prefix.known());
+        let mut full = join_route_paths(&base, &declared);
+        if full.is_empty() {
+            full = "/".to_owned();
+        }
+        for &method in &methods {
+            push_exclusion(
+                exclusions,
+                seen_exclusions,
+                method,
+                &full,
+                REASON_HIDDEN_FROM_SCHEMA,
+            );
+        }
+    }
 }
 
 fn declared_known(path: &PathArg) -> &str {
@@ -4013,11 +4366,25 @@ fn collect_decl_routes(
     }
 
     let own = &owner_router.prefix;
+    // FastAPI hides an operation from the OpenAPI schema when the route
+    // decorator, its router, or any `include_router`/router constructor along
+    // the mount path sets `include_in_schema=False`.
+    let hidden = decl.route.include_in_schema == Some(false);
     for mount in mounts {
         let base = join_route_paths(&mount.prefix, own.known());
         let mut full = join_route_paths(&base, &declared);
         if full.is_empty() {
             full = "/".to_owned();
+        }
+        if hidden || !mount.include_in_schema {
+            push_exclusion(
+                exclusions,
+                seen_exclusions,
+                method,
+                &full,
+                REASON_HIDDEN_FROM_SCHEMA,
+            );
+            continue;
         }
         if !mount.resolved || !own.is_static() {
             let sentinel_base = join_route_paths(&base, UNRESOLVED_PREFIX_SEGMENT);
@@ -6358,6 +6725,347 @@ async def settings(settings=Depends(get_settings)) -> dict:
         assert!(
             !requires_auth("/settings"),
             "Depends(get_settings) is a data dependency"
+        );
+    }
+
+    #[test]
+    fn app_title_and_version_are_discovered_from_fastapi_constructor() {
+        let source = r#"from fastapi import FastAPI
+
+app = FastAPI(title="Poocha API", version="0.5.0")
+
+
+@app.get("/")
+async def root() -> dict:
+    return {}
+"#;
+        let (_dir, repo) = write_repo(&[("proxy/app.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.title.as_deref(), Some("Poocha API"));
+        assert_eq!(discovery.version.as_deref(), Some("0.5.0"));
+    }
+
+    #[test]
+    fn app_version_and_title_resolve_through_unique_constants() {
+        let init = "__version__ = \"0.5.0\"\n";
+        let settings = r#"class Settings:
+    TITLE = "Poocha API"
+
+
+settings = Settings()
+"#;
+        let main = r#"from fastapi import FastAPI
+
+from app import __version__
+from app.config import settings
+
+app = FastAPI(title=settings.TITLE, version=__version__)
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("app/__init__.py", init),
+            ("app/config.py", settings),
+            ("app/main.py", main),
+        ]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.title.as_deref(), Some("Poocha API"));
+        assert_eq!(discovery.version.as_deref(), Some("0.5.0"));
+    }
+
+    #[test]
+    fn ambiguous_app_metadata_constants_stay_unresolved() {
+        let main = r#"from fastapi import FastAPI
+
+app = FastAPI(title=APP_TITLE, version=__version__)
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("app/main.py", main),
+            ("app/a.py", "APP_TITLE = \"One\"\n__version__ = \"1.0.0\"\n"),
+            ("app/b.py", "APP_TITLE = \"Two\"\n__version__ = \"2.0.0\"\n"),
+        ]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.title, None);
+        assert_eq!(discovery.version, None);
+    }
+
+    #[test]
+    fn dotted_fastapi_constructor_metadata_is_discovered() {
+        let source = r#"import fastapi
+
+app: fastapi.FastAPI = fastapi.FastAPI(title="Dotted API", version="2.0.0")
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.title.as_deref(), Some("Dotted API"));
+        assert_eq!(discovery.version.as_deref(), Some("2.0.0"));
+    }
+
+    #[test]
+    fn include_in_schema_false_decorator_is_excluded() {
+        let source = r#"from fastapi import FastAPI
+
+app = FastAPI()
+
+
+@app.get("/")
+async def root() -> dict:
+    return {}
+
+
+@app.get("/hidden", include_in_schema=False)
+async def hidden() -> dict:
+    return {}
+
+
+@app.get("/shown", include_in_schema=True)
+async def shown() -> dict:
+    return {}
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        let paths: Vec<&str> = discovery
+            .routes
+            .iter()
+            .map(|route| route.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/", "/shown"], "{:?}", discovery.routes);
+        let exclusion = find_exclusion(&discovery, Method::Get, "/hidden");
+        assert_eq!(exclusion.reason, REASON_HIDDEN_FROM_SCHEMA);
+    }
+
+    #[test]
+    fn include_router_include_in_schema_false_hides_child_routes() {
+        let source = r#"from fastapi import APIRouter, FastAPI
+
+app = FastAPI()
+router = APIRouter(prefix="/items")
+app.include_router(router, include_in_schema=False)
+
+
+@router.get("/{item_id}")
+async def read_item(item_id: int) -> dict:
+    return {}
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty(), "{:?}", discovery.routes);
+        let exclusion = find_exclusion(&discovery, Method::Get, "/items/{item_id}");
+        assert_eq!(exclusion.reason, REASON_HIDDEN_FROM_SCHEMA);
+    }
+
+    #[test]
+    fn api_router_include_in_schema_false_hides_its_routes() {
+        let source = r#"from fastapi import APIRouter, FastAPI
+
+app = FastAPI()
+router = APIRouter(include_in_schema=False)
+app.include_router(router)
+
+
+@router.get("/internal")
+async def internal() -> dict:
+    return {}
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty(), "{:?}", discovery.routes);
+        let exclusion = find_exclusion(&discovery, Method::Get, "/internal");
+        assert_eq!(exclusion.reason, REASON_HIDDEN_FROM_SCHEMA);
+    }
+
+    #[test]
+    fn add_api_route_include_in_schema_false_is_excluded() {
+        let source = r#"from fastapi import FastAPI
+
+app = FastAPI()
+
+
+def internal_endpoint() -> dict:
+    return {}
+
+
+app.add_api_route("/internal", internal_endpoint, methods=["GET", "POST"], include_in_schema=False)
+app.add_api_route("/visible", internal_endpoint, include_in_schema=True)
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty(), "{:?}", discovery.routes);
+        find_exclusion(&discovery, Method::Get, "/internal");
+        find_exclusion(&discovery, Method::Post, "/internal");
+        assert_eq!(
+            discovery
+                .exclusions
+                .iter()
+                .find(|exclusion| exclusion.path == "/internal")
+                .expect("internal exclusion")
+                .reason,
+            REASON_HIDDEN_FROM_SCHEMA
+        );
+        assert!(
+            !discovery
+                .exclusions
+                .iter()
+                .any(|exclusion| exclusion.path == "/visible"),
+            "visible add_api_route registrations are not reported: {:?}",
+            discovery.exclusions
+        );
+    }
+
+    #[test]
+    fn app_metadata_resolves_static_fstrings() {
+        let source = r#"from fastapi import FastAPI
+
+NAME = "Poocha"
+MAJOR = "0"
+MINOR = "5"
+
+app = FastAPI(title=f"{NAME} API", version=f"{MAJOR}.{MINOR}.0")
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.title.as_deref(), Some("Poocha API"));
+        assert_eq!(discovery.version.as_deref(), Some("0.5.0"));
+    }
+
+    #[test]
+    fn dynamic_app_metadata_is_dropped() {
+        let source = r#"import os
+from fastapi import FastAPI
+
+app = FastAPI(title=os.environ.get("TITLE"), version=compute_version())
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.title, None);
+        assert_eq!(discovery.version, None);
+    }
+
+    #[test]
+    fn blank_app_metadata_is_dropped() {
+        let source = r#"from fastapi import FastAPI
+
+app = FastAPI(title="", version=None)
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.title, None);
+        assert_eq!(discovery.version, None);
+    }
+
+    #[test]
+    fn disagreeing_app_metadata_declarations_cancel() {
+        let source = r#"from fastapi import FastAPI
+
+app = FastAPI(title="One", version="1.0.0")
+other = FastAPI(title="Two", version="2.0.0")
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.title, None);
+        assert_eq!(discovery.version, None);
+    }
+
+    #[test]
+    fn factory_local_fastapi_metadata_is_discovered() {
+        let source = r#"from fastapi import FastAPI
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(title="Factory API", version="3.0.0")
+    return app
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.title.as_deref(), Some("Factory API"));
+        assert_eq!(discovery.version.as_deref(), Some("3.0.0"));
+    }
+
+    #[test]
+    fn fastapi_include_in_schema_false_hides_routes() {
+        let source = r#"from fastapi import FastAPI
+
+app = FastAPI(include_in_schema=False)
+
+
+@app.get("/hidden")
+async def hidden() -> dict:
+    return {}
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty(), "{:?}", discovery.routes);
+        let exclusion = find_exclusion(&discovery, Method::Get, "/hidden");
+        assert_eq!(exclusion.reason, REASON_HIDDEN_FROM_SCHEMA);
+    }
+
+    #[test]
+    fn add_route_include_in_schema_false_is_excluded() {
+        let source = r#"from fastapi import FastAPI
+
+app = FastAPI()
+
+
+def endpoint() -> dict:
+    return {}
+
+
+app.add_route("/internal", endpoint, include_in_schema=False)
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty(), "{:?}", discovery.routes);
+        let exclusion = find_exclusion(&discovery, Method::Get, "/internal");
+        assert_eq!(exclusion.reason, REASON_HIDDEN_FROM_SCHEMA);
+    }
+
+    #[test]
+    fn visible_add_route_registrations_create_no_exclusions() {
+        let source = r#"from fastapi import FastAPI
+
+app = FastAPI()
+other = object()
+
+
+def handler() -> dict:
+    return {}
+
+
+app.add_api_route(make_path(), handler)
+other.add_route("/not-a-router", handler)
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(
+            discovery.exclusions.is_empty(),
+            "visible registrations must not be reported: {:?}",
+            discovery.exclusions
+        );
+    }
+
+    #[test]
+    fn visible_mount_wins_over_hidden_mount_of_the_same_router() {
+        let source = r#"from fastapi import APIRouter, FastAPI
+
+app = FastAPI()
+router = APIRouter()
+
+app.include_router(router)
+app.include_router(router, include_in_schema=False)
+
+
+@router.get("/items")
+async def items() -> dict:
+    return {}
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        find_route(&discovery, Method::Get, "/items");
+        assert!(
+            !discovery
+                .exclusions
+                .iter()
+                .any(|exclusion| exclusion.path == "/items"),
+            "a visible mount keeps the route: {:?}",
+            discovery.exclusions
         );
     }
 }

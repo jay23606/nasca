@@ -1768,6 +1768,7 @@ fn discover_views(
         routes,
         schemas,
         exclusions,
+        ..AdapterDiscovery::empty()
     })
 }
 

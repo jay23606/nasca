@@ -256,6 +256,7 @@ impl FrameworkAdapter for RustAxumAdapter {
             routes,
             schemas,
             exclusions,
+            ..AdapterDiscovery::empty()
         })
     }
 

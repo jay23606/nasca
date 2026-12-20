@@ -112,6 +112,15 @@ pub struct AdapterDiscovery {
     pub schemas: Vec<AdapterSchema>,
     /// Routes the adapter deliberately excluded from route tasks.
     pub exclusions: Vec<AdapterExclusion>,
+    /// OpenAPI `info.title` declared by the framework application itself
+    /// (for example `FastAPI(title="...")`), when statically known and
+    /// unambiguous. A discovery seed only: stored workspace metadata and
+    /// explicit assemble flags take precedence.
+    pub title: Option<String>,
+    /// OpenAPI `info.version` declared by the framework application itself
+    /// (for example `FastAPI(version=__version__)`), when statically known and
+    /// unambiguous. A discovery seed only, like [`Self::title`].
+    pub version: Option<String>,
 }
 
 impl AdapterDiscovery {
@@ -991,6 +1000,12 @@ impl AdapterRegistry {
         let mut seen_exclusions: HashSet<RouteKey> = HashSet::new();
         let mut seen_source_exclusions: HashSet<String> = HashSet::new();
         for (_, discovery) in &discoveries {
+            if result.title.is_none() {
+                result.title = discovery.title.clone();
+            }
+            if result.version.is_none() {
+                result.version = discovery.version.clone();
+            }
             for exclusion in &discovery.exclusions {
                 if exclusion.is_test_code() {
                     if seen_source_exclusions.insert(exclusion.path.clone()) {
@@ -1018,6 +1033,12 @@ pub struct RegistryDiscovery {
     pub schemas: Vec<AdapterSchema>,
     /// Deduplicated exclusions, first adapter wins.
     pub exclusions: Vec<AdapterExclusion>,
+    /// OpenAPI `info.title` seed declared by the first adapter (registration
+    /// order) that reports one.
+    pub title: Option<String>,
+    /// OpenAPI `info.version` seed declared by the first adapter
+    /// (registration order) that reports one.
+    pub version: Option<String>,
 }
 
 impl RegistryDiscovery {
@@ -1268,6 +1289,8 @@ mod tests {
         routes: Vec<AdapterRoute>,
         schemas: Vec<AdapterSchema>,
         exclusions: Vec<AdapterExclusion>,
+        title: Option<String>,
+        version: Option<String>,
         statuses: &'static [(u16, &'static [&'static str])],
         markers: &'static [&'static str],
     }
@@ -1280,6 +1303,8 @@ mod tests {
                 routes: Vec::new(),
                 schemas: Vec::new(),
                 exclusions: Vec::new(),
+                title: None,
+                version: None,
                 statuses: &[],
                 markers: &[],
             }
@@ -1304,6 +1329,8 @@ mod tests {
                 routes: self.routes.clone(),
                 schemas: self.schemas.clone(),
                 exclusions: self.exclusions.clone(),
+                title: self.title.clone(),
+                version: self.version.clone(),
             })
         }
 
@@ -1400,6 +1427,23 @@ mod tests {
         assert!(result.adapters_used.is_empty());
         assert!(result.routes.is_empty());
         assert!(result.schemas.is_empty());
+    }
+
+    #[test]
+    fn registry_keeps_first_adapter_metadata_seed_per_field() {
+        let mut registry = AdapterRegistry::new();
+        let mut first = TestAdapter::detecting("test-a", "a.marker");
+        first.title = Some("First API".to_owned());
+        let mut second = TestAdapter::detecting("test-b", "b.marker");
+        second.title = Some("Second API".to_owned());
+        second.version = Some("2.0.0".to_owned());
+        registry.register(Box::new(first)).expect("register a");
+        registry.register(Box::new(second)).expect("register b");
+        let (_dir, repo) = repo_with_markers(&["a.marker", "b.marker"]);
+        let result = registry.discover(&repo, &[]).expect("discover");
+        // Fields merge independently, first adapter in registration order wins.
+        assert_eq!(result.title.as_deref(), Some("First API"));
+        assert_eq!(result.version.as_deref(), Some("2.0.0"));
     }
 
     #[test]
@@ -1715,6 +1759,7 @@ mod tests {
             routes: vec![route(Method::Get, "/health")],
             schemas: vec![],
             exclusions: vec![],
+            ..AdapterDiscovery::empty()
         };
         assert_eq!(discovery.candidates().len(), 1);
         assert_eq!(
