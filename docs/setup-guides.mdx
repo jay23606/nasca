@@ -12,7 +12,7 @@ Every guide on this page configures the same server:
 nasca mcp --repo .
 ```
 
-`nasca mcp` serves the twelve Nasca tools and the `nasca_spec_repo` prompt over
+`nasca mcp` serves the seventeen Nasca tools and the `nasca_spec_repo` prompt over
 stdio using newline-delimited JSON-RPC 2.0. There is no port, URL, daemon, or
 auth token to configure: the agent starts the process, talks to it on stdin and
 stdout, and stops it when the session ends.
@@ -50,11 +50,11 @@ restarting the agent session) after changing them.
 ### What this page was tested with
 
 The configuration shapes below were checked on **2026-12-18** against the
-versions listed here. The Nasca side was re-verified on **2026-12-19** against
+versions listed here. The Nasca side was re-verified on **2026-12-20** against
 the local build of this checkout: `nasca 0.3.0` completed a direct JSON-RPC
 handshake (`initialize`, `prompts/list` returning `nasca_spec_repo`,
-`tools/list` returning all twelve tools, then `nasca_init`, `nasca_discover`,
-and `nasca_next` on a fixture repository).
+`tools/list` returning all seventeen tools, then `nasca_init`, `nasca_discover`,
+and `nasca_next` on an empty fixture repository).
 
 | Agent | Version on test machine | Verified | Not verified here |
 |---|---|---|---|
@@ -70,7 +70,7 @@ stdio fields), the section says so and points at that agent's documentation.
 Follow the agent's own docs for UI steps that change between releases.
 </Aside>
 
-### The twelve tools your agent will call
+### The seventeen tools your agent will call
 
 | Tool | Use |
 |---|---|
@@ -86,6 +86,11 @@ Follow the agent's own docs for UI steps that change between releases.
 | `nasca_probe` | Run a probe plan, or generate one with `plan_from_spec`. |
 | `nasca_report` | Print coverage, drop rate, evidence mix, dependency counts, hygiene, completeness, and probe stats. |
 | `nasca_explain` | Explain one operation, schema, property, task, or drop from stored provenance. |
+| `nasca_find_operation` | Find an endpoint by method, path, glob pattern, handler, summary, tag, or service. |
+| `nasca_impact` | Find what depends on a pointer, task, schema, route, or file (routes, dependencies, citations, requeues, unknowns). |
+| `nasca_unknowns` | List what stored state still cannot determine, plus parked schemas, unresolved mounts, and seed-unknown routes. |
+| `nasca_changes` | Report contract changes between two committed git revisions with evidence on both sides. |
+| `nasca_evidence` | Read the stored evidence, drops, and findings for one target. |
 
 The full argument and payload reference is in
 [CLI and MCP Reference](./cli-and-mcp.mdx). The built-in `nasca_spec_repo`

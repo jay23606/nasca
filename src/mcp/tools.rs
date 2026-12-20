@@ -49,6 +49,10 @@ use crate::explain::{ExplainQuery, Explanation};
 use crate::io::probe_runner::{BaseUrlPolicy, RunOptions};
 use crate::io::store::{DEFAULT_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS, TaskKind};
 use crate::io::vimanam::{DEFAULT_VIMANAM_BIN, VimanamOptions};
+use crate::query::{
+    ChangesQueryResult, EvidenceQuery, EvidenceResult, FindOperationQuery, ImpactQuery,
+    ImpactResult, MAX_QUERY_LIMIT, OperationSearchResult, UnknownsQuery, UnknownsResult,
+};
 
 /// Stable MCP tool names exposed by the Nasca server.
 pub const TOOL_INIT: &str = "nasca_init";
@@ -74,11 +78,23 @@ pub const TOOL_PROBE: &str = "nasca_probe";
 pub const TOOL_REPORT: &str = "nasca_report";
 /// Stable MCP tool names exposed by the Nasca server.
 pub const TOOL_EXPLAIN: &str = "nasca_explain";
+/// Stable MCP tool names exposed by the Nasca server.
+pub const TOOL_FIND_OPERATION: &str = "nasca_find_operation";
+/// Stable MCP tool names exposed by the Nasca server.
+pub const TOOL_IMPACT: &str = "nasca_impact";
+/// Stable MCP tool names exposed by the Nasca server.
+pub const TOOL_UNKNOWNS: &str = "nasca_unknowns";
+/// Stable MCP tool names exposed by the Nasca server.
+pub const TOOL_CHANGES: &str = "nasca_changes";
+/// Stable MCP tool names exposed by the Nasca server.
+pub const TOOL_EVIDENCE: &str = "nasca_evidence";
 
 /// All tools advertised by the server, in the order documented in the
-/// blueprint (§7) and issue #58, plus `nasca_renew` (issue #87) and
-/// `nasca_explain` (issue #109), and `nasca_refresh` (issue #105).
-pub const TOOL_NAMES: [&str; 12] = [
+/// blueprint (§7) and issue #58, plus `nasca_renew` (issue #87),
+/// `nasca_explain` (issue #109), `nasca_refresh` (issue #105), and the query
+/// tools of issue #130 (`nasca_find_operation`, `nasca_impact`,
+/// `nasca_unknowns`, `nasca_changes`, `nasca_evidence`).
+pub const TOOL_NAMES: [&str; 17] = [
     TOOL_INIT,
     TOOL_DISCOVER,
     TOOL_REFRESH,
@@ -91,6 +107,11 @@ pub const TOOL_NAMES: [&str; 12] = [
     TOOL_PROBE,
     TOOL_REPORT,
     TOOL_EXPLAIN,
+    TOOL_FIND_OPERATION,
+    TOOL_IMPACT,
+    TOOL_UNKNOWNS,
+    TOOL_CHANGES,
+    TOOL_EVIDENCE,
 ];
 
 /// Structured tool error returned as an MCP tool result with `isError: true`.
@@ -511,6 +532,205 @@ pub struct ExplainArgs {
     /// instead of the structured Explanation payload. Defaults to true.
     #[serde(default)]
     pub json: Option<bool>,
+}
+
+fn default_find_limit() -> usize {
+    20
+}
+
+fn default_impact_limit() -> usize {
+    20
+}
+
+fn default_unknowns_limit() -> usize {
+    50
+}
+
+fn default_evidence_limit() -> usize {
+    20
+}
+
+fn default_changes_limit() -> usize {
+    50
+}
+
+/// Arguments for `nasca_find_operation`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FindOperationArgs {
+    /// Free-text query matched case-insensitively against method, path,
+    /// handler citation, summary/description, derived tag/service, referenced
+    /// schema names, and task id.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Exact HTTP method filter (`GET`, `POST`, ...; case-insensitive).
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Path substring filter (case-insensitive).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Glob pattern matched against the route path (`*`, `**`, `?`, `[...]`,
+    /// `{a,b}`; same semantics as `nasca discover --include`).
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Handler filter: matches the handler citation file/snippet, the stored
+    /// framework view name, and the operation citation text.
+    #[serde(default)]
+    pub handler: Option<String>,
+    /// Summary/description substring filter (case-insensitive).
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Tag filter. The tag is the stored framework view name when known,
+    /// otherwise the nearest static resource segment of the path (for
+    /// `/api/runs/{id}` that is `runs`).
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Service filter. The service is the first path segment (for
+    /// `/api/runs` that is `api`; `/` is `root`).
+    #[serde(default)]
+    pub service: Option<String>,
+    /// Maximum matches to return (default 20; values above 200 are clamped).
+    #[serde(default = "default_find_limit")]
+    #[schemars(range(min = 1, max = 200))]
+    pub limit: usize,
+    /// Matches to skip before the returned page (default 0).
+    #[serde(default)]
+    pub offset: usize,
+}
+
+impl Default for FindOperationArgs {
+    fn default() -> Self {
+        Self {
+            query: None,
+            method: None,
+            path: None,
+            pattern: None,
+            handler: None,
+            summary: None,
+            tag: None,
+            service: None,
+            limit: default_find_limit(),
+            offset: 0,
+        }
+    }
+}
+
+/// Arguments for `nasca_impact`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ImpactArgs {
+    /// Target: a canonical JSON Pointer, a task id (`schema:User`,
+    /// `route:GET /api/runs`, `requeue:...`), a schema name (`User`,
+    /// `schema:User`), a `METHOD /path` route key, or a repo-relative file
+    /// (`src/models.rs`, optionally with `:LINE`).
+    pub target: String,
+    /// Optional line restricting file targets to citations/dependencies whose
+    /// span contains it (1-based).
+    #[serde(default)]
+    #[schemars(range(min = 1))]
+    pub line: Option<u32>,
+    /// Maximum items per result section (default 20; values above 200 are
+    /// clamped).
+    #[serde(default = "default_impact_limit")]
+    #[schemars(range(min = 1, max = 200))]
+    pub limit: usize,
+    /// Items to skip in every result section before the returned page
+    /// (default 0).
+    #[serde(default)]
+    pub offset: usize,
+}
+
+/// Arguments for `nasca_unknowns`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UnknownsArgs {
+    /// Optional exact capability filter (`operation`, `security`,
+    /// `request_body`, `path_parameters`, `response_schema`,
+    /// `handler_schema`, `live_verification`, `schema`, `fields`,
+    /// `referenced_by_routes`, `adapter`; case-insensitive).
+    #[serde(default)]
+    pub capability: Option<String>,
+    /// Optional subject substring filter (`route:GET`, `schema:User`,
+    /// `exclude:`, `workspace`; case-insensitive).
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// Maximum completeness rows and secondary items to return (default 50;
+    /// values above 200 are clamped).
+    #[serde(default = "default_unknowns_limit")]
+    #[schemars(range(min = 1, max = 200))]
+    pub limit: usize,
+    /// Rows to skip before the returned page (default 0).
+    #[serde(default)]
+    pub offset: usize,
+}
+
+impl Default for UnknownsArgs {
+    fn default() -> Self {
+        Self {
+            capability: None,
+            subject: None,
+            limit: default_unknowns_limit(),
+            offset: 0,
+        }
+    }
+}
+
+/// Arguments for `nasca_evidence`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EvidenceArgs {
+    /// Target: a canonical JSON Pointer, `METHOD /path` route key, schema
+    /// name/property, or task id - the same spellings `nasca_explain` accepts.
+    pub target: String,
+    /// Optional element-kind filter (`operation`, `param`, `requestField`,
+    /// `responseField`, `statusCode`, `header`, `security`, `description`;
+    /// kebab-case accepted).
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Maximum evidence entries, drops, and findings returned per section
+    /// (default 20; values above 200 are clamped).
+    #[serde(default = "default_evidence_limit")]
+    #[schemars(range(min = 1, max = 200))]
+    pub limit: usize,
+    /// Items to skip in every section before the returned page (default 0).
+    #[serde(default)]
+    pub offset: usize,
+}
+
+/// Arguments for `nasca_changes`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChangesArgs {
+    /// Older git revision (commit, branch, tag, or remote ref). Defaults to
+    /// the workspace git pin (`meta.git_commit`); a workspace with no pin and
+    /// no `from` is `invalid_arguments`.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Newer git revision (default `HEAD`).
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Optional committed spec path read at both revisions instead of
+    /// assembling the workspace. Must be a relative path inside the
+    /// configured repository root; its sibling `evidence.json` is read
+    /// alongside it.
+    #[serde(default)]
+    pub spec: Option<String>,
+    /// Maximum classified changes returned (default 50; values above 200 are
+    /// clamped). The report summary still counts every change.
+    #[serde(default = "default_changes_limit")]
+    #[schemars(range(min = 1, max = 200))]
+    pub limit: usize,
+    /// Classified changes to skip before the returned page (default 0). The
+    /// report summary still counts every change.
+    #[serde(default)]
+    pub offset: usize,
+}
+
+impl Default for ChangesArgs {
+    fn default() -> Self {
+        Self {
+            from: None,
+            to: None,
+            spec: None,
+            limit: default_changes_limit(),
+            offset: 0,
+        }
+    }
 }
 
 /// Arguments for `nasca_check`.
@@ -1134,6 +1354,151 @@ pub fn run_explain(configured_root: &Path, args: &ExplainArgs) -> Result<Explana
     }
     let app = open_existing_workspace(configured_root)?;
     app.explain(&query).map_err(ToolError::from)
+}
+
+/// Validate a bounded query limit: zero is rejected, larger values are
+/// clamped to [`MAX_QUERY_LIMIT`] so one call can never return unbounded output.
+fn bounded_query_limit(limit: usize) -> Result<usize, ToolError> {
+    if limit == 0 {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "limit must be at least 1",
+        ));
+    }
+    Ok(limit.min(MAX_QUERY_LIMIT))
+}
+
+/// Trim an optional filter, treating blank text as omitted.
+fn filter_text(value: Option<&String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// `nasca_find_operation`: search stored route tasks and verified route
+/// fragments (read-only).
+pub fn run_find_operation(
+    configured_root: &Path,
+    args: &FindOperationArgs,
+) -> Result<OperationSearchResult, ToolError> {
+    let query = FindOperationQuery {
+        text: filter_text(args.query.as_ref()),
+        method: filter_text(args.method.as_ref()),
+        path: filter_text(args.path.as_ref()),
+        pattern: filter_text(args.pattern.as_ref()),
+        handler: filter_text(args.handler.as_ref()),
+        summary: filter_text(args.summary.as_ref()),
+        tag: filter_text(args.tag.as_ref()),
+        service: filter_text(args.service.as_ref()),
+        limit: bounded_query_limit(args.limit)?,
+        offset: args.offset,
+    };
+    let app = open_existing_workspace(configured_root)?;
+    crate::query::find_operations(&app, &query).map_err(ToolError::from)
+}
+
+/// `nasca_impact`: find dependents of a pointer, task, schema, route, or file
+/// (read-only over stored state).
+pub fn run_impact(configured_root: &Path, args: &ImpactArgs) -> Result<ImpactResult, ToolError> {
+    if args.target.trim().is_empty() {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "target must not be empty",
+        ));
+    }
+    if args.line == Some(0) {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "line must be at least 1",
+        ));
+    }
+    let query = ImpactQuery {
+        target: args.target.clone(),
+        line: args.line,
+        limit: bounded_query_limit(args.limit)?,
+        offset: args.offset,
+    };
+    let app = open_existing_workspace(configured_root)?;
+    crate::query::impact(&app, &query).map_err(ToolError::from)
+}
+
+/// `nasca_unknowns`: list what stored state still cannot determine (read-only).
+pub fn run_unknowns(
+    configured_root: &Path,
+    args: &UnknownsArgs,
+) -> Result<UnknownsResult, ToolError> {
+    let query = UnknownsQuery {
+        capability: filter_text(args.capability.as_ref()),
+        subject: filter_text(args.subject.as_ref()),
+        limit: bounded_query_limit(args.limit)?,
+        offset: args.offset,
+    };
+    let app = open_existing_workspace(configured_root)?;
+    crate::query::unknowns(&app, &query).map_err(ToolError::from)
+}
+
+/// `nasca_evidence`: read stored evidence, drops, and findings for one target
+/// (read-only, no source reads).
+pub fn run_evidence(
+    configured_root: &Path,
+    args: &EvidenceArgs,
+) -> Result<EvidenceResult, ToolError> {
+    if args.target.trim().is_empty() {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "target must not be empty",
+        ));
+    }
+    let element_kind = match args.kind.as_deref() {
+        Some(kind) => Some(
+            crate::cli::commands::parse_element_kind(kind)
+                .map_err(|message| ToolError::new("invalid_arguments", message))?,
+        ),
+        None => None,
+    };
+    let query = EvidenceQuery {
+        target: args.target.clone(),
+        element_kind,
+        limit: bounded_query_limit(args.limit)?,
+        offset: args.offset,
+    };
+    let app = open_existing_workspace(configured_root)?;
+    crate::query::evidence(&app, &query).map_err(ToolError::from)
+}
+
+/// `nasca_changes`: bounded contract change report between two committed
+/// revisions (issue #107), read-only for the workspace.
+pub fn run_changes(
+    configured_root: &Path,
+    args: &ChangesArgs,
+) -> Result<ChangesQueryResult, ToolError> {
+    let limit = bounded_query_limit(args.limit)?;
+    let app = open_existing_workspace(configured_root)?;
+    let pin = match app.store() {
+        Some(store) => store
+            .get_meta()?
+            .map(|meta| meta.git_commit)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let from = filter_text(args.from.as_ref()).unwrap_or_else(|| pin.clone());
+    if from.trim().is_empty() {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "from is required when the workspace has no git pin; pass from or run nasca_init \
+             in a git repository",
+        ));
+    }
+    let to =
+        filter_text(args.to.as_ref()).unwrap_or_else(|| crate::changes::DEFAULT_TO_REF.to_owned());
+    let mut options = crate::changes::ChangesOptions::new(from, to);
+    if let Some(spec) = filter_text(args.spec.as_ref()) {
+        let _ = confine_relative_path(configured_root, &spec, "spec")?;
+        options = options.with_spec(PathBuf::from(spec));
+    }
+    let report = crate::changes::run(configured_root, &options)
+        .map_err(|err| ToolError::new(err.code(), err.to_string()))?;
+    Ok(ChangesQueryResult::new(report, args.offset, limit))
 }
 
 #[cfg(test)]
@@ -2427,5 +2792,826 @@ async fn test_route() {}
             let err = run_probe(&repo, &policy, &args).expect_err("conflicting arguments");
             assert_eq!(err.code, "invalid_arguments", "{}", err.message);
         }
+    }
+
+    /// Initialize + discover + submit the fixture schema and route so query
+    /// tools have kept evidence to read.
+    fn seed_query_workspace(repo: &Path) {
+        run_init(repo, &InitArgs::default()).expect("init");
+        run_discover(repo, &DiscoverArgs::default()).expect("discover");
+        let schema_batch = run_next(repo, &NextArgs::default()).expect("claim schema");
+        assert_eq!(schema_batch.tasks[0].task_id, "schema:RunSummary");
+        run_submit(
+            repo,
+            &SubmitArgs {
+                claim_id: schema_batch.claim_id,
+                fragment: minimal_schema_fragment(AXUM_SOURCE),
+            },
+        )
+        .expect("submit schema");
+        let route_batch = run_next(repo, &NextArgs::default()).expect("claim route");
+        assert_eq!(route_batch.tasks[0].task_id, "route:GET /api/runs");
+        let route_fragment = json!({
+            "kind": "route",
+            "task_id": "route:GET /api/runs",
+            "method": "GET",
+            "path": "/api/runs",
+            "transport": "http",
+            "operation_citation": citation_json(AXUM_SOURCE, "src/server.rs", ".route(\"/api/runs\""),
+            "handler_citation": citation_json(AXUM_SOURCE, "src/server.rs", "async fn get_runs()"),
+            "summary": "List simulation runs",
+            "responses": {
+                "200": {
+                    "content_type": "application/json",
+                    "schema_ref": "RunSummary",
+                    "citation": citation_json(AXUM_SOURCE, "src/server.rs", "Json(summary)")
+                }
+            }
+        });
+        let submitted = run_submit(
+            repo,
+            &SubmitArgs {
+                claim_id: route_batch.claim_id,
+                fragment: route_fragment,
+            },
+        )
+        .expect("submit route");
+        assert_eq!(submitted.dropped, 0, "{submitted:?}");
+    }
+
+    #[test]
+    fn tools_find_operation_filters_fields_and_paginates() {
+        let (_dir, repo) = axum_repo();
+        seed_query_workspace(&repo);
+
+        let all = run_find_operation(&repo, &FindOperationArgs::default()).expect("find all");
+        assert_eq!(all.total, 1);
+        assert_eq!(all.returned, 1);
+        assert_eq!(all.offset, 0);
+        assert!(!all.truncated);
+        let operation = &all.matches[0];
+        assert_eq!(operation.task_id, "route:GET /api/runs");
+        assert_eq!(operation.method, "GET");
+        assert_eq!(operation.path, "/api/runs");
+        assert_eq!(operation.status, "done");
+        assert_eq!(operation.service, "api");
+        assert_eq!(operation.tag, "runs");
+        assert_eq!(operation.summary.as_deref(), Some("List simulation runs"));
+        assert_eq!(operation.handler.as_deref(), Some("src/server.rs:16"));
+        assert_eq!(operation.spec_pointer, "/paths/GET ~1api~1runs");
+        assert_eq!(operation.schemas, vec!["RunSummary".to_owned()]);
+        assert!(operation.evidence.kept >= 2, "{operation:?}");
+        assert_eq!(operation.evidence.observed_runs, 0);
+        assert!(
+            operation
+                .evidence
+                .grades
+                .get("cited")
+                .is_some_and(|count| *count >= 2),
+            "{operation:?}"
+        );
+        assert_eq!(operation.evidence.verification.as_deref(), Some("unknown"));
+
+        fn find_args(edit: impl FnOnce(&mut FindOperationArgs)) -> FindOperationArgs {
+            let mut args = FindOperationArgs::default();
+            edit(&mut args);
+            args
+        }
+        for (needle, matches) in [
+            ("get", 1),        // method, case-insensitive
+            ("runs", 1),       // path substring
+            ("get_runs", 1),   // handler
+            ("simulation", 1), // summary
+            ("api", 1),        // service
+            ("missing", 0),    // free text miss
+        ] {
+            let args = find_args(|args| args.query = Some(needle.to_owned()));
+            let found = run_find_operation(&repo, &args).expect(needle);
+            assert_eq!(found.total, matches, "query {needle:?}");
+        }
+        let by_method = run_find_operation(
+            &repo,
+            &find_args(|args| args.method = Some("post".to_owned())),
+        )
+        .expect("method");
+        assert_eq!(by_method.total, 0);
+        let by_pattern = run_find_operation(
+            &repo,
+            &find_args(|args| args.pattern = Some("/api/*".to_owned())),
+        )
+        .expect("pattern");
+        assert_eq!(by_pattern.total, 1);
+        let by_tag =
+            run_find_operation(&repo, &find_args(|args| args.tag = Some("run".to_owned())))
+                .expect("tag");
+        assert_eq!(by_tag.total, 1);
+
+        let paged = run_find_operation(
+            &repo,
+            &find_args(|args| {
+                args.limit = 1;
+                args.offset = 1;
+            }),
+        )
+        .expect("second page");
+        assert_eq!(paged.total, 1);
+        assert_eq!(paged.returned, 0);
+        assert!(paged.matches.is_empty());
+        assert!(!paged.truncated);
+
+        let zero =
+            run_find_operation(&repo, &find_args(|args| args.limit = 0)).expect_err("zero limit");
+        assert_eq!(zero.code, "invalid_arguments");
+
+        let clamped =
+            run_find_operation(&repo, &find_args(|args| args.limit = MAX_QUERY_LIMIT + 1))
+                .expect("clamped limit");
+        assert_eq!(clamped.returned, 1);
+    }
+
+    #[test]
+    fn tools_impact_resolves_schema_file_route_and_task_targets() {
+        let (_dir, repo) = axum_repo();
+        seed_query_workspace(&repo);
+
+        let schema = run_impact(
+            &repo,
+            &ImpactArgs {
+                target: "RunSummary".to_owned(),
+                line: None,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect("schema impact");
+        assert!(schema.resolved);
+        assert!(
+            schema
+                .matched_tasks
+                .iter()
+                .any(|task| task.task_id == "schema:RunSummary"),
+            "{schema:?}"
+        );
+        let route = schema
+            .dependent_routes
+            .iter()
+            .find(|route| route.task_id == "route:GET /api/runs")
+            .unwrap_or_else(|| panic!("route dependent missing: {schema:?}"));
+        assert!(
+            route
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("RunSummary")),
+            "{route:?}"
+        );
+        assert!(route.kept >= 2, "{route:?}");
+        assert!(!schema.completeness_unknowns.is_empty(), "{schema:?}");
+
+        let file = run_impact(
+            &repo,
+            &ImpactArgs {
+                target: "src/server.rs".to_owned(),
+                line: Some(5),
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect("file impact");
+        assert!(file.resolved);
+        assert!(
+            file.citing_fragments.iter().any(|citation| {
+                citation.citation.file == "src/server.rs" && citation.citation.start_line == 5
+            }),
+            "{file:?}"
+        );
+
+        let key = run_impact(
+            &repo,
+            &ImpactArgs {
+                target: "route:GET /api/runs".to_owned(),
+                line: None,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect("task impact");
+        assert!(key.resolved);
+        assert!(
+            key.matched_tasks
+                .iter()
+                .any(|task| task.task_id == "route:GET /api/runs")
+        );
+
+        let pointer = run_impact(
+            &repo,
+            &ImpactArgs {
+                target: "/components/schemas/RunSummary".to_owned(),
+                line: None,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect("pointer impact");
+        assert!(pointer.resolved);
+        assert!(!pointer.dependent_routes.is_empty(), "{pointer:?}");
+        assert!(
+            !pointer.dependency_edges.is_empty(),
+            "schema pointer must match $ref dependencies by name: {pointer:?}"
+        );
+        assert!(
+            !pointer.citing_fragments.is_empty(),
+            "schema pointer must match kept element pointers: {pointer:?}"
+        );
+
+        let route_pointer = run_impact(
+            &repo,
+            &ImpactArgs {
+                target: "/paths/GET ~1api~1runs".to_owned(),
+                line: None,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect("route pointer impact");
+        assert!(route_pointer.resolved, "{route_pointer:?}");
+        assert!(
+            route_pointer
+                .matched_tasks
+                .iter()
+                .any(|task| task.task_id == "route:GET /api/runs"),
+            "{route_pointer:?}"
+        );
+        assert!(
+            route_pointer.dependent_routes.iter().any(|route| {
+                route.task_id == "route:GET /api/runs"
+                    && route.reasons.contains(&"target".to_owned())
+            }),
+            "{route_pointer:?}"
+        );
+        assert!(
+            !route_pointer.citing_fragments.is_empty(),
+            "{route_pointer:?}"
+        );
+
+        let file_no_line = run_impact(
+            &repo,
+            &ImpactArgs {
+                target: "src/server.rs".to_owned(),
+                line: None,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect("file impact without line");
+        assert!(
+            file_no_line
+                .dependent_routes
+                .iter()
+                .any(|route| { route.reasons.iter().any(|reason| reason == "cites target") }),
+            "citation matches must report the cites target reason: {file_no_line:?}"
+        );
+
+        let first_page = run_impact(
+            &repo,
+            &ImpactArgs {
+                target: "src/server.rs".to_owned(),
+                line: None,
+                limit: 1,
+                offset: 0,
+            },
+        )
+        .expect("first impact page");
+        let second_page = run_impact(
+            &repo,
+            &ImpactArgs {
+                target: "src/server.rs".to_owned(),
+                line: None,
+                limit: 1,
+                offset: 1,
+            },
+        )
+        .expect("second impact page");
+        assert_eq!(first_page.counts, second_page.counts);
+        assert_ne!(
+            first_page.citing_fragments, second_page.citing_fragments,
+            "offset must page each section"
+        );
+
+        let missing = run_impact(
+            &repo,
+            &ImpactArgs {
+                target: "no-such-target".to_owned(),
+                line: None,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect("missing impact");
+        assert!(!missing.resolved);
+        assert_eq!(missing.counts.matched_tasks, 0);
+        assert!(missing.notes.iter().any(|note| note.contains("no stored")));
+
+        let empty = run_impact(
+            &repo,
+            &ImpactArgs {
+                target: "   ".to_owned(),
+                line: None,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect_err("blank target");
+        assert_eq!(empty.code, "invalid_arguments");
+        let zero_line = run_impact(
+            &repo,
+            &ImpactArgs {
+                target: "src/server.rs".to_owned(),
+                line: Some(0),
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect_err("zero line");
+        assert_eq!(zero_line.code, "invalid_arguments");
+    }
+
+    #[test]
+    fn tools_unknowns_groups_rows_and_lists_parked_and_seed_unknown() {
+        let (_dir, repo) = axum_repo();
+        run_init(&repo, &InitArgs::default()).expect("init");
+        run_discover(&repo, &DiscoverArgs::default()).expect("discover");
+
+        // A parked schema, a requeue row for an unresolved mount (no real
+        // adapter needed for the query shape), and a route whose seeds could
+        // not be analyzed.
+        {
+            let mut app = App::open(&repo).expect("open");
+            let store = app.store_mut().expect("store");
+            let parked = crate::app::SchemaTaskPayload {
+                task_id: "schema:Parked".to_owned(),
+                schema_name: "Parked".to_owned(),
+                source_kind: crate::core::fragment::SourceKind::DeterministicStatic,
+                discovery_source: crate::core::discovery::DiscoverySource::AdapterStatic,
+                source_spans: crate::app::TaskSourceSpans::default(),
+                schema_index: Vec::new(),
+                excluded_reason: Some("unreachable_schema".to_owned()),
+            };
+            let mut parked_task =
+                crate::io::store::Task::pending("schema:Parked", TaskKind::Schema, "Parked");
+            parked_task.status = crate::io::store::TaskStatus::Excluded;
+            parked_task.payload_json = Some(
+                crate::app::TaskPayload::Schema(parked)
+                    .to_json()
+                    .expect("parked payload json"),
+            );
+            store.enqueue_task(&parked_task).expect("enqueue parked");
+
+            let target = "GET /products/<mounted-router-unresolved>";
+            let payload = crate::app::RequeuePayload::new(
+                format!("exclude:{target}"),
+                target,
+                "mounted_router_unresolved",
+            );
+            let mut task = crate::io::store::Task::pending(
+                format!("exclude:{target}"),
+                TaskKind::Requeue,
+                target,
+            );
+            task.payload_json = Some(
+                crate::app::TaskPayload::Requeue(payload)
+                    .to_json()
+                    .expect("payload json"),
+            );
+            store
+                .enqueue_requeue_task(&task)
+                .expect("enqueue exclusion");
+
+            let route = store
+                .get_task("route:GET /api/runs")
+                .expect("get route")
+                .expect("route task");
+            let mut payload = match crate::app::TaskPayload::from_json(
+                route.payload_json.as_deref().expect("route payload"),
+            )
+            .expect("parse route payload")
+            {
+                crate::app::TaskPayload::Route(payload) => payload,
+                other => panic!("expected route payload, got {:?}", other.kind()),
+            };
+            payload.schema_seed_unknown = Some(true);
+            let mut updated = route.clone();
+            updated.payload_json = Some(
+                crate::app::TaskPayload::Route(payload)
+                    .to_json()
+                    .expect("route payload json"),
+            );
+            // Re-enqueue replaces the row (same id).
+            store.enqueue_task(&updated).expect("update route payload");
+        }
+
+        let all = run_unknowns(&repo, &UnknownsArgs::default()).expect("unknowns");
+        assert!(!all.rows.is_empty());
+        assert!(
+            all.rows
+                .iter()
+                .all(|row| row.status == CompletenessStatus::Unknown)
+        );
+        let operation_group = all
+            .groups
+            .iter()
+            .find(|group| group.capability == "operation")
+            .expect("operation group");
+        assert_eq!(
+            all.rows
+                .iter()
+                .filter(|row| row.capability == "operation")
+                .count(),
+            operation_group.count
+        );
+        assert_eq!(all.returned_rows, all.rows.len());
+        assert!(
+            all.parked_schemas
+                .iter()
+                .any(|schema| schema.schema == "Parked"
+                    && schema.reason.as_deref() == Some("unreachable_schema")),
+            "{all:?}"
+        );
+        assert!(
+            all.unresolved_mounts
+                .iter()
+                .any(|mount| mount.reason == "mounted_router_unresolved"),
+            "{all:?}"
+        );
+        assert_eq!(
+            all.seed_unknown_routes,
+            vec!["route:GET /api/runs".to_owned()]
+        );
+
+        // Querying a requeue task id matches the row itself, not only rows
+        // reached through its canonical target.
+        let exclusion_target = "exclude:GET /products/<mounted-router-unresolved>";
+        let requeue_impact = run_impact(
+            &repo,
+            &ImpactArgs {
+                target: exclusion_target.to_owned(),
+                line: None,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect("requeue impact");
+        assert!(
+            requeue_impact
+                .matched_tasks
+                .iter()
+                .any(|task| task.task_id == exclusion_target),
+            "{requeue_impact:?}"
+        );
+        assert!(
+            requeue_impact
+                .requeues
+                .iter()
+                .any(|requeue| requeue.task_id == exclusion_target),
+            "{requeue_impact:?}"
+        );
+
+        let operation = run_unknowns(
+            &repo,
+            &UnknownsArgs {
+                capability: Some("operation".to_owned()),
+                ..UnknownsArgs::default()
+            },
+        )
+        .expect("capability filter");
+        assert!(
+            operation
+                .rows
+                .iter()
+                .all(|row| row.capability == "operation"),
+            "{operation:?}"
+        );
+        let route_subject = run_unknowns(
+            &repo,
+            &UnknownsArgs {
+                subject: Some("route:GET".to_owned()),
+                ..UnknownsArgs::default()
+            },
+        )
+        .expect("subject filter");
+        assert!(
+            route_subject
+                .rows
+                .iter()
+                .all(|row| row.subject.contains("route:GET")),
+            "{route_subject:?}"
+        );
+        let one = run_unknowns(
+            &repo,
+            &UnknownsArgs {
+                limit: 1,
+                ..UnknownsArgs::default()
+            },
+        )
+        .expect("limited");
+        assert_eq!(one.rows.len(), 1);
+        assert!(one.truncated);
+        let second = run_unknowns(
+            &repo,
+            &UnknownsArgs {
+                limit: 1,
+                offset: 1,
+                ..UnknownsArgs::default()
+            },
+        )
+        .expect("second page");
+        assert_eq!(second.offset, 1);
+        assert_eq!(second.rows.len(), 1);
+        assert_ne!(one.rows[0], second.rows[0]);
+        let zero = run_unknowns(
+            &repo,
+            &UnknownsArgs {
+                limit: 0,
+                ..UnknownsArgs::default()
+            },
+        )
+        .expect_err("zero limit");
+        assert_eq!(zero.code, "invalid_arguments");
+    }
+
+    #[test]
+    fn tools_evidence_reuses_explain_and_bounds_sections() {
+        let (_dir, repo) = axum_repo();
+        seed_query_workspace(&repo);
+
+        let route = run_evidence(
+            &repo,
+            &EvidenceArgs {
+                target: "route:GET /api/runs".to_owned(),
+                kind: None,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect("route evidence");
+        assert!(route.resolved);
+        let task = route.task.as_ref().expect("task summary");
+        assert_eq!(task.task_id, "route:GET /api/runs");
+        assert_eq!(task.status, "done");
+        assert!(!route.evidence.is_empty(), "{route:?}");
+        for entry in &route.evidence {
+            assert!(!entry.grade.is_empty());
+            assert!(!entry.source_stage.is_empty());
+            assert!(!entry.verification.is_empty());
+            assert!(entry.pointer.starts_with("/paths/GET ~1api~1runs"));
+        }
+        assert_eq!(route.total_evidence, route.evidence.len());
+        assert!(!route.truncated);
+
+        let schema = run_evidence(
+            &repo,
+            &EvidenceArgs {
+                target: "RunSummary".to_owned(),
+                kind: None,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect("schema evidence");
+        assert!(schema.resolved);
+        assert!(
+            schema
+                .evidence
+                .iter()
+                .any(|entry| entry.pointer == "/components/schemas/RunSummary")
+        );
+
+        let operation_only = run_evidence(
+            &repo,
+            &EvidenceArgs {
+                target: "route:GET /api/runs".to_owned(),
+                kind: Some("operation".to_owned()),
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect("kind filter");
+        assert!(
+            operation_only
+                .evidence
+                .iter()
+                .all(|entry| entry.element_kind.as_deref() == Some("operation")),
+            "{operation_only:?}"
+        );
+
+        let bounded = run_evidence(
+            &repo,
+            &EvidenceArgs {
+                target: "route:GET /api/runs".to_owned(),
+                kind: None,
+                limit: 1,
+                offset: 0,
+            },
+        )
+        .expect("bounded");
+        assert_eq!(bounded.evidence.len(), 1);
+        assert!(bounded.truncated);
+        let next_page = run_evidence(
+            &repo,
+            &EvidenceArgs {
+                target: "route:GET /api/runs".to_owned(),
+                kind: None,
+                limit: 1,
+                offset: 1,
+            },
+        )
+        .expect("next evidence page");
+        assert_eq!(next_page.evidence.len(), 1);
+        assert_ne!(
+            bounded.evidence[0].pointer, next_page.evidence[0].pointer,
+            "offset must page the evidence section"
+        );
+
+        let missing = run_evidence(
+            &repo,
+            &EvidenceArgs {
+                target: "no-such-target".to_owned(),
+                kind: None,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect("unresolved target is not an error");
+        assert!(!missing.resolved);
+        assert!(missing.evidence.is_empty());
+
+        let invalid_kind = run_evidence(
+            &repo,
+            &EvidenceArgs {
+                target: "route:GET /api/runs".to_owned(),
+                kind: Some("not-a-kind".to_owned()),
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect_err("invalid kind");
+        assert_eq!(invalid_kind.code, "invalid_arguments");
+        let blank = run_evidence(
+            &repo,
+            &EvidenceArgs {
+                target: "  ".to_owned(),
+                kind: None,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .expect_err("blank target");
+        assert_eq!(blank.code, "invalid_arguments");
+    }
+
+    #[test]
+    fn tools_changes_reports_bounded_contract_diff() {
+        if !mcp_git_available() {
+            eprintln!("skipping MCP changes test: git is not available");
+            return;
+        }
+        let spec_v1 = r#"openapi: "3.1.0"
+info:
+  title: Fixture
+  version: "1.0.0"
+paths:
+  /api/runs:
+    get:
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+"#;
+        let spec_v2 = spec_v1.replace(
+            "                  id:\n                    type: string\n",
+            "                  id:\n                    type: integer\n",
+        ) + r#"  /api/runs/{id}:
+    get:
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ok
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("Cargo.toml", AXUM_CARGO),
+            ("src/server.rs", AXUM_SOURCE),
+            ("openapi.yaml", spec_v1),
+            ("evidence.json", "{\"elements\": {}}\n"),
+        ]);
+        mcp_git(&repo, &["init", "-q"]);
+        let first = mcp_git_commit(&repo, "contract v1");
+        run_init(&repo, &InitArgs::default()).expect("init");
+        fs::write(repo.join("openapi.yaml"), &spec_v2).expect("write v2");
+        let second = mcp_git_commit(&repo, "contract v2");
+
+        let report = run_changes(
+            &repo,
+            &ChangesArgs {
+                from: Some(first.clone()),
+                to: Some(second.clone()),
+                spec: Some("openapi.yaml".to_owned()),
+                limit: 1,
+                offset: 0,
+            },
+        )
+        .expect("changes");
+        assert_eq!(report.report.from.commit, first);
+        assert_eq!(report.report.to.commit, second);
+        assert_eq!(report.report.spec_path.as_deref(), Some("openapi.yaml"));
+        assert!(report.total_changes >= 1, "{report:?}");
+        assert_eq!(report.returned_changes, 1);
+        assert_eq!(report.report.changes.len(), 1);
+        assert_eq!(report.truncated, report.total_changes > 1);
+        let summary_total = report.report.summary.breaking
+            + report.report.summary.non_breaking
+            + report.report.summary.review;
+        assert_eq!(summary_total, report.total_changes);
+        assert!(report.total_changes >= 2, "{report:?}");
+        let second_page = run_changes(
+            &repo,
+            &ChangesArgs {
+                from: Some(first.clone()),
+                to: Some(second.clone()),
+                spec: Some("openapi.yaml".to_owned()),
+                limit: 1,
+                offset: 1,
+            },
+        )
+        .expect("second changes page");
+        assert_eq!(second_page.offset, 1);
+        assert_eq!(second_page.returned_changes, 1);
+        assert_eq!(second_page.total_changes, report.total_changes);
+        assert_ne!(
+            second_page.report.changes[0].pointer, report.report.changes[0].pointer,
+            "offset must page the change list"
+        );
+
+        // `from` defaults to the workspace pin (the first commit).
+        let pinned = run_changes(
+            &repo,
+            &ChangesArgs {
+                from: None,
+                to: Some(second.clone()),
+                spec: Some("openapi.yaml".to_owned()),
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .expect("pinned changes");
+        assert_eq!(pinned.report.from.commit, first);
+
+        let bad_ref = run_changes(
+            &repo,
+            &ChangesArgs {
+                from: Some("no-such-ref".to_owned()),
+                to: None,
+                spec: Some("openapi.yaml".to_owned()),
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .expect_err("bad ref");
+        assert_eq!(bad_ref.code, "invalid_git_ref");
+
+        let escaping = run_changes(
+            &repo,
+            &ChangesArgs {
+                from: Some(first.clone()),
+                to: Some(second.clone()),
+                spec: Some("../outside.yaml".to_owned()),
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .expect_err("escaping spec");
+        assert_eq!(escaping.code, "invalid_arguments");
+
+        let zero = run_changes(
+            &repo,
+            &ChangesArgs {
+                from: Some(first),
+                to: Some(second),
+                spec: Some("openapi.yaml".to_owned()),
+                limit: 0,
+                offset: 0,
+            },
+        )
+        .expect_err("zero limit");
+        assert_eq!(zero.code, "invalid_arguments");
     }
 }

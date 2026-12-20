@@ -28,6 +28,7 @@ pub mod io;
 pub mod mcp;
 pub mod path_parameters;
 pub mod policy;
+pub mod query;
 pub mod sarif;
 pub mod semantic_checks;
 pub mod standalone;

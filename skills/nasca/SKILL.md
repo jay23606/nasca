@@ -6,10 +6,11 @@ description: Generate a citation-backed OpenAPI 3.1.0 specification from a repos
 # Nasca
 
 Thin skill wrapper over the Nasca MCP server. The server exposes the
-`nasca_spec_repo` MCP prompt and twelve tools (`nasca_init`, `nasca_discover`,
-`nasca_refresh`, `nasca_next`, `nasca_register_route`, `nasca_submit`,
-`nasca_renew`, `nasca_assemble`, `nasca_check`, `nasca_probe`, `nasca_report`,
-`nasca_explain`). Read the prompt
+`nasca_spec_repo` MCP prompt and seventeen tools (`nasca_init`,
+`nasca_discover`, `nasca_refresh`, `nasca_next`, `nasca_register_route`,
+`nasca_submit`, `nasca_renew`, `nasca_assemble`, `nasca_check`, `nasca_probe`,
+`nasca_report`, `nasca_explain`, `nasca_find_operation`, `nasca_impact`,
+`nasca_unknowns`, `nasca_changes`, `nasca_evidence`). Read the prompt
 or follow the workflow below. Never hand-write OpenAPI YAML yourself: Nasca
 emits `openapi.yaml` and `evidence.json` only from verified `DraftFragment`
 submissions.
@@ -119,6 +120,37 @@ rather than inventing findings. Leave its optional `vimanam` argument out:
 it only accepts exactly `vimanam` or exactly the server-configured binary
 (`nasca mcp --vimanam-bin PATH` or `NASCA_VIMANAM_BIN`); any other program name
 or path is rejected with `invalid_arguments`.
+
+## Querying an existing workspace
+
+These five tools are read-only: they answer questions from stored state and
+never claim, submit, or write. Every list is bounded by `limit` (max 200),
+pages with `offset`, and reports totals plus `truncated`.
+
+- `nasca_find_operation` - which endpoint handles a behaviour. Filter by
+  `query` (free text), `method`, `path`, `pattern` (glob), `handler`,
+  `summary`, `tag`, or `service`; page with `limit`/`offset`.
+- `nasca_impact` - what depends on a pointer, task, schema, route, or file
+  (`target`, optional `line`; `limit`/`offset` page every section). Returns
+  dependent routes with their reasons and attributed probe runs, dependency
+  edges (#103), matching citations, requeues, and unknown completeness rows.
+- `nasca_unknowns` - what is still unknown, absent, parked, or unresolved,
+  from the completeness report plus parked schemas, unresolved mounts, and
+  seed-unknown routes (`capability`/`subject` filters, `limit`/`offset`).
+- `nasca_changes` - contract changes between committed revisions (`from`
+  defaults to the workspace pin, `to` to `HEAD`; optional root-confined
+  `spec`; `limit`/`offset` page the change list). The report is classified as
+  breaking/review/non-breaking with evidence from both sides.
+- `nasca_evidence` - how strongly one target is supported: grade, stored
+  citation, source stage, observed probe runs, drops, and findings
+  (`target`, optional `kind`, `limit`, `offset`).
+
+Example: "I'm changing `User` - which endpoints break, and which were
+exercised?" Call `nasca_impact` with `{"target":"User"}`; routes with
+`observed_runs > 0` were exercised by a stored probe run, the rest are
+citation-only. Follow up with `nasca_find_operation` for `/users` operations,
+`nasca_evidence` for one route, and `nasca_unknowns` with
+`{"subject":"schema:User"}` for what is still unreviewed.
 
 ## Downstream vimanam commands
 

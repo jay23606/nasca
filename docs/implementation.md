@@ -804,7 +804,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Init workspace | `nasca init [REPO] [--repin]` | `nasca_init` | Initialize `.nasca/state.db`, pin repo root + git SHA; report drift and keep the old pin unless `--repin`/`repin: true` |
 | Discover | `nasca discover [REPO] [--include GLOB...] [--include-tests] [--schemas reachable\|all]` | `nasca_discover` (`include`, `include_tests`, `schemas`) | Run adapters, enqueue Phase 1.5 schemas + Phase 2 routes + route exclusions; schemas reachable by default (unreachable parked as excluded `unreachable_schema`; `all` restores every schema); test code excluded by default with `exclusions_by_reason.test_code` |
 | Refresh | `nasca refresh [--since REF] [--include GLOB...] [--include-tests] [--schemas reachable\|all] [--dry-run] [--repin]` | `nasca_refresh` (`since`, `include`, `include_tests`, `schemas`, `dry_run`, `repin`) | Reconcile after source changes (issue #105): diff `since` (default: pin) against the working tree, re-discover, retire removed routes/schemas as excluded `removed_since`, enqueue new work, re-verify affected fragments (including rows affected only through a declared dependency file, issue #103; relocate or requeue), fan changed schemas out to dependent routes, respect active leases, optionally re-pin; `dry_run` mutates nothing |
-| Change report | `nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]` | — | Evidence-aware contract diff between two committed revisions (issue #107): classify operations/parameters/schemas/responses as breaking, review, or non-breaking and join each change to the `evidence.json` element and `file:line` citation on both sides; `--spec` reads a committed contract (with sibling evidence), otherwise each revision is assembled in a throwaway worktree from the workspace; uses `vimanam diff` when configured and falls back to the built-in diff; Markdown by default, `ChangeReport` JSON with `--json` |
+| Change report | `nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]` | `nasca_changes` (`from`, `to`, `spec`, `limit`, `offset`) | Evidence-aware contract diff between two committed revisions (issue #107): classify operations/parameters/schemas/responses as breaking, review, or non-breaking and join each change to the `evidence.json` element and `file:line` citation on both sides; `--spec` reads a committed contract (with sibling evidence), otherwise each revision is assembled in a throwaway worktree from the workspace; uses `vimanam diff` when configured and falls back to the built-in diff; Markdown by default, `ChangeReport` JSON with `--json`; over MCP `from` defaults to the workspace pin and the `changes` list is paged by `offset` and bounded by `limit` |
 | Claim batch | `nasca next [--kind schema\|route\|requeue] [--batch N] [--lease-secs N]` | `nasca_next` (`kind`, `batch`, `lease_secs`) | Lease next batch with source spans, `$ref` schema index, and `lease_ttl_secs`/`lease_expires_at`; `--lease-secs`/`lease_secs` bounded to `1..=86400` (default 300) |
 | Register fallback | `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S [--handler-file F --handler-start-line N --handler-end-line N --handler-snippet S] [--transport http\|sse\|websocket\|static-fallback]` | `nasca_register_route` | Add missed/dynamic route (citation-gated) |
 | Submit fragment | `nasca submit <FILE\|-> --claim-id ID` | `nasca_submit` | Verify citations, store kept elements, log drops, refresh `claimed_at` with the task's lease, return counts + `task_status` + `lease_expires_at` (drops keep the task claimed for same-claim resubmit; clean submit marks it done) |
@@ -816,6 +816,7 @@ All CLI subcommands accept the global flags `--json` and `--repo PATH` (default 
 | Scorecard | `nasca report [--write-baseline [--policy PATH] [--baseline PATH]] [--sarif [PATH]] [--html [PATH]]` | `nasca_report` | Output route coverage, drop rate, evidence mix, dependency counts, hygiene, completeness & probe stats; `--write-baseline` records the policy baseline (issue #106); `--sarif` also writes every finding as SARIF 2.1.0 (issue #111); `--html` also writes one self-contained offline HTML evidence explorer (issue #116) |
 | Policy gate | `nasca policy check [--policy PATH] [--baseline PATH] [--sarif [PATH]]`, `nasca policy show [--policy PATH]`, `nasca policy baseline [--policy PATH] [--baseline PATH]` | — | Evaluate `[policy]` thresholds from `nasca.toml` (and the baseline) against the workspace; print stable violation reasons; exit `1` on violations (issue #106); `check --sarif` also writes the violations as SARIF 2.1.0 |
 | Explain provenance | `nasca explain <TARGET> [--kind KIND]` | `nasca_explain` (`target`, `kind`, `json`) | Explain one operation, schema, property, task, or drop from stored state: evidence grade + stored citation, declared dependencies with known/unknown status, source stage, probe runs, drops, findings, completeness, requeue chain |
+| Query workspace | — | `nasca_find_operation` (`query`, `method`, `path`, `pattern`, `handler`, `summary`, `tag`, `service`, `limit`, `offset`), `nasca_impact` (`target`, `line`, `limit`, `offset`), `nasca_unknowns` (`capability`, `subject`, `limit`, `offset`), `nasca_changes` (`from`, `to`, `spec`, `limit`, `offset`), `nasca_evidence` (`target`, `kind`, `limit`, `offset`) | Read-only agent queries over stored state (issue #130), paged by `offset` and bounded by `limit`: search operations, find dependents of a pointer/task/schema/route/file, list what is still unknown/parked/unresolved, diff two committed revisions, and read evidence/drops/findings for one target |
 | Run bundled demo | `nasca demo [--keep]` | — | Offline end-to-end tutorial over an embedded axum fixture in a temporary workspace: real init/discover/next/submit/assemble/report/verify/explain with prerecorded typed drafts, two deliberately invalid drafts rejected with exact `DropReason`s, one loopback probe reaching `observed:N`, and a stale-citation report of the tasks assemble would requeue after a source edit; deterministic staged narration (`--json` for the structured report), workspace removed unless `--keep` |
 | Diagnose readiness | `nasca doctor [--vimanam PATH]` | — | Read-only checklist of git state, workspace schema/meta/pin/tasks, detected and unsupported adapters, Vimanam availability, probe plan + auth env names, assembled-output hashes, and the MCP config snippet; exits `1` only on hard failures |
 | MCP server | `nasca mcp [--repo PATH] [--allow-remote-probes] [--vimanam-bin PATH]` | *(server entrypoint)* | Serve tools and the `nasca_spec_repo` MCP prompt over `rmcp` stdio |
@@ -930,8 +931,10 @@ template equals the emitted path (or a non-root suffix for mounted routers).
   full discovered count. CLI human output prints a `schemas: discovered=...
   reachable=... parked=... (mode ...)` line plus any unknown-seed warning.
 - **Wired tools:** All nine tools from issue #58 are advertised, plus
-  `nasca_renew` (issue #87), `nasca_explain` (issue #109), and `nasca_refresh`
-  (issue #105), for twelve advertised tools including `nasca_next`
+  `nasca_renew` (issue #87), `nasca_explain` (issue #109),
+  `nasca_refresh` (issue #105), and the five query tools of issue #130
+  (`nasca_find_operation`, `nasca_impact`, `nasca_unknowns`, `nasca_changes`,
+  `nasca_evidence`), for seventeen advertised tools including `nasca_next`
   (`kind`, `batch`, `lease_secs`), `nasca_submit` (refreshes `claimed_at` and
   returns `lease_expires_at`), and `nasca_renew` (`claim_id`, optional
   `lease_secs`; returns `RenewResult` or `claim_not_active`). `nasca_probe` is
@@ -1131,6 +1134,63 @@ never re-read: a citation's snippet is quoted from the stored citation.
   the same structured payload (or the human text with `json: false`). Explain is
   read-only: it never claims, submits, verifies, or writes.
 
+### MCP query tools (issue #130)
+
+`src/query.rs` adds five read-only agent queries over the same stored state.
+They open the existing workspace like every other tool and never
+claim/submit/verify or mutate it; the four workspace queries never read source
+files (`nasca_changes` reads committed git revisions instead). They are exposed
+over MCP, and `nasca_changes` mirrors the CLI `nasca changes` (the other four
+have no CLI subcommand). Every list section is bounded by `limit` (defaults
+20/20/50/50/20, hard cap 200; `0` is `invalid_arguments`, larger values are
+clamped), pages with `offset` where the tool exposes it, and reports total
+counts plus a `truncated` flag.
+
+- **`nasca_find_operation`** (`query`, `method`, `path`, `pattern`, `handler`,
+  `summary`, `tag`, `service`, `limit`, `offset`): searches stored route tasks
+  and verified route fragments. Filters are ANDed; `pattern` is a glob on the
+  path, the rest are case-insensitive substrings. `service` is the first path
+  segment and `tag` is the stored framework view name when known, else the
+  nearest static resource segment. Each `OperationMatch` carries task id,
+  method, path, status, transport, discovery source, derived service/tag,
+  summary/description, handler, canonical spec pointer, referenced schema
+  names, and an evidence summary (kept/dropped, grades by family, attributed
+  probe runs, verification against the pin).
+- **`nasca_impact`** (`target`, `line`, `limit`, `offset`): resolves a pointer,
+  task id, schema name, route key, or repo-relative file (`file:LINE`
+  accepted) by trying every interpretation against stored rows and unioning
+  matches. Pointer targets match stored fragment-element, kept-element, and
+  drop pointers, not only citations, and mark the owning task. The
+  `ImpactResult` reports matched tasks; dependent routes with their match
+  reasons (`target`, `schema X`, `handler seed X`, `dependency K`, `cites
+  target`), kept counts, and attributed probe runs; declared dependency edges
+  (#103, including every dependency owned by a pointer-matched element);
+  stored fragment/handler/kept/drop citations matching the file/line/pointer;
+  requeues affecting the target; and still-unknown completeness rows.
+  `counts`/`truncated` bound each section and `offset` pages every section.
+- **`nasca_unknowns`** (`capability`, `subject`, `limit`, `offset`): pages the
+  completeness rows classified `unknown` (grouped by capability with per-reason
+  counts), and lists parked/excluded schema tasks, unresolved route exclusions
+  (`mounted_router_unresolved` and other unresolved reasons), and route tasks
+  whose handler schema seeds could not be analyzed (`schema_seed_unknown`).
+  The overall `CompletenessTally` is included; `absent` is never mixed into
+  `unknown`.
+- **`nasca_changes`** (`from`, `to`, `spec`, `limit`, `offset`): wraps
+  `crate::changes::run` (#107) and returns `ChangesQueryResult` - the full
+  `ChangeReport` with `changes` paged to `[offset, offset + limit)`, plus
+  `total_changes`, `offset`, `returned_changes`, and `truncated` (the summary
+  always counts the full report). `from` defaults to the workspace pin and `to`
+  to `HEAD`; `spec` is confined to the configured root. Without `spec`, each
+  revision is assembled in a throwaway worktree under `.scratch/` from a
+  read-only workspace backup; the workspace itself is only read, never
+  mutated. With `spec`, nothing is written to the repository.
+- **`nasca_evidence`** (`target`, `kind`, `limit`, `offset`): reuses the
+  `explain` derivation and returns `EvidenceResult` - the owning task summary,
+  kept evidence entries (grade, stored citation, stage, declared dependencies,
+  observed runs), drops, findings, the matching completeness row, and notes,
+  with `total_*`/`truncated` and per-section `offset` paging. An unmatched
+  target is `resolved: false`, not an error.
+
 ### Policy gates and baselines (issue #106)
 
 `nasca policy check [--policy PATH] [--baseline PATH]`, `nasca policy show
@@ -1221,8 +1281,9 @@ allow_regressions_vs_baseline = false
 ### Evidence-aware change report (issue #107)
 
 `nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]`
-(CLI-only, no MCP tool) reports the contract difference between two committed
-revisions, joined to the evidence recorded for each element:
+(CLI; also MCP `nasca_changes`, which defaults `from` to the workspace pin and
+bounds the returned `changes` list) reports the contract difference between two
+committed revisions, joined to the evidence recorded for each element:
 
 - **Revisions.** `--from` is required, `--to` defaults to `HEAD`; both accept
   any commit/branch/tag/remote ref and resolve to a commit through the same

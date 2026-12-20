@@ -478,7 +478,8 @@ This generic shape maps into `nexus claude`, `nexus codex`, and
 `nexus opencode`. Tools: `nasca_init`, `nasca_discover`, `nasca_refresh`,
 `nasca_next`, `nasca_register_route`, `nasca_submit`, `nasca_renew`,
 `nasca_assemble`, `nasca_check`, `nasca_probe`, `nasca_report`,
-`nasca_explain`. Built-in prompt: `nasca_spec_repo`
+`nasca_explain`, `nasca_find_operation`, `nasca_impact`, `nasca_unknowns`,
+`nasca_changes`, `nasca_evidence`. Built-in prompt: `nasca_spec_repo`
 (optional arguments `include` globs and `max_tasks`). The thin skill wrapper
 lives at
 [`skills/nasca/SKILL.md`](skills/nasca/SKILL.md).

@@ -329,6 +329,38 @@ structural change to the evidence element on both sides.
 - **Rename detection is structural.** A schema or property renamed *and*
   reshaped is reported as removed plus added, not as one rename.
 
+## Workspace queries: what the MCP query tools establish
+
+The issue #130 tools (`nasca_find_operation`, `nasca_impact`,
+`nasca_unknowns`, `nasca_evidence`, and `nasca_changes`) are read-only views
+over the same stored state (or, for `nasca_changes`, committed git revisions):
+
+**What they establish:**
+
+| Fact | How |
+| --- | --- |
+| The answer comes from stored state | Tasks and payloads, verified drafts and kept evidence, drops, probe runs, and the derived completeness report; source files are never read by the four workspace tools. |
+| Dependents are the recorded ones | `nasca_impact` follows stored `$ref` targets, handler schema seeds, declared dependencies (#103), stored citations, and requeue payloads; it never re-derives from source. |
+| Unknown is not absent | `nasca_unknowns` lists only completeness rows classified `unknown`, plus parked schemas, unresolved exclusions, and seed-unknown routes; `absent` stays separate. |
+| Output is bounded | Every list is truncated to `limit` (max 200) and reports total/returned/`truncated`, so an omitted item is visible as a count, not silently missing. |
+| Evidence is the stored evidence | `nasca_evidence` reuses `nasca explain`; grades, citations, stages, and probe-run attribution are quoted from stored rows. |
+
+**What they do not establish:**
+
+- **That a dependent set is complete.** A code dependency the adapter never
+  recorded is invisible, exactly like re-verification (#103): macro expansion,
+  container `rename_all`, mount prefixes in other files.
+- **That a kept claim is correct.** A grade says the citation verified; it does
+  not prove the drafted meaning. `observed:N` is a runtime fact about the
+  probed steps only.
+- **That an empty result means no dependency.** `resolved: false` and unknown
+  completeness rows mean stored state cannot decide; they are not a negative
+  proof.
+- **That the change report is a compatibility proof.** `breaking`/`review`/
+  `non-breaking` are structural heuristics, and assembly-mode history can be
+  incomplete when old fragments no longer verify (see
+  [Contract change reports](#contract-change-reports-what-nasca-changes-establishes)).
+
 ## Formal models: what Lean proves
 
 The Lean 4 development under [`formal/`](../formal/README.md) models the pure

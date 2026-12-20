@@ -504,7 +504,11 @@ runtime errors (`invalid_git_ref`, `invalid_spec_path`, `workspace_missing`,
 `assembly_error`, `yaml_error`, `evidence_error`, `git_error`, `io_error`,
 `json_error`), `2` for clap usage errors.
 
-`changes` is CLI-only; there is no MCP tool for it.
+`changes` is also exposed over MCP as `nasca_changes` (read-only query; see
+[MCP server](#mcp-server)): `from` defaults to the workspace pin, `to` to
+`HEAD`, `spec` is confined to the configured root, and the returned `changes`
+list is paged by `offset` and bounded by `limit` while the summary still counts
+the full report.
 
 ### `nasca next [--kind schema|route|requeue] [--batch N] [--lease-secs N]`
 
@@ -2451,7 +2455,8 @@ the guided workflow. Every tool exposes an object `inputSchema`.
 - **Other tools open an existing workspace only.** `nasca_discover`,
   `nasca_refresh`, `nasca_next`, `nasca_register_route`, `nasca_submit`,
   `nasca_renew`, `nasca_assemble`, `nasca_check`, `nasca_probe`,
-  `nasca_report`, and `nasca_explain` call
+  `nasca_report`, `nasca_explain`, `nasca_find_operation`, `nasca_impact`,
+  `nasca_unknowns`, `nasca_changes`, and `nasca_evidence` call
   `App::open` against the existing `.nasca/state.db`. When the workspace is
   missing, they return a structured `workspace_not_initialized` tool error
   telling the caller to run `nasca_init`; they do not auto-initialize.
@@ -2497,15 +2502,22 @@ errors.
 
 ### Tools
 
-All twelve tools are wired to the real application service layer, including
+All seventeen tools are wired to the real application service layer, including
 `nasca_check` (which runs the real `vimanam surface` hygiene check and
 degrades cleanly for a missing or incompatible binary), `nasca_probe`
 (which executes the configured probe plan or generates one with
 `plan_from_spec: true`), `nasca_renew` (which refreshes
 active claim leases), `nasca_refresh` (which reconciles the workspace after
-source changes), and `nasca_explain` (which reads stored provenance for
-one target without re-reading source). Each tool's success payload is the same
-payload as the corresponding CLI `--json` result.
+source changes), `nasca_explain` (which reads stored provenance for
+one target without re-reading source), and the read-only query tools
+`nasca_find_operation`, `nasca_impact`, `nasca_unknowns`, `nasca_changes`, and
+`nasca_evidence` (issue #130; they never mutate the workspace and bound every
+list section). Tools with a CLI equivalent return the same payload as that
+CLI `--json` result; `nasca_find_operation`, `nasca_impact`, `nasca_unknowns`,
+and `nasca_evidence` have no CLI counterpart and return the typed payloads
+documented below, and `nasca_changes` returns the CLI `ChangeReport` wrapped
+with paging fields (`total_changes`, `offset`, `returned_changes`,
+`truncated`).
 
 | Tool | Arguments (all optional unless marked) | Success payload | Notes |
 |---|---|---|---|
@@ -2521,6 +2533,65 @@ payload as the corresponding CLI `--json` result.
 | `nasca_probe` | `config` string default `nasca.probe.toml`, `allow_remote` boolean, `confirm_remote` boolean, `check_unauthenticated` boolean, `timeout_secs` integer at least `1`; or `plan_from_spec` boolean, `out` string (relative, confined to the configured root), `force` boolean | `ProbeAppResult`, or `ProbePlanResult` with `plan_from_spec: true` | Default config resolves against the configured repository root; empty `config` or zero `timeout_secs` returns `invalid_arguments`. `allow_remote` and `confirm_remote` only take effect when the server was started with `nasca mcp --allow-remote-probes`; without it, a call that sets either returns `remote_not_permitted` before any network activity. With it, both are still required to permit a remote base URL. A remote plan without both arguments is refused with `probe_error`; missing auth env is `probe_run_error`. `plan_from_spec: true` generates `nasca.probe.toml` (or confined `out`) from the assembled spec, never overwrites without `force` (`output_exists`), and cannot be combined with non-default `config`, `allow_remote`, `confirm_remote`, `check_unauthenticated`, or `timeout_secs`; `out`/`force` are only valid with `plan_from_spec` (`invalid_arguments`). |
 | `nasca_report` | none | `Report` | Reads the deterministic scorecard from the workspace store. |
 | `nasca_explain` | Required: `target` string. Optional: `kind` element-kind string, `json` boolean default `true` | `Explanation` | Explains one operation, schema, property, task, or drop from stored state: evidence grades with stored citations and source stages, attributed probe runs, drops with exact reasons, persisted hygiene/semantic/type findings, the matching completeness row, requeue chain, and notes. `target` accepts a canonical JSON Pointer, route key, schema name/property, or task id. An invalid `kind` returns `invalid_arguments`; an unmatched target returns `resolved: false` with suggestions (not an error). `json: false` returns the human-readable labelled lines as text content. |
+| `nasca_find_operation` | `query`, `method`, `path`, `pattern`, `handler`, `summary`, `tag`, `service` strings; `limit` integer default `20` (`1..=200`, above clamped); `offset` integer default `0` | `OperationSearchResult` | Searches stored route tasks and verified route fragments (read-only). Filters are ANDed; `pattern` is a glob on the path, the rest are case-insensitive substrings. `tag` is the stored view name else the nearest static resource segment; `service` is the first path segment. Each match carries task id, method, path, status, transport, discovery source, summary/description, handler, canonical spec pointer, referenced schema names, and an evidence summary (kept/dropped, grades by family, attributed probe runs, verification). `total`/`returned`/`offset`/`truncated` report the bound. |
+| `nasca_impact` | Required: `target` string. Optional: `line` integer at least `1`, `limit` integer default `20` (`1..=200`), `offset` integer default `0` | `ImpactResult` | Finds dependents of a pointer, task id, schema name, route key, or repo-relative file (`file:LINE` accepted). Matched tasks; dependent routes with reasons (`target`, `schema X`, `handler seed X`, `dependency K`, `cites target`), kept counts, and attributed probe runs; declared dependency edges (#103); fragment/handler/kept/drop citations matching the file/line/pointer; affecting requeues; and still-unknown completeness rows. Each section is paged by `offset` and bounded by `limit`; `counts` and `truncated` report the totals. `resolved: false` means nothing stored matched. |
+| `nasca_unknowns` | `capability` string, `subject` string, `limit` integer default `50` (`1..=200`), `offset` integer default `0` | `UnknownsResult` | Lists completeness rows classified `unknown`, grouped by capability with per-reason counts and paged by `limit`/`offset`, plus parked (excluded) schema tasks, unresolved route exclusions/mounts, and route tasks whose handler schema seeds could not be analyzed. Returns the overall completeness tally and total/returned counts per section. `absent` (positively not there) is never mixed into `unknown`. |
+| `nasca_changes` | `from` string (default: workspace pin), `to` string (default `HEAD`), `spec` string (relative, confined to the configured root), `limit` integer default `50` (`1..=200`), `offset` integer default `0` | `ChangesQueryResult` (`ChangeReport` plus `total_changes`, `offset`, `returned_changes`, `truncated`) | Evidence-aware contract diff between two committed revisions (#107), read-only for the workspace (it is opened, read, and never mutated). Only committed revisions are compared (a dirty tree is warned about, never read). With `spec`, both sides are read from git (spec + sibling `evidence.json`); without it, each revision is assembled in a throwaway worktree from a read-only workspace backup. `vimanam diff` is used when available, else the built-in diff. `changes` is paged by `offset` and truncated to `limit`, while `summary` counts the full report. Errors reuse the CLI codes (`invalid_git_ref`, `invalid_spec_path`, `workspace_missing`, `assembly_error`, `yaml_error`, `evidence_error`, `git_error`, `io_error`, `json_error`). |
+| `nasca_evidence` | Required: `target` string. Optional: `kind` element-kind string, `limit` integer default `20` (`1..=200`), `offset` integer default `0` | `EvidenceResult` | Reuses the `nasca_explain` internals (stored data only, no source reads) and returns the owning task summary, kept evidence entries with grade, stored citation, source stage, declared dependencies, and observed runs, plus drops with exact reasons, semantic/type findings, the matching completeness row, and notes. Sections are paged by `offset`, `total_evidence`/`total_drops`/`total_findings` report the full counts, and `truncated` flags a partial page; an unmatched target returns `resolved: false` with suggestions instead of an error. |
+
+### Example agent session: which endpoints break when `User` changes?
+
+Target question: *"I'm changing the `User` struct. Which public endpoints
+could break, and which of those have been exercised at runtime?"* The agent
+asks the workspace, in order:
+
+1. `nasca_impact` with `{"target":"User"}`. The result names the matched
+   `schema:User` task, every route that depends on it with a reason
+   (`schema User` for a `$ref`, `handler seed User`, `dependency schema_ref`,
+   or `cites target` for a file), each route's kept element count, and
+   `observed_runs` - probe runs whose steps exercised that route. Declared
+   dependency edges (#103) and still-unknown completeness rows for the schema
+   come back in the same answer.
+2. `nasca_find_operation` with `{"path":"/users"}` to see every stored
+   operation under that prefix, including ones with no verified fragment yet
+   (`status: "pending"`), with each operation's spec pointer and evidence
+   summary.
+3. `nasca_evidence` with `{"target":"GET /users/{id}"}` for one operation: the
+   kept entries list each pointer's grade (`static`, `cited`, `observed:2`),
+   stored citation, stage (`adapter`, `draft`, `probe`), and the probe runs
+   that observed it, alongside drops and findings.
+4. `nasca_unknowns` with `{"subject":"schema:User"}` to report what is still
+   unreviewed for the schema (for example a field with no metadata or a route
+   exclusion that leaves reachability open).
+5. `nasca_changes` with `{"from":"origin/main","spec":"openapi.yaml"}` to
+   classify the contract diff since the last release and see which changes
+   are breaking and which operations they affect.
+
+An abbreviated `nasca_impact` payload:
+
+```json
+{
+  "target": "User",
+  "resolved": true,
+  "matched_tasks": [{ "task_id": "schema:User", "kind": "schema", "status": "done", "target_key": "User" }],
+  "dependent_routes": [
+    {
+      "task_id": "route:GET /users/{id}",
+      "operation": "GET /users/{id}",
+      "status": "done",
+      "reasons": ["schema User", "dependency schema_ref"],
+      "kept": 12,
+      "observed_runs": 1
+    }
+  ],
+  "counts": { "matched_tasks": 1, "dependent_routes": 1, "dependency_edges": 3, "citing_fragments": 8, "requeues": 0, "completeness_unknowns": 2 },
+  "truncated": false
+}
+```
+
+`observed_runs` answers the runtime half of the question: a route with `0`
+has never been exercised by a stored probe run, so its `User`-dependent
+behaviour is supported by citations only.
 
 ### Prompt `nasca_spec_repo`
 
@@ -2530,7 +2601,9 @@ built-in prompt, `nasca_spec_repo`, whose description walks an agent from
 `DraftFragment` JSON from `source_spans`, `nasca_submit` and drop-retry loops
 (plus `nasca_renew` for long drafts), fallback `nasca_register_route`,
 `nasca_refresh` after source changes, `nasca_assemble`, `nasca_report`, and
-optional `nasca_check` and `nasca_probe`.
+optional `nasca_check` and `nasca_probe`, with the read-only query tools
+(`nasca_find_operation`, `nasca_impact`, `nasca_unknowns`, `nasca_changes`,
+`nasca_evidence`) available for follow-up questions.
 
 **Arguments:** two optional string arguments, both `required: false`:
 
