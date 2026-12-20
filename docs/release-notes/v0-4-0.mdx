@@ -1,0 +1,121 @@
+---
+title: "Nasca 0.4.0"
+description: "FastAPI and Go discovery adapters, an agent cost benchmark, a comparison of API contract generation approaches, read-only MCP query tools, and the self-contained HTML evidence explorer."
+sidebar:
+  label: "0.4.0"
+  order: 0
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Nasca 0.4.0 widens what the deterministic core can see and what an agent can
+ask it. Two new discovery adapters read FastAPI and Go (net/http and chi)
+services, five read-only MCP query tools answer questions over stored
+workspace state, and `nasca report --html` writes a self-contained evidence
+explorer. Alongside them are an agent cost benchmark and a neutral comparison
+of contract generation approaches. As before, the binary makes no model
+calls: a coding agent drafts typed `DraftFragment` JSON over the CLI or MCP,
+and the Rust core verifies, drops, and emits.
+
+For the full list, see the [0.4.0 changelog entry](https://github.com/noemaforge/nasca/blob/main/CHANGELOG.md#040---2026-12-20).
+
+Install the current version from crates.io with `cargo install nasca --locked`;
+see [Installation](../installation.mdx) for source builds and prebuilt binary
+status.
+
+## FastAPI adapter
+
+<Badge text="New" variant="success" />
+
+The `fastapi` adapter (issue #117) discovers FastAPI and Starlette routes,
+including `APIRouter` prefixes and includes, and normalizes path, query,
+header, and cookie parameters. Pydantic and SQLModel classes are indexed and
+selected by reachability: schemas reached from a handler or its
+`response_model` are enqueued, unreachable ones are parked with a reason
+instead of disappearing. Test code is excluded. On the
+[FastAPI benchmark](../benchmarks/fastapi.mdx) it found 23 routes and 20
+schemas.
+
+## Go adapter
+
+<Badge text="New" variant="success" />
+
+The `go` adapter (issue #118) reads `net/http` and `chi` registrations,
+including `Route`, `Mount`, and `Group` patterns, `{name}` segments and `*`
+wildcards. Handler spans are resolved by a Go source lexer for citation, and
+middleware-only registrations and test files are excluded. The
+[Go benchmark](../benchmarks/go.mdx) runs it against `go-chi/chi`: 49 route
+tasks, 32 schemas, 258 kept elements.
+
+## MCP query tools
+
+<Badge text="New" variant="success" />
+
+Five read-only tools (issue #130) let an agent interrogate a workspace without
+re-running the pipeline:
+
+- `nasca_find_operation` - which endpoint handles a behaviour, filtered by
+  free text, method, path, glob pattern, handler, summary, tag, or service.
+- `nasca_impact` - what depends on a pointer, task, schema, route, or file,
+  including requeues and counts.
+- `nasca_unknowns` - what is still unknown: parked schemas, unresolved mounts,
+  seed-unknown routes, and grouped unknowns.
+- `nasca_evidence` - grades, stored citations, stages, probe runs, drops, and
+  findings for one target.
+- `nasca_changes` - contract changes between two committed git revisions,
+  optionally with a committed spec and evidence at both sides.
+
+Every result is bounded and paged (`limit`, max 200, plus `offset`), with
+`total`/`returned`/`truncated` fields, and none of the tools mutates the
+workspace.
+
+## HTML evidence explorer
+
+<Badge text="New" variant="success" />
+
+`nasca report --html [PATH]` (issue #116) writes one offline HTML file
+(default `nasca-report.html`, `-` for stdout) with all CSS and JavaScript
+inlined and the data embedded as escaped JSON - no external assets, fonts, or
+network requests. It shows the scorecard summary, coverage and evidence mix,
+dependencies, an endpoint tree, and a filterable/sortable evidence table with
+per-element detail panels (citations and snippets, drops, findings, requeue
+chain, completeness row, probe runs, `$ref` navigation). Output is
+deterministic for the same workspace and every workspace string is escaped.
+
+## Benchmarks and comparisons
+
+<Badge text="New" variant="success" />
+
+- The [agent cost benchmark](../benchmarks/agent-cost.mdx) (issue #120)
+  measures what an extraction loop costs: claim-payload bytes and
+  approximated tokens, output tokens per kept element, submissions and
+  resubmissions, retry overhead, round-trips, and requeues over three public
+  repositories.
+- [Comparing API contract generation approaches](../contract-generation-approaches.mdx)
+  (issue #127) puts framework-native generation, annotation-first codegen,
+  static extraction, traffic capture, unverified agent drafting, and Nasca's
+  citation-gated hybrid side by side: what each needs, what it can guarantee,
+  where it fails first, and when to choose it. It is documented-capabilities
+  only, with sources linked, and it names the cases where Nasca is the wrong
+  tool.
+
+## Known limits
+
+- The benchmark pages use scripted, minimal drafters rather than a model:
+  route fragments carry path parameters only (no query/header parameters), one
+  response per operation, and no inline response properties, so their
+  `status-code-mismatch` findings are that minimality, not adapter errors.
+- FastAPI schema reachability seeds `response_model`, but a response only
+  references a model when the return line names it.
+- Go reachable-only schema selection falls back to every schema when routes
+  have unknown handler seeds (for example handlers built from external
+  packages), and path parameters that appear only in the route template
+  string cannot be cited and are requeued as `missing-path-parameter`.
+- Agent cost token counts are approximations (`tokens = ceil(bytes / 4)`); no
+  model ran.
+- The MCP query tools read stored state only: they cannot re-derive evidence
+  that was never persisted, and `nasca_changes` compares committed revisions,
+  never a dirty tree.
+- The HTML explorer embeds every snippet and the workspace path in one file,
+  so treat the output as source-revealing; `--html -` cannot be combined with
+  a report that also has to be written to disk.

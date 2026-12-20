@@ -9,7 +9,7 @@ Build-ready specification for **`github.com/noemaforge/nasca`** (crate/binary `n
 ## 1. Overview & Design Principles
 
 - **Goal:** Point Nasca at a codebase with no API spec and produce an **OpenAPI 3.1.0** document (`openapi.yaml`) where every operation, parameter, header, schema field, status code, and auth requirement cites the `file:line` it came from — and optional live probing upgrades fields from `cited` to `observed`.
-- **Repo & crate:** `noemaforge/nasca` (crate/binary `nasca`; 0.3.0 published to crates.io).
+- **Repo & crate:** `noemaforge/nasca` (crate/binary `nasca`; 0.4.0 published to crates.io).
 - **Build method:** agentic Implementation/Review/Remediation loops from OpenCode (Nexus Auto opening phase, then OpenCode Go models; see `docs/submission.md`).
 - **Zero LLM calls in the binary:** `nasca` contains no model client and requires no API key. Reading handlers and drafting descriptions runs in the user's coding agent (`nexus claude`, `nexus codex`, `nexus opencode`) over **MCP** or **CLI**.
 - **Output format:** Clean **OpenAPI 3.1.0** (`openapi.yaml`) + JSON Pointer–indexed **`evidence.json`** sidecar by default (`--inline-evidence` adds `x-evidence` extensions on request).

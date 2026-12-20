@@ -20,9 +20,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: noemaforge/nasca@v0.3.0
+      - uses: noemaforge/nasca@v0.4.0
         with:
-          version: v0.3.0
+          version: v0.4.0
           command: verify
           spec: openapi.yaml
           evidence: evidence.json

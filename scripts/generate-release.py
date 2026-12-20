@@ -16,6 +16,7 @@ so `--check` never edits the worktree.
 
 import argparse
 import difflib
+import os
 import shutil
 import subprocess
 import tempfile
@@ -56,7 +57,15 @@ def generate():
         config.write_text(
             config.read_text().replace('allow-dirty = ["ci"]', "allow-dirty = []")
         )
-        subprocess.run(["dist", "generate", "--mode", "ci"], cwd=snapshot, check=True)
+        # The snapshot has no .git of its own. If TMPDIR is inside this
+        # repository, git would otherwise discover the real repository above
+        # it and dist could rewrite the worktree instead of the snapshot.
+        # A ceiling at the snapshot's parent stops discovery there (git never
+        # searches the ceiling directory itself).
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(snapshot.parent)}
+        subprocess.run(
+            ["dist", "generate", "--mode", "ci"], cwd=snapshot, check=True, env=env
+        )
         workflow = (snapshot / WORKFLOW).read_text()
     anchor = "      - name: Install dist\n"
     if workflow.count(anchor) != 2:

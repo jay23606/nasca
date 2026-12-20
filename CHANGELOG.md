@@ -7,7 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
 ### Added
+
+- FastAPI discovery adapter (issue #117): a `fastapi` adapter that discovers
+  FastAPI/Starlette routes and `APIRouter` includes, normalizes path, query,
+  header, and cookie parameters, and indexes Pydantic/SQLModel schemas so
+  `response_model` and handler annotations become reachable schema tasks.
+  Models are parked instead of enqueued when they are unreachable, and test
+  code is excluded.
+
+- Go discovery adapter (issue #118): a `go` adapter for `net/http` and `chi`
+  routers that reads route registrations and `Route`/`Mount`/`Group` patterns
+  (including `{name}` and `*` wildcards), resolves handler spans through Go
+  source lexing, and excludes middleware-only and test registrations.
+
+- Agent cost benchmark (issue #120): `scripts/bench/agent-cost.mjs` measures
+  what an extraction loop costs per task - claim-payload bytes and
+  approximated tokens, output tokens per kept element, submissions and
+  resubmissions, retry overhead, round-trips, and requeues - over three public
+  repositories. The JSON transcripts are checked in under
+  `scripts/bench/data/`, and the generated report page is
+  `docs/benchmarks/agent-cost.mdx`.
+
+- Comparing API contract generation approaches (issue #127): a new
+  `docs/contract-generation-approaches.mdx` page compares framework-native
+  generation, annotation-first codegen, static source extraction, traffic
+  capture, unverified agent drafting, and Nasca's citation-gated hybrid -
+  what each needs, what it can guarantee, where it fails first, and when to
+  choose it. The comparison is documented-capabilities only, with sources
+  linked, and includes the cases where Nasca is the wrong tool.
+
+- MCP query tools (issue #130): five read-only tools answer questions over
+  stored workspace state - `nasca_find_operation` (which endpoint handles a
+  behaviour, by method/path/pattern/handler/summary/tag/service),
+  `nasca_impact` (what depends on a pointer, task, schema, route, or file),
+  `nasca_unknowns` (still unknown, parked, mounted-unresolved, or
+  seed-unknown work), `nasca_evidence` (grades, citations, stages, probe
+  runs, drops, and findings for one target), and `nasca_changes` (contract
+  changes between two committed revisions). Results are bounded and paged
+  (`limit` max 200, `offset`), and the tools never mutate the workspace.
 
 - Self-contained HTML evidence explorer (issue #116): `nasca report --html
   [PATH]` writes one offline HTML file (default `nasca-report.html`, `-` for
@@ -336,7 +376,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CLI and MCP reference, evidence and citations, adapters, probing, benchmarks,
   and the Lean proofs.
 
-[Unreleased]: https://github.com/noemaforge/nasca/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/noemaforge/nasca/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/noemaforge/nasca/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/noemaforge/nasca/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/noemaforge/nasca/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/noemaforge/nasca/releases/tag/v0.1.1

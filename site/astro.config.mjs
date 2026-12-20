@@ -162,6 +162,7 @@ export default defineConfig({
             { label: 'Go benchmark', slug: 'benchmarks/go' },
             { label: 'Accuracy benchmark', slug: 'benchmarks/accuracy' },
             { label: 'Adversarial draft scorecard', slug: 'benchmarks/bad-drafts' },
+            { label: 'Agent Cost benchmark', slug: 'benchmarks/agent-cost' },
           ],
         },
       ],

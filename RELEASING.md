@@ -57,12 +57,12 @@ anything.
 
 ```bash
 git add -A
-git commit -m "release: v0.3.0"
+git commit -m "release: v0.4.0"
 git push origin main
 # Wait until CI is green on that exact commit: the release plan job refuses
 # to run otherwise and only polls for ten minutes.
-git tag -a v0.3.0 -m "nasca 0.3.0"
-git push origin v0.3.0
+git tag -a v0.4.0 -m "nasca 0.4.0"
+git push origin v0.4.0
 ```
 
 Pushing the tag is the release trigger: `.github/workflows/release.yml` runs
