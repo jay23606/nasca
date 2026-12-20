@@ -30,7 +30,9 @@ node scripts/bench/generate-benchmark-index.mjs
 | [FastAPI](./fastapi.mdx) | `fastapi/full-stack-fastapi-template` @ `1924503` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `ca0ba69`) | 0 / 159 dropped (0.00%) | 73.30% | 23/23 route tasks covered · 0/159 elements dropped (0.00%) |
 | [Go](./go.mdx) | `go-chi/chi` @ `3a33ba5` | 2026-12-20 | nasca 0.4.0 working tree (based on @ `36aeb3a`) | 0 / 258 dropped (0.00%) | 43.15% | 42/50 route tasks covered · 0/258 elements dropped (0.00%) |
 | [Keystone](./keystone.mdx) | `keystone` @ `e3d3052` | 2026-12-20 | nasca 0.4.0 working tree (based on @ `36aeb3a`) | 1 / 200 dropped (0.50%) | 54.34% | 27/27 route tasks covered · 1/200 elements dropped (0.50%) |
+| [reddit-mod](./reddit-mod.mdx) | `reddit-mod` @ `601eb1a` | 2026-12-20 | nasca 0.4.0 working tree (based on @ `f6587aa`) | 0 / 151 dropped (0.00%) | 52.46% | 16/16 route tasks covered · 0/151 elements dropped (0.00%) |
 | [Poocha](./poocha.mdx) | `poocha` @ `49985ee` | 2026-12-20 | nasca 0.4.0 working tree (based on @ `36aeb3a`) | 1 / 307 dropped (0.33%) | 77.25% | 28/28 route tasks covered · 1/307 elements dropped (0.33%) |
+| [fal-ai](./fal-ai.mdx) | `fal-ai` @ `0b82585` | 2026-12-20 | nasca 0.4.0 working tree (based on @ `f6587aa`) | 0 / 57 dropped (0.00%) | 66.67% | 10/10 route tasks covered · 0/57 elements dropped (0.00%) |
 | [Accuracy](./accuracy.mdx) | `nasca (in-repo fixtures)` | 2026-12-18 | nasca 0.1.1 working tree (commit not recorded) | 0 / 96 dropped (0.00%) | 68.25% | Mean F1 0.973 (operations 1.000, schemas 0.909, security 0.750) |
 | [Adversarial drafts](./bad-drafts.mdx) | `nasca (in-repo fixtures)` | not recorded | not recorded | not recorded | not measured | 23/26 bad drafts caught, 3 known misses, 5/5 valid kept |
 | [Agent Cost](./agent-cost.mdx) | `3 repositories` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `536ec23`) | 6 / 486 dropped (1.23%) | not measured | 74/81 route tasks covered · 6/486 elements dropped (1.23%) |
@@ -45,7 +47,9 @@ node scripts/bench/generate-benchmark-index.mjs
 | FastAPI | `fastapi/full-stack-fastapi-template` at commit `19245037d83a87900fa78a23940a315cc98c8cc4` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `ca0ba69`) | not used | [Read](./fastapi.mdx) |
 | Go | `go-chi/chi` at tag `v5.5.0`, commit `3a33ba578e0dd93444e0ff386cc26e665d92e31e` | 2026-12-20 | nasca 0.4.0 working tree (based on @ `36aeb3a`) | not used | [Read](./go.mdx) |
 | Keystone | `keystone` at commit `e3d305287339875b99fdb49205fbc91579e3d48c` (Rust/axum; bench copy at `/home/nryn/work/nasca/.scratch/keystone-run`) | 2026-12-20 | nasca 0.4.0 working tree (based on @ `36aeb3a`) | vimanam 2.7.1 | [Read](./keystone.mdx) |
+| reddit-mod | `reddit-mod` at commit `601eb1abd9f7bfd283b83bc82c42369588642fa5` (Rust/axum; bench copy at `/home/nryn/work/nasca/.scratch/timed-runs/reddit-mod-20261220T064429Z/repo`) | 2026-12-20 | nasca 0.4.0 working tree (based on @ `f6587aa`) | vimanam 2.7.1 | [Read](./reddit-mod.mdx) |
 | Poocha | `poocha` at commit `49985eec181d0a352267919d3bc51307591fe21b` (source working tree; see Method) | 2026-12-20 | nasca 0.4.0 working tree (based on @ `36aeb3a`) | vimanam 2.7.1 | [Read](./poocha.mdx) |
+| fal-ai | `fal-ai` at commit `0b8258533462fce598c4212c6526eabd5fe233a1` (source working tree; see Method) | 2026-12-20 | nasca 0.4.0 working tree (based on @ `f6587aa`) | vimanam 2.7.1 | [Read](./fal-ai.mdx) |
 | Accuracy | `tests/fixtures/accuracy/<case>/` | 2026-12-18 | nasca 0.1.1 working tree (commit not recorded) | not used | [Read](./accuracy.mdx) |
 | Adversarial drafts | `tests/fixtures/bad-drafts/` | not recorded | not recorded | not used | [Read](./bad-drafts.mdx) |
 | Agent Cost | `fastapi/full-stack-fastapi-template` @ `19245037d83a87900fa78a23940a315cc98c8cc4`, `go-chi/chi` @ `3a33ba578e0dd93444e0ff386cc26e665d92e31e`, `janikdotzel/demo-shop-api` @ `657d83ba73e735e0abe7e417da1580fc66fd2e8f` | 2026-12-20 | nasca 0.3.0 working tree (based on @ `536ec23`) | not used | [Read](./agent-cost.mdx) |
@@ -112,7 +116,9 @@ denominator is `known + unknown`.
 | FastAPI | 2026-12-20 | 140 | 10 | 51 | 21 | 191 | 73.30% |
 | Go | 2026-12-20 | 145 | 0 | 191 | 68 | 336 | 43.15% |
 | Keystone | 2026-12-20 | 119 | 25 | 100 | 42 | 219 | 54.34% |
+| reddit-mod | 2026-12-20 | 64 | 0 | 58 | 19 | 122 | 52.46% |
 | Poocha | 2026-12-20 | 197 | 12 | 58 | 26 | 255 | 77.25% |
+| fal-ai | 2026-12-20 | 46 | 0 | 23 | 14 | 69 | 66.67% |
 | Accuracy | 2026-12-19 | 86 | 4 | 40 | 20 | 126 | 68.25% |
 | Adversarial drafts | not measured | — | — | — | — | — | — |
 | Agent Cost | not measured | — | — | — | — | — | — |
@@ -304,6 +310,33 @@ $NASCA --repo . probe --plan-from-spec --out nasca.probe.toml
 $NASCA --repo . check --vimanam /path/to/vimanam
 ```
 
+### reddit-mod
+
+The full recorded recipe:
+
+```sh
+# isolated copy pinned to the measured commit (the real repository is untouched)
+mkdir -p .scratch/timed-runs/reddit-mod-<ts>
+rsync -a --exclude .git --exclude target --exclude node_modules --exclude .nasca \
+  --exclude dist --exclude build /path/to/reddit-mod/ .scratch/timed-runs/reddit-mod-<ts>/repo/
+git -C /path/to/reddit-mod rev-parse HEAD   # 601eb1abd9f7bfd283b83bc82c42369588642fa5
+# build the 0.4.0 binary and run discovery
+cargo build --locked --bin nasca
+NASCA=/path/to/nasca/target/debug/nasca
+cd .scratch/timed-runs/reddit-mod-<ts>/repo
+$NASCA --repo . init --json
+$NASCA --repo . discover --json
+# claim schema/route tasks one at a time, draft fragments from source_spans, submit:
+# $NASCA --repo . next --kind schema --batch 1 --json
+# $NASCA --repo . submit fragment.json --claim-id "$CLAIM_ID" --json
+# (repeat for route tasks)
+$NASCA --repo . assemble --json
+$NASCA --repo . verify --json
+$NASCA --repo . report --json
+$NASCA --repo . probe --plan-from-spec --out nasca.probe.toml
+$NASCA --repo . check --vimanam /path/to/vimanam
+```
+
 ### Poocha
 
 The full recorded recipe:
@@ -331,6 +364,36 @@ $NASCA --repo "$REPO" report --json
 $NASCA --repo "$REPO" report --html "$PWD/.scratch/poocha-run/nasca-report.html"
 $NASCA --repo "$REPO" explain "GET /v1/devices/{device_id}/portfolio"
 $NASCA --repo "$REPO" probe --plan-from-spec --out "$PWD/.scratch/poocha-run/nasca.probe.toml"
+$NASCA --repo "$REPO" --json check --vimanam /home/nryn/work/vimanam/target/debug/vimanam
+```
+
+### fal-ai
+
+The full recorded recipe:
+
+```sh
+# never write into the source checkout; work on a copy
+RUN=/home/nryn/work/nasca/.scratch/timed-runs/fal-ai-20261220-120704
+rsync -a --delete \
+  --exclude .git --exclude .venv --exclude venv --exclude __pycache__ \
+  --exclude node_modules --exclude .nasca --exclude dist --exclude build \
+  /home/nryn/work/fal-ai/ "$RUN/repo/"
+cd /home/nryn/work/nasca
+export TMPDIR=/home/nryn/work/nasca/.scratch/tmp
+NASCA=./target/debug/nasca
+REPO=$RUN/repo
+$NASCA --repo "$REPO" init --json
+$NASCA --repo "$REPO" discover --json
+# claim every schema and route task, draft from source_spans, submit:
+# $NASCA --repo "$REPO" next --kind schema --batch 1 --lease-secs 86400 --json
+# $NASCA --repo "$REPO" next --kind route  --batch 1 --lease-secs 86400 --json
+# $NASCA --repo "$REPO" submit - --claim-id "$CLAIM_ID" --json < fragment.json
+$NASCA --repo "$REPO" assemble --json --title "fal-ai Foley Studio API"
+$NASCA --repo "$REPO" verify --json
+$NASCA --repo "$REPO" report --json
+(cd "$REPO" && $NASCA report --html nasca-report.html)
+$NASCA --repo "$REPO" explain "POST /api/render"
+$NASCA --repo "$REPO" probe --plan-from-spec --out "$REPO/nasca.probe.toml"
 $NASCA --repo "$REPO" --json check --vimanam /home/nryn/work/vimanam/target/debug/vimanam
 ```
 
@@ -472,6 +535,19 @@ measured detail and caveats.
 - Probe plan only.
 - Not a drift diff.
 
+### reddit-mod
+
+[8 documented limits](./reddit-mod.mdx#honest-limits) in the report:
+
+- No live verification.
+- Shallow bodies.
+- The gateway proxy is excluded.
+- Parameter coverage is partial.
+- Security is partial.
+- Hygiene findings are expected, not hidden.
+- Probe plan only.
+- Not a drift diff.
+
 ### Poocha
 
 [9 documented limits](./poocha.mdx#honest-limits-and-caveats) in the report:
@@ -485,6 +561,19 @@ measured detail and caveats.
 - Static prefix resolution only.
 - No runtime or live checks.
 - Single source snapshot.
+
+### fal-ai
+
+[8 documented limits](./fal-ai.mdx#honest-limits-and-caveats) in the report:
+
+- Every response is status-only.
+- No security scheme is modeled.
+- Static mounts are not operations.
+- FastAPI's automatic 422 is not drafted.
+- No operation descriptions except three inferred summaries.
+- No runtime or live checks.
+- Single source snapshot.
+- Output-path quirk.
 
 ### Accuracy
 
@@ -564,7 +653,9 @@ report totals and exclude the extra cited security-scheme element that
 - [FastAPI Benchmark](./fastapi.mdx) - Measured Nasca FastAPI-adapter discovery, Pydantic schema and route drafting, citation-gate, assembly, verification and completeness results against the public FastAPI full-stack template.
 - [Go Benchmark](./go.mdx) - Measured Nasca Go-adapter discovery, struct schema and route drafting, citation-gate, assembly, verification and completeness results against the public go-chi/chi repository.
 - [Keystone Benchmark](./keystone.mdx) - Measured Nasca rust-axum discovery, schema and route drafting, citation-gate, assembly, verification, contract completeness, probe-plan generation and Vimanam check results against the Keystone Rust/axum server.
+- [reddit-mod Benchmark](./reddit-mod.mdx) - Measured Nasca rust-axum discovery, schema and route drafting, citation-gate, assembly, verification, contract completeness, probe-plan generation and Vimanam check results against the reddit-mod Rust/axum moderation stack.
 - [Poocha Benchmark](./poocha.mdx) - Measured Nasca FastAPI-adapter discovery, Pydantic schema and route drafting, citation-gate, assembly, verification, completeness and Vimanam hygiene results against the Poocha kids' companion API.
+- [fal-ai Benchmark](./fal-ai.mdx) - Measured Nasca FastAPI-adapter discovery, Pydantic schema and route drafting, citation-gate, assembly, verification, completeness, probe-plan generation and Vimanam hygiene results against the fal-ai Foley Studio API.
 - [Accuracy Benchmark](./accuracy.mdx) - Measured precision and recall of assembled Nasca contracts against hand-written expected contracts for axum, Express, Home Assistant, and an edge case, with the misses documented.
 - [Adversarial Draft Scorecard](./bad-drafts.mdx) - Deliberately bad drafts run through Nasca's real citation, submission, assembly, re-verification and probe-reconciliation stages, with the measured caught/missed outcome for each case - including the cases Nasca does not catch.
 - [Agent Cost Benchmark](./agent-cost.mdx) - Measured agent-loop cost and extraction efficiency for scripted drafting over three public benchmark repositories: claim-payload bytes and approximated tokens, average payload by task kind, payload per cited source line, output tokens per kept element, retry overhead, round-trips, and requeues.

@@ -255,3 +255,141 @@ The drafting loop was a scratch Python helper (`.nasca/draft_schemas.py` and
 `.nasca/draft_routes.py` in the copy, not part of the repository): it builds
 each fragment from the claim's `source_spans`, asserts every snippet against
 the copied source, and submits it with `submit <file> --claim-id ...`.
+
+## Timed re-run (2026-12-20)
+
+A second measured pass over the same Keystone commit, recorded to get
+per-stage timings. **The numbers above are unchanged and come from the
+original run** (`/home/nryn/work/nasca/.scratch/keystone-run`); everything in
+this section comes from the re-run only
+(`/home/nryn/work/nasca/.scratch/timed-runs/keystone-20261220T064536Z/repo`).
+The two workspaces are independent: each has its own `.nasca/state.db`,
+`openapi.yaml` and `evidence.json`.
+
+### Re-run method
+
+- **Date:** 2026-12-20.
+- **Nasca binary:** `nasca 0.4.0` (`./target/debug/nasca --version`) at
+  commit `f6587aa3b1b6f56ecfe23ab1eb2c13454a550927`; the binary was newer than
+  every source file, so no rebuild was needed.
+- **Source under test:** `keystone` at commit
+  `e3d305287339875b99fdb49205fbc91579e3d48c`; the real repository stayed
+  clean (`git -C /home/nryn/work/keystone status --short` empty before and
+  after).
+- **Isolated copy:** rsync with the same excludes as the original run,
+  `GIT_CEILING_DIRECTORIES` set so `init` records an empty `git_commit`
+  instead of the enclosing nasca repository.
+- **Drafting approach:** same minimal policy as the original run (path
+  parameters from `Path(...)`, query parameters only where the name is a code
+  identifier, bodies only for typed `Form<T>`/`Registration` parsers, one
+  response per operation). This run also drafted a `summary` for every
+  operation, which is why the inferred-evidence count differs from the
+  original. Citations were resolved from source needles by a scratch helper
+  that re-reads every cited span from the copy.
+
+### Re-run discovery
+
+| Metric | Result |
+|---|---|
+| `adapters_used` | `["rust-axum"]` |
+| `schemas_discovered` / `schemas_reachable` / `schemas_enqueued` / `schemas_parked` | 32 / 32 / 32 / 0 |
+| `schema_selection` / `schema_fallback_all` | `reachable` / `true` |
+| `unknown_seed_routes` | 18 |
+| `routes_enqueued` | 27 |
+| `exclusions` / `exclusions_by_reason` | 0 / `test_code: 41` |
+| `tasks_total` | 59 |
+
+### Re-run drafting notes
+
+- **59 tasks drafted, 59 done:** 32 `schema:*` and 27 `route:*`.
+- **4 route tasks needed repair** (all `param` elements, all
+  `anchorMismatch`): the query parameters `limit` (answers), `concept`
+  (panels), `next` (login) and `state` (GitHub callback) were cited on lines
+  where the name appears only inside a string literal, which the identifier
+  anchor deliberately ignores. `limit` and `next` were re-cited on the line
+  where they are code identifiers; `concept` and `state` have no such line in
+  their handlers, so those parameters were removed (the panels `concept`
+  filter is undocumented, as in the original run).
+- **Drop accounting:** the report below counts 12 drop rows because each of
+  the 4 elements was submitted three times under the same claim id before the
+  fix; that is 4 distinct dropped elements, not 12.
+
+### Re-run assembly
+
+| Artifact | Count / size |
+|---|---|
+| `openapi.yaml` | 15,173 bytes, 634 lines; `paths: 24`, `operations: 27`, `schemas: 32` |
+| `evidence.json` | 61,449 bytes, 2,374 lines; `evidence_elements: 216` |
+| `nasca-report.html` | 641,490 bytes |
+| `nasca.probe.toml` | 26 steps: 12 active GETs, 14 commented (9 POST, 5 unresolved path placeholders) |
+
+`nasca verify --json` in the re-run: 216 checked, 216 valid, 0 stale,
+0 observed resets, 0 requeued.
+
+### Timing
+
+Measured with `date +%s.%N` around each stage in the isolated copy.
+
+| Stage | Seconds |
+|---|---|
+| rsync source copy | 0.1 |
+| `nasca init` | 0.0 |
+| `nasca discover` | 0.4 |
+| Drafting schemas (32 tasks) | 1.6 |
+| Drafting routes (27 tasks; repair pass included) | 2.1 |
+| `nasca assemble` | 0.2 |
+| `nasca verify` | 0.2 |
+| `nasca report --json` | 0.1 |
+| `nasca report --html` | 0.1 |
+| `nasca explain 'GET /api/students/{id}/panels'` | 0.0 |
+| `nasca probe --plan-from-spec` | 0.2 |
+| `nasca check --vimanam` | 0.1 |
+| **Total** | **5.1** |
+
+The total is the sum of the stage times (each rounded to one decimal);
+drafting (3.7 s) dominates.
+
+### Re-run report excerpt
+
+```text
+schemas: total=32 done=32 pending=0 claimed=0 excluded=0 reachable=32 parked=0
+route coverage: total=27 done=27 pending=0 claimed=0 excluded=0
+drop rate: dropped=12 kept=216 proposed=228 (526 bp)
+  by element kind: param=12
+  by drop reason: anchorMismatch=12
+evidence mix: total=216 static=117 cited=72 inferred=27 observed=0
+hygiene: requeue=47 pending=47 claimed=0 done=0 excluded=0 findings=47
+  by reason: missing-response-schema=14, status-code-mismatch=8, unused-component-schema=25
+semantic findings: total=11
+  by kind: status-code-mismatch=11
+completeness: rows=286 known=119 absent=25 unknown=100 not_applicable=42 documented=119/219 (5434 bp)
+probes: runs=0 finished=0 unfinished=0
+```
+
+Completeness is 119 of 219 applicable rows (54.34%), the same as the
+original run.
+
+### Re-run hygiene findings
+
+`nasca check --vimanam /home/nryn/work/vimanam/target/debug/vimanam`
+(vimanam 2.7.1, status `ready`) returned 50 findings and enqueued 47 requeue
+tasks:
+
+| Finding | Count |
+|---|---|
+| `unused-component-schema` | 25 |
+| `missing-response-schema` | 14 |
+| `status-code-mismatch` | 11 |
+
+### Re-run honest limits
+
+- **No live verification:** no Keystone server was started, so `observed`
+  is 0 in the re-run too.
+- **Drop rate reads high because of retries:** 12 rows / 228 proposed
+  (5.26%) is 4 distinct elements each attempted three times (see above); the
+  final spec keeps 216 elements.
+- **Policy difference:** summaries were drafted this time (27 `inferred`
+  elements), so the evidence mix is not directly comparable with the
+  original run's 128 static / 71 cited / 0 inferred.
+- **Probe plan only:** 14 of 26 steps are commented out; no step ran.
+- **Requeues stay pending:** the 47 hygiene requeues were not re-drafted.

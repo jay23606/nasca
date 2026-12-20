@@ -30,7 +30,7 @@ const pages = [
   'nasca-hearts-lean.mdx',
   'trust-model.mdx',
 ];
-const benchmarks = ['index.mdx', 'kindread.mdx', 'home-assistant.mdx', 'express.mdx', 'fastapi.mdx', 'poocha.mdx', 'keystone.mdx', 'go.mdx', 'accuracy.mdx', 'bad-drafts.mdx', 'agent-cost.mdx'];
+const benchmarks = ['index.mdx', 'kindread.mdx', 'home-assistant.mdx', 'express.mdx', 'fastapi.mdx', 'poocha.mdx', 'fal-ai.mdx', 'keystone.mdx', 'reddit-mod.mdx', 'go.mdx', 'accuracy.mdx', 'bad-drafts.mdx', 'agent-cost.mdx'];
 const releaseNotes = (await readdir(join(docsSource, 'release-notes'))).filter((name) =>
   name.endsWith('.mdx'),
 );

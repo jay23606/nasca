@@ -197,9 +197,10 @@ vocabulary limit, not a source error; the emitted spec lacks those two
   operations through `APIRouter(dependencies=[Depends(require_parent)])`.
   The recorded run's task payloads reported `security.requires_auth` as
   `false` for all 28 routes because that run binary predated the auth-marker
-  fix; on the current build 11 of 28 routes report `true` (measured), matching
-  the 11 parent-gated operations. The drafts cite the `Depends(...)` line
-  regardless (see Honest limits).
+  fix. The 2026-12-20 timed re-run on the current build measured
+  `security.requires_auth: true` for exactly 11 of 28 routes, matching the 11
+  parent-gated operations (see Timed re-run). The drafts cite the
+  `Depends(...)` line regardless.
 
 ## Assembly
 
@@ -460,9 +461,9 @@ are real gaps: no `summary`/`description` was drafted for any operation.
   no inline body was invented.
 - **The recorded run predates the auth-marker fix.** Its `security.requires_auth`
   was `false` on all 28 route payloads, yet 11 operations are parent-gated in
-  source. On the current build 11 of 28 report `true` (measured on a fresh
-  source copy), so the hint now agrees with the source; the drafts cite the
-  `Depends(require_parent)` line either way.
+  source. The timed re-run on the current build reports `true` for 11 of 28
+  (see Timed re-run), so the hint now agrees with the source; the drafts cite
+  the `Depends(require_parent)` line either way.
 - **No response descriptions or operation summaries were drafted.** Vimanam
   flags all 28 operations for it; the 44 requeues are left pending.
 - **Static prefix resolution only.** Prefixes resolve through static imports
@@ -508,3 +509,84 @@ the repository) that builds each fragment from its claim payload and a table of
 facts read from source, submits it, and retries under the same claim id on a
 drop. `proposed = kept + dropped` holds: 307 = 306 + 1.
 
+
+## Timed re-run (2026-12-20)
+
+A second isolated run of the same pipeline on the same source snapshot
+(poocha working tree at `49985eec181d0a352267919d3bc51307591fe21b`), made to
+record per-stage wall time on the current build. The [TL;DR
+scorecard](#tldr-scorecard) above keeps the numbers of the original recorded
+run; this section reports the re-run separately.
+
+- **Workspace:** `/home/nryn/work/nasca/.scratch/timed-runs/poocha-20261220-121015/repo`
+  (rsync copy; the 7.4 GB `.venv-vega` was removed after copying, leaving 2.0 GB).
+- **Nasca binary:** `nasca 0.4.0` at commit
+  `f6587aa3b1b6f56ecfe23ab1eb2c13454a550927` (clean working tree).
+- **Drafting:** all 60 tasks (32 schemas, 28 routes) were re-drafted from their
+  `next` payloads and source, with no gate drops. Eight schema fragments were
+  rejected by the fragment contract before the gate (`json_error: missing field
+  citation`: an array `items` object needs its own citation) and resubmitted
+  under the same claim ids with the item citation fixed; those are contract
+  errors, not citation-gate drops.
+
+### Timing
+
+Each stage timed with `date +%s.%N` around the command; seconds to one
+decimal.
+
+| Stage | Seconds |
+|---|---:|
+| `init` | 0.2 |
+| `discover` | 0.7 |
+| Drafting (60 tasks: 32 schemas + 28 routes, agent reads source + submits) | 88.9 |
+| `assemble` | 0.3 |
+| `verify` | 0.2 |
+| `report --json` | 0.2 |
+| `report --html` | 0.3 |
+| `explain "GET /v1/devices/{device_id}/portfolio"` | 0.0 |
+| `probe --plan-from-spec` | 0.2 |
+| `check --vimanam` | 0.3 |
+| `report --json` (final state, after `check`) | 0.2 |
+| **Total (sum of stages)** | **91.5** |
+| **Wall clock, init start to last stage output** | **101.5** |
+
+The wall clock exceeds the sum because it includes the agent reading source
+between commands. It is measured from the `init` start to the end of
+`check`; the final-state `report --json` afterwards took 0.2 s and is not
+part of either total.
+
+### Re-run results against the recorded run
+
+| Metric | Recorded run | Timed re-run |
+|---|---|---|
+| Routes done / total | 28 / 28 | 28 / 28 |
+| Schemas done / total | 32 / 32 | 32 / 32 |
+| Citation-gate drops | proposed 307; kept 306; dropped 1 (33 bp) | proposed 306; kept 306; dropped 0 (0 bp) |
+| Evidence mix | 173 `static`, 133 `cited` | 173 `static`, 133 `cited` |
+| Assembly | paths 27, operations 28, schemas 32, evidence 307 | paths 27, operations 28, schemas 32, evidence 307 |
+| `openapi.yaml` | 21,034 bytes (938 lines) | 21,034 bytes (938 lines) |
+| `evidence.json` | 112,190 bytes (4,296 lines) | 128,606 bytes (4,891 lines) |
+| `verify` | 306 checked, 306 valid | 306 checked, 306 valid |
+| Completeness | 197 known / 255 (7,725 bp) | 197 known / 255 (7,725 bp) |
+| Probe plan | 28 steps (6 ready, 22 commented) | 28 steps (6 ready, 22 commented) |
+| `check` findings / requeues | 68 / 44 | 68 / 44 |
+| `requires_auth: true` routes | 0 in payloads (pre-fix binary) | 11 of 28 |
+
+Notes on the differences:
+
+- **One fewer gate drop.** The recorded run submitted the `from` query
+  parameter once and was dropped (`anchorMismatch`); the re-run omitted both
+  `from` parameters up front (the alias-only spelling cannot anchor), so
+  nothing was proposed for them and nothing dropped.
+- **`evidence.json` is larger** (128,606 vs 112,190 bytes) with the same 307
+  elements and the same assembled `openapi.yaml`; the current binary records
+  more dependency metadata in the sidecar. The spec itself is the same size
+  (21,034 bytes).
+- **Security hint.** The re-run's route payloads report
+  `security.requires_auth: true` for exactly the 11 operations guarded by
+  `Depends(require_parent)` (listed in the Drafting notes above), confirming
+  the auth-marker fix.
+- The final report after `check` shows 44 hygiene requeues (28
+  `missing-operation-description`, 16 `unused-component-schema`) and 17
+  report-only `status-code-mismatch` semantic findings, unchanged from the
+  recorded run.

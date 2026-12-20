@@ -1,0 +1,267 @@
+---
+title: "reddit-mod Benchmark"
+description: "Measured Nasca rust-axum discovery, schema and route drafting, citation-gate, assembly, verification, contract completeness, probe-plan generation and Vimanam check results against the reddit-mod Rust/axum moderation stack."
+---
+
+Measured end-to-end run of Nasca's `rust-axum` adapter against
+[reddit-mod](https://github.com/nrynss/reddit-mod), a Rust/axum workspace with a
+dashboard gateway, a vetting service and a moderation service:
+`init -> discover -> next -> draft/submit schema and route fragments -> assemble -> verify -> report`,
+then `explain`, `probe --plan-from-spec` and `check` with Vimanam.
+Every number on this page comes from the isolated run described below;
+nothing is estimated. The run covers discovery, drafting, citation-gate
+accounting, assembly, verification, completeness, probe-plan generation and
+structural hygiene. It does **not** run live probing (no server was started)
+and therefore has no `observed` evidence. What these measurements do and do
+not guarantee is stated in the [trust model](../trust-model.mdx).
+
+## TL;DR scorecard
+
+| Metric | Result |
+|---|---|
+| Target | `reddit-mod` at commit `601eb1abd9f7bfd283b83bc82c42369588642fa5` (Rust/axum; bench copy at `/home/nryn/work/nasca/.scratch/timed-runs/reddit-mod-20261220T064429Z/repo`) |
+| Adapter | `adapters_used: ["rust-axum"]` |
+| Routes covered / total | 16 covered / 16 route tasks (16 done, 0 pending, 0 claimed, 1 excluded); 16 operations across 15 paths |
+| Schemas | 9 discovered / 9 drafted and done (`schemas_reachable: 9`, `schemas_parked: 0`, `schema_fallback_all: true`, 4 unknown-seed routes) |
+| Citation-gate drops | proposed 151; kept 151; dropped 0 (0.00%, 0 basis points) |
+| Evidence mix | 55 `static`, 80 `cited`, 16 `inferred`, 0 `observed` (151 report elements) |
+| Assembly | `paths: 15`, `operations: 16`, `schemas: 9`, `evidence_elements: 152`; `openapi.yaml` 12,087 bytes (480 lines), `evidence.json` 46,044 bytes (1,705 lines) |
+| Verification | `nasca verify --json`: 151 checked, 151 valid, 0 stale, 0 observed resets, 0 requeued |
+| Hygiene findings | `nasca check --vimanam vimanam 2.7.1`: 21 findings (`missing-response-schema` 15, `unused-component-schema` 6); `requeues_enqueued: 21` |
+| Probe plan | `nasca probe --plan-from-spec`: 15 steps, 5 ready GETs, 10 commented (7 POST bodies inactive by default, 3 path-parameter placeholders unresolved); no probe run |
+| Completeness | 64 known / 122 applicable rows documented (52.46%); 58 unknown, 19 not applicable, 0 absent |
+| Headline caveat | Responses are documented as status plus content type only (no body schemas); the gateway's `/api/*rest` reverse-proxy catch-all is excluded as an unresolved method router; security is modeled only for the moderation router. |
+
+## Method
+
+- **Date:** 2026-12-20.
+- **Nasca binary:** `nasca 0.4.0` (`./target/debug/nasca --version`), built
+  with `cargo build --locked --bin nasca` from the working tree at commit
+  `f6587aa3b1b6f56ecfe23ab1eb2c13454a550927`. The binary was newer than every
+  source file at run time (no rebuild was needed).
+- **Source under test:** `reddit-mod` at commit
+  `601eb1abd9f7bfd283b83bc82c42369588642fa5` (`git -C /home/nryn/work/reddit-mod rev-parse HEAD`).
+  The real repository was never written to: `git -C /home/nryn/work/reddit-mod status --short`
+  was empty before and after the run.
+- **Isolated copy:** `/home/nryn/work/nasca/.scratch/timed-runs/reddit-mod-20261220T064429Z/repo`,
+  made with `rsync -a --exclude .git --exclude target --exclude node_modules --exclude .nasca --exclude dist --exclude build`.
+  All workspace state (`.nasca/state.db`, `openapi.yaml`, `evidence.json`,
+  the probe plan and the HTML report) lives only in this copy. Because the
+  copy has no `.git`, `init` records an empty `git_commit`; it was run under
+  `GIT_CEILING_DIRECTORIES` so it would not mistake the enclosing `nasca`
+  repository for the project.
+- **Pipeline surface:** CLI JSON commands (`init`, `discover`,
+  `next --kind schema|route --batch 1`, `submit`, `assemble`, `verify`,
+  `report`, `explain`, `probe --plan-from-spec`, `check`) in the isolated copy.
+- **Drafting approach:** every one of the 25 tasks was claimed and answered
+  from its self-contained `next` payload. Schema drafts are built from
+  `declaration_span`, `property_spans` and `property_metadata` (each property
+  keeps its own citation and its metadata `schema_type`/`required`/`nullable`).
+  Route drafts are hand-written per operation from the registration span, the
+  handler signature and the handler body: path parameters where `Path(...)`
+  is declared, query parameters only where the name appears as a code
+  identifier, request bodies only for typed `Json<T>` extractors, one
+  response per status the handler can return (an exact status only when a
+  status anchor exists in source), and a summary for every operation.
+  A scratch Python helper generated the fragments from those specs; it
+  re-reads every cited span from the copy's source, so the citation gate
+  verifies exactly the text that was submitted.
+- **Vimanam binary:** `vimanam 2.7.1` at `/home/nryn/work/vimanam/target/debug/vimanam`
+  (`vimanam --version`), passed with `nasca check --vimanam`.
+- **Probe:** the plan was generated only; no reddit-mod server was started,
+  so no step ran and no evidence was upgraded to `observed`.
+
+## Discovery
+
+`nasca init` then `nasca discover` with default options (`--json`):
+
+| Metric | Result |
+|---|---|
+| `adapters_used` | `["rust-axum"]` |
+| `schemas_discovered` / `schemas_reachable` / `schemas_enqueued` / `schemas_parked` | 9 / 9 / 9 / 0 |
+| `schema_selection` / `schema_fallback_all` | `reachable` / `true` |
+| `unknown_seed_routes` | 4 |
+| `routes_enqueued` | 16 |
+| `exclusions` | 1 |
+| `exclusions_by_reason` | `test_code: 11`, `unresolved_method_router: 1` |
+| `tasks_total` | 26 |
+
+The 16 routes span three axum binaries: the dashboard gateway
+(`/api/*rest` proxy plus the `ServeDir` fallback), the vetting service
+(9 operations) and the moderation service (5 operations). The one
+`unresolved_method_router` exclusion is the gateway's `.route("/api/*rest", any(proxy))`
+catch-all: a wildcard path routed through `any`, which the adapter does not
+expand into methods. The 11 `test_code` exclusions are inline `#[cfg(test)]`
+routers. 4 routes have unknown handler seeds (handlers returning `Response`
+or `serde_json::Value`), so reachable-only schema selection falls back to all
+9 discovered schemas.
+
+## Drafting notes
+
+- **25 tasks drafted, 25 done:** 9 `schema:*` and 16 `route:*`, one
+  submission each, 0 drops. No task was skipped or left claimed.
+- **Citation policy for status codes:** a non-200 status cites the line that
+  carries the `StatusCode::` symbol (or a span that includes it), because the
+  anchor check only accepts a numeric literal, an adapter status symbol, or
+  (for 200 only) an implicit-OK marker such as `Json(` or `IntoResponse`.
+  An earlier exploratory pass on the same copy had 13 status-code
+  `anchorMismatch` drops from citing the `Json(...)` body line instead; those
+  were fixed by widening the span to the `StatusCode::` line. That
+  exploratory workspace is kept separately and is not the run measured above.
+- **Handler quirks:** the adapter resolved no wrong handler in this project;
+  every `handler_span` pointed at the real handler.
+- **Security:** the moderation router has one shared `require_auth`
+  middleware (`x-mod-token` header, or `Authorization: Bearer`), drafted as
+  an `api_key` scheme named `modToken` on its 5 operations. The vetting
+  service has no auth middleware in source, and the gateway's host/origin
+  gate is middleware rather than a declared scheme, so neither is modeled.
+
+## Assembly
+
+`nasca assemble` (default sidecar) emitted:
+
+| Artifact | Count / size |
+|---|---|
+| `openapi.yaml` | 12,087 bytes, 480 lines; `paths: 15`, `operations: 16`, `schemas: 9` |
+| `evidence.json` | 46,044 bytes, 1,705 lines; `evidence_elements: 152` |
+
+15 paths carry the 15 in-path operations; the 16th operation is the
+`GET /*` static fallback, emitted outside `paths` as `x-static-fallback`.
+`nasca report --html` wrote a 402,422-byte self-contained HTML report.
+
+## Timing
+
+Measured with `date +%s.%N` around each stage, in the isolated copy, on an
+idle machine. Drafting covers all 25 tasks (9 schema + 16 route).
+
+| Stage | Seconds |
+|---|---|
+| rsync source copy | 0.1 |
+| `nasca init` | 0.0 |
+| `nasca discover` | 0.1 |
+| Drafting (25 tasks: 9 schema, 16 route) | 1.0 |
+| `nasca assemble` | 0.1 |
+| `nasca verify` | 0.1 |
+| `nasca report --json` | 0.0 |
+| `nasca report --html` | 0.1 |
+| `nasca explain 'POST /api/mod/action'` | 0.0 |
+| `nasca probe --plan-from-spec` | 0.1 |
+| `nasca check --vimanam` | 0.1 |
+| **Total** | **1.7** |
+
+The total is the sum of the stage times (each rounded to one decimal).
+Drafting dominates: 25 claim/submit round-trips.
+
+## Report excerpt
+
+`nasca report` after the check:
+
+```text
+schemas: total=9 done=9 pending=0 claimed=0 excluded=0 reachable=9 parked=0
+  excluded reasons: (none)
+route coverage: total=17 done=16 pending=0 claimed=0 excluded=1
+  excluded reasons: unresolved_method_router=1
+drop rate: dropped=0 kept=151 proposed=151 (0 bp)
+  by element kind: (none)
+  by drop reason: (none)
+evidence mix: total=151 static=55 cited=80 inferred=16 observed=0
+dependencies: elements=151 with=20 none=75 unknown=56 partial=5 total=74
+  by kind: helper=16, schema_ref=9, type_definition=49
+hygiene: requeue=21 pending=21 claimed=0 done=0 excluded=0 findings=21
+  by reason: missing-response-schema=15, unused-component-schema=6
+  by hygiene finding: missing-response-schema=15, unused-component-schema=6
+type mismatches: total=0
+semantic findings: total=0
+completeness: rows=141 known=64 absent=0 unknown=58 not_applicable=19 documented=64/122 (5246 bp)
+probes: runs=0 finished=0 unfinished=0
+```
+
+## Contract completeness
+
+141 completeness rows: known 64, absent 0, unknown 58, not applicable 19;
+documented 64 of 122 applicable rows (52.46%).
+
+Measured on 2026-12-20 from the run above:
+
+| Known | Absent | Unknown | Not applicable | Denominator | Documented |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 0 | 58 | 19 | 122 | 52.46% |
+
+By capability (basis points): `adapter` 10000, `fields` 10000, `schema`
+10000, `operation` 9412, `path_parameters` 8571, `handler_schema` 7500,
+`request_body` 4286, `referenced_by_routes` 3333, `security` 3125,
+`response_schema` 0, `live_verification` 0. The zero rows are the honest
+shape of this run: no response body schemas and no live probe.
+
+## Hygiene findings
+
+`nasca check --vimanam /home/nryn/work/vimanam/target/debug/vimanam` ran
+`vimanam surface` against the assembled spec and returned 21 findings,
+enqueuing 21 requeue tasks:
+
+| Finding | Count | Meaning here |
+|---|---|---|
+| `missing-response-schema` | 15 | Responses carry status and content type but no body schema. |
+| `unused-component-schema` | 6 | Whole-repo component inventory: 9 schemas assembled, 3 referenced by routes. |
+
+The requeues stay pending: re-drafting them was out of scope for this run.
+
+## Honest limits
+
+- **No live verification.** No server was started, so `observed` is 0 and
+  every status code is a source-reading claim, not a confirmed one. The
+  moderation and vetting services need SurrealDB, Reddit OAuth and an LLM
+  provider, so a live probe of this stack would need substantial setup.
+- **Shallow bodies.** Responses are status-only. Several handlers return
+  `serde_json::Value` built with `json!`, so inline body properties were not
+  modeled; request bodies exist only where a typed `Json<T>` extractor is
+  present (3 operations).
+- **The gateway proxy is excluded.** `GET /api/*rest` (`any(proxy)`) is not
+  expanded into methods, so the gateway's proxied surface is represented only
+  by its static fallback operation. The three backend services are documented
+  from their own routers.
+- **Parameter coverage is partial.** Path parameters are typed `string` with
+  no patterns; query parameters are captured only when the name appears as a
+  code identifier (`district`, `analyzed`, `q`, `limit`, `offset`, `filter`,
+  `after`).
+- **Security is partial.** Only the moderation router's shared-token
+  middleware is modeled; the gateway's Host/Origin/token gate and the
+  vetting service's unauthenticated API are not.
+- **Hygiene findings are expected, not hidden.** 21 Vimanam findings are the
+  measurable cost of the minimal drafting policy above; none of them
+  invalidates a kept citation.
+- **Probe plan only.** 10 of 15 steps are commented out: POST steps are
+  inactive by default and path placeholders need concrete values.
+- **Not a drift diff.** No second reddit-mod commit was processed, so this
+  page says nothing about contract changes between commits.
+
+## Reproduction
+
+```bash
+# isolated copy pinned to the measured commit (the real repository is untouched)
+mkdir -p .scratch/timed-runs/reddit-mod-<ts>
+rsync -a --exclude .git --exclude target --exclude node_modules --exclude .nasca \
+  --exclude dist --exclude build /path/to/reddit-mod/ .scratch/timed-runs/reddit-mod-<ts>/repo/
+git -C /path/to/reddit-mod rev-parse HEAD   # 601eb1abd9f7bfd283b83bc82c42369588642fa5
+
+# build the 0.4.0 binary and run discovery
+cargo build --locked --bin nasca
+NASCA=/path/to/nasca/target/debug/nasca
+cd .scratch/timed-runs/reddit-mod-<ts>/repo
+$NASCA --repo . init --json
+$NASCA --repo . discover --json
+# claim schema/route tasks one at a time, draft fragments from source_spans, submit:
+# $NASCA --repo . next --kind schema --batch 1 --json
+# $NASCA --repo . submit fragment.json --claim-id "$CLAIM_ID" --json
+# (repeat for route tasks)
+$NASCA --repo . assemble --json
+$NASCA --repo . verify --json
+$NASCA --repo . report --json
+$NASCA --repo . probe --plan-from-spec --out nasca.probe.toml
+$NASCA --repo . check --vimanam /path/to/vimanam
+```
+
+The drafting loop was a scratch Python helper in the run directory (not part
+of the repository): it builds each fragment from the claim's `source_spans`,
+re-reads every cited line from the copied source, and submits it with
+`submit <file> --claim-id ...`.

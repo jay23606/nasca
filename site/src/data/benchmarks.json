@@ -6,7 +6,9 @@
     "docs/benchmarks/fastapi.mdx",
     "docs/benchmarks/go.mdx",
     "docs/benchmarks/keystone.mdx",
+    "docs/benchmarks/reddit-mod.mdx",
     "docs/benchmarks/poocha.mdx",
+    "docs/benchmarks/fal-ai.mdx",
     "docs/benchmarks/accuracy.mdx",
     "docs/benchmarks/bad-drafts.mdx",
     "docs/benchmarks/agent-cost.mdx"
@@ -940,6 +942,180 @@
       "headline": "27/27 route tasks covered · 1/200 elements dropped (0.50%)"
     },
     {
+      "id": "reddit-mod",
+      "source": "docs/benchmarks/reddit-mod.mdx",
+      "title": "reddit-mod Benchmark",
+      "description": "Measured Nasca rust-axum discovery, schema and route drafting, citation-gate, assembly, verification, contract completeness, probe-plan generation and Vimanam check results against the reddit-mod Rust/axum moderation stack.",
+      "target": {
+        "repo": "reddit-mod",
+        "detail": "`reddit-mod` at commit `601eb1abd9f7bfd283b83bc82c42369588642fa5` (Rust/axum; bench copy at `/home/nryn/work/nasca/.scratch/timed-runs/reddit-mod-20261220T064429Z/repo`)",
+        "commit": "601eb1abd9f7bfd283b83bc82c42369588642fa5"
+      },
+      "runDate": "2026-12-20",
+      "nasca": {
+        "version": "0.4.0",
+        "commit": "f6587aa3b1b6f56ecfe23ab1eb2c13454a550927",
+        "workingTree": true,
+        "detail": "nasca 0.4.0 (./target/debug/nasca --version), built with cargo build --locked --bin nasca from the working tree at commit f6587aa3b1b6f56ecfe23ab1eb2c13454a550927. The binary was newer than every source file at run time (no rebuild was needed)."
+      },
+      "vimanam": {
+        "version": "2.7.1",
+        "commit": null
+      },
+      "scorecard": [
+        {
+          "metric": "Target",
+          "result": "`reddit-mod` at commit `601eb1abd9f7bfd283b83bc82c42369588642fa5` (Rust/axum; bench copy at `/home/nryn/work/nasca/.scratch/timed-runs/reddit-mod-20261220T064429Z/repo`)"
+        },
+        {
+          "metric": "Adapter",
+          "result": "`adapters_used: [\"rust-axum\"]`"
+        },
+        {
+          "metric": "Routes covered / total",
+          "result": "16 covered / 16 route tasks (16 done, 0 pending, 0 claimed, 1 excluded); 16 operations across 15 paths"
+        },
+        {
+          "metric": "Schemas",
+          "result": "9 discovered / 9 drafted and done (`schemas_reachable: 9`, `schemas_parked: 0`, `schema_fallback_all: true`, 4 unknown-seed routes)"
+        },
+        {
+          "metric": "Citation-gate drops",
+          "result": "proposed 151; kept 151; dropped 0 (0.00%, 0 basis points)"
+        },
+        {
+          "metric": "Evidence mix",
+          "result": "55 `static`, 80 `cited`, 16 `inferred`, 0 `observed` (151 report elements)"
+        },
+        {
+          "metric": "Assembly",
+          "result": "`paths: 15`, `operations: 16`, `schemas: 9`, `evidence_elements: 152`; `openapi.yaml` 12,087 bytes (480 lines), `evidence.json` 46,044 bytes (1,705 lines)"
+        },
+        {
+          "metric": "Verification",
+          "result": "`nasca verify --json`: 151 checked, 151 valid, 0 stale, 0 observed resets, 0 requeued"
+        },
+        {
+          "metric": "Hygiene findings",
+          "result": "`nasca check --vimanam vimanam 2.7.1`: 21 findings (`missing-response-schema` 15, `unused-component-schema` 6); `requeues_enqueued: 21`"
+        },
+        {
+          "metric": "Probe plan",
+          "result": "`nasca probe --plan-from-spec`: 15 steps, 5 ready GETs, 10 commented (7 POST bodies inactive by default, 3 path-parameter placeholders unresolved); no probe run"
+        },
+        {
+          "metric": "Completeness",
+          "result": "64 known / 122 applicable rows documented (52.46%); 58 unknown, 19 not applicable, 0 absent"
+        },
+        {
+          "metric": "Headline caveat",
+          "result": "Responses are documented as status plus content type only (no body schemas); the gateway's `/api/*rest` reverse-proxy catch-all is excluded as an unresolved method router; security is modeled only for the moderation router."
+        }
+      ],
+      "routes": {
+        "covered": 16,
+        "total": 16,
+        "excluded": 1,
+        "metric": "Routes covered / total",
+        "result": "16 covered / 16 route tasks (16 done, 0 pending, 0 claimed, 1 excluded); 16 operations across 15 paths"
+      },
+      "schemas": {
+        "discovered": 9,
+        "drafted": 9,
+        "result": "9 discovered / 9 drafted and done (`schemas_reachable: 9`, `schemas_parked: 0`, `schema_fallback_all: true`, 4 unknown-seed routes)"
+      },
+      "gate": {
+        "proposed": 151,
+        "kept": 151,
+        "dropped": 0,
+        "percent": 0
+      },
+      "observed": null,
+      "completeness": {
+        "known": 64,
+        "absent": 0,
+        "unknown": 58,
+        "notApplicable": 19,
+        "denominator": 122,
+        "documented": 52.46,
+        "date": "2026-12-20"
+      },
+      "accuracy": null,
+      "adversarial": null,
+      "cost": {
+        "recorded": true,
+        "items": [
+          {
+            "metric": "Timing",
+            "result": "recorded in the report"
+          }
+        ]
+      },
+      "headlineCaveat": "Responses are documented as status plus content type only (no body schemas); the gateway's `/api/*rest` reverse-proxy catch-all is excluded as an unresolved method router; security is modeled only for the moderation router.",
+      "limitations": [
+        {
+          "title": "No live verification.",
+          "detail": "No server was started, so observed is 0 and every status code is a source-reading claim, not a confirmed one. The moderation and vetting services need SurrealDB, Reddit OAuth and an LLM provider, so a live probe of this stack would need substantial setup."
+        },
+        {
+          "title": "Shallow bodies.",
+          "detail": "Responses are status-only. Several handlers return serdejson::Value built with json!, so inline body properties were not modeled; request bodies exist only where a typed Json<T> extractor is present (3 operations)."
+        },
+        {
+          "title": "The gateway proxy is excluded.",
+          "detail": "GET /api/rest (any(proxy)) is not expanded into methods, so the gateway's proxied surface is represented only by its static fallback operation. The three backend services are documented from their own routers."
+        },
+        {
+          "title": "Parameter coverage is partial.",
+          "detail": "Path parameters are typed string with no patterns; query parameters are captured only when the name appears as a code identifier (district, analyzed, q, limit, offset, filter, after)."
+        },
+        {
+          "title": "Security is partial.",
+          "detail": "Only the moderation router's shared-token middleware is modeled; the gateway's Host/Origin/token gate and the vetting service's unauthenticated API are not."
+        },
+        {
+          "title": "Hygiene findings are expected, not hidden.",
+          "detail": "21 Vimanam findings are the measurable cost of the minimal drafting policy above; none of them invalidates a kept citation."
+        },
+        {
+          "title": "Probe plan only.",
+          "detail": "10 of 15 steps are commented out: POST steps are inactive by default and path placeholders need concrete values."
+        },
+        {
+          "title": "Not a drift diff.",
+          "detail": "No second reddit-mod commit was processed, so this page says nothing about contract changes between commits."
+        }
+      ],
+      "limitationsAnchor": "honest-limits",
+      "limitationsHeading": "Honest limits",
+      "reproduce": {
+        "lines": [
+          "# isolated copy pinned to the measured commit (the real repository is untouched)",
+          "mkdir -p .scratch/timed-runs/reddit-mod-<ts>",
+          "rsync -a --exclude .git --exclude target --exclude node_modules --exclude .nasca \\",
+          "  --exclude dist --exclude build /path/to/reddit-mod/ .scratch/timed-runs/reddit-mod-<ts>/repo/",
+          "git -C /path/to/reddit-mod rev-parse HEAD   # 601eb1abd9f7bfd283b83bc82c42369588642fa5",
+          "# build the 0.4.0 binary and run discovery",
+          "cargo build --locked --bin nasca",
+          "NASCA=/path/to/nasca/target/debug/nasca",
+          "cd .scratch/timed-runs/reddit-mod-<ts>/repo",
+          "$NASCA --repo . init --json",
+          "$NASCA --repo . discover --json",
+          "# claim schema/route tasks one at a time, draft fragments from source_spans, submit:",
+          "# $NASCA --repo . next --kind schema --batch 1 --json",
+          "# $NASCA --repo . submit fragment.json --claim-id \"$CLAIM_ID\" --json",
+          "# (repeat for route tasks)",
+          "$NASCA --repo . assemble --json",
+          "$NASCA --repo . verify --json",
+          "$NASCA --repo . report --json",
+          "$NASCA --repo . probe --plan-from-spec --out nasca.probe.toml",
+          "$NASCA --repo . check --vimanam /path/to/vimanam"
+        ],
+        "short": null
+      },
+      "headline": "16/16 route tasks covered · 0/151 elements dropped (0.00%)"
+    },
+    {
       "id": "poocha",
       "source": "docs/benchmarks/poocha.mdx",
       "title": "Poocha Benchmark",
@@ -1064,7 +1240,7 @@
         },
         {
           "title": "The recorded run predates the auth-marker fix.",
-          "detail": "Its security.requiresauth was false on all 28 route payloads, yet 11 operations are parent-gated in source. On the current build 11 of 28 report true (measured on a fresh source copy), so the hint now agrees with the source; the drafts cite the Depends(requireparent) line either way."
+          "detail": "Its security.requiresauth was false on all 28 route payloads, yet 11 operations are parent-gated in source. The timed re-run on the current build reports true for 11 of 28 (see Timed re-run), so the hint now agrees with the source; the drafts cite the Depends(requireparent) line either way."
         },
         {
           "title": "No response descriptions or operation summaries were drafted.",
@@ -1114,6 +1290,183 @@
         "short": null
       },
       "headline": "28/28 route tasks covered · 1/307 elements dropped (0.33%)"
+    },
+    {
+      "id": "fal-ai",
+      "source": "docs/benchmarks/fal-ai.mdx",
+      "title": "fal-ai Benchmark",
+      "description": "Measured Nasca FastAPI-adapter discovery, Pydantic schema and route drafting, citation-gate, assembly, verification, completeness, probe-plan generation and Vimanam hygiene results against the fal-ai Foley Studio API.",
+      "target": {
+        "repo": "fal-ai",
+        "detail": "`fal-ai` at commit `0b8258533462fce598c4212c6526eabd5fe233a1` (source working tree; see Method)",
+        "commit": "0b8258533462fce598c4212c6526eabd5fe233a1"
+      },
+      "runDate": "2026-12-20",
+      "nasca": {
+        "version": "0.4.0",
+        "commit": "f6587aa3b1b6f56ecfe23ab1eb2c13454a550927",
+        "workingTree": true,
+        "detail": "nasca 0.4.0 (./target/debug/nasca --version), built with cargo build --locked --bin nasca (CARGOBUILDJOBS=2) from the Nasca working tree at commit f6587aa3b1b6f56ecfe23ab1eb2c13454a550927 (clean working tree; the existing binary was newer than every source file, so no rebuild was needed)."
+      },
+      "vimanam": {
+        "version": "2.7.1",
+        "commit": null
+      },
+      "scorecard": [
+        {
+          "metric": "Target",
+          "result": "`fal-ai` at commit `0b8258533462fce598c4212c6526eabd5fe233a1` (source working tree; see Method)"
+        },
+        {
+          "metric": "Adapter",
+          "result": "`adapters_used: [\"fastapi\"]`"
+        },
+        {
+          "metric": "Routes covered / total",
+          "result": "10 covered / 10 route tasks, 0 excluded (`routes_enqueued: 10`); 0 pending, 0 claimed"
+        },
+        {
+          "metric": "Schemas",
+          "result": "4 discovered / 4 drafted (`schemas_enqueued: 4`, 0 parked); `schema_fallback_all: true` from three unknown-seed routes (`GET /`, `GET /api/ledger`, `GET /api/samples`)"
+        },
+        {
+          "metric": "Citation-gate drops",
+          "result": "proposed 57; kept 57; dropped 0 (0 bp; 0.00%)"
+        },
+        {
+          "metric": "Evidence mix",
+          "result": "13 `static`, 41 `cited`, 3 `inferred`, 0 `observed` (57 report elements)"
+        },
+        {
+          "metric": "Assembly",
+          "result": "`paths: 10`, `operations: 10`, `schemas: 4`, `evidence_elements: 57`; `openapi.yaml` 3,819 bytes (167 lines), `evidence.json` 17,931 bytes (732 lines)"
+        },
+        {
+          "metric": "Verification",
+          "result": "`nasca verify --json`: 57 checked, 57 valid, 0 stale, 0 observed resets, 0 requeued"
+        },
+        {
+          "metric": "Completeness",
+          "result": "46 known / 69 denominator documented (6,667 bp; 0 absent, 23 unknown, 14 not applicable)"
+        },
+        {
+          "metric": "Probe plan",
+          "result": "10 steps (3 ready, 7 commented); base URL `http://127.0.0.1:8080`; no auth block"
+        },
+        {
+          "metric": "Hygiene",
+          "result": "`nasca check` with Vimanam 2.7.1: 27 findings, `requeues_enqueued: 10`; final report hygiene 10 requeues (7 `missing-operation-description`, 3 `missing-response-schema`); 10 `status-code-mismatch` semantic findings are report-only"
+        },
+        {
+          "metric": "Honest caveats",
+          "result": "Every response is status-only (handlers return dicts, `HTMLResponse`, `FileResponse`); no security scheme is modeled (no auth guards in source); static `/media/*` mounts are not operations; no live probe"
+        }
+      ],
+      "routes": {
+        "covered": 10,
+        "total": 10,
+        "excluded": 0,
+        "metric": "Routes covered / total",
+        "result": "10 covered / 10 route tasks, 0 excluded (`routes_enqueued: 10`); 0 pending, 0 claimed"
+      },
+      "schemas": {
+        "discovered": 4,
+        "drafted": 4,
+        "result": "4 discovered / 4 drafted (`schemas_enqueued: 4`, 0 parked); `schema_fallback_all: true` from three unknown-seed routes (`GET /`, `GET /api/ledger`, `GET /api/samples`)"
+      },
+      "gate": {
+        "proposed": 57,
+        "kept": 57,
+        "dropped": 0,
+        "percent": 0
+      },
+      "observed": null,
+      "completeness": {
+        "known": 46,
+        "absent": 0,
+        "unknown": 23,
+        "notApplicable": 14,
+        "denominator": 69,
+        "documented": 66.67,
+        "date": "2026-12-20"
+      },
+      "accuracy": null,
+      "adversarial": null,
+      "cost": {
+        "recorded": true,
+        "items": [
+          {
+            "metric": "Timing",
+            "result": "recorded in the report"
+          }
+        ]
+      },
+      "headlineCaveat": "Every response is status-only (handlers return dicts, `HTMLResponse`, `FileResponse`); no security scheme is modeled (no auth guards in source); static `/media/*` mounts are not operations; no live probe",
+      "limitations": [
+        {
+          "title": "Every response is status-only.",
+          "detail": "Handlers return untyped dicts, HTMLResponse or FileResponse, so no response body schema could be cited; responseschema is unknown for all 10 operations and Vimanam flags 10 missing response schemas."
+        },
+        {
+          "title": "No security scheme is modeled.",
+          "detail": "The handlers declare no auth dependency, so the spec has no securitySchemes and the probe plan has no auth block. This reflects the source, not a drafting choice."
+        },
+        {
+          "title": "Static mounts are not operations.",
+          "detail": "/media/scratch, /media/samples and /media/sfxcache are StaticFiles mounts; they serve files and have no OpenAPI operation."
+        },
+        {
+          "title": "FastAPI's automatic 422 is not drafted.",
+          "detail": "Validation responses are generated by the framework and have no line to cite."
+        },
+        {
+          "title": "No operation descriptions except three inferred summaries.",
+          "detail": "Vimanam flags 7 operations for it; the 10 requeues are left pending."
+        },
+        {
+          "title": "No runtime or live checks.",
+          "detail": "The app was not started and no probe was run; liveverification is unknown for all 10 operations."
+        },
+        {
+          "title": "Single source snapshot.",
+          "detail": "The run measures one working tree at commit 0b82585 (with its pre-existing uncommitted changes), not a history."
+        },
+        {
+          "title": "Output-path quirk.",
+          "detail": "probe --out and report --html resolve an absolute path under the repository root (a nested path in the copy); relative paths from the repo root were used instead."
+        }
+      ],
+      "limitationsAnchor": "honest-limits-and-caveats",
+      "limitationsHeading": "Honest limits and caveats",
+      "reproduce": {
+        "lines": [
+          "# never write into the source checkout; work on a copy",
+          "RUN=/home/nryn/work/nasca/.scratch/timed-runs/fal-ai-20261220-120704",
+          "rsync -a --delete \\",
+          "  --exclude .git --exclude .venv --exclude venv --exclude __pycache__ \\",
+          "  --exclude node_modules --exclude .nasca --exclude dist --exclude build \\",
+          "  /home/nryn/work/fal-ai/ \"$RUN/repo/\"",
+          "cd /home/nryn/work/nasca",
+          "export TMPDIR=/home/nryn/work/nasca/.scratch/tmp",
+          "NASCA=./target/debug/nasca",
+          "REPO=$RUN/repo",
+          "$NASCA --repo \"$REPO\" init --json",
+          "$NASCA --repo \"$REPO\" discover --json",
+          "# claim every schema and route task, draft from source_spans, submit:",
+          "# $NASCA --repo \"$REPO\" next --kind schema --batch 1 --lease-secs 86400 --json",
+          "# $NASCA --repo \"$REPO\" next --kind route  --batch 1 --lease-secs 86400 --json",
+          "# $NASCA --repo \"$REPO\" submit - --claim-id \"$CLAIM_ID\" --json < fragment.json",
+          "$NASCA --repo \"$REPO\" assemble --json --title \"fal-ai Foley Studio API\"",
+          "$NASCA --repo \"$REPO\" verify --json",
+          "$NASCA --repo \"$REPO\" report --json",
+          "(cd \"$REPO\" && $NASCA report --html nasca-report.html)",
+          "$NASCA --repo \"$REPO\" explain \"POST /api/render\"",
+          "$NASCA --repo \"$REPO\" probe --plan-from-spec --out \"$REPO/nasca.probe.toml\"",
+          "$NASCA --repo \"$REPO\" --json check --vimanam /home/nryn/work/vimanam/target/debug/vimanam"
+        ],
+        "short": null
+      },
+      "headline": "10/10 route tasks covered · 0/57 elements dropped (0.00%)"
     },
     {
       "id": "accuracy",

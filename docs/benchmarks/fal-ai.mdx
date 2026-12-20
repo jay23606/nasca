@@ -1,0 +1,462 @@
+---
+title: "fal-ai Benchmark"
+description: "Measured Nasca FastAPI-adapter discovery, Pydantic schema and route drafting, citation-gate, assembly, verification, completeness, probe-plan generation and Vimanam hygiene results against the fal-ai Foley Studio API."
+---
+
+Measured end-to-end run of Nasca's built-in `fastapi` adapter against the
+fal-ai Foley Studio API (`/home/nryn/work/fal-ai`, a private app), a FastAPI
+service whose ten HTTP operations all live in one `ui/server.py` module:
+
+`init -> discover -> next -> draft/submit schema and route fragments -> assemble -> verify -> report -> explain -> probe --plan-from-spec -> check`.
+
+Every number on this page comes from the isolated timed run described below;
+nothing is estimated. The run covers discovery, drafting, citation-gate
+accounting, assembly, verification, contract completeness, a generated probe
+plan, and `vimanam` hygiene. It does **not** execute a live probe or a
+multi-commit drift diff. What these numbers do and do not guarantee is stated
+in the [trust model](../trust-model.mdx).
+
+## TL;DR scorecard
+
+| Metric | Result |
+|---|---|
+| Target | `fal-ai` at commit `0b8258533462fce598c4212c6526eabd5fe233a1` (source working tree; see Method) |
+| Adapter | `adapters_used: ["fastapi"]` |
+| Routes covered / total | 10 covered / 10 route tasks, 0 excluded (`routes_enqueued: 10`); 0 pending, 0 claimed |
+| Schemas | 4 discovered / 4 drafted (`schemas_enqueued: 4`, 0 parked); `schema_fallback_all: true` from three unknown-seed routes (`GET /`, `GET /api/ledger`, `GET /api/samples`) |
+| Citation-gate drops | proposed 57; kept 57; dropped 0 (0 bp; 0.00%) |
+| Evidence mix | 13 `static`, 41 `cited`, 3 `inferred`, 0 `observed` (57 report elements) |
+| Assembly | `paths: 10`, `operations: 10`, `schemas: 4`, `evidence_elements: 57`; `openapi.yaml` 3,819 bytes (167 lines), `evidence.json` 17,931 bytes (732 lines) |
+| Verification | `nasca verify --json`: 57 checked, 57 valid, 0 stale, 0 observed resets, 0 requeued |
+| Completeness | 46 known / 69 denominator documented (6,667 bp; 0 absent, 23 unknown, 14 not applicable) |
+| Probe plan | 10 steps (3 ready, 7 commented); base URL `http://127.0.0.1:8080`; no auth block |
+| Hygiene | `nasca check` with Vimanam 2.7.1: 27 findings, `requeues_enqueued: 10`; final report hygiene 10 requeues (7 `missing-operation-description`, 3 `missing-response-schema`); 10 `status-code-mismatch` semantic findings are report-only |
+| Honest caveats | Every response is status-only (handlers return dicts, `HTMLResponse`, `FileResponse`); no security scheme is modeled (no auth guards in source); static `/media/*` mounts are not operations; no live probe |
+
+## Method
+
+- **Date:** 2026-12-20 (local).
+- **Nasca binary:** `nasca 0.4.0` (`./target/debug/nasca --version`), built with
+  `cargo build --locked --bin nasca` (`CARGO_BUILD_JOBS=2`) from the Nasca
+  working tree at commit `f6587aa3b1b6f56ecfe23ab1eb2c13454a550927` (clean
+  working tree; the existing binary was newer than every source file, so no
+  rebuild was needed).
+- **Source under test:** fal-ai at commit
+  `0b8258533462fce598c4212c6526eabd5fe233a1`
+  (`git -C /home/nryn/work/fal-ai rev-parse HEAD`). The checkout had
+  pre-existing uncommitted modifications (142 `git status --short` entries,
+  including a modified `ledger.jsonl` and deleted `scratch/output` artifacts);
+  its working tree was copied as-is. `/home/nryn/work/fal-ai` was never
+  written to, and its `git status --short` was identical before and after the
+  run.
+- **Workspace copy:** `/home/nryn/work/nasca/.scratch/timed-runs/fal-ai-20261220-120704/repo`,
+  made with `rsync -a` excluding `.git`, `.venv`, `venv`, `__pycache__`,
+  `node_modules`, `.nasca`, `dist` and `build`. The source `.git` is absent by
+  design; a local git metadata scaffold in the copy was pointed at the source
+  HEAD (`0b82585`) so `nasca init` pins the measured commit instead of the
+  enclosing Nasca checkout. All workspace state (`.nasca/state.db`,
+  `openapi.yaml`, `evidence.json`, `nasca.probe.toml`, the HTML report) lives
+  only in the copy.
+- **Drafting approach:** every one of the 14 claimed tasks was drafted from its
+  `next` payload and the real source lines, then submitted with
+  `nasca submit - --claim-id ...`. Schema fragments use `declaration_span`,
+  `property_spans` and `property_metadata` (`source_kind: deterministic_static`),
+  taking `schema_type`, `required` and `nullable` from the metadata. Route
+  fragments are hand-specified per operation from `route_span`/`handler_span`:
+  the operation cites the decorator line, path parameters are cited from the
+  handler signature and typed `string`, query parameters are cited where
+  declared, request bodies `$ref` the Pydantic model named in the signature,
+  and responses are keyed by the statuses the decorator, `return` and
+  `raise HTTPException` lines justify. A scratch Python driver built each
+  fragment from those specs, submitted it, and would retry under the same
+  claim id on a drop.
+- **Vimanam binary:** `/home/nryn/work/vimanam/target/debug/vimanam` (`vimanam 2.7.1`), used for `nasca check`.
+- **Install/dependencies:** no virtualenv was created and the app was not
+  started; Nasca is a static scanner and needs no Python runtime. The probe
+  plan was generated but not executed.
+
+## Discovery
+
+Verbatim `nasca discover --json`:
+
+```json
+{
+  "adapters_used": [
+    "fastapi"
+  ],
+  "schemas_enqueued": 4,
+  "schemas_discovered": 4,
+  "schemas_reachable": 4,
+  "schemas_parked": 0,
+  "schema_selection": "reachable",
+  "schema_fallback_all": true,
+  "unknown_seed_routes": [
+    "route:GET /",
+    "route:GET /api/ledger",
+    "route:GET /api/samples"
+  ],
+  "routes_enqueued": 10,
+  "exclusions": 0,
+  "exclusions_by_reason": {
+    "test_code": 9
+  },
+  "tasks_total": 14
+}
+```
+
+`nasca init --json` recorded the adapter `["fastapi"]`, `git_commit`
+`0b8258533462fce598c4212c6526eabd5fe233a1`, `drifted: false`, and added
+`.nasca` to the copy's `.git/info/exclude`.
+
+### Route coverage
+
+All 10 HTTP operations are discovered, with transport `http`, in a single
+module, `ui/server.py`:
+
+| Operation | Handler |
+|---|---|
+| `GET /` | `get_index` |
+| `GET /api/samples` | `get_samples` |
+| `GET /api/timeline` | `get_timeline` |
+| `POST /api/timeline/save` | `save_timeline` |
+| `POST /api/direct` | `post_direct` |
+| `POST /api/render` | `post_render` |
+| `POST /api/render/start` | `post_render_start` |
+| `GET /api/render/status/{job_id}` | `get_render_status` |
+| `GET /api/ledger` | `get_ledger` |
+| `POST /api/analyze` | `post_analyze` |
+
+Three `app.mount(...)` calls (`/media/scratch`, `/media/samples`,
+`/media/sfx_cache`, all `StaticFiles`) serve files rather than OpenAPI
+operations and are not discovered as routes.
+
+### Exclusions
+
+`exclusions: 0` (no route tasks are excluded). `exclusions_by_reason.test_code:
+9` counts 9 Python files skipped as test code by the adapter's name-based
+heuristic; they create no task rows.
+
+### Schema coverage
+
+4 Pydantic `BaseModel` classes were discovered with per-property spans and
+typed metadata (`deterministic_static`): 4 declarations and 9 properties. All
+4 are enqueued. `schema_fallback_all: true` because three routes return values
+with no model seed, so the adapter falls back to all schemas for those routes
+rather than parking any.
+
+| Schema | Properties |
+|---|---|
+| `AnalyzeRequest` | `clip_path` |
+| `DirectRequest` | `timeline`, `notes`, `clip_path` |
+| `RenderRequest` | `clip_path`, `timeline`, `tier` |
+| `SaveTimelineRequest` | `sample_id`, `timeline` |
+
+## Drafting notes
+
+All 14 tasks were drafted and submitted; nothing was skipped as unanchorable.
+
+| Task group | Tasks | Proposed | Kept | Dropped |
+|---|---:|---:|---:|---:|
+| Schemas | 4 | 13 | 13 | 0 |
+| Routes | 10 | 44 | 44 | 0 |
+| Total | 14 | 57 | 57 | 0 |
+
+Every schema declaration and property was kept as `static` (the adapter's
+deterministic-static exemption applies to declared elements). Route elements
+were kept as `cited` (41) or `inferred` (3 operation summaries). No task was
+resubmitted: there were no citation-gate drops and no retries.
+
+### Drafting decisions
+
+- Request bodies were drafted for the five operations whose handler names a
+  Pydantic body model (`SaveTimelineRequest`, `DirectRequest`, `RenderRequest`
+  twice, `AnalyzeRequest`), `$ref`-ing the model and citing the signature line.
+- `GET /api/timeline` has one required query parameter, `path` (cited from the
+  signature); `GET /api/render/status/{job_id}` has one path parameter.
+- Responses are the success status plus the error statuses raised in the
+  handler (`400`, `404`, `500`) where a cited line contains the literal code.
+  No body schema was drafted for any response: every handler returns an untyped
+  dict, `HTMLResponse` or `FileResponse`.
+- No security scheme was drafted: no handler uses an auth dependency.
+
+## Assembly
+
+`nasca assemble --json --title "fal-ai Foley Studio API"` succeeded:
+
+- `paths: 10`, `operations: 10`, `schemas: 4`, `evidence_elements: 57`.
+- `openapi.yaml`: **3,819 bytes** (167 lines), OpenAPI `"3.1.0"`, info version
+  `0.1.0`, no `servers` and no security schemes.
+- `evidence.json`: **17,931 bytes** (732 lines), 57 map elements.
+- `nasca verify --json`:
+  `{"checked_elements":57,"valid_elements":57,"stale":[],"observed_resets":[],"requeued_tasks":[],"requeue_task_ids":[]}`.
+- `nasca report --html` wrote a 213,680-byte self-contained HTML report
+  (`nasca-report.html` in the copy).
+
+### Evidence mix
+
+| Grade | Elements | Share of total (57) |
+|---|---:|---:|
+| `static` | 13 | 22.81% |
+| `cited` | 41 | 71.93% |
+| `inferred` | 3 | 5.26% |
+| `observed` | 0 | 0.00% |
+
+## Contract completeness
+
+Measured 2026-12-20 from `App::report().completeness` after `assemble`.
+
+Totals (83 rows; 69 is the denominator):
+
+| Known | Absent | Unknown | Not applicable | Denominator | Documented (bp) |
+|---|---|---|---|---|---|
+| 46 | 0 | 23 | 14 | 69 | 6667 |
+
+Per capability:
+
+| Capability | Known | Absent | Unknown | Not applicable | Denominator | Documented (bp) |
+|---|---|---|---|---|---|---|
+| `adapter` | 1 | 0 | 0 | 0 | 1 | 10000 |
+| `fields` | 4 | 0 | 0 | 0 | 4 | 10000 |
+| `handler_schema` | 7 | 0 | 3 | 0 | 10 | 7000 |
+| `live_verification` | 0 | 0 | 10 | 0 | 10 | 0 |
+| `operation` | 10 | 0 | 0 | 0 | 10 | 10000 |
+| `path_parameters` | 1 | 0 | 0 | 9 | 1 | 10000 |
+| `referenced_by_routes` | 4 | 0 | 0 | 0 | 4 | 10000 |
+| `request_body` | 5 | 0 | 0 | 5 | 5 | 10000 |
+| `response_schema` | 0 | 0 | 10 | 0 | 10 | 0 |
+| `schema` | 4 | 0 | 0 | 0 | 4 | 10000 |
+| `security` | 10 | 0 | 0 | 0 | 10 | 10000 |
+
+The 23 unknown rows are 10 `live_verification` and 10 `response_schema` (every
+response is status-only) plus 3 `handler_schema` seeds the adapter could not
+type.
+
+## Timing
+
+Each stage timed with `date +%s.%N` around the command; seconds to one
+decimal.
+
+| Stage | Seconds |
+|---|---:|
+| `init` | 0.0 |
+| `discover` | 0.1 |
+| Drafting (14 tasks: 4 schemas + 10 routes, agent reads source + submits) | 72.7 |
+| `assemble` | 0.1 |
+| `verify` | 0.0 |
+| `report --json` | 0.0 |
+| `report --html` | 0.0 |
+| `explain "POST /api/render"` | 0.0 |
+| `probe --plan-from-spec` | 0.1 |
+| `check --vimanam` | 0.1 |
+| **Total (sum of stages)** | **73.1** |
+| **Wall clock, init start to last stage output** | **154.2** |
+
+The wall clock exceeds the sum because it includes the agent reading source
+and output between commands (the whole run was one continuous session). It is
+measured from the `init` start to the end of `check`; the final-state
+`report --json` / `report --html` re-runs afterwards took 0.0 s each and are
+not part of either total.
+
+## Report excerpt
+
+Verbatim `nasca report --json` excerpt (final state, after `check`):
+
+```json
+{
+  "schema_coverage": {
+    "total": 4,
+    "done": 4,
+    "pending": 0,
+    "claimed": 0,
+    "excluded": 0,
+    "reachable": 4,
+    "parked": 0,
+    "excluded_reasons": {}
+  },
+  "route_coverage": {
+    "total": 10,
+    "done": 10,
+    "pending": 0,
+    "claimed": 0,
+    "excluded": 0,
+    "excluded_reasons": {}
+  },
+  "drop_rate": {
+    "dropped": 0,
+    "kept": 57,
+    "proposed": 57,
+    "rate": {
+      "numerator": 0,
+      "denominator": 57,
+      "basis_points": 0
+    },
+    "by_element_kind": {},
+    "by_drop_reason": {}
+  },
+  "evidence_mix": {
+    "total": 57,
+    "static": 13,
+    "cited": 41,
+    "inferred": 3,
+    "observed": 0
+  },
+  "hygiene": {
+    "requeue_tasks": 10,
+    "pending": 10,
+    "claimed": 0,
+    "done": 0,
+    "excluded": 0,
+    "by_reason": {
+      "missing-operation-description": 7,
+      "missing-response-schema": 3
+    },
+    "hygiene_findings": 10,
+    "by_hygiene_finding": {
+      "missing-operation-description": 7,
+      "missing-response-schema": 3
+    }
+  },
+  "semantic_findings": {
+    "total": 10,
+    "by_kind": {
+      "status-code-mismatch": 10
+    }
+  }
+}
+```
+
+## Explain
+
+`nasca explain "POST /api/render"` resolves the operation and prints its
+stored provenance. Abridged verbatim output:
+
+```text
+target: POST /api/render
+resolved: yes
+
+task: route:POST /api/render (route) POST /api/render
+  status: done
+  discovery adapter_static, transport http
+  verified: 2026-12-20T06:38:42Z by nasca 0.4.0 at commit 0b8258533462fce598c4212c6526eabd5fe233a1 (fresh)
+  kept elements: 5
+
+evidence:
+  /paths/POST ~1api~1render [operation] cited (draft)
+    citation: ui/server.py:319-320
+    | @app.post("/api/render")
+    | def post_render(req: RenderRequest):
+    depends on: type_definition RenderRequest ui/server.py:313-313
+  /paths/POST ~1api~1render/requestBody [requestField] cited (draft)
+    citation: ui/server.py:320-320
+    | def post_render(req: RenderRequest):
+  /paths/POST ~1api~1render/responses/200 [statusCode] cited (draft)
+    citation: ui/server.py:351-351
+    |         return {
+```
+
+## Probe plan
+
+`nasca probe --plan-from-spec --out nasca.probe.toml` generated **10 steps:
+3 ready, 7 commented**, base URL `http://127.0.0.1:8080` (the skeleton
+default), with no `[auth]` block because the spec declares no security scheme.
+State-changing POST steps stay commented with generated body placeholders.
+First steps, verbatim:
+
+```toml
+# Generated by `nasca probe --plan-from-spec` from the assembled spec.
+# Review before running. Only localhost (127.0.0.1, localhost, [::1]) is
+# allowed by default; remote hosts require --allow-remote and --confirm-remote.
+base_url = "http://127.0.0.1:8080"
+
+[[steps]]
+name = "get-root"
+method = "GET"
+path = "/"
+expect_status = [200]
+
+# Inactive by default: POST changes server state. Review before uncommenting.
+# [[steps]]
+# name = "post-api-analyze"
+# method = "POST"
+# path = "/api/analyze"
+# json = { clip_path = "" }
+# expect_status = [200]
+```
+
+No probe was executed, so no element is `observed` and all 10
+`live_verification` rows are unknown.
+
+## Hygiene
+
+`nasca check --vimanam /home/nryn/work/vimanam/target/debug/vimanam` ran
+`vimanam surface` against the assembled spec (Vimanam 2.7.1, spec sha256
+`9218058d749b4ecfb7ff00d3a3fc79e578fdfc4f415acc6812a316501368fa14`):
+
+- **27 findings**, by kind: 10 `missing-response-schema`,
+  10 `status-code-mismatch`, 7 `missing-operation-description`.
+- **`requeues_enqueued: 10`**; the final report shows 10 requeue tasks
+  (7 `missing-operation-description`, 3 `missing-response-schema`), all
+  pending and none drafted in this run.
+
+The 10 `status-code-mismatch` semantic findings are a consistency check:
+each operation documents a `200` with no body schema. They are checker limits
+given the status-only responses, not wrong drafts. The 7 missing operation
+descriptions are real gaps: only three operations carry an (inferred)
+summary.
+
+## Honest limits and caveats
+
+- **Every response is status-only.** Handlers return untyped dicts,
+  `HTMLResponse` or `FileResponse`, so no response body schema could be cited;
+  `response_schema` is unknown for all 10 operations and Vimanam flags 10
+  missing response schemas.
+- **No security scheme is modeled.** The handlers declare no auth dependency,
+  so the spec has no `securitySchemes` and the probe plan has no auth block.
+  This reflects the source, not a drafting choice.
+- **Static mounts are not operations.** `/media/scratch`, `/media/samples`
+  and `/media/sfx_cache` are `StaticFiles` mounts; they serve files and have no
+  OpenAPI operation.
+- **FastAPI's automatic 422 is not drafted.** Validation responses are
+  generated by the framework and have no line to cite.
+- **No operation descriptions except three inferred summaries.** Vimanam
+  flags 7 operations for it; the 10 requeues are left pending.
+- **No runtime or live checks.** The app was not started and no probe was run;
+  `live_verification` is unknown for all 10 operations.
+- **Single source snapshot.** The run measures one working tree at commit
+  `0b82585` (with its pre-existing uncommitted changes), not a history.
+- **Output-path quirk.** `probe --out` and `report --html` resolve an absolute
+  path under the repository root (a nested path in the copy); relative paths
+  from the repo root were used instead.
+
+## Reproduction
+
+```bash
+# never write into the source checkout; work on a copy
+RUN=/home/nryn/work/nasca/.scratch/timed-runs/fal-ai-20261220-120704
+rsync -a --delete \
+  --exclude .git --exclude .venv --exclude venv --exclude __pycache__ \
+  --exclude node_modules --exclude .nasca --exclude dist --exclude build \
+  /home/nryn/work/fal-ai/ "$RUN/repo/"
+
+cd /home/nryn/work/nasca
+export TMPDIR=/home/nryn/work/nasca/.scratch/tmp
+NASCA=./target/debug/nasca
+REPO=$RUN/repo
+$NASCA --repo "$REPO" init --json
+$NASCA --repo "$REPO" discover --json
+# claim every schema and route task, draft from source_spans, submit:
+# $NASCA --repo "$REPO" next --kind schema --batch 1 --lease-secs 86400 --json
+# $NASCA --repo "$REPO" next --kind route  --batch 1 --lease-secs 86400 --json
+# $NASCA --repo "$REPO" submit - --claim-id "$CLAIM_ID" --json < fragment.json
+$NASCA --repo "$REPO" assemble --json --title "fal-ai Foley Studio API"
+$NASCA --repo "$REPO" verify --json
+$NASCA --repo "$REPO" report --json
+(cd "$REPO" && $NASCA report --html nasca-report.html)
+$NASCA --repo "$REPO" explain "POST /api/render"
+$NASCA --repo "$REPO" probe --plan-from-spec --out "$REPO/nasca.probe.toml"
+$NASCA --repo "$REPO" --json check --vimanam /home/nryn/work/vimanam/target/debug/vimanam
+```
+
+The drafting loop was a scratch helper (`draft_driver.py` plus a `facts.py`
+table of route facts read from source, both under the run directory, not part
+of the repository). `proposed = kept + dropped` holds: 57 = 57 + 0.
