@@ -816,11 +816,18 @@ hidden names plus `target`, `node_modules`, `vendor`, `__pycache__`, `.venv`,
   unique path-suffix fallback for `src/` layouts), including routers re-exported
   by a package `__init__.py` (resolution follows the target module's own import
   bindings, depth-bounded and cycle-safe). When `foo.py` and `foo/__init__.py`
-  share a module name, the package wins.
+  share a module name, the package wins. A `name = factory(...)` binding also
+  follows the factory's single unambiguous static `return` to the router it
+  returns.
 - **Static prefixes:** a prefix expression resolves when it is a string
-  literal, `None`, or a dotted name bound to exactly one string literal in the
+  literal, `None`, a dotted name bound to exactly one string literal in the
   scanned tree (a module constant or a settings/class attribute such as
-  `API_V1_STR: str = "/api/v1"`). Anything else is dynamic and fails closed.
+  `API_V1_STR: str = "/api/v1"`), or an f-string whose interpolations all
+  resolve that way (a unique tree-wide constant; `{{id}}` is a literal brace
+  pair). Anything else is dynamic and fails closed. Known limit: prefix
+  f-strings are resolved against the tree-wide constant index, so a function
+  parameter that shadows a module constant of the same name is not
+  distinguished from it.
 - **Routers with no mount:** a router that is never included is never served
   at the root; its routes are `router_prefix_unresolved` exclusions instead of
   unprefixed routes.
@@ -861,8 +868,11 @@ field), so those facts feed the fields it can carry:
 - **`security` (`SecurityHint`):** `requires_auth` when a `Depends(...)` /
   `Security(...)` dependency looks like an auth guard: a known security-scheme
   constructor (`HTTPBearer`, `OAuth2PasswordBearer`, `APIKeyHeader`, ...), a
-  variable bound to one, or a conventional name (`get_current_user`,
-  `get_current_active_superuser`, `verify_token`, ...). Dependencies are
+  variable bound to one, or a name containing an auth marker (`auth`, `token`,
+  `require`, `parent`, `current_user`, `get_current`, `login`, `permission`,
+  case-insensitive). It is a heuristic: `Depends(get_db)` and
+  `Depends(get_settings)` stay non-auth, while a non-auth name containing a
+  marker (such as `get_author`) can be misread. Dependencies are
   inherited along the mount graph, so a `FastAPI(dependencies=[...])`, a
   parent `APIRouter(dependencies=[...])`, or an
   `include_router(..., dependencies=[...])` applies to every route below it.
@@ -957,16 +967,30 @@ calls in sorted repo-relative file order:
   routes are never silently rooted. Prefix expansion is capped at 16 prefixes
   per router and a global budget; dropped expansions are reported as
   `mount_prefix_limit_exceeded`/`mount_prefix_budget_exhausted`.
-- **Path literals:** static interpreted/raw strings; computed expressions emit
-  `dynamic_url`, invalid/missing paths `invalid_url`/`missing_path`, and
-  wildcard/optional templates `unsupported_path_template`.
+- **Path literals and folded constants:** static interpreted/raw strings,
+  `+` concatenations of literals, package-level `const`/`var` string bindings
+  (`"GET "+startPath`, `RouteDeleteAccount`), local bindings in scope, and
+  constants of imported packages through their import alias (`paths.Code`).
+  Folding is bounded and cycle-safe; computed expressions emit `dynamic_url`,
+  invalid/missing paths `invalid_url`/`missing_path`, and wildcard/optional
+  templates `unsupported_path_template`. A registration whose method token is
+  not one Nasca models (`r.MethodFunc("LINK", "/link", h)`) is reported as an
+  `unsupported_method` exclusion at its path.
 - **Transport:** every route is `http`.
 - **Receiver validation:** a `.Get`/`.Post`/`.Handle`/`.HandleFunc`/`.Method`
   call is only a registration when the receiver resolves to a router (created
   by `chi.NewRouter`/`http.NewServeMux`, mounted, carrying a prefix edge, or
-  declared as `chi.Router`/`chi.Mux`/`http.ServeMux`). `cache.Get("/k")` and
-  `r.URL.Query().Get("q")`/`r.Header.Get("X")` are ignored, not excluded as
-  invalid routes.
+  declared as `chi.Router`/`chi.Mux`/`http.ServeMux`). A router held in a
+  struct field (`s.mux.HandleFunc`) resolves through the struct's declared
+  field type, including fields promoted from embedded structs and named
+  router aliases; `http.DefaultServeMux` is the standard library root mux when
+  `http` is not shadowed. `cache.Get("/k")` and `r.URL.Query().Get("q")`/
+  `r.Header.Get("X")` are ignored, not excluded as invalid routes; a selector
+  that could be a router field but cannot be resolved (unknown or cyclic type,
+  or a type from a package whose source is not scanned) is a
+  `router_unresolved` exclusion for router-specific calls (`Handle`,
+  `HandleFunc`, `Method`, `Route`, `Mount`, `Group`), while `Get`/`Post`/...
+  stay quiet.
 - **Handler citations:** same-file (then any-file) `func h(...)`,
   `func (s *Server) h(...)`, `http.HandlerFunc(h)`, and simple middleware
   wrappers resolve to a signature citation; inline closures and unresolved

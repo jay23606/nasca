@@ -24,7 +24,7 @@ guarantee is stated in the [trust model](../trust-model.mdx).
 |---|---|
 | Target | `go-chi/chi` at tag `v5.5.0`, commit `3a33ba578e0dd93444e0ff386cc26e665d92e31e` |
 | Adapter | `adapters_used: ["go"]` |
-| Route tasks | `routes_enqueued: 43`, `exclusions: 6` route exclusions, `exclusions_by_reason.test_code: 33`; report `route_coverage`: 42 done / 49 total, 6 excluded, 1 claimed, 0 pending |
+| Route tasks | `routes_enqueued: 43`, `exclusions: 7` route exclusions, `exclusions_by_reason.test_code: 33`; report `route_coverage`: 42 done / 50 total, 7 excluded, 1 claimed, 0 pending |
 | Schema tasks | 32 discovered Go structs (`schemas_discovered: 32`, `schemas_enqueued: 32`, `schemas_parked: 0`); `schema_fallback_all: true` with 11 unknown-seed routes |
 | Citation-gate drops | proposed 258; kept 258; dropped 0 (0 basis points); 75 route/schema submissions, no drops |
 | Evidence mix | 165 `static`, 93 `cited`, 0 `inferred`, 0 `observed` (258 report elements) |
@@ -36,10 +36,12 @@ guarantee is stated in the [trust model](../trust-model.mdx).
 
 - **Date:** 2026-12-20 (local; the generated evidence provenance timestamp is
   `2026-12-19T22:05:01Z` UTC).
-- **Nasca binary:** `nasca 0.3.0` built from this issue #118 working tree with
-  `cargo build --locked` (`./target/debug/nasca`). The working tree is based on
-  commit `7e23e1d`; the Go adapter was measured uncommitted (this task does not
-  commit or push).
+- **Nasca binary:** the discovery re-measurement (#132/#133) used the
+  `nasca 0.4.0` working tree based on commit `36aeb3a` (`cargo build --locked`,
+  `./target/debug/nasca`). The original drafting run used `nasca 0.3.0` from
+  the issue #118 working tree based on commit `7e23e1d`; its route set is
+  unchanged by the re-measurement. The Go adapter was measured uncommitted in
+  both runs (this task does not commit or push).
 - **Source under test:** `go-chi/chi` at tag `v5.5.0`, commit
   `3a33ba578e0dd93444e0ff386cc26e665d92e31e` (shallow clone under
   `.scratch/go-bench`, pinned to that commit; the real GitHub repository was
@@ -66,6 +68,17 @@ guarantee is stated in the [trust model](../trust-model.mdx).
   submission used the same claim id; nothing was dropped.
 - **Install/dependencies:** the benchmark did not build or run the Go code;
   Nasca is a static scanner and needs no Go runtime.
+- **Discovery re-measurement (issues #132/#133):** after struct-field router
+  receivers and constant-pattern folding landed, `discover` was re-run on the
+  same chi commit. The route set is identical (the same 43 operations), the
+  schema set is identical (32 structs, 11 unknown-seed routes), and only route
+  exclusions moved: two `MethodFunc` registrations with non-standard method
+  tokens (`LINK /link`, `WOOHOO /woo`) are now reported as
+  `unsupported_method` instead of silently dropped, and one generic unresolved
+  mount resolved. The drafting, assembly, verification and completeness
+  sections below were not re-run; they still describe the same 43 routes, so
+  their per-route numbers are unchanged, while the route-coverage totals
+  quoted in the report excerpt are adjusted for the 7th exclusion.
 
 ## Discovery
 
@@ -96,15 +109,16 @@ Verbatim `nasca discover --json`:
     "route:GET /vars"
   ],
   "routes_enqueued": 43,
-  "exclusions": 6,
+  "exclusions": 7,
   "exclusions_by_reason": {
     "dynamic_url": 1,
-    "mounted_router_unresolved": 3,
+    "mounted_router_unresolved": 2,
     "operation_citation_exceeds_span_cap": 1,
     "test_code": 33,
+    "unsupported_method": 2,
     "unsupported_path_template": 1
   },
-  "tasks_total": 81
+  "tasks_total": 82
 }
 ```
 
@@ -140,14 +154,15 @@ middleware on the same prefix rather than adding a path segment.
 
 ### Exclusions
 
-Six route exclusions are reported (`exclusions_by_reason`, route entries
-only):
+Six route exclusions were reported before the #132/#133 re-measurement; the
+current run reports seven (`exclusions_by_reason`, route entries only):
 
 | Reason | Count | Example |
 |---|---:|---|
 | `dynamic_url` | 1 | a computed chi pattern |
-| `mounted_router_unresolved` | 3 | a mounted router whose target cannot be resolved statically |
+| `mounted_router_unresolved` | 2 | a mounted router whose target cannot be resolved statically |
 | `operation_citation_exceeds_span_cap` | 1 | a registration whose anchor cannot fit in 16 lines |
+| `unsupported_method` | 2 | `r.MethodFunc("LINK", "/link", ...)` and `r.MethodFunc("WOOHOO", "/woo", ...)`: non-standard method tokens, previously dropped silently |
 | `unsupported_path_template` | 1 | `GET /pprof/*` wildcard |
 
 Skipped test code (reported in `exclusions_by_reason.test_code`, creating no
@@ -186,11 +201,13 @@ points**. There were no `anchorMismatch`, `fileMissing`, `rangeInvalid`,
 | Routes | 43 | 93 | 93 | 0 |
 | Total | 75 | 258 | 258 | 0 |
 
-### Verbatim report
+### Report excerpt
 
-Verbatim `nasca report --json` excerpt for the benchmark copy (the full output
-is much larger; the `completeness.by_capability` detail is summarized in
-[Contract completeness](#contract-completeness-issue-102)):
+`nasca report --json` excerpt for the benchmark copy (the full output is much
+larger; the `completeness.by_capability` detail is summarized in
+[Contract completeness](#contract-completeness-issue-102)). The route-coverage
+totals and exclusion reasons are adjusted for the discovery re-measurement;
+every other number is from the original run:
 
 ```json
 {
@@ -205,15 +222,16 @@ is much larger; the `completeness.by_capability` detail is summarized in
     "excluded_reasons": {}
   },
   "route_coverage": {
-    "total": 49,
+    "total": 50,
     "done": 42,
     "pending": 0,
     "claimed": 1,
-    "excluded": 6,
+    "excluded": 7,
     "excluded_reasons": {
       "dynamic_url": 1,
-      "mounted_router_unresolved": 3,
+      "mounted_router_unresolved": 2,
       "operation_citation_exceeds_span_cap": 1,
+      "unsupported_method": 2,
       "unsupported_path_template": 1
     }
   },
@@ -355,8 +373,8 @@ Honest caveats:
   all 9 applicable operations, and `live_verification` unknown for all 43 (no
   probe run).
 - **Adapter-seeded capabilities.** `handler_schema` is known for 32 of 43
-  routes (11 unknown pprof/expvar handlers), `operation` for 42 of 49
-  (6 exclusions plus one claimed task), and `path_parameters` for 9 of 13
+  routes (11 unknown pprof/expvar handlers), `operation` for 42 of 50
+  (7 exclusions plus one claimed task), and `path_parameters` for 9 of 13
   (4 uncitable `{id}` parameters).
 - **Security.** The Go adapter does not derive a `requires_auth` hint (chi's
   auth middleware is application-specific), so `security` is unknown for every
@@ -371,6 +389,15 @@ Honest caveats:
   closed: routes are reported as `mounted_router_unresolved` exclusions, never
   rooted. The static alias approximation can conflate two calls of the same
   factory.
+- **Bounded constant folding.** Pattern/method arguments fold string literals,
+  `+` concatenations, package-level `const`/`var` string bindings, local
+  bindings in scope, and constants of imported packages through their import
+  alias, to a depth of 8 with
+  cycle detection. Values that come from function calls, parameters, or
+  runtime computation stay `dynamic_url` exclusions. The Go operation anchor
+  accepts the visible literal chunks of such a concatenation; an operand that
+  is a bare constant identifier is opaque to the citation gate (it cannot read
+  the constant's value from the snippet).
 - **Legacy `http.HandleFunc("/x", h)` is emitted as one `GET` operation.**
   `ServeMux` matches every method for a method-less pattern; one operation per
   handler keeps the contract predictable. Go 1.22 patterns with a method

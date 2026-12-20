@@ -1,0 +1,507 @@
+---
+title: "Poocha Benchmark"
+description: "Measured Nasca FastAPI-adapter discovery, Pydantic schema and route drafting, citation-gate, assembly, verification, completeness and Vimanam hygiene results against the Poocha kids' companion API."
+---
+
+Measured end-to-end run of Nasca's built-in `fastapi` adapter against the
+Poocha API (`/home/nryn/work/poocha`, a private app), an eight-router FastAPI
+service for a kids' AI companion:
+
+`init -> discover -> next -> draft/submit schema and route fragments -> assemble -> verify -> report -> explain -> probe --plan-from-spec -> check`.
+
+Every number on this page comes from the isolated run described below;
+nothing is estimated. The run covers discovery, drafting, citation-gate
+accounting, assembly, verification, contract completeness, a generated probe
+plan, and `vimanam` hygiene; it does **not** execute a live probe or a
+multi-commit drift diff. What these numbers do and do not guarantee is stated
+in the [trust model](../trust-model.mdx).
+
+## TL;DR scorecard
+
+| Metric | Result |
+|---|---|
+| Target | `poocha` at commit `49985eec181d0a352267919d3bc51307591fe21b` (source working tree; see Method) |
+| Adapter | `adapters_used: ["fastapi"]` |
+| Routes covered / total | 28 covered / 28 route tasks, 0 excluded (`routes_enqueued: 28`); 0 pending, 0 claimed |
+| Schemas | 32 discovered / 32 drafted (`schemas_enqueued: 32`, 0 parked); `schema_fallback_all: true` from one unknown-seed route (`GET /`) |
+| Citation-gate drops | proposed 307; kept 306; dropped 1 (33 bp; 0.33%); 60 tasks, 61 submissions, 1 retry |
+| Evidence mix | 173 `static`, 133 `cited`, 0 `inferred`, 0 `observed` (306 report elements) |
+| Assembly | `paths: 27`, `operations: 28`, `schemas: 32`, `evidence_elements: 307`; `openapi.yaml` 21,034 bytes (938 lines), `evidence.json` 112,190 bytes (4,296 lines) |
+| Verification | `nasca verify --json`: 306 checked, 306 valid, 0 stale, 0 observed resets, 0 requeued |
+| Completeness | 197 known / 255 denominator documented (7,725 bp; 12 absent, 58 unknown, 26 not applicable) |
+| Probe plan | 28 steps (6 ready, 22 commented); base URL `http://127.0.0.1:8080`; parent-token auth header |
+| Hygiene | 17 `status-code-mismatch` semantic findings; `nasca check` with Vimanam 2.7.1: 68 findings, 44 requeues (28 `missing-operation-description`, 16 `unused-component-schema`) |
+| Honest caveats | List responses carry no body schema; the chat request body is undocumented; two `from` query aliases are unanchorable; decorator-set success statuses are flagged by the semantic check |
+
+## Method
+
+- **Date:** 2026-12-20 (local).
+- **Nasca binary:** `nasca 0.4.0` built with
+  `cargo build --locked --bin nasca` (`CARGO_BUILD_JOBS=2`) from the Nasca
+  working tree based on commit
+  `36aeb3a389019b9e799098db64b65223776fbfc4` (`./target/debug/nasca`). This
+  documentation change is not committed or pushed.
+- **Source under test:** Poocha at commit
+  `49985eec181d0a352267919d3bc51307591fe21b`
+  (`git -C /home/nryn/work/poocha rev-parse HEAD`). The original checkout had
+  pre-existing uncommitted modifications; its working tree was copied as-is.
+  `/home/nryn/work/poocha` was never written to, and its `git status --short`
+  was identical before and after the run.
+- **Workspace copy:** `/home/nryn/work/nasca/.scratch/poocha-run`, made with
+  `rsync -a` excluding `.git`, `.venv`, `venv`, `__pycache__`, `node_modules`,
+  `.nasca`, `dist` and `build`. The source `.git` is absent by design; a local
+  git metadata scaffold in the copy was pointed at the source HEAD
+  (`49985ee`) so `nasca init` pins the measured commit instead of the
+  enclosing Nasca checkout. All workspace state (`.nasca/state.db`,
+  `openapi.yaml`, `evidence.json`, `nasca.probe.toml`, the HTML report) lives
+  only in the copy.
+- **Drafting approach:** every one of the 60 claimed tasks was drafted from
+  its `next` payload and the real source lines, then submitted with
+  `nasca submit - --claim-id ...`. Schema fragments use
+  `declaration_span`, `property_spans` and `property_metadata`
+  (`source_kind: deterministic_static`), taking `schema_type`,
+  `required` and `nullable` from the metadata and emitting an array `items`
+  schema where `item_type` is recorded. Route fragments use
+  `route_span`/`handler_span`: the operation cites the decorator span, the
+  handler citation is the signature span, path parameters are cited from the
+  signature and typed `string`, query parameters are cited where declared with
+  `Query`, request bodies `$ref` the Pydantic model named in the signature,
+  responses are keyed by the statuses the decorator, `return` and
+  `raise HTTPException` lines justify, and `$ref` responses are used where
+  `response_model` names one schema. Security is drafted where a
+  `Depends(require_parent)` guard is cited.
+- **Vimanam binary:** `/home/nryn/work/vimanam/target/debug/vimanam` (`vimanam 2.7.1`), used for `nasca check`.
+- **Install/dependencies:** no virtualenv was created and the app was not
+  started; Nasca is a static scanner and needs no Python runtime. The probe
+  plan was generated but not executed.
+
+## Discovery
+
+Verbatim `nasca discover --json`:
+
+```json
+{
+  "adapters_used": [
+    "fastapi"
+  ],
+  "schemas_enqueued": 32,
+  "schemas_discovered": 32,
+  "schemas_reachable": 32,
+  "schemas_parked": 0,
+  "schema_selection": "reachable",
+  "schema_fallback_all": true,
+  "unknown_seed_routes": [
+    "route:GET /"
+  ],
+  "routes_enqueued": 28,
+  "exclusions": 0,
+  "exclusions_by_reason": {
+    "test_code": 21
+  },
+  "tasks_total": 60
+}
+```
+
+`nasca init --json` recorded the adapter `["fastapi"]`, `git_commit`
+`49985eec181d0a352267919d3bc51307591fe21b`, `drifted: false`, and added
+`.nasca` to the copy's `.git/info/exclude`.
+
+### Route coverage
+
+All 28 HTTP operations are discovered, with transport `http`, across nine
+modules. Eight routers are mounted in `proxy/app.py` with
+`app.include_router(<router>.router, prefix="/v1")`; `proxy/app.py` itself
+declares the health probe and the static index. No router declares its own
+prefix, so every discovered path is the local decorator path plus the single
+`/v1` include prefix.
+
+| Router module | Operations |
+|---|---|
+| `proxy/app.py` | `GET /`, `GET /v1/health` |
+| `proxy/routers/chat.py` | `POST /v1/chat/completions` |
+| `proxy/routers/devices.py` | `GET /v1/devices`, `PATCH /v1/devices/{device_id}/memory`, `DELETE /v1/devices/{device_id}` |
+| `proxy/routers/adventures.py` | `GET /v1/devices/{device_id}/adventures`, `GET /v1/devices/{device_id}/adventures/{session_id}` |
+| `proxy/routers/badges.py` | `GET /v1/devices/{device_id}/badges` |
+| `proxy/routers/parents.py` | `GET /v1/badges/registry`, `GET /v1/devices/{device_id}/sessions`, `GET /v1/devices/{device_id}/sessions/{session_id}`, `GET /v1/devices/{device_id}/portfolio` |
+| `proxy/routers/families.py` | `POST /v1/families/register`, `POST /v1/families/pair`, `GET /v1/families` |
+| `proxy/routers/feedback.py` | `POST /v1/feedback` |
+| `proxy/routers/kids.py` | `POST /v1/kids`, `GET /v1/kids`, `GET /v1/kids/{kid_id}/badges`, `GET /v1/kids/{kid_id}/adventures`, `GET /v1/kids/{kid_id}/adventures/{session_id}`, `PATCH /v1/kids/{kid_id}/memory`, `POST /v1/kids/{kid_id}/unlock`, `PUT /v1/kids/{kid_id}/key`, `PUT /v1/kids/{kid_id}/key/parent`, `POST /v1/kids/{kid_id}/key/reset`, `DELETE /v1/kids/{kid_id}` |
+
+### Exclusions
+
+`exclusions: 0` (no route tasks are excluded). `exclusions_by_reason.test_code:
+21` counts 21 Python files skipped as test code by the adapter's name-based
+heuristic (for example the `test_*.py` files and `laya/prepare_vega_fresh_test.py`);
+they create no task rows.
+
+### Schema coverage
+
+32 Pydantic `BaseModel` classes were discovered with per-property spans and
+typed metadata (`deterministic_static`): 32 declarations, 128 properties and
+13 array item schemas. All 32 are enqueued. `schema_fallback_all: true`
+because `GET /` returns a `FileResponse` with no model seed, so the adapter
+falls back to all schemas for that one route rather than parking any.
+
+| Schema group | Schemas |
+|---|---|
+| Bodies | `FeedbackBody`, `MemoryPatchBody`, `PairBody`, `CreateKidBody`, `RegisterFamilyBody`, `UnlockBody`, `SetKidKeyBody` |
+| Devices / health | `DeviceOut`, `HealthOut` |
+| Badges, sessions, transcripts | `KidBadgeOut`, `KidBadgesResponse`, `BadgeRegistryOut`, `SessionSummaryOut`, `MessageOut`, `SessionDetailOut`, `AdventureSessionOut`, `AdventuresListOut` |
+| Portfolio | `PortfolioDevice`, `PortfolioRange`, `PortfolioInterestTotals`, `WeeklyTopics`, `TopicTrend`, `PortfolioInterests`, `PortfolioBadge`, `WeeklySummary`, `PortfolioOut` |
+| Kids / families | `KidOut`, `KidTileOut`, `PairOut`, `FamilyOut`, `FamilyRegisteredOut`, `KidKeyOut` |
+
+## Drafting notes
+
+All 60 tasks were drafted and submitted; nothing was skipped as
+unanchorable. The first pass was 60 submissions; one route was resubmitted
+after a drop (61 submissions total, same claim id).
+
+| Task group | Tasks | Proposed | Kept | Dropped |
+|---|---:|---:|---:|---:|
+| Schemas | 32 | 173 | 173 | 0 |
+| Routes | 28 | 134 | 133 | 1 |
+| Total | 60 | 307 | 306 | 1 |
+
+Every schema declaration, property and array item was kept as `static`
+(the adapter's deterministic-static exemption applies to declared elements).
+Every route element except one was kept as `cited`.
+
+### The one drop and its fix
+
+On `GET /v1/devices/{device_id}/sessions`, the query parameter `from` (declared
+as `from_: str | None = Query(None, alias="from", ...)`) was dropped with
+`anchorMismatch`. The identifier anchor looks for the parameter name as a code
+token; the code says `from_`, and the string `"from"` inside `alias="from"` is
+not a quoted dict key, so neither spelling anchors. The fix was to **omit** the
+parameter, not to rename it: resubmitting the fragment without it kept the
+other 6 elements and completed the task. The same `from` query parameter on
+`GET /v1/devices/{device_id}/portfolio` was omitted for the same reason
+(no drop recorded, because it was never submitted). This is an anchor
+vocabulary limit, not a source error; the emitted spec lacks those two
+`from` filters.
+
+### Other drafting decisions
+
+- Request bodies were drafted for the nine operations whose handler names a
+  Pydantic body model (`$ref` + citation on the signature line). The
+  `POST /v1/chat/completions` body is deliberately untyped OpenAI-shaped
+  pass-through (`request: Request`, Locked #8), so no body schema was drafted.
+- Responses include the success status plus the error statuses raised in each
+  handler (`400`, `403`, `404`, `413`, `422`, `429`, `500`) where a cited line
+  contains the literal code. Shared kid-gate helpers (`_kid_or_404`,
+  `_kid_unlocked_or_403`) are cited for the `403`/`404` entries of the routes
+  that call them.
+- Security was drafted for the 11 operations guarded by
+  `Depends(require_parent)`: seven on handler signatures and four parent-router
+  operations through `APIRouter(dependencies=[Depends(require_parent)])`.
+  The task payload's `security.requires_auth` was `false` for all 28 routes,
+  so this came from reading the cited source, not from the hint (see Honest
+  limits).
+
+## Assembly
+
+`nasca assemble --json --title "Poocha API"` succeeded:
+
+- `paths: 27`, `operations: 28`, `schemas: 32`, `evidence_elements: 307`.
+- `openapi.yaml`: **21,034 bytes** (938 lines), OpenAPI `"3.1.0"`, info
+  version `0.1.0`, one `parentToken` API-key security scheme
+  (`X-Poocha-Parent` header).
+- `evidence.json`: **112,190 bytes** (4,296 lines), 307 map elements; the one
+  beyond the report's 306 is the cited `parentToken` security scheme, which
+  `report` totals exclude.
+- `nasca verify --json`:
+  `{"checked_elements":306,"valid_elements":306,"stale":[],"observed_resets":[],"requeued_tasks":[],"requeue_task_ids":[]}`.
+- `nasca report --html` wrote an 864,164-byte self-contained HTML report
+  (`nasca-report.html` in the copy; regenerated after `check`).
+
+### Evidence mix
+
+| Grade | Elements | Share of total (306) |
+|---|---:|---:|
+| `static` | 173 | 56.54% |
+| `cited` | 133 | 43.46% |
+| `inferred` | 0 | 0.00% |
+| `observed` | 0 | 0.00% |
+
+```text
+static     173 ████████████████████████████       56.54%
+cited      133 ██████████████████████▎            43.46%
+inferred     0                                   0.00%
+observed     0                                   0.00%
+```
+
+## Contract completeness
+
+Measured 2026-12-20 from `App::report().completeness` after `assemble`.
+
+Totals (293 rows; 255 is the denominator):
+
+| Known | Absent | Unknown | Not applicable | Denominator | Documented (bp) |
+|---|---|---|---|---|---|
+| 197 | 12 | 58 | 26 | 255 | 7725 |
+
+Per capability:
+
+| Capability | Known | Absent | Unknown | Not applicable | Denominator | Documented (bp) |
+|---|---|---|---|---|---|---|
+| `adapter` | 1 | 0 | 0 | 0 | 1 | 10000 |
+| `fields` | 32 | 0 | 0 | 0 | 32 | 10000 |
+| `handler_schema` | 27 | 0 | 1 | 0 | 28 | 9643 |
+| `live_verification` | 0 | 0 | 28 | 0 | 28 | 0 |
+| `operation` | 28 | 0 | 0 | 0 | 28 | 10000 |
+| `path_parameters` | 17 | 0 | 0 | 11 | 17 | 10000 |
+| `referenced_by_routes` | 20 | 12 | 0 | 0 | 20 | 10000 |
+| `request_body` | 9 | 0 | 4 | 15 | 13 | 6923 |
+| `response_schema` | 3 | 0 | 25 | 0 | 28 | 1071 |
+| `schema` | 32 | 0 | 0 | 0 | 32 | 10000 |
+| `security` | 28 | 0 | 0 | 0 | 28 | 10000 |
+
+Grades of known rows: 68 `cited`, 64 `static`, 65 unspecified.
+
+The 12 absent rows are schemas no assembled operation references
+(`AdventureSessionOut`, `KidBadgeOut`, `KidTileOut`, `MessageOut`,
+`PortfolioBadge`, `PortfolioDevice`, `PortfolioInterestTotals`,
+`PortfolioInterests`, `PortfolioRange`, `TopicTrend`, `WeeklySummary`,
+`WeeklyTopics`): they are emitted as components but only appear as bare
+`type: object`/`type: array` properties in their parents, because
+`PropertyDraft` cannot carry a `$ref` to another component.
+
+## Report excerpt
+
+Verbatim `nasca report --json` excerpt (final state, after `check`):
+
+```json
+{
+  "schema_coverage": {
+    "total": 32,
+    "done": 32,
+    "pending": 0,
+    "claimed": 0,
+    "excluded": 0,
+    "reachable": 32,
+    "parked": 0,
+    "excluded_reasons": {}
+  },
+  "route_coverage": {
+    "total": 28,
+    "done": 28,
+    "pending": 0,
+    "claimed": 0,
+    "excluded": 0,
+    "excluded_reasons": {}
+  },
+  "drop_rate": {
+    "dropped": 1,
+    "kept": 306,
+    "proposed": 307,
+    "rate": {
+      "numerator": 1,
+      "denominator": 307,
+      "basis_points": 33
+    },
+    "by_element_kind": {
+      "param": 1
+    },
+    "by_drop_reason": {
+      "anchorMismatch": 1
+    }
+  },
+  "evidence_mix": {
+    "total": 306,
+    "static": 173,
+    "cited": 133,
+    "inferred": 0,
+    "observed": 0
+  },
+  "hygiene": {
+    "requeue_tasks": 44,
+    "pending": 44,
+    "claimed": 0,
+    "done": 0,
+    "excluded": 0,
+    "by_reason": {
+      "missing-operation-description": 28,
+      "unused-component-schema": 16
+    },
+    "hygiene_findings": 44,
+    "by_hygiene_finding": {
+      "missing-operation-description": 28,
+      "unused-component-schema": 16
+    }
+  }
+}
+```
+
+The 17 semantic findings (`status-code-mismatch`) are report-only; the
+44 hygiene rows above are requeue tasks from the Vimanam check.
+
+## Explain
+
+`nasca explain "GET /v1/devices/{device_id}/portfolio"` resolves the operation
+and prints its stored provenance. Abridged verbatim output:
+
+```text
+target: GET /v1/devices/{device_id}/portfolio
+resolved: yes
+
+task: route:GET /v1/devices/{device_id}/portfolio (route) GET /v1/devices/{device_id}/portfolio
+  status: done
+  discovery adapter_static, transport http
+  verified: 2026-12-20T04:41:42Z by nasca 0.4.0 at commit 49985eec181d0a352267919d3bc51307591fe21b (fresh)
+  kept elements: 7
+
+evidence:
+  /paths/GET ~1v1~1devices~1{device_id}~1portfolio [operation] cited (draft)
+    citation: proxy/routers/parents.py:333-340
+    | @router.get("/devices/{device_id}/portfolio", response_model=PortfolioOut)
+    | async def get_device_portfolio(
+    |     device_id: str,
+    |     scope: ParentScope = Depends(require_parent),
+    |     from_: str | None = Query(None, alias="from", description="Inclusive start date (ISO)"),
+    |     to: str | None = Query(None, description="Inclusive end date (ISO)"),
+    |     include: str | None = Query(None, description='Set to "transcripts" for full transcripts'),
+    | ):
+    depends on: type_definition PortfolioOut proxy/models.py:210-210
+    depends on: helper - proxy/routers/parents.py:334-340
+    dependencies: unknown (task metadata incomplete; an empty set is not proof of none)
+    verification: fresh
+  /paths/GET ~1v1~1devices~1{device_id}~1portfolio/responses/200 [statusCode] cited (draft)
+    citation: proxy/routers/parents.py:441-441
+    |     return PortfolioOut(
+    depends on: type_definition PortfolioOut proxy/models.py:210-210
+    depends on: schema_ref PortfolioOut proxy/models.py:210-210
+    ...
+```
+
+## Probe plan
+
+`nasca probe --plan-from-spec --out nasca.probe.toml` generated **28 steps:
+6 ready, 22 commented**, base URL `http://127.0.0.1:8080` (the skeleton
+default), and an auth header `X-Poocha-Parent` with value
+`${NASCA_PROBE_TOKEN}` because the assembled spec declares the `parentToken`
+scheme. Steps with unresolved path parameters, state-changing methods, or
+missing request values stay commented with a TODO. First steps, verbatim:
+
+```toml
+# Generated by `nasca probe --plan-from-spec` from the assembled spec.
+# Review before running. Only localhost (127.0.0.1, localhost, [::1]) is
+# allowed by default; remote hosts require --allow-remote and --confirm-remote.
+base_url = "http://127.0.0.1:8080"
+
+[auth]
+header = "X-Poocha-Parent"
+value = "${NASCA_PROBE_TOKEN}"
+
+[[steps]]
+name = "get-root"
+method = "GET"
+path = "/"
+expect_status = [200]
+
+[[steps]]
+name = "get-v1-badges-registry"
+method = "GET"
+path = "/v1/badges/registry"
+expect_status = [200]
+
+# Inactive by default: POST changes server state. Review before uncommenting.
+# [[steps]]
+# name = "post-v1-chat-completions"
+# method = "POST"
+# path = "/v1/chat/completions"
+# expect_status = [200]
+```
+
+No probe was executed, so no element is `observed` and all 28
+`live_verification` rows are unknown.
+
+## Hygiene
+
+`nasca check --vimanam /home/nryn/work/vimanam/target/debug/vimanam` ran
+`vimanam surface` against the assembled spec (Vimanam 2.7.1, spec sha256
+`460af958cfe3f3edd5aabc2511f0458de2de174f4753937652bb39eaf235979b`):
+
+- **68 findings**, by kind: 28 `missing-operation-description`,
+  17 `status-code-mismatch`, 16 `unused-component-schema`,
+  7 `missing-response-schema`.
+- **44 requeue tasks enqueued** (28 `missing-operation-description`,
+  16 `unused-component-schema`); all 44 are pending and none was drafted in
+  this run.
+
+The report's 17 `status-code-mismatch` semantic findings (Vimanam flags the
+same 17 inside its 68) are a consistency check: ten operations document a success status
+(eight `204` and two `201`) that the checker cannot see an explicit handler
+marker for, and seven document a `200` with no body schema. FastAPI's
+`status_code=` decorators are the source of the 204/201s, so those are checker
+limits rather than wrong drafts; the schema-less 200s are the array/static/
+pass-through limitation described above. The 28 missing operation descriptions
+are real gaps: no `summary`/`description` was drafted for any operation.
+
+## Honest limits and caveats
+
+- **Array responses have no body schema.** `ResponseDraft.schema_ref` names
+  one component, so `response_model=list[X]` cannot be expressed. Seven
+  operations have a `200` without a body schema: the five list-returning
+  parent/kid registry endpoints, the static index (`FileResponse`), and the
+  chat pass-through.
+- **Nested and array `$ref`s are not expressible.** `PropertyDraft` carries a
+  scalar/object/array type, nested inline fields and array `items`, but no
+  `$ref` to another component. Array items are `{type: object}` and
+  `dict[str, Any]` properties are `{type: object}`; 12 emitted schemas are
+  consequently unreferenced by any operation.
+- **Two `from` query filters are missing.** The identifier anchor cannot match
+  an alias-only parameter name (`from_` declared with `alias="from"`); one was
+  dropped and fixed by omission, one was omitted up front.
+- **The chat request body is undocumented.** `POST /v1/chat/completions` takes
+  an untyped OpenAI-shaped body by design, so there is no model to `$ref` and
+  no inline body was invented.
+- **The security hint under-detects `require_parent`.** `security.requires_auth`
+  was `false` on all 28 route payloads, yet 11 operations are parent-gated in
+  source. The drafts cite the `Depends(require_parent)` line (the citation
+  anchor accepts any `require_*` identifier), and the gate verified them; the
+  hint itself is the gap.
+- **No response descriptions or operation summaries were drafted.** Vimanam
+  flags all 28 operations for it; the 44 requeues are left pending.
+- **Static prefix resolution only.** Prefixes resolve through static imports
+  and `include_router(..., prefix="/v1")`; a computed prefix or nested dynamic
+  router would fail closed rather than be guessed.
+- **No runtime or live checks.** The app was not started, no probe was run,
+  and there is no multi-commit drift diff. `live_verification` is unknown for
+  all 28 operations.
+- **Single source snapshot.** The run measures one working tree at commit
+  `49985ee` (with its pre-existing uncommitted changes), not a history.
+
+## Reproduction
+
+```bash
+# never write into the source checkout; work on a copy
+mkdir -p /home/nryn/work/nasca/.scratch
+rsync -a --delete \
+  --exclude .git --exclude .venv --exclude venv --exclude __pycache__ \
+  --exclude node_modules --exclude .nasca --exclude dist --exclude build \
+  /home/nryn/work/poocha/ /home/nryn/work/nasca/.scratch/poocha-run/
+
+cd /home/nryn/work/nasca
+export TMPDIR=/home/nryn/work/nasca/.scratch/tmp
+NASCA=./target/debug/nasca
+REPO=.scratch/poocha-run
+$NASCA --repo "$REPO" init --json
+$NASCA --repo "$REPO" discover --json
+# claim every schema and route task, draft from source_spans, submit:
+# $NASCA --repo "$REPO" next --kind schema --batch 1 --lease-secs 86400 --json
+# $NASCA --repo "$REPO" next --kind route  --batch 1 --lease-secs 86400 --json
+# $NASCA --repo "$REPO" submit - --claim-id "$CLAIM_ID" --json < fragment.json
+$NASCA --repo "$REPO" assemble --json --title "Poocha API"
+$NASCA --repo "$REPO" verify --json
+$NASCA --repo "$REPO" report --json
+$NASCA --repo "$REPO" report --html "$PWD/.scratch/poocha-run/nasca-report.html"
+$NASCA --repo "$REPO" explain "GET /v1/devices/{device_id}/portfolio"
+$NASCA --repo "$REPO" probe --plan-from-spec --out "$PWD/.scratch/poocha-run/nasca.probe.toml"
+$NASCA --repo "$REPO" --json check --vimanam /home/nryn/work/vimanam/target/debug/vimanam
+```
+
+The drafting loop was a scratch helper (`.scratch/draft_poocha.py`, not part of
+the repository) that builds each fragment from its claim payload and a table of
+facts read from source, submits it, and retries under the same claim id on a
+drop. `proposed = kept + dropped` holds: 307 = 306 + 1.
+

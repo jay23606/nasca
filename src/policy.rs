@@ -75,9 +75,12 @@ pub const BASELINE_FORMAT_VERSION: u32 = 1;
 
 /// Adapter exclusion reasons that mean a framework mount could not be
 /// resolved (Express mount composition, issue #98). They are counted by the
-/// `unresolved_mounts` metric.
+/// `unresolved_mounts` metric. `router_unresolved` (a Go receiver selector
+/// that may be a router but cannot be resolved) is included: its routes are
+/// fail-closed exactly like an unresolved mount.
 pub const MOUNT_EXCLUSION_REASONS: &[&str] = &[
     "mounted_router_unresolved",
+    "router_unresolved",
     "mount_prefix_too_long",
     "mount_prefix_budget_exhausted",
     "mount_prefix_limit_exceeded",

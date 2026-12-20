@@ -1,0 +1,256 @@
+---
+title: "Keystone Benchmark"
+description: "Measured Nasca rust-axum discovery, schema and route drafting, citation-gate, assembly, verification, contract completeness, probe-plan generation and Vimanam check results against the Keystone Rust/axum server."
+---
+
+Measured end-to-end run of Nasca's `rust-axum` adapter against
+[Keystone](https://github.com/nrynss/keystone), a Rust/axum study server:
+`init -> discover -> next -> draft/submit schema and route fragments -> assemble -> verify -> report`,
+then `explain`, `probe --plan-from-spec` and `check` with Vimanam.
+Every number on this page comes from the isolated run described below;
+nothing is estimated. The run covers discovery, drafting, citation-gate
+accounting, assembly, verification, completeness, probe-plan generation and
+structural hygiene. It does **not** run live probing (no server was started)
+and therefore has no `observed` evidence. What these measurements do and do
+not guarantee is stated in the [trust model](../trust-model.mdx).
+
+## TL;DR scorecard
+
+| Metric | Result |
+|---|---|
+| Target | `keystone` at commit `e3d305287339875b99fdb49205fbc91579e3d48c` (Rust/axum; bench copy at `/home/nryn/work/nasca/.scratch/keystone-run`) |
+| Adapter | `adapters_used: ["rust-axum"]` |
+| Routes covered / total | 27 covered / 27 route tasks (27 done, 0 pending, 0 claimed, 0 excluded); 27 operations across 24 paths; transports `http` 25, `sse` 1, `static_fallback` 1 |
+| Schemas | 32 discovered / 32 drafted and done (`schemas_reachable: 32`, `schemas_parked: 0`, `schema_fallback_all: true`, 18 unknown-seed routes) |
+| Citation-gate drops | proposed 200; kept 199; dropped 1 (0.50%, 50 basis points); all `anchorMismatch` (the `GET /*` 200 response, fixed on resubmit under the same claim) |
+| Evidence mix | 128 `static`, 71 `cited`, 0 `inferred`, 0 `observed` (199 report elements) |
+| Assembly | `paths: 24`, `operations: 27`, `schemas: 32`, `evidence_elements: 199`; `openapi.yaml` 14,018 bytes (650 lines), `evidence.json` 65,758 bytes (2,540 lines) |
+| Verification | `nasca verify --json`: 199 checked, 199 valid, 0 stale, 0 observed resets, 0 requeued |
+| Hygiene findings | `nasca check --vimanam vimanam 2.7.1`: 94 findings (`missing-operation-description` 26, `unused-component-schema` 25, `status-code-mismatch` 22, `missing-response-schema` 21); `requeues_enqueued: 51` |
+| Probe plan | `nasca probe --plan-from-spec`: 26 steps, 12 ready, 14 commented (POST bodies inactive by default, 6 path-parameter placeholders unresolved, 1 SSE transport unsupported); no probe run |
+| Completeness | 119 known / 219 applicable rows documented (54.34%); 100 unknown, 25 absent, 42 not applicable |
+| Headline caveat | Responses are status-only (no body schemas) because handlers return `Response` or `axum::Json<serde_json::Value>`; request bodies exist only where a typed `Form<T>` or `Registration` extractor is present; security is not modeled. |
+
+## Method
+
+- **Date:** 2026-12-20.
+- **Nasca binary:** `nasca 0.4.0` (`./target/debug/nasca --version`), built with
+  `cargo build --locked --bin nasca` from the current working tree based on commit
+  `36aeb3a` (v0.4.0, with uncommitted adapter changes). The run's recorded
+  provenance commit is `-` (unknown) because the workspace copy is not a git
+  repository.
+- **Source under test:** `keystone` at commit
+  `e3d305287339875b99fdb49205fbc91579e3d48c` (`git -C /home/nryn/work/keystone rev-parse HEAD`).
+  The real repository was never written to: `git -C /home/nryn/work/keystone status --short`
+  was empty before and after the run.
+- **Isolated copy:** `/home/nryn/work/nasca/.scratch/keystone-run`, made with
+  `rsync -a --exclude .git --exclude target --exclude node_modules --exclude .nasca --exclude dist --exclude build`.
+  All workspace state (`.nasca/state.db`, `openapi.yaml`, `evidence.json`,
+  the probe plan and the HTML report) lives only in this copy. Because the
+  copy has no `.git`, `init` records an empty `git_commit`; it was re-run
+  under `GIT_CEILING_DIRECTORIES` so it would not mistake the enclosing
+  `nasca` repository for the project.
+- **Pipeline surface:** CLI JSON commands (`init`, `discover`,
+  `next --kind schema|route --batch 1`, `submit`, `assemble`, `verify`,
+  `report`, `explain`, `probe --plan-from-spec`, `check`) in the isolated copy.
+- **Drafting approach:** every one of the 59 tasks was claimed and answered
+  from its self-contained `next` payload. Schema drafts are built from
+  `declaration_span`, `property_spans` and `property_metadata` (each property
+  keeps its own citation and its metadata `schema_type`/`required`/`nullable`;
+  array `items` are included when the metadata names an `item_type`). Route
+  drafts are hand-written per operation from the registration span, the
+  handler signature and the handler body: path parameters where `Path(...)`
+  is declared, query parameters only where the name appears as a code
+  identifier, request bodies only for typed extractors, and one response per
+  operation (an exact status only when a status anchor exists in source,
+  otherwise `default`). A scratch Python helper generated the schema JSON and
+  the route JSON from those specs; it asserts every citation snippet against
+  the copy's source lines before submission, and the citation gate verifies
+  them independently.
+- **Vimanam binary:** `vimanam 2.7.1` at `/home/nryn/work/vimanam/target/debug/vimanam`
+  (`vimanam --version`), passed with `nasca check --vimanam`.
+- **Probe:** the plan was generated only; no Keystone server was started, so
+  no step ran and no evidence was upgraded to `observed`.
+
+## Discovery
+
+`nasca init` then `nasca discover` with default options (`--json`):
+
+| Metric | Result |
+|---|---|
+| `adapters_used` | `["rust-axum"]` |
+| `schemas_discovered` / `schemas_reachable` / `schemas_enqueued` / `schemas_parked` | 32 / 32 / 32 / 0 |
+| `schema_selection` / `schema_fallback_all` | `reachable` / `true` |
+| `unknown_seed_routes` | 18 |
+| `routes_enqueued` | 27 |
+| `exclusions` | 0 |
+| `exclusions_by_reason` | `test_code: 41` |
+| `tasks_total` | 59 |
+
+The 27 routes are 25 ordinary `http` operations, one `sse` operation
+(`GET /api/students/{id}/events`) and the axum static fallback (`GET /*`,
+`static_fallback`). The fallback is assembled as top-level
+`x-static-fallback`, not under `paths["/*"]`. All 32 schema tasks were
+enqueued because reachable-only selection falls back to every discovered
+schema when handler seeds are unknown; 18 routes have unknown seeds
+(handlers returning `Response` or `serde_json::Value`). The 41 `test_code`
+exclusions are `_test.go`-style Rust test files and inline `#[cfg(test)]`
+code excluded by default.
+
+## Drafting notes
+
+- **59 tasks drafted, 59 done:** 32 `schema:*` and 27 `route:*`, with 60
+  submissions in total. No task was skipped or left claimed.
+- **One drop, fixed:** the first `GET /*` draft declared a `200` response
+  citing `(headers, bytes).into_response()`. The anchor check wants the exact
+  `IntoResponse` marker or a status symbol, and `.into_response()` is not one,
+  so it dropped with `anchorMismatch` while the operation was kept. The task
+  stayed claimed; re-reading the handler showed it can return 200, 404 or 405
+  with no anchorable status line, so the resubmission (same claim id) declared
+  a `default` response citing the same line, which is kept as a
+  non-anchored status entry. All later drafts were drop-free.
+- **Handler citation resolution quirks:** the adapter resolved three handler
+  names to the wrong definition of the same name: `GET /.well-known/oauth-protected-resource/mcp`
+  (`resource_metadata`) pointed at an `Auth` method returning `String`,
+  `POST /auth/account/delete` pointed at a page renderer, and `POST /auth/logout`
+  at another page renderer. Because `handler_citation` is supporting context
+  and is not separately gated, the drafts cite the actual async handlers where
+  this was noticed; the operation itself always cites the registration line.
+- **No security drafts:** Keystone's auth is a session cookie plus a
+  host-check/rate-limit middleware (`middleware::from_fn_with_state`). The
+  middleware line is anchorable, but Keystone declares no OpenAPI security
+  scheme, so naming one would have been invented rather than measured.
+  `security` completeness is 0/27.
+
+## Assembly
+
+`nasca assemble` (default sidecar) emitted:
+
+| Artifact | Count / size |
+|---|---|
+| `openapi.yaml` | 14,018 bytes, 650 lines; `paths: 24`, `operations: 27`, `schemas: 32` |
+| `evidence.json` | 65,758 bytes, 2,540 lines; `evidence_elements: 199` |
+
+24 paths for 27 operations because `/auth/account/delete` and `/auth/logout`
+each carry a GET and a POST. One operation (`GET /*`) is emitted outside
+`paths` as `x-static-fallback`.
+
+## Report excerpt
+
+`nasca report` after the check (coverage, gate and evidence lines are
+unchanged from the report before it):
+
+```text
+schemas: total=32 done=32 pending=0 claimed=0 excluded=0 reachable=32 parked=0
+  excluded reasons: (none)
+route coverage: total=27 done=27 pending=0 claimed=0 excluded=0
+  excluded reasons: (none)
+drop rate: dropped=1 kept=199 proposed=200 (50 bp)
+  by element kind: statusCode=1
+  by drop reason: anchorMismatch=1
+evidence mix: total=199 static=128 cited=71 inferred=0 observed=0
+dependencies: elements=199 with=41 none=121 unknown=37 partial=30 total=122
+  by kind: helper=27, schema_ref=12, type_definition=83
+hygiene: requeue=51 pending=51 claimed=0 done=0 excluded=0 findings=51
+  by reason: missing-operation-description=26, unused-component-schema=25
+type mismatches: total=0
+semantic findings: total=22
+  by kind: status-code-mismatch=22
+probes: runs=0 finished=0 unfinished=0
+```
+
+`nasca report --html` also wrote a 609,013-byte HTML report into the copy.
+
+## Contract completeness
+
+286 completeness rows: known 119, absent 25, unknown 100, not applicable 42;
+documented 119 of 219 applicable rows (54.34%).
+
+Measured on 2026-12-20 from the run above:
+
+| Known | Absent | Unknown | Not applicable | Denominator | Documented |
+| --- | --- | --- | --- | --- | --- |
+| 119 | 25 | 100 | 42 | 219 | 54.34% |
+
+By capability (basis points): `adapter` 10000, `fields` 10000, `schema` 10000,
+`operation` 10000, `path_parameters` 8333, `request_body` 7778,
+`handler_schema` 3333, `referenced_by_routes` 10000 (7 referenced / 25 absent),
+`response_schema` 0, `security` 0, `live_verification` 0. The zero rows are
+the honest shape of this run: no response body schemas, no security scheme and
+no live probe.
+
+## Hygiene findings
+
+`nasca check --vimanam /home/nryn/work/vimanam/target/debug/vimanam` ran
+`vimanam surface` against the assembled spec (sha256 `aadc785b…`) and
+returned 94 findings, enqueuing 51 requeue tasks:
+
+| Finding | Count | Meaning here |
+|---|---|---|
+| `missing-operation-description` | 26 | No `summary`/`description` was drafted for any operation; the one exception is the static fallback. |
+| `unused-component-schema` | 25 | Whole-repo component inventory: 32 schemas assembled, 7 referenced by routes. |
+| `status-code-mismatch` | 22 | The one-response-per-operation policy versus handlers that branch on many statuses (report's semantic check counts the same 22). |
+| `missing-response-schema` | 21 | Responses carry status and content type but no body schema. |
+
+The requeues stay pending: re-drafting them was out of scope for this run.
+
+## Honest limits
+
+- **No live verification.** No server was started, so `observed` is 0 and
+  every status code is a source-reading claim, not a confirmed one. Several
+  operations use `default` instead of exact codes.
+- **Shallow bodies.** Dashboard handlers return `axum::Json<serde_json::Value>`
+  and auth handlers return `Response`; OAuth token/revoke handlers read
+  `axum::body::Bytes` and parse forms by hand. Inline `json!` bodies were not
+  modeled as inline properties, and `$ref` array items (for example
+  `Vec<ConceptInput>`) are emitted as bare `{"type": "object"}` because
+  `PropertyDraft.items` has no `$ref`.
+- **Parameter coverage is partial.** All path parameters are typed `string`
+  with no patterns; the wildcard `*` is unsupported; query parameters are
+  captured only when the name appears as a code identifier
+  (`limit`, `next`, `client_id`, `redirect_uri`), so for example the panels
+  `concept` filter is not documented.
+- **No security model.** Session-cookie auth, host checks and rate limits are
+  not representable as a declared OpenAPI security scheme in this run.
+- **Adapter discovery limits.** 18 routes have unknown handler seeds, so
+  reachable-only schema selection fell back to all 32 schemas; three handler
+  names resolved to same-named non-handler definitions (see Drafting notes).
+- **Hygiene and semantic findings are expected, not hidden.** 94 Vimanam
+  findings and 22 semantic status-code findings are the measurable cost of the
+  minimal drafting policy above; none of them invalidates a kept citation.
+- **Probe plan only.** 14 of 26 steps are commented out: POST steps are
+  inactive by default, path placeholders need concrete values, and the SSE
+  route is not supported by the HTTP probe runner.
+- **Not a drift diff.** No second Keystone commit was processed, so this page
+  says nothing about contract changes between commits.
+
+## Reproduction
+
+```bash
+# isolated copy pinned to the measured commit (the real repository is untouched)
+mkdir -p .scratch/keystone-run
+rsync -a --exclude .git --exclude target --exclude node_modules --exclude .nasca \
+  --exclude dist --exclude build /path/to/keystone/ .scratch/keystone-run/
+git -C /path/to/keystone rev-parse HEAD   # e3d305287339875b99fdb49205fbc91579e3d48c
+
+# build the 0.4.0 working-tree binary and run discovery
+cargo build --locked --bin nasca
+NASCA=/path/to/nasca/target/debug/nasca
+cd .scratch/keystone-run
+$NASCA --repo . init --json
+$NASCA --repo . discover --json
+# claim schema/route tasks one at a time, draft fragments from source_spans, submit:
+# $NASCA --repo . next --kind schema --batch 1 --json
+# $NASCA --repo . submit fragment.json --claim-id "$CLAIM_ID" --json
+# (repeat for route tasks)
+$NASCA --repo . assemble --json
+$NASCA --repo . verify --json
+$NASCA --repo . report --json
+$NASCA --repo . probe --plan-from-spec --out nasca.probe.toml
+$NASCA --repo . check --vimanam /path/to/vimanam
+```
+
+The drafting loop was a scratch Python helper (`.nasca/draft_schemas.py` and
+`.nasca/draft_routes.py` in the copy, not part of the repository): it builds
+each fragment from the claim's `source_spans`, asserts every snippet against
+the copied source, and submits it with `submit <file> --claim-id ...`.

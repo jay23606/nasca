@@ -41,6 +41,13 @@
 //!   `{$}` end-of-path markers are reported as
 //!   `unsupported_path_template` exclusions, host patterns
 //!   (`"example.com/x"`) as `unsupported_path`.
+//! - **Constant patterns:** pattern and method arguments are folded through
+//!   package-level `const`/`var` string bindings (`"GET "+startPath`,
+//!   `RouteDeleteAccount`, `paths.Code`) with `+` concatenation, local
+//!   bindings in scope, and constants of imported packages through their
+//!   import alias. Folding is bounded and cycle-safe; an expression that
+//!   cannot be folded is reported as a `dynamic_url` exclusion, never
+//!   silently dropped.
 //! - **`chi`:** `r.Get` / `Post` / `Put` / `Patch` / `Delete` / `Head` /
 //!   `Options` (the seven standard methods Nasca models; `CONNECT` and
 //!   `TRACE` registrations are skipped), `r.Handle(pattern, h)`,
@@ -55,6 +62,14 @@
 //!   resolved statically fails closed: its routes are reported as
 //!   `mounted_router_unresolved` exclusions (at the known prefix plus a
 //!   `<mounted-router-unresolved>` segment) instead of being rooted.
+//! - **Receiver validation:** a registration must be called on a router:
+//!   a value created by `chi.NewRouter()`/`http.NewServeMux()`, mounted,
+//!   carrying a prefix edge, or declared as a router type. A router held in
+//!   a struct field (`s.mux.HandleFunc`) is resolved through the struct's
+//!   declared field type (including embedded structs and named router
+//!   aliases). `cache.Get("/k")` and `r.URL.Query().Get("q")` are not
+//!   registrations; a selector that could be a router field but cannot be
+//!   resolved is a `router_unresolved` exclusion.
 //! - **Path templates:** `{id}` (Go 1.22 and chi), `:id` (gin spelling, not
 //!   discovered but normalized if it appears), `{id...}` wildcards are
 //!   classified by the shared normalizer (issue #99). Expressible forms stay
@@ -131,8 +146,10 @@ const REASON_UNSUPPORTED_PATH: &str = "unsupported_path";
 const REASON_INVALID_URL: &str = "invalid_url";
 const REASON_MISSING_PATH: &str = "missing_path";
 const REASON_MOUNTED_ROUTER_UNRESOLVED: &str = "mounted_router_unresolved";
+const REASON_ROUTER_UNRESOLVED: &str = "router_unresolved";
 const REASON_OPERATION_SPAN_CAP: &str = "operation_citation_exceeds_span_cap";
 const REASON_UNSUPPORTED_PATH_TEMPLATE: &str = "unsupported_path_template";
+const REASON_UNSUPPORTED_METHOD: &str = "unsupported_method";
 
 const DYNAMIC_PATH: &str = "/<dynamic-url>";
 const UNSUPPORTED_PATH: &str = "/<unsupported-path>";
@@ -611,6 +628,9 @@ struct FuncDecl {
     file: usize,
     name: Option<String>,
     receiver: Option<String>,
+    /// Named receiver parameter (`s` in `func (s *Server) routes()`), kept so
+    /// selector receivers can resolve the receiver's declared type.
+    receiver_param: Option<ParamDecl>,
     params: Vec<ParamDecl>,
     start: usize,
     signature_end: usize,
@@ -644,7 +664,13 @@ struct ParsedFile {
     imports: BTreeMap<String, String>,
     funcs: Vec<FuncDecl>,
     top_vars: Vec<TopVar>,
+    /// Package-level `const` specifications (same shape as `var`).
+    consts: Vec<TopVar>,
     bindings: Vec<BindingEvent>,
+    /// Named struct declarations in this file (fields carry declared types).
+    structs: Vec<StructDecl>,
+    /// Non-struct `type X ...` declarations: aliases and named types.
+    type_aliases: BTreeMap<String, String>,
 }
 
 impl ParsedFile {
@@ -667,10 +693,11 @@ fn parse_go_file(rel: String, source: String, file_index: usize) -> ParsedFile {
     let package = scan_package(&lex.masked);
     let imports = scan_imports(&lex);
     let funcs = scan_funcs(&lex.masked, file_index);
-    let top_vars = scan_top_vars(&lex.masked);
+    let top_vars = scan_top_decls(&lex.masked, "var");
+    let consts = scan_top_decls(&lex.masked, "const");
     let mut bindings = scan_bindings(&lex.masked);
     for func in &funcs {
-        for param in &func.params {
+        for param in func.params.iter().chain(func.receiver_param.iter()) {
             bindings.push(BindingEvent {
                 offset: param.offset,
                 name: param.name.clone(),
@@ -681,7 +708,7 @@ fn parse_go_file(rel: String, source: String, file_index: usize) -> ParsedFile {
         }
     }
     bindings.sort_by_key(|event| event.offset);
-    ParsedFile {
+    let mut parsed = ParsedFile {
         rel,
         source,
         lex,
@@ -690,8 +717,15 @@ fn parse_go_file(rel: String, source: String, file_index: usize) -> ParsedFile {
         imports,
         funcs,
         top_vars,
+        consts,
         bindings,
-    }
+        structs: Vec::new(),
+        type_aliases: BTreeMap::new(),
+    };
+    let (structs, type_aliases) = scan_structs(file_index, &parsed);
+    parsed.structs = structs;
+    parsed.type_aliases = type_aliases;
+    parsed
 }
 
 fn scan_package(masked: &str) -> String {
@@ -870,6 +904,7 @@ fn parse_func_decl(masked: &str, start: usize, file: usize) -> Option<FuncDecl> 
     let bytes = masked.as_bytes();
     let mut cursor = skip_ws(masked, start + "func".len());
     let mut receiver = None;
+    let mut receiver_param = None;
     let mut name = None;
     let mut params = Vec::new();
     if bytes.get(cursor) == Some(&b'(') {
@@ -878,6 +913,7 @@ fn parse_func_decl(masked: &str, start: usize, file: usize) -> Option<FuncDecl> 
         if let Some((ident, ident_end)) = ident_at(masked, after)
             && masked.as_bytes().get(skip_ws(masked, ident_end)) == Some(&b'(')
         {
+            receiver_param = parse_params(masked, cursor).into_iter().next();
             receiver = receiver_type_name(&masked[cursor + 1..close]);
             name = Some(ident.to_owned());
             cursor = ident_end;
@@ -903,21 +939,21 @@ fn parse_func_decl(masked: &str, start: usize, file: usize) -> Option<FuncDecl> 
             cursor = close + 1;
         }
     }
-    // Result list, then the body brace.
+    // Result list, then the body brace. Go inserts a semicolon at a line end,
+    // so a `{` on a later line is not this function's body: `Now func()
+    // time.Time` inside a struct is a function *type*, and the next `{` may
+    // belong to an unrelated declaration far below.
     let signature_end = skip_ws(masked, cursor);
-    let body_open = masked[signature_end..]
-        .find('{')
-        .map(|offset| signature_end + offset);
-    let body_open = body_open.filter(|open| {
-        // A `{` in the result type (struct/interface) is still the body; Go
-        // results cannot be composite literals here.
-        *open > signature_end.saturating_sub(1)
-    });
+    let body_open = find_func_body(masked, signature_end);
+    if body_open.is_none() && name.is_none() {
+        return None;
+    }
     let body_close = body_open.and_then(|open| matching_delim(masked, open, b'{', b'}'));
     Some(FuncDecl {
         file,
         name,
         receiver,
+        receiver_param,
         params,
         start,
         signature_end: body_open.unwrap_or(cursor),
@@ -934,6 +970,26 @@ fn receiver_type_name(text: &str) -> Option<String> {
         }
     }
     last
+}
+
+/// Offset of the `{` opening a function body at or after `start`, or `None`
+/// when a newline (or `;`) at delimiter depth zero comes first: `Now func()
+/// time.Time` in a struct is a function type, not a literal with a body.
+fn find_func_body(masked: &str, start: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'{' if depth == 0 => return Some(i),
+            b'\n' | b';' if depth == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_params(masked: &str, open: usize) -> Vec<ParamDecl> {
@@ -981,8 +1037,11 @@ fn parse_params(masked: &str, open: usize) -> Vec<ParamDecl> {
     params
 }
 
-fn scan_top_vars(masked: &str) -> Vec<TopVar> {
+/// Package-level `var` or `const` specifications (`keyword` is `"var"` or
+/// `"const"`), including parenthesized blocks.
+fn scan_top_decls(masked: &str, keyword: &str) -> Vec<TopVar> {
     let bytes = masked.as_bytes();
+    let keyword_len = keyword.len();
     let mut vars = Vec::new();
     let mut depth = 0usize;
     let mut i = 0usize;
@@ -993,17 +1052,17 @@ fn scan_top_vars(masked: &str) -> Vec<TopVar> {
             _ => {}
         }
         if depth == 0
-            && masked[i..].starts_with("var")
+            && masked[i..].starts_with(keyword)
             && masked[..i]
                 .chars()
                 .next_back()
                 .is_none_or(|ch| !is_go_ident_char(ch))
-            && masked[i + 3..]
+            && masked[i + keyword_len..]
                 .chars()
                 .next()
                 .is_some_and(|ch| ch.is_whitespace() || ch == '(')
         {
-            let mut cursor = skip_ws(masked, i + 3);
+            let mut cursor = skip_ws(masked, i + keyword_len);
             if bytes.get(cursor) == Some(&b'(') {
                 let close = matching_delim(masked, cursor, b'(', b')').unwrap_or(masked.len());
                 cursor += 1;
@@ -1045,7 +1104,11 @@ fn parse_var_spec(masked: &str, start: usize, end: usize) -> Option<TopVar> {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
             b'=' if depth == 0 && bytes.get(i + 1) != Some(&b'=') => {
-                let init_start = skip_ws(masked, i + 1);
+                // Do not skip whitespace here: a string initializer is masked
+                // to spaces, so the range must start right after `=` for the
+                // source-based constant evaluator to see the literal. Every
+                // consumer trims its own view of the range.
+                let init_start = i + 1;
                 return Some(TopVar {
                     name: name.to_owned(),
                     offset: cursor,
@@ -1076,11 +1139,31 @@ fn scan_bindings(masked: &str) -> Vec<BindingEvent> {
             i += 1;
             continue;
         };
+        if name == "var" || name == "const" {
+            // Declarations without an initializer (`var p string`) still
+            // shadow outer names, so every declared name is recorded.
+            let mut cursor = skip_ws(masked, end);
+            if bytes.get(cursor) == Some(&b'(') {
+                let close = matching_delim(masked, cursor, b'(', b')').unwrap_or(masked.len());
+                cursor += 1;
+                while cursor < close {
+                    let line_end = masked[cursor..close]
+                        .find('\n')
+                        .map_or(close, |offset| cursor + offset);
+                    events.extend(decl_spec_bindings(masked, cursor, line_end));
+                    cursor = line_end + 1;
+                }
+                i = close + 1;
+            } else {
+                let decl_end = expression_end(masked, cursor);
+                events.extend(decl_spec_bindings(masked, cursor, decl_end));
+                i = decl_end.max(end);
+            }
+            continue;
+        }
         if matches!(
             name,
             "func"
-                | "var"
-                | "const"
                 | "type"
                 | "package"
                 | "import"
@@ -1102,6 +1185,21 @@ fn scan_bindings(masked: &str) -> Vec<BindingEvent> {
             continue;
         }
         let after = skip_ws(masked, end);
+        if let Some(op_len) = compound_assign_len(masked, after) {
+            // `p += "/v1"` is a write: record it with no evaluable
+            // initializer so a later use fails closed instead of reusing the
+            // value before the write.
+            let init_end = expression_end(masked, after + op_len);
+            events.push(BindingEvent {
+                offset: i,
+                name: name.to_owned(),
+                depth: brace_depth_at(masked, i),
+                scope_end: enclosing_block_end(masked, i),
+                init: None,
+            });
+            i = init_end.max(end);
+            continue;
+        }
         let init_start = if masked[after..].starts_with(":=") {
             Some(after + 2)
         } else if bytes.get(after) == Some(&b'=') && bytes.get(after + 1) != Some(&b'=') {
@@ -1110,15 +1208,21 @@ fn scan_bindings(masked: &str) -> Vec<BindingEvent> {
             None
         };
         if let Some(init_start) = init_start {
-            let init_start = skip_ws(masked, init_start);
+            // Keep the raw range: string initializers are masked to spaces and
+            // consumers trim against the source.
             let init_end = expression_end(masked, init_start);
-            events.push(BindingEvent {
-                offset: i,
-                name: name.to_owned(),
-                depth: brace_depth_at(masked, i),
-                scope_end: enclosing_block_end(masked, i),
-                init: (init_start < init_end).then_some((init_start, init_end)),
-            });
+            let init = (init_start < init_end).then_some((init_start, init_end));
+            // `p, err := build()` declares every name before the operator;
+            // each shares the same initializer range.
+            for (offset, lhs_name) in lhs_names(masked, i, name) {
+                events.push(BindingEvent {
+                    offset,
+                    name: lhs_name,
+                    depth: brace_depth_at(masked, offset),
+                    scope_end: enclosing_block_end(masked, offset),
+                    init,
+                });
+            }
             i = init_end.max(end);
             continue;
         }
@@ -1127,14 +1231,114 @@ fn scan_bindings(masked: &str) -> Vec<BindingEvent> {
     events
 }
 
+/// Length of a Go compound assignment operator at `idx` (`+=`, `<<=`, ...).
+fn compound_assign_len(masked: &str, idx: usize) -> Option<usize> {
+    [
+        "<<=", ">>=", "&^=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+    ]
+    .iter()
+    .find(|op| masked[idx..].starts_with(**op))
+    .map(|op| op.len())
+}
+
+/// Names of a comma-separated declaration/assignment LHS ending at `offset`.
+fn lhs_names(masked: &str, offset: usize, name: &str) -> Vec<(usize, String)> {
+    let bytes = masked.as_bytes();
+    let mut names = vec![(offset, name.to_owned())];
+    let mut cursor = offset;
+    loop {
+        let mut back = cursor;
+        while back > 0 && bytes[back - 1].is_ascii_whitespace() {
+            back -= 1;
+        }
+        if back == 0 || bytes[back - 1] != b',' {
+            break;
+        }
+        let mut prev_end = back - 1;
+        while prev_end > 0 && bytes[prev_end - 1].is_ascii_whitespace() {
+            prev_end -= 1;
+        }
+        let mut prev_start = prev_end;
+        while prev_start > 0 && is_go_ident_byte(bytes[prev_start - 1]) {
+            prev_start -= 1;
+        }
+        if prev_start == prev_end {
+            break;
+        }
+        // A selector (`s.field`) is not a declared name.
+        if prev_start > 0 && bytes[prev_start - 1] == b'.' {
+            break;
+        }
+        names.push((prev_start, masked[prev_start..prev_end].to_owned()));
+        cursor = prev_start;
+    }
+    names
+}
+
+/// Binding events for one `var`/`const` specification: every declared name
+/// shares the spec's initializer range (or none).
+fn decl_spec_bindings(masked: &str, start: usize, end: usize) -> Vec<BindingEvent> {
+    let mut events = Vec::new();
+    let mut cursor = skip_ws(masked, start);
+    let mut names: Vec<(usize, String)> = Vec::new();
+    while let Some((name, name_end)) = ident_at(masked, cursor) {
+        names.push((cursor, name.to_owned()));
+        let after = skip_ws(masked, name_end);
+        if masked.as_bytes().get(after) == Some(&b',') {
+            cursor = skip_ws(masked, after + 1);
+            continue;
+        }
+        cursor = after;
+        break;
+    }
+    if names.is_empty() {
+        return events;
+    }
+    let bytes = masked.as_bytes();
+    let mut depth = 0usize;
+    let mut init = None;
+    let mut i = cursor;
+    while i < end {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 && bytes.get(i + 1) != Some(&b'=') => {
+                init = (i + 1 < end).then_some((i + 1, end));
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    for (offset, name) in names {
+        events.push(BindingEvent {
+            offset,
+            name,
+            depth: brace_depth_at(masked, offset),
+            scope_end: enclosing_block_end(masked, offset),
+            init,
+        });
+    }
+    events
+}
+
 // ---------------------------------------------------------------------------
 // Call scanning
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReceiverExpr {
+    /// Base identifier of the receiver expression (`s` in `s.mux.Handle`).
+    base: String,
+    /// Selector fields applied to the base, in source order (`s.mux.r` ->
+    /// `["mux", "r"]`, each with its own offset).
+    fields: Vec<(String, usize)>,
+}
+
 #[derive(Debug, Clone)]
 struct GoCall {
     callee: String,
-    receiver: Option<(String, usize)>,
+    receiver: Option<ReceiverExpr>,
     dot: usize,
     open: usize,
     close: usize,
@@ -1183,11 +1387,13 @@ fn scan_calls(masked: &str) -> Vec<GoCall> {
     calls
 }
 
-/// Base identifier of the receiver expression ending before `dot`:
-/// `r.Get` -> `r`, `r.With(mw).Get` -> `r`, `chi.NewRouter` -> `chi`.
-fn receiver_before(masked: &str, dot: usize) -> Option<(String, usize)> {
+/// Receiver expression ending before `dot`: `r.Get` -> base `r`,
+/// `s.mux.HandleFunc` -> base `s` with field `mux`, `r.With(mw).Get` -> base
+/// `r` (the middleware call chain is skipped).
+fn receiver_before(masked: &str, dot: usize) -> Option<ReceiverExpr> {
     let bytes = masked.as_bytes();
     let mut i = dot;
+    let mut fields: Vec<(String, usize)> = Vec::new();
     loop {
         i = skip_ws_back(masked, i);
         if i == 0 {
@@ -1222,13 +1428,17 @@ fn receiver_before(masked: &str, dot: usize) -> Option<(String, usize)> {
         if start == end {
             return None;
         }
-        // A selector base (`s.r.Get`) is a field, not a local binding we can
-        // type; fail closed rather than attributing the call to a same-named
-        // local router.
         if start > 0 && bytes[start - 1] == b'.' {
-            return None;
+            // Selector segment: keep it and keep walking towards the base.
+            fields.push((masked[start..end].to_owned(), start));
+            i = start - 1;
+            continue;
         }
-        return Some((masked[start..end].to_owned(), start));
+        fields.reverse();
+        return Some(ReceiverExpr {
+            base: masked[start..end].to_owned(),
+            fields,
+        });
     }
 }
 
@@ -1264,6 +1474,19 @@ enum RouterTarget {
     /// with no routes registered inside the expression itself.
     Fresh,
     /// Not statically resolvable.
+    Unresolved,
+}
+
+/// What a registration call's receiver statically resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReceiverOutcome {
+    /// A router binding (variable, parameter, or struct field).
+    Router(BindingId),
+    /// Definitely not a router receiver (method call, non-router type, ...):
+    /// not a registration and not an exclusion.
+    NotRouter,
+    /// A selector that could be a router field but cannot be resolved:
+    /// reported fail-closed as a `router_unresolved` exclusion.
     Unresolved,
 }
 
@@ -1662,33 +1885,46 @@ impl<'a> RouterGraph<'a> {
                         let Some(receiver) = call.receiver.as_ref() else {
                             continue;
                         };
-                        let Some(parent) = self.resolve_binding(file_index, &receiver.0, call.open)
-                        else {
-                            continue;
+                        let (parent, receiver_unresolved) = match self.resolve_receiver(
+                            file_index,
+                            receiver,
+                            call.open,
+                            &call.callee,
+                        ) {
+                            ReceiverOutcome::Router(binding) => (Some(binding), false),
+                            ReceiverOutcome::Unresolved => (None, true),
+                            ReceiverOutcome::NotRouter => continue,
                         };
                         let (prefix, prefix_resolved) = if lower == "group" {
                             (String::new(), true)
                         } else {
                             match call.arg(0) {
                                 Some((start, end)) => {
-                                    match static_string_arg(&self.files[file_index], start, end) {
+                                    let arg =
+                                        ConstResolver::new(self.files, self.module_path.as_deref())
+                                            .eval_arg(file_index, start, end);
+                                    match arg {
                                         StaticArg::Static(value) => {
                                             (normalize_prefix(&value), true)
                                         }
                                         StaticArg::Dynamic => {
-                                            self.dynamic_prefix_exclusions.push((
-                                                parent.clone(),
-                                                DYNAMIC_PATH.to_owned(),
-                                                REASON_DYNAMIC_URL,
-                                            ));
+                                            if let Some(parent) = &parent {
+                                                self.dynamic_prefix_exclusions.push((
+                                                    parent.clone(),
+                                                    DYNAMIC_PATH.to_owned(),
+                                                    REASON_DYNAMIC_URL,
+                                                ));
+                                            }
                                             (DYNAMIC_PATH.to_owned(), false)
                                         }
                                         StaticArg::Invalid => {
-                                            self.dynamic_prefix_exclusions.push((
-                                                parent.clone(),
-                                                INVALID_PATH.to_owned(),
-                                                REASON_INVALID_URL,
-                                            ));
+                                            if let Some(parent) = &parent {
+                                                self.dynamic_prefix_exclusions.push((
+                                                    parent.clone(),
+                                                    INVALID_PATH.to_owned(),
+                                                    REASON_INVALID_URL,
+                                                ));
+                                            }
                                             (INVALID_PATH.to_owned(), false)
                                         }
                                         StaticArg::Missing => (String::new(), true),
@@ -1701,9 +1937,10 @@ impl<'a> RouterGraph<'a> {
                         let callback = call
                             .arg(closure_index)
                             .and_then(|(start, end)| self.callback_param(file_index, start, end));
-                        match (prefix_resolved, callback) {
+                        match (prefix_resolved && !receiver_unresolved, callback) {
                             (true, Some((param_name, param_offset))) => {
                                 let child = BindingId::new(file_index, param_offset, param_name);
+                                let parent = parent.expect("resolved receiver");
                                 let parent_root = self.ensure(&parent);
                                 let child_root = self.ensure(&child);
                                 self.info
@@ -1715,30 +1952,49 @@ impl<'a> RouterGraph<'a> {
                             (true, None) => {
                                 // The callback cannot be resolved: report the
                                 // nested router instead of rooting its routes.
-                                let known = self.known_prefix(&parent);
+                                let known = parent
+                                    .as_ref()
+                                    .map_or(String::new(), |parent| self.known_prefix(parent));
                                 self.unresolved_mount_exclusions.insert(join_prefix(
                                     &join_prefix(&known, &prefix),
                                     UNRESOLVED_MOUNT_SEGMENT,
                                 ));
                             }
                             (false, Some((param_name, param_offset))) => {
-                                // Dynamic prefix: the closure's routes must not
-                                // be served at the root.
+                                // Dynamic prefix or unresolved receiver: the
+                                // closure's routes must not be served at the root.
                                 let child = BindingId::new(file_index, param_offset, param_name);
                                 let child_root = self.ensure(&child);
                                 self.info.entry(child_root).or_default().targeted = true;
                             }
-                            (false, None) => {}
+                            (false, None) => {
+                                if receiver_unresolved {
+                                    self.unresolved_mount_exclusions
+                                        .insert(join_prefix(&prefix, UNRESOLVED_MOUNT_SEGMENT));
+                                }
+                            }
                         }
                     }
                     "mount" => {
                         let Some(receiver) = call.receiver.as_ref() else {
                             continue;
                         };
-                        let parent = self.resolve_binding(file_index, &receiver.0, call.open);
+                        let (parent, receiver_unresolved) = match self.resolve_receiver(
+                            file_index,
+                            receiver,
+                            call.open,
+                            &call.callee,
+                        ) {
+                            ReceiverOutcome::Router(binding) => (Some(binding), false),
+                            ReceiverOutcome::Unresolved => (None, true),
+                            ReceiverOutcome::NotRouter => continue,
+                        };
                         let (prefix, prefix_resolved) =
                             call.arg(0).map_or((String::new(), true), |(start, end)| {
-                                match static_string_arg(&self.files[file_index], start, end) {
+                                let arg =
+                                    ConstResolver::new(self.files, self.module_path.as_deref())
+                                        .eval_arg(file_index, start, end);
+                                match arg {
                                     StaticArg::Static(value) => (normalize_prefix(&value), true),
                                     StaticArg::Dynamic => (DYNAMIC_PATH.to_owned(), false),
                                     StaticArg::Invalid => (INVALID_PATH.to_owned(), false),
@@ -1748,6 +2004,14 @@ impl<'a> RouterGraph<'a> {
                         let target_range = call.arg(1);
                         let target =
                             target_range.map_or(RouterTarget::Unresolved, |(start, end)| {
+                                // A selector target (`s.r`) resolves through the
+                                // struct field so the mount edge is created
+                                // instead of rooting the field's routes.
+                                if let Some(binding) =
+                                    self.resolve_selector_binding(file_index, start, end)
+                                {
+                                    return RouterTarget::Node(binding);
+                                }
                                 self.resolve_router_expr(
                                     file_index,
                                     start,
@@ -1784,6 +2048,16 @@ impl<'a> RouterGraph<'a> {
                                 .map_or(String::new(), |parent| self.known_prefix(parent));
                             self.unresolved_mount_exclusions
                                 .insert(join_prefix(&known, UNRESOLVED_MOUNT_SEGMENT));
+                            continue;
+                        }
+                        if receiver_unresolved {
+                            let known = parent
+                                .as_ref()
+                                .map_or(String::new(), |parent| self.known_prefix(parent));
+                            self.unresolved_mount_exclusions.insert(join_prefix(
+                                &join_prefix(&known, &prefix),
+                                UNRESOLVED_MOUNT_SEGMENT,
+                            ));
                             continue;
                         }
                         match target {
@@ -1884,8 +2158,23 @@ impl<'a> RouterGraph<'a> {
     fn binding_type_mentions_router(&self, binding: &BindingId) -> bool {
         let file = &self.files[binding.file];
         for func in &file.funcs {
-            for param in &func.params {
-                if param.offset == binding.offset && mentions_router_type(&param.type_text) {
+            for param in func.params.iter().chain(func.receiver_param.iter()) {
+                if param.offset == binding.offset
+                    && self.type_mentions_router(binding.file, &param.type_text, 0)
+                {
+                    return true;
+                }
+            }
+        }
+        // A struct-field binding (`s.mux`): the declared field type decides.
+        for struct_decl in &file.structs {
+            for field in &struct_decl.fields {
+                if field
+                    .names
+                    .iter()
+                    .any(|(name, offset)| *offset == binding.offset && name == &binding.name)
+                    && self.type_mentions_router(binding.file, &field.type_text, 0)
+                {
                     return true;
                 }
             }
@@ -1916,6 +2205,335 @@ impl<'a> RouterGraph<'a> {
             end += 1;
         }
         false
+    }
+
+    /// Files of the same package (same directory and package clause), the
+    /// binding's own file first.
+    fn package_file_indices(&self, file: usize) -> Vec<usize> {
+        let dir = parent_dir(&self.files[file].rel);
+        let package = self.files[file].package.clone();
+        let mut indices: Vec<usize> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| parent_dir(&other.rel) == dir && other.package == package)
+            .map(|(index, _)| index)
+            .collect();
+        if let Some(position) = indices.iter().position(|index| *index == file) {
+            indices.swap(0, position);
+        }
+        indices
+    }
+
+    fn find_struct_in_package(&self, file: usize, name: &str) -> Option<&StructDecl> {
+        for index in self.package_file_indices(file) {
+            if let Some(decl) = self.files[index]
+                .structs
+                .iter()
+                .find(|decl| decl.name == name)
+            {
+                return Some(decl);
+            }
+        }
+        None
+    }
+
+    fn find_type_alias(&self, file: usize, name: &str) -> Option<(usize, &str)> {
+        for index in self.package_file_indices(file) {
+            if let Some(alias) = self.files[index].type_aliases.get(name) {
+                return Some((index, alias.as_str()));
+            }
+        }
+        None
+    }
+
+    /// Follow `type X = Y` / `type X Y` aliases to a same-package struct name.
+    fn resolve_struct_name(&self, file: usize, name: &str, depth: usize) -> Option<String> {
+        if depth > MAX_ROUTER_DEPTH {
+            return None;
+        }
+        if self.find_struct_in_package(file, name).is_some() {
+            return Some(name.to_owned());
+        }
+        let (alias_file, alias) = self.find_type_alias(file, name)?;
+        if alias.contains('.') {
+            return None;
+        }
+        let next = leading_type_name(alias)?;
+        if next == name {
+            return None;
+        }
+        self.resolve_struct_name(alias_file, &next, depth + 1)
+    }
+
+    /// Field of `type_name` (or a promoted field of one of its embedded
+    /// structs), with the binding identity of the field declaration.
+    fn struct_field_type(
+        &self,
+        file: usize,
+        type_name: &str,
+        field: &str,
+        depth: usize,
+        visiting: &mut HashSet<(usize, String)>,
+    ) -> Option<(String, BindingId)> {
+        if depth > MAX_ROUTER_DEPTH {
+            return None;
+        }
+        let type_name = self.resolve_struct_name(file, type_name, depth)?;
+        let decl = self.find_struct_in_package(file, &type_name)?;
+        let key = (decl.file, decl.name.clone());
+        if !visiting.insert(key.clone()) {
+            return None;
+        }
+        let mut found = None;
+        for raw in &decl.fields {
+            if let Some((name, offset)) = raw.names.iter().find(|(name, _)| name == field) {
+                found = Some((
+                    raw.type_text.clone(),
+                    BindingId::new(decl.file, *offset, name.clone()),
+                ));
+                break;
+            }
+        }
+        if found.is_none() {
+            for raw in &decl.fields {
+                if !raw.names.is_empty() {
+                    continue;
+                }
+                let Some(base) = leading_type_name(&raw.type_text) else {
+                    continue;
+                };
+                if let Some(hit) = self.struct_field_type(file, &base, field, depth + 1, visiting) {
+                    found = Some(hit);
+                    break;
+                }
+            }
+        }
+        visiting.remove(&key);
+        found
+    }
+
+    fn struct_has_method(&self, file: usize, type_name: &str, method: &str) -> bool {
+        let Some(type_name) = self.resolve_struct_name(file, type_name, 0) else {
+            return false;
+        };
+        self.package_file_indices(file).into_iter().any(|index| {
+            self.files[index].funcs.iter().any(|func| {
+                func.name.as_deref() == Some(method)
+                    && func.receiver.as_deref() == Some(type_name.as_str())
+            })
+        })
+    }
+
+    /// Whether a Go type expression names a router, directly or through a
+    /// same-package alias / named type / embedded router.
+    fn type_mentions_router(&self, file: usize, text: &str, depth: usize) -> bool {
+        if depth > MAX_ROUTER_DEPTH {
+            return false;
+        }
+        if mentions_router_type(text) {
+            return true;
+        }
+        let Some(name) = leading_type_name(text) else {
+            return false;
+        };
+        if let Some((alias_file, alias)) = self.find_type_alias(file, &name)
+            && alias != text
+            && self.type_mentions_router(alias_file, alias, depth + 1)
+        {
+            return true;
+        }
+        if let Some(decl) = self.find_struct_in_package(file, &name) {
+            for raw in &decl.fields {
+                if raw.names.is_empty()
+                    && self.type_mentions_router(file, &raw.type_text, depth + 1)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Declared type of a binding: parameter/receiver type, composite-literal
+    /// initializer (`s := &Server{...}`), or a plain `var s *Server` line.
+    fn binding_declared_type(&self, binding: &BindingId) -> Option<String> {
+        let file = &self.files[binding.file];
+        for func in &file.funcs {
+            for param in func.params.iter().chain(func.receiver_param.iter()) {
+                if param.offset == binding.offset {
+                    return Some(param.type_text.clone());
+                }
+            }
+        }
+        if let Some(event) = file
+            .bindings
+            .iter()
+            .find(|event| event.offset == binding.offset)
+            && let Some((start, _end)) = event.init
+            && let Some(name) = leading_composite_type(file.masked(), start)
+        {
+            return Some(name);
+        }
+        if let Some(var) = file
+            .top_vars
+            .iter()
+            .find(|var| var.offset == binding.offset)
+            && let Some((start, _end)) = var.init
+            && let Some(name) = leading_composite_type(file.masked(), start)
+        {
+            return Some(name);
+        }
+        line_declared_type(file, binding.offset)
+    }
+
+    /// Resolve a call receiver, including struct-field selectors such as
+    /// `s.mux`. A selector that could name a router field but cannot be
+    /// resolved is [`ReceiverOutcome::Unresolved`], never silently dropped.
+    /// `callee` decides what "could name a router" means: router-specific
+    /// calls (`Handle`, `HandleFunc`, `Method`, `Route`, `Mount`, `Group`)
+    /// fail closed on an uninspectable type, while `Get`/`Post`/... stay
+    /// quiet so `r.URL.Query().Get("q")` is not reported.
+    fn resolve_receiver(
+        &mut self,
+        file: usize,
+        receiver: &ReceiverExpr,
+        use_offset: usize,
+        callee: &str,
+    ) -> ReceiverOutcome {
+        let router_specific = matches!(
+            callee.to_ascii_lowercase().as_str(),
+            "handle" | "handlefunc" | "method" | "methodfunc" | "route" | "mount" | "group"
+        );
+        let uninspectable = || {
+            if router_specific {
+                ReceiverOutcome::Unresolved
+            } else {
+                ReceiverOutcome::NotRouter
+            }
+        };
+        let base = self.resolve_binding(file, &receiver.base, use_offset);
+        // `http.DefaultServeMux.HandleFunc(...)` registers on the standard
+        // library's root mux. `http` must not be shadowed by a local binding.
+        if receiver.base == "http"
+            && base.is_none()
+            && receiver.fields.len() == 1
+            && receiver.fields[0].0 == "DefaultServeMux"
+        {
+            return ReceiverOutcome::Router(BindingId::new(
+                file,
+                receiver.fields[0].1,
+                "http.DefaultServeMux",
+            ));
+        }
+        if receiver.fields.is_empty() {
+            return match base {
+                Some(binding) if self.binding_is_router(&binding) => {
+                    ReceiverOutcome::Router(binding)
+                }
+                _ => ReceiverOutcome::NotRouter,
+            };
+        }
+        let Some(base_binding) = base else {
+            return uninspectable();
+        };
+        let Some(base_type) = self.binding_declared_type(&base_binding) else {
+            return uninspectable();
+        };
+        let mut current_type = base_type;
+        for (index, (field, _offset)) in receiver.fields.iter().enumerate() {
+            let Some(type_name) = unqualified_type_name(&current_type) else {
+                // A selector on an interface or imported type: not a router
+                // field we can inspect (`r.URL`, `r.Header`, `s.Mux` from
+                // another package).
+                return uninspectable();
+            };
+            let Some(struct_name) = self.resolve_struct_name(file, &type_name, 0) else {
+                // Unknown or cyclic alias: fail closed for router calls.
+                return uninspectable();
+            };
+            match self.struct_field_type(file, &struct_name, field, 0, &mut HashSet::new()) {
+                Some((field_type, field_binding)) => {
+                    if index + 1 == receiver.fields.len() {
+                        if self.type_mentions_router(file, &field_type, 0) {
+                            return ReceiverOutcome::Router(field_binding);
+                        }
+                        // A field whose type comes from an unscanned package
+                        // (`custom.Router`) cannot be inspected: fail closed
+                        // for router-specific calls, stay quiet otherwise.
+                        if router_specific && field_type.contains('.') {
+                            return ReceiverOutcome::Unresolved;
+                        }
+                        return ReceiverOutcome::NotRouter;
+                    }
+                    current_type = field_type;
+                }
+                None => {
+                    if self.struct_has_method(file, &struct_name, field) {
+                        return ReceiverOutcome::NotRouter;
+                    }
+                    return uninspectable();
+                }
+            }
+        }
+        ReceiverOutcome::NotRouter
+    }
+
+    /// Parse a bare selector expression (`s.r`, `a.b.c`) into a receiver, or
+    /// `None` when it has calls, indexing or other non-selector parts.
+    fn receiver_expr_from_range(
+        &self,
+        file: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<ReceiverExpr> {
+        let masked = self.files[file].masked();
+        let (mut start, end) = trim_range(masked, start, end);
+        if masked.as_bytes().get(start) == Some(&b'&') {
+            start = skip_ws(masked, start + 1);
+        }
+        let (base, base_end) = ident_at(masked, start)?;
+        let mut fields = Vec::new();
+        let mut cursor = base_end;
+        loop {
+            let dot = skip_ws(masked, cursor);
+            if dot >= end {
+                break;
+            }
+            if masked.as_bytes().get(dot) != Some(&b'.') {
+                return None;
+            }
+            let field_start = skip_ws(masked, dot + 1);
+            let (field, field_end) = ident_at(masked, field_start)?;
+            let after = skip_ws(masked, field_end);
+            if after < end && masked.as_bytes().get(after) == Some(&b'(') {
+                return None;
+            }
+            fields.push((field.to_owned(), field_start));
+            cursor = field_end;
+        }
+        if fields.is_empty() || skip_ws(masked, cursor) < end {
+            return None;
+        }
+        Some(ReceiverExpr {
+            base: base.to_owned(),
+            fields,
+        })
+    }
+
+    /// Router binding named by a mount-target selector (`s.r`), when the
+    /// struct field resolves.
+    fn resolve_selector_binding(
+        &mut self,
+        file: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<BindingId> {
+        let expr = self.receiver_expr_from_range(file, start, end)?;
+        match self.resolve_receiver(file, &expr, start, "mount") {
+            ReceiverOutcome::Router(binding) => Some(binding),
+            _ => None,
+        }
     }
 
     /// First known prefix of a router, for exclusion paths.
@@ -2007,6 +2625,35 @@ fn mentions_router_type(text: &str) -> bool {
     ]
     .iter()
     .any(|spelling| text.contains(spelling))
+}
+
+/// Type name that belongs to the current package: a qualified type
+/// (`http.ResponseWriter`, `pkg.Model`) is an imported type we cannot inspect
+/// structurally.
+fn unqualified_type_name(text: &str) -> Option<String> {
+    if text.contains('.') {
+        return None;
+    }
+    leading_type_name(text)
+}
+
+/// Type written directly after an identifier on its line (`var s *Server`, or
+/// `s *Server` inside a `var (...)` block). `None` for initializers, selectors
+/// and comma-separated declarations.
+fn line_declared_type(file: &ParsedFile, offset: usize) -> Option<String> {
+    let masked = file.masked();
+    let line_end = masked[offset..]
+        .find('\n')
+        .map_or(masked.len(), |index| offset + index);
+    let (_name, name_end) = ident_at(masked, offset)?;
+    if name_end > line_end {
+        return None;
+    }
+    let rest = masked[name_end..line_end].trim();
+    if rest.is_empty() || rest.starts_with(['=', ':', '.', ',', ')']) {
+        return None;
+    }
+    Some(rest.to_owned())
 }
 
 fn word_boundary(text: &str, start: usize, word: &str) -> bool {
@@ -2123,32 +2770,266 @@ enum StaticArg {
     Missing,
 }
 
-fn static_string_arg(file: &ParsedFile, start: usize, end: usize) -> StaticArg {
-    let (start, end) = trim_range(&file.source, start, end);
-    if start >= end {
-        return StaticArg::Missing;
+/// Bounded, cycle-safe folding of Go string constant expressions.
+///
+/// Resolves string literals, package-level `const`/`var` bindings (same file,
+/// then same package), local bindings in scope, `pkg.Name` through an import
+/// alias, and `+` concatenation. Anything else is unresolvable and is
+/// reported by the caller as a `dynamic_url` exclusion rather than dropped.
+struct ConstResolver<'a> {
+    files: &'a [ParsedFile],
+    module_path: Option<&'a str>,
+}
+
+const MAX_CONST_DEPTH: usize = 8;
+
+impl<'a> ConstResolver<'a> {
+    fn new(files: &'a [ParsedFile], module_path: Option<&'a str>) -> Self {
+        Self { files, module_path }
     }
-    if let Some((value, after)) = go_string_at(&file.source, start) {
-        if after == end {
-            return StaticArg::Static(value.to_owned());
+
+    fn eval_arg(&self, file: usize, start: usize, end: usize) -> StaticArg {
+        let mut visiting = HashSet::new();
+        if let Some(value) = self.eval(file, start, end, 0, &mut visiting) {
+            return StaticArg::Static(value);
         }
-        return StaticArg::Dynamic;
+        self.classify_failure(file, start, end)
     }
-    let masked = file.masked();
-    let text = &masked[start..end];
-    if text.contains('+')
-        || text.contains('(')
-        || text.chars().any(|ch| ch.is_ascii_alphabetic())
-        || file
-            .lex
-            .strings
+
+    /// Keep the historical distinction between a dynamic expression and a
+    /// non-string one (a bare number) when folding fails.
+    fn classify_failure(&self, file: usize, start: usize, end: usize) -> StaticArg {
+        let parsed = &self.files[file];
+        let masked = parsed.masked();
+        // Trim the source: a masked string literal is all spaces and would be
+        // trimmed away, losing the argument.
+        let (start, end) = trim_range(&parsed.source, start, end);
+        if start >= end {
+            return StaticArg::Missing;
+        }
+        let text = &masked[start..end];
+        if text.contains('+')
+            || text.contains('(')
+            || text.chars().any(|ch| ch.is_ascii_alphabetic())
+            || parsed
+                .lex
+                .strings
+                .iter()
+                .any(|span| span.start >= start && span.start < end)
+        {
+            StaticArg::Dynamic
+        } else {
+            StaticArg::Invalid
+        }
+    }
+
+    fn eval(
+        &self,
+        file: usize,
+        start: usize,
+        end: usize,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+    ) -> Option<String> {
+        if depth > MAX_CONST_DEPTH {
+            return None;
+        }
+        let parsed = &self.files[file];
+        let masked = parsed.masked();
+        // Trim against the source (not the masked text): masked string
+        // literals are spaces and would be trimmed away entirely.
+        let (mut start, mut end) = trim_range(&parsed.source, start, end);
+        while start < end
+            && masked.as_bytes()[start] == b'('
+            && matching_delim(masked, start, b'(', b')') == Some(end - 1)
+        {
+            let (inner_start, inner_end) = trim_range(&parsed.source, start + 1, end - 1);
+            start = inner_start;
+            end = inner_end;
+        }
+        if start >= end {
+            return None;
+        }
+        let parts = split_on_top_level_plus(masked, start, end);
+        if parts.len() > 1 {
+            let mut value = String::new();
+            for (part_start, part_end) in parts {
+                value.push_str(&self.eval(file, part_start, part_end, depth + 1, visiting)?);
+            }
+            return Some(value);
+        }
+        if let Some((literal, after)) = go_string_at(&parsed.source, start) {
+            return (after == end).then(|| literal.to_owned());
+        }
+        let (first, first_end) = ident_at(masked, start)?;
+        let after = skip_ws(masked, first_end);
+        if after >= end {
+            return self.resolve_ident(file, first, start, depth, visiting);
+        }
+        if masked.as_bytes().get(after) == Some(&b'.') {
+            let (second, second_end) = ident_at(masked, skip_ws(masked, after + 1))?;
+            if skip_ws(masked, second_end) < end {
+                return None;
+            }
+            return self.resolve_dotted(file, first, second, start, depth, visiting);
+        }
+        None
+    }
+
+    /// Identifier in scope at `use_offset`: the latest local declaration
+    /// shadows package-level names, exactly like Go.
+    fn resolve_ident(
+        &self,
+        file: usize,
+        name: &str,
+        use_offset: usize,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+    ) -> Option<String> {
+        let parsed = &self.files[file];
+        let use_depth = brace_depth_at(parsed.masked(), use_offset);
+        let local = parsed
+            .bindings
             .iter()
-            .any(|span| span.start >= start && span.start < end)
-    {
-        StaticArg::Dynamic
-    } else {
-        StaticArg::Invalid
+            .filter(|event| {
+                event.name == name
+                    && event.offset <= use_offset
+                    && use_offset < event.scope_end
+                    && event.depth <= use_depth
+            })
+            .max_by_key(|event| event.offset);
+        if let Some(event) = local {
+            // An intervening declaration/assignment of the same name (for
+            // example `if cond { p = "/b" }`) may have executed even though
+            // its block is closed at the use: the selected value would be
+            // stale, so fail closed instead of emitting a wrong route.
+            if parsed.bindings.iter().any(|later| {
+                later.name == name && event.offset < later.offset && later.offset <= use_offset
+            }) {
+                return None;
+            }
+            let (start, end) = event.init?;
+            return self.eval_guarded(file, start, end, depth, visiting);
+        }
+        self.resolve_package_binding(file, name, depth, visiting)
     }
+
+    fn resolve_package_binding(
+        &self,
+        file: usize,
+        name: &str,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+    ) -> Option<String> {
+        let dir = parent_dir(&self.files[file].rel);
+        let package = self.files[file].package.clone();
+        let mut candidates = vec![file];
+        for (index, other) in self.files.iter().enumerate() {
+            if index != file && parent_dir(&other.rel) == dir && other.package == package {
+                candidates.push(index);
+            }
+        }
+        let mut found: Option<(usize, usize, usize)> = None;
+        for index in candidates {
+            let parsed = &self.files[index];
+            for binding in parsed.consts.iter().chain(parsed.top_vars.iter()) {
+                if binding.name != name {
+                    continue;
+                }
+                // A declaration without an evaluable initializer (or two
+                // declarations, e.g. behind different build tags) is
+                // ambiguous: fail closed instead of taking the first.
+                let (start, end) = binding.init?;
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((index, start, end));
+            }
+        }
+        let (index, start, end) = found?;
+        self.eval_guarded(index, start, end, depth, visiting)
+    }
+
+    /// `pkg.Name` where `pkg` is an import alias of another scanned package.
+    fn resolve_dotted(
+        &self,
+        file: usize,
+        first: &str,
+        second: &str,
+        use_offset: usize,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+    ) -> Option<String> {
+        // A local binding with the same name shadows the import.
+        let use_depth = brace_depth_at(self.files[file].masked(), use_offset);
+        if self.files[file].bindings.iter().any(|event| {
+            event.name == first
+                && event.offset <= use_offset
+                && use_offset < event.scope_end
+                && event.depth <= use_depth
+        }) {
+            return None;
+        }
+        let import_path = self.files[file].imports.get(first)?;
+        let dir = dir_for_import_path(self.files, self.module_path, import_path)?;
+        let mut found: Option<(usize, usize, usize)> = None;
+        for (index, other) in self.files.iter().enumerate() {
+            if parent_dir(&other.rel) != dir {
+                continue;
+            }
+            for binding in other.consts.iter().chain(other.top_vars.iter()) {
+                if binding.name != second {
+                    continue;
+                }
+                let (start, end) = binding.init?;
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((index, start, end));
+            }
+        }
+        let (index, start, end) = found?;
+        self.eval_guarded(index, start, end, depth, visiting)
+    }
+
+    fn eval_guarded(
+        &self,
+        file: usize,
+        start: usize,
+        end: usize,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+    ) -> Option<String> {
+        if !visiting.insert((file, start)) {
+            return None;
+        }
+        let value = self.eval(file, start, end, depth, visiting);
+        visiting.remove(&(file, start));
+        value
+    }
+}
+
+/// Split `[start, end)` on top-level `+` (masked text: strings are blank).
+fn split_on_top_level_plus(text: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut depth = 0usize;
+    let mut item = start;
+    let mut i = start;
+    while i < end.min(bytes.len()) {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'+' if depth == 0 => {
+                ranges.push((item, i));
+                item = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    ranges.push((item, end));
+    ranges
 }
 
 fn go_string_at(source: &str, idx: usize) -> Option<(&str, usize)> {
@@ -2170,6 +3051,9 @@ struct Registration {
     methods: Vec<Method>,
     path: PathArg,
     handler: Option<(usize, usize)>,
+    /// Statically evaluated method token that Nasca does not model
+    /// (`MethodFunc("LINK", ...)`): reported as `unsupported_method`.
+    unsupported_method: Option<String>,
 }
 
 fn method_from_token(token: &str) -> Option<Method> {
@@ -2206,21 +3090,28 @@ fn split_http_pattern(pattern: &str) -> (Option<Method>, &str) {
     }
 }
 
-fn classify_registration(file: &ParsedFile, call: &GoCall) -> Option<Registration> {
+fn classify_registration(
+    files: &[ParsedFile],
+    file_index: usize,
+    module_path: Option<&str>,
+    call: &GoCall,
+) -> Option<Registration> {
+    let resolver = ConstResolver::new(files, module_path);
     let lower = call.callee.to_ascii_lowercase();
     if let Some(method) = method_from_callee(&call.callee) {
         return Some(Registration {
             methods: vec![method],
             path: call.arg(0).map_or(PathArg::Missing, |(start, end)| {
-                path_arg_from_literal(file, start, end, false)
+                path_arg_from_literal(&resolver, file_index, start, end, false)
             }),
             handler: call.arg(1),
+            unsupported_method: None,
         });
     }
     match lower.as_str() {
         "handle" | "handlefunc" => {
             let pattern = call.arg(0).map_or(PathArg::Missing, |(start, end)| {
-                path_arg_from_literal(file, start, end, true)
+                path_arg_from_literal(&resolver, file_index, start, end, true)
             });
             match &pattern {
                 PathArg::Static(raw) => {
@@ -2235,37 +3126,74 @@ fn classify_registration(file: &ParsedFile, call: &GoCall) -> Option<Registratio
                         methods,
                         path,
                         handler: call.arg(1),
+                        unsupported_method: None,
                     })
                 }
                 other => Some(Registration {
-                    methods: vec![Method::Get],
+                    methods: vec![
+                        call.arg(0)
+                            .and_then(|(start, end)| {
+                                method_from_partial_pattern(&resolver, file_index, start, end)
+                            })
+                            .unwrap_or(Method::Get),
+                    ],
                     path: other.clone(),
                     handler: call.arg(1),
+                    unsupported_method: None,
                 }),
             }
         }
         "method" | "methodfunc" => {
-            let method =
-                call.arg(0)
-                    .and_then(|(start, end)| match static_string_arg(file, start, end) {
-                        StaticArg::Static(value) => method_from_token(&value),
-                        _ => None,
-                    });
-            let path = call.arg(1).map_or(PathArg::Missing, |(start, end)| {
-                path_arg_from_literal(file, start, end, false)
+            let method_token = call.arg(0).and_then(|(start, end)| {
+                match resolver.eval_arg(file_index, start, end) {
+                    StaticArg::Static(value) => Some(value),
+                    _ => None,
+                }
             });
-            method.map(|method| Registration {
-                methods: vec![method],
+            let method = method_token.as_deref().and_then(method_from_token);
+            let path = call.arg(1).map_or(PathArg::Missing, |(start, end)| {
+                path_arg_from_literal(&resolver, file_index, start, end, false)
+            });
+            // An unresolvable or unmodelled method keeps the registration with
+            // no method so discovery reports an exclusion instead of dropping it.
+            Some(Registration {
+                methods: method.into_iter().collect(),
                 path,
                 handler: call.arg(2),
+                unsupported_method: method_token.filter(|token| method_from_token(token).is_none()),
             })
         }
         _ => None,
     }
 }
 
-fn path_arg_from_literal(file: &ParsedFile, start: usize, end: usize, pattern: bool) -> PathArg {
-    match static_string_arg(file, start, end) {
+/// Method named by the leading literal chunk of an unresolvable pattern
+/// (`"POST "+path`), so a dynamic-url exclusion carries the right method.
+fn method_from_partial_pattern(
+    resolver: &ConstResolver<'_>,
+    file: usize,
+    start: usize,
+    end: usize,
+) -> Option<Method> {
+    let parsed = &resolver.files[file];
+    let parts = split_on_top_level_plus(parsed.masked(), start, end);
+    let (start, end) = parts.first().copied()?;
+    let (start, end) = trim_range(&parsed.source, start, end);
+    let (literal, after) = go_string_at(&parsed.source, start)?;
+    if after != end {
+        return None;
+    }
+    method_from_token(literal.split_whitespace().next()?)
+}
+
+fn path_arg_from_literal(
+    resolver: &ConstResolver<'_>,
+    file: usize,
+    start: usize,
+    end: usize,
+    pattern: bool,
+) -> PathArg {
+    match resolver.eval_arg(file, start, end) {
         StaticArg::Static(value) => {
             if pattern || value.starts_with('/') {
                 PathArg::Static(value)
@@ -3064,11 +3992,10 @@ struct SchemaSet {
 fn build_schema_set(files: &[ParsedFile]) -> SchemaSet {
     let mut all_structs: Vec<StructDecl> = Vec::new();
     let mut aliases: BTreeMap<String, String> = BTreeMap::new();
-    for (file_index, file) in files.iter().enumerate() {
-        let (structs, file_aliases) = scan_structs(file_index, file);
-        all_structs.extend(structs);
-        for (name, alias) in file_aliases {
-            aliases.entry(name).or_insert(alias);
+    for file in files {
+        all_structs.extend(file.structs.iter().cloned());
+        for (name, alias) in &file.type_aliases {
+            aliases.entry(name.clone()).or_insert_with(|| alias.clone());
         }
     }
     let index: HashMap<String, usize> = {
@@ -3318,31 +4245,96 @@ fn discover_repo(
     for (file_index, file_calls) in calls.iter().enumerate() {
         let file = &parsed[file_index];
         for call in file_calls {
-            let Some(registration) = classify_registration(file, call) else {
+            let Some(registration) =
+                classify_registration(&parsed, file_index, module_path.as_deref(), call)
+            else {
                 continue;
             };
+            if registration.methods.is_empty() {
+                // A `Method(<unresolved or unmodelled>, path, h)` registration:
+                // report the path instead of silently dropping the route.
+                let path = match &registration.path {
+                    PathArg::Static(path) => path.clone(),
+                    _ => DYNAMIC_PATH.to_owned(),
+                };
+                let reason = if registration.unsupported_method.is_some() {
+                    REASON_UNSUPPORTED_METHOD
+                } else {
+                    REASON_DYNAMIC_URL
+                };
+                push_route_exclusion(
+                    &mut exclusions,
+                    &mut seen_exclusions,
+                    Method::Get,
+                    &path,
+                    reason,
+                );
+                continue;
+            }
             // `http` is the standard-library package unless a local binding
             // shadows it; any other receiver must resolve to a real router.
             let root_http = call
                 .receiver
                 .as_ref()
-                .is_some_and(|(name, _)| name == "http");
-            let resolved = call
+                .is_some_and(|receiver| receiver.fields.is_empty() && receiver.base == "http");
+            let http_shadowed = root_http
+                && graph
+                    .resolve_binding(file_index, "http", call.open)
+                    .is_some();
+            let receiver_outcome = call
                 .receiver
                 .as_ref()
-                .and_then(|(name, _)| graph.resolve_binding(file_index, name, call.open));
-            let binding = match (root_http, resolved) {
-                (true, None) => None,
-                (true, Some(binding)) | (false, Some(binding)) => {
-                    // A `.Get`/`.Handle` call is only a route registration
-                    // when the receiver is actually a router:
-                    // `cache.Get("/k")` and `r.URL.Query().Get("q")` are not.
-                    if !graph.binding_is_router(&binding) {
-                        continue;
+                .map_or(ReceiverOutcome::NotRouter, |receiver| {
+                    graph.resolve_receiver(file_index, receiver, call.open, &call.callee)
+                });
+            let binding = match receiver_outcome {
+                ReceiverOutcome::Router(binding) => Some(binding),
+                ReceiverOutcome::NotRouter if root_http && !http_shadowed => None,
+                ReceiverOutcome::NotRouter => continue,
+                ReceiverOutcome::Unresolved => {
+                    // A selector that could be a router field: fail closed with
+                    // an exclusion, never a silent zero-route file.
+                    for method in &registration.methods {
+                        match &registration.path {
+                            PathArg::Static(path) => push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_exclusions,
+                                *method,
+                                path,
+                                REASON_ROUTER_UNRESOLVED,
+                            ),
+                            PathArg::Dynamic => push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_exclusions,
+                                *method,
+                                DYNAMIC_PATH,
+                                REASON_DYNAMIC_URL,
+                            ),
+                            PathArg::Unsupported => push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_exclusions,
+                                *method,
+                                UNSUPPORTED_PATH,
+                                REASON_UNSUPPORTED_PATH,
+                            ),
+                            PathArg::Invalid => push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_exclusions,
+                                *method,
+                                INVALID_PATH,
+                                REASON_INVALID_URL,
+                            ),
+                            PathArg::Missing => push_route_exclusion(
+                                &mut exclusions,
+                                &mut seen_exclusions,
+                                *method,
+                                INVALID_PATH,
+                                REASON_MISSING_PATH,
+                            ),
+                        }
                     }
-                    Some(binding)
+                    continue;
                 }
-                (false, None) => continue,
             };
             let outcome = match &binding {
                 Some(binding) => graph.prefixes(binding),
@@ -3670,6 +4662,14 @@ impl<'a> RouterGraph<'a> {
                 if let Some(binding) = self.resolve_binding(file, first, start) {
                     out.insert(binding);
                 }
+                return;
+            }
+            if !is_call
+                && let Some(expr) = self.receiver_expr_from_range(file, start, end)
+                && let ReceiverOutcome::Router(binding) =
+                    self.resolve_receiver(file, &expr, start, "mount")
+            {
+                out.insert(binding);
                 return;
             }
             if let Some(dir) = self.import_dir(file, first) {
@@ -4841,5 +5841,634 @@ func handler(w http.ResponseWriter, r *http.Request) {
             &rules,
         );
         assert!(ident.is_kept(), "{ident:?}");
+    }
+
+    #[test]
+    fn folds_package_constants_in_path_expressions() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+const (
+    startPath = "/start"
+    apiBase   = "/api"
+)
+
+type Server struct {
+    mux *http.ServeMux
+}
+
+func (s *Server) routes() {
+    s.mux.HandleFunc("GET "+startPath, handler)
+    s.mux.Handle("POST "+apiBase+"/items", handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /start", "POST /api/items"]);
+    }
+
+    #[test]
+    fn struct_field_router_receiver_is_discovered() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+type Server struct {
+    log any
+    mux *http.ServeMux
+}
+
+func (s *Server) routes() {
+    s.mux.HandleFunc("GET /healthz", handler)
+    s.mux.Handle("POST /users", handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /healthz", "POST /users"]);
+        assert_all_citations(&repo, &discovery);
+        assert_operation_citations_pass_gate(&repo, &discovery);
+    }
+
+    #[test]
+    fn struct_field_type_resolves_through_embedded_structs() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+type routerHolder struct {
+    mux *http.ServeMux
+}
+
+type Server struct {
+    routerHolder
+}
+
+func (s *Server) routes() {
+    s.mux.HandleFunc("GET /embedded", handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /embedded"]);
+    }
+
+    #[test]
+    fn struct_field_chi_router_receiver_is_discovered() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "github.com/go-chi/chi/v5"
+
+type API struct {
+    r chi.Router
+}
+
+func (a *API) routes() {
+    a.r.Get("/items", handler)
+    a.r.Route("/admin", func(r chi.Router) {
+        r.Post("/users", handler)
+    })
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /items", "POST /admin/users"]);
+    }
+
+    #[test]
+    fn unresolvable_struct_field_receiver_is_excluded_not_dropped() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+type Server struct {
+    db int
+}
+
+func (s *Server) routes() {
+    s.mux.HandleFunc("GET /lost", handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert!(discovery.routes.is_empty(), "{:?}", route_paths(&discovery));
+        let exclusion = find_exclusion(&discovery, Method::Get, "/lost");
+        assert_eq!(exclusion.reason, REASON_ROUTER_UNRESOLVED);
+    }
+
+    #[test]
+    fn non_router_struct_fields_are_not_registrations() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+type cache struct{}
+
+func (c *cache) Get(key string) string { return key }
+
+type Server struct {
+    cache *cache
+    req   *http.Request
+}
+
+func (s *Server) routes() {
+    _ = s.cache.Get("/not-a-route")
+    _ = s.req.URL.Query().Get("q")
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert!(discovery.routes.is_empty(), "{:?}", route_paths(&discovery));
+        assert!(
+            !discovery
+                .exclusions
+                .iter()
+                .any(|exclusion| exclusion.path == "/not-a-route"),
+            "{:?}",
+            discovery.exclusions
+        );
+    }
+
+    #[test]
+    fn folds_string_constant_expressions_for_registrations() {
+        let (_dir, repo) = write_repo(&[
+            ("go.mod", "module example.com/app\n"),
+            (
+                "paths/paths.go",
+                "package paths\n\nconst Base = \"/api\"\n\nconst Code = Base + \"/code\"\n",
+            ),
+            (
+                "main.go",
+                r#"package main
+
+import (
+    "net/http"
+
+    "example.com/app/paths"
+)
+
+const (
+    startPath  = "/start"
+    verifyPath = startPath + "/verify"
+)
+
+func routes() {
+    mux := http.NewServeMux()
+    mux.HandleFunc("GET "+startPath, handler)
+    mux.HandleFunc("POST "+verifyPath, handler)
+    mux.Handle("POST "+paths.Code, handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+            ),
+        ]);
+        let discovery = discover(&repo);
+        assert_eq!(
+            route_paths(&discovery),
+            ["GET /start", "POST /start/verify", "POST /api/code",]
+        );
+        assert_all_citations(&repo, &discovery);
+        assert_operation_citations_pass_gate(&repo, &discovery);
+    }
+
+    #[test]
+    fn folds_constants_that_carry_the_method_and_path() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+const (
+    RouteDeleteAccount = "POST /api/account/deletion"
+    RouteJob           = "GET /api/jobs/{id}"
+)
+
+type Server struct {
+    mux *http.ServeMux
+}
+
+func (s *Server) routes() {
+    s.mux.Handle(RouteDeleteAccount, handler)
+    s.mux.Handle(RouteJob, handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(
+            route_paths(&discovery),
+            ["POST /api/account/deletion", "GET /api/jobs/{id}"]
+        );
+        assert_operation_citations_pass_gate(&repo, &discovery);
+    }
+
+    #[test]
+    fn unresolvable_constant_concatenation_is_a_dynamic_url_exclusion() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+func buildPath() string { return "/built" }
+
+func routes() {
+    mux := http.NewServeMux()
+    mux.HandleFunc("GET "+buildPath(), handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert!(discovery.routes.is_empty(), "{:?}", route_paths(&discovery));
+        let exclusion = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(exclusion.reason, REASON_DYNAMIC_URL);
+    }
+
+    #[test]
+    fn constant_cycles_and_depth_limits_fail_closed() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+const (
+    a = b + "/a"
+    b = a + "/b"
+)
+
+func routes() {
+    mux := http.NewServeMux()
+    mux.HandleFunc(a, handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert!(discovery.routes.is_empty(), "{:?}", route_paths(&discovery));
+        find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+
+        let mut source =
+            String::from("package main\n\nimport \"net/http\"\n\nconst c0 = \"/c0\"\n");
+        for index in 1..=10 {
+            source.push_str(&format!(
+                "const c{index} = c{} + \"/c{index}\"\n",
+                index - 1
+            ));
+        }
+        source.push_str(
+            "\nfunc routes() {\n    mux := http.NewServeMux()\n    mux.HandleFunc(c5, handler)\n    mux.HandleFunc(c10, handler)\n}\n\nfunc handler(w http.ResponseWriter, r *http.Request) {}\n",
+        );
+        let (_dir, repo) = write_repo(&[("main.go", &source)]);
+        let discovery = discover(&repo);
+        // c5 is within the depth bound; c10 exceeds it and fails closed.
+        assert_eq!(route_paths(&discovery), ["GET /c0/c1/c2/c3/c4/c5"]);
+        find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+    }
+
+    #[test]
+    fn struct_field_mount_target_composes_prefix() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "github.com/go-chi/chi/v5"
+
+type Server struct {
+    r chi.Router
+}
+
+func (s *Server) routes() {
+    s.r.Get("/x", handler)
+}
+
+func mount(outer chi.Router, s *Server) {
+    outer.Mount("/api", s.r)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /api/x"]);
+        assert!(
+            !discovery
+                .exclusions
+                .iter()
+                .any(|exclusion| exclusion.reason == REASON_MOUNTED_ROUTER_UNRESOLVED),
+            "{:?}",
+            discovery.exclusions
+        );
+    }
+
+    #[test]
+    fn http_default_serve_mux_registrations_are_routes() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+func routes() {
+    http.DefaultServeMux.HandleFunc("/direct", direct)
+    http.HandleFunc("/legacy", legacy)
+}
+
+func direct(w http.ResponseWriter, r *http.Request) {}
+func legacy(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /direct", "GET /legacy"]);
+    }
+
+    #[test]
+    fn cross_package_and_cyclic_receiver_types_fail_closed() {
+        let (_dir, repo) = write_repo(&[
+            ("go.mod", "module example.com/app\n"),
+            (
+                "server/server.go",
+                "package server\n\nimport \"net/http\"\n\ntype Server struct {\n    Mux *http.ServeMux\n}\n",
+            ),
+            (
+                "main.go",
+                r#"package main
+
+import (
+    "net/http"
+
+    "example.com/app/server"
+)
+
+type X = Y
+type Y = X
+
+func routes(s *server.Server) {
+    s.Mux.HandleFunc("GET /lost", handler)
+    s.Mux.Get("/quiet", handler)
+}
+
+func cyclic(s *X) {
+    s.Mux.HandleFunc("GET /cycle", handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+            ),
+        ]);
+        let discovery = discover(&repo);
+        assert!(discovery.routes.is_empty(), "{:?}", route_paths(&discovery));
+        assert_eq!(
+            find_exclusion(&discovery, Method::Get, "/lost").reason,
+            REASON_ROUTER_UNRESOLVED
+        );
+        assert_eq!(
+            find_exclusion(&discovery, Method::Get, "/cycle").reason,
+            REASON_ROUTER_UNRESOLVED
+        );
+        // `Get` on an uninspectable type stays quiet, like r.URL.Query().Get.
+        assert!(
+            !discovery
+                .exclusions
+                .iter()
+                .any(|exclusion| exclusion.path == "/quiet"),
+            "{:?}",
+            discovery.exclusions
+        );
+    }
+
+    #[test]
+    fn multi_name_declarations_shadow_package_constants() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+const p = "/pkg"
+
+func build() (string, error) { return "/built", nil }
+
+func shortDecl() {
+    mux := http.NewServeMux()
+    p, err := build()
+    _ = err
+    mux.HandleFunc(p, handler)
+}
+
+func varDecl() {
+    mux := http.NewServeMux()
+    var p string
+    mux.HandleFunc(p, handler)
+}
+
+func rangeDecl(values []string) {
+    mux := http.NewServeMux()
+    for p, v := range values {
+        _ = v
+        mux.HandleFunc(p, handler)
+    }
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert!(
+            !discovery.routes.iter().any(|route| route.path == "/pkg"),
+            "the local p must shadow the package constant: {:?}",
+            route_paths(&discovery)
+        );
+        find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+    }
+
+    #[test]
+    fn func_type_struct_fields_do_not_swallow_the_next_function() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import (
+    "net/http"
+    "time"
+)
+
+type Server struct {
+    mux *http.ServeMux
+}
+
+type Config struct {
+    Now func() time.Time
+}
+
+func (s *Server) routes() {
+    s.mux.HandleFunc("GET /after-func-field", handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /after-func-field"]);
+    }
+
+    #[test]
+    fn duplicate_constant_declarations_fail_closed() {
+        let (_dir, repo) = write_repo(&[
+            ("a.go", "package main\n\nconst dup = \"/one\"\n"),
+            ("b.go", "package main\n\nconst dup = \"/two\"\n"),
+            (
+                "main.go",
+                "package main\n\nimport \"net/http\"\n\nfunc routes() {\n    mux := http.NewServeMux()\n    mux.HandleFunc(\"GET \"+dup, handler)\n}\n\nfunc handler(w http.ResponseWriter, r *http.Request) {}\n",
+            ),
+        ]);
+        let discovery = discover(&repo);
+        assert!(discovery.routes.is_empty(), "{:?}", route_paths(&discovery));
+        find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+    }
+
+    #[test]
+    fn unsupported_method_tokens_are_reported() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "github.com/go-chi/chi/v5"
+
+func routes() {
+    r := chi.NewRouter()
+    r.MethodFunc("LINK", "/link", handler)
+    r.Method("WOOHOO", "/woo", handler)
+    r.Method("GET", "/real", handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /real"]);
+        assert_eq!(
+            find_exclusion(&discovery, Method::Get, "/link").reason,
+            REASON_UNSUPPORTED_METHOD
+        );
+        assert_eq!(
+            find_exclusion(&discovery, Method::Get, "/woo").reason,
+            REASON_UNSUPPORTED_METHOD
+        );
+    }
+
+    #[test]
+    fn reassigned_path_bindings_fail_closed() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+func branch(cond bool) {
+    mux := http.NewServeMux()
+    p := "/a"
+    if cond {
+        p = "/b"
+    }
+    mux.HandleFunc(p, handler)
+}
+
+func compound() {
+    mux := http.NewServeMux()
+    p := "/api"
+    p += "/v1"
+    mux.HandleFunc(p, handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert!(
+            discovery.routes.is_empty(),
+            "a reassigned path must not keep its old value: {:?}",
+            route_paths(&discovery)
+        );
+        find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+    }
+
+    #[test]
+    fn imported_custom_router_field_fails_closed() {
+        let (_dir, repo) = write_repo(&[
+            ("go.mod", "module example.com/app\n"),
+            (
+                "custom/custom.go",
+                "package custom\n\nimport \"net/http\"\n\ntype Router interface {\n    HandleFunc(string, http.HandlerFunc)\n    Get(string, http.HandlerFunc)\n}\n",
+            ),
+            (
+                "main.go",
+                r#"package main
+
+import (
+    "net/http"
+
+    "example.com/app/custom"
+)
+
+type Server struct {
+    r custom.Router
+}
+
+func (s *Server) routes() {
+    s.r.HandleFunc("GET /x", handler)
+    s.r.Get("/quiet", handler)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {}
+"#,
+            ),
+        ]);
+        let discovery = discover(&repo);
+        assert!(discovery.routes.is_empty(), "{:?}", route_paths(&discovery));
+        assert_eq!(
+            find_exclusion(&discovery, Method::Get, "/x").reason,
+            REASON_ROUTER_UNRESOLVED
+        );
+        // `Get` on an uninspectable type stays quiet.
+        assert!(
+            !discovery
+                .exclusions
+                .iter()
+                .any(|exclusion| exclusion.path == "/quiet"),
+            "{:?}",
+            discovery.exclusions
+        );
     }
 }

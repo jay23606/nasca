@@ -14,18 +14,24 @@
 //!   `@router.api_route(path, methods=["GET", "POST"])` when the methods list is
 //!   a static list of string literals. `@app.websocket(...)` is reported as an
 //!   exclusion: a websocket endpoint is not an HTTP operation and OpenAPI
-//!   cannot express it.
+//!   cannot express it. A path spelled as an f-string resolves when every
+//!   interpolation is static (`f"{API_PREFIX}/health"` with `API_PREFIX =
+//!   "/api/v1"`); doubled braces unescape to a path parameter
+//!   (`f"{API_PREFIX}/projects/{{project_id}}"` -> `/api/v1/projects/{project_id}`).
 //! - **Path prefixes:** `APIRouter(prefix="/x")` and
 //!   `include_router(router, prefix="/y")` compose transitively across nested
 //!   routers (`/x/y/...` from the route outward). Prefixes follow the FastAPI
 //!   order: route path, own router prefix, include prefix, parent router
 //!   prefix, ..., app. Include and router declarations resolve across files
-//!   through static `import` / `from ... import ...` bindings.
+//!   through static `import` / `from ... import ...` bindings, and a binding
+//!   assigned from a factory (`app = create_app()`) follows the factory's
+//!   static `return` statements to the router it returns.
 //! - **Static prefixes:** a prefix expression that is a string literal, `None`,
-//!   or a dotted name bound to exactly one string literal in the scanned tree
-//!   (a module constant or a settings/class attribute such as
-//!   `settings.API_V1_STR = "/api/v1"`) resolves to that literal. Anything else
-//!   is a dynamic prefix and fails closed as an exclusion.
+//!   an f-string whose interpolations are all static, or a dotted name bound to
+//!   exactly one string literal in the scanned tree (a module constant or a
+//!   settings/class attribute such as `settings.API_V1_STR = "/api/v1"`)
+//!   resolves to that literal. Anything else is a dynamic prefix and fails
+//!   closed as an exclusion.
 //! - **Handler citations:** the `def` / `async def` declaration through the end
 //!   of its signature colon.
 //! - **Operation citations:** the widest window around the route decorator
@@ -52,7 +58,10 @@
 //! - `security` ([`SecurityHint`]): `requires_auth` when a `Depends(...)` /
 //!   `Security(...)` / decorator dependency looks like an auth guard
 //!   (`HTTPBearer`, `OAuth2PasswordBearer`, `get_current_user`, ...), including
-//!   router- and app-level dependencies.
+//!   router- and app-level dependencies. Every `Security(...)` dependency
+//!   counts, as does any dependency name containing an auth-ish fragment
+//!   (`auth`, `token`, `require`, `parent`, `current_user`, `get_current`,
+//!   `login`, `permission`); plain data dependencies such as `get_db` do not.
 //! - `path_constraints` from a `Path(..., pattern="...")` path parameter.
 //!
 //! `status_code=`, `responses=` statuses and `HTTPException` statuses are not
@@ -79,11 +88,11 @@
 //! # Exclusions
 //!
 //! Route exclusions use stable reasons: `dynamic_url` (computed decorator
-//! path), `invalid_url`, `unsupported_path_template` (wildcards/optional
-//! segments), `router_unresolved` (decorator owner cannot be resolved),
-//! `router_prefix_unresolved` (dynamic prefix or unresolved include chain; the
-//! known prefix is kept with a `<router-prefix-unresolved>` segment), and
-//! `operation_citation_exceeds_span_cap` /
+//! path that could not be resolved), `invalid_url`, `unsupported_path_template`
+//! (wildcards/optional segments), `router_unresolved` (decorator owner cannot
+//! be resolved), `router_prefix_unresolved` (dynamic prefix or unresolved
+//! include chain; the known prefix is kept with a `<router-prefix-unresolved>`
+//! segment), and `operation_citation_exceeds_span_cap` /
 //! `operation_anchor_unavailable` / `handler_citation_exceeds_span_cap` for
 //! citation failures. `websocket_route` marks a websocket decorator.
 //!
@@ -1539,15 +1548,29 @@ struct IncludeCall {
 /// One static or dynamic route path from a decorator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PathArg {
-    Static { value: String, line: usize },
-    Dynamic { line: usize },
-    Missing { line: usize },
+    Static {
+        value: String,
+        line: usize,
+    },
+    /// Not statically known at parse time. `expr` is kept so the expression can
+    /// be re-evaluated once the tree-wide constant index exists (an f-string
+    /// such as `f"{API_PREFIX}/health"` is resolvable even though it is not a
+    /// plain literal).
+    Dynamic {
+        line: usize,
+        expr: String,
+    },
+    Missing {
+        line: usize,
+    },
 }
 
 impl PathArg {
     fn line(&self) -> usize {
         match self {
-            Self::Static { line, .. } | Self::Dynamic { line } | Self::Missing { line } => *line,
+            Self::Static { line, .. } | Self::Dynamic { line, .. } | Self::Missing { line } => {
+                *line
+            }
         }
     }
 }
@@ -1626,6 +1649,13 @@ struct ParsedFile {
     /// Variables bound to an auth scheme constructor (`security =
     /// HTTPBearer()`), recognized as auth guards when used in `Depends(...)`.
     auth_names: HashSet<String>,
+    /// `name = callee(...)` call bindings that are not router declarations
+    /// (`app = create_app()`), followed to the router a factory returns.
+    /// `None` when one name is bound to different callees.
+    factory_bindings: HashMap<String, Option<String>>,
+    /// Dotted expressions returned by each function (nested functions
+    /// excluded).
+    function_returns: HashMap<String, Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1660,6 +1690,8 @@ fn parse_file(rel: &str, source: &str) -> ParsedFile {
     let (routes, route_exclusions) = scan_route_decorators(&masked, &lines);
     let aliases = scan_annotation_aliases(&masked, &lines);
     let auth_names = scan_auth_names(&masked, &lines);
+    let factory_bindings = scan_factory_bindings(&masked, &lines);
+    let function_returns = scan_function_returns(&masked, &lines);
     let mut parsed = ParsedFile {
         rel: rel.to_owned(),
         module,
@@ -1674,6 +1706,8 @@ fn parse_file(rel: &str, source: &str) -> ParsedFile {
         schemas: Vec::new(),
         aliases,
         auth_names,
+        factory_bindings,
+        function_returns,
     };
     parsed.schemas = scan_schemas_in_file(&parsed);
     parsed
@@ -1763,6 +1797,150 @@ fn scan_auth_names(masked: &[MaskedLine], lines: &[String]) -> HashSet<String> {
         }
     }
     out
+}
+
+/// Simple call bindings (`name = callee(...)`), used to follow `app =
+/// create_app()` to the router a factory returns.
+fn scan_factory_bindings(
+    masked: &[MaskedLine],
+    lines: &[String],
+) -> HashMap<String, Option<String>> {
+    let mut out: HashMap<String, Option<String>> = HashMap::new();
+    let mut i = 0usize;
+    while i < masked.len() {
+        if !masked[i].statement {
+            i += 1;
+            continue;
+        }
+        let trimmed = masked[i].text.trim_start();
+        if trimmed.starts_with('@') {
+            i += 1;
+            continue;
+        }
+        let end = logical_statement_end(masked, i);
+        let joined_masked = masked[i..=end]
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let joined_orig = lines[i..=end].join("\n");
+        let clean_orig = strip_py_comments_preserve_len(&joined_orig);
+        let Some(eq) = find_assignment_eq(&joined_masked, 0) else {
+            i = end + 1;
+            continue;
+        };
+        let left = joined_masked[..eq].trim();
+        let name = left
+            .split(':')
+            .next()
+            .unwrap_or(left)
+            .trim()
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !is_simple_py_identifier(name) {
+            i = end + 1;
+            continue;
+        }
+        let rhs = clean_orig[eq + 1..].trim();
+        let Some((callee, _args)) = parse_python_call(rhs) else {
+            i = end + 1;
+            continue;
+        };
+        // Router declarations are handled by `scan_routers`.
+        if matches!(last_dotted_component(callee), "FastAPI" | "APIRouter") {
+            i = end + 1;
+            continue;
+        }
+        let callee = callee.to_owned();
+        match out.get(name) {
+            None => {
+                out.insert(name.to_owned(), Some(callee));
+            }
+            Some(Some(existing)) if *existing == callee => {}
+            Some(_) => {
+                // Rebound to a different callee: not statically resolvable.
+                out.insert(name.to_owned(), None);
+            }
+        }
+        i = end + 1;
+    }
+    out
+}
+
+/// Dotted expressions returned by each function, keyed by function name.
+///
+/// Returns inside nested `def` bodies belong to the nested function and are
+/// skipped. Only simple dotted identifiers are recorded: a factory returning a
+/// router (`return app`) is the pattern this feeds.
+fn scan_function_returns(masked: &[MaskedLine], lines: &[String]) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (line_idx, line) in masked.iter().enumerate() {
+        if !line.statement {
+            continue;
+        }
+        let Some((name, def_indent)) = function_header(line.text.trim_start(), line.indent) else {
+            continue;
+        };
+        let mut nested_indent: Option<usize> = None;
+        let mut i = line_idx + 1;
+        while i < masked.len() {
+            let candidate = &masked[i];
+            if candidate.statement {
+                if candidate.indent <= def_indent {
+                    break;
+                }
+                if let Some(nested) = nested_indent {
+                    if candidate.indent <= nested {
+                        nested_indent = None;
+                    } else {
+                        i += 1;
+                        continue;
+                    }
+                }
+                let text = candidate.text.trim_start();
+                if function_header(text, candidate.indent).is_some() {
+                    nested_indent = Some(candidate.indent);
+                    i += 1;
+                    continue;
+                }
+                if keyword_rest(text, "return").is_some() {
+                    let end = logical_statement_end(masked, i);
+                    let joined_orig = lines[i..=end].join("\n");
+                    let clean = strip_py_comments_preserve_len(&joined_orig);
+                    let expr = clean
+                        .trim_start()
+                        .strip_prefix("return")
+                        .unwrap_or("")
+                        .trim();
+                    let expr = strip_outer_parens(expr);
+                    if is_dotted_identifier(expr) {
+                        let entries = out.entry(name.clone()).or_default();
+                        if !entries.iter().any(|existing| existing == expr) {
+                            entries.push(expr.to_owned());
+                        }
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `(function name, indent)` when `trimmed` starts a `def` / `async def`.
+fn function_header(trimmed: &str, indent: usize) -> Option<(String, usize)> {
+    let rest = if let Some(rest) = keyword_rest(trimmed, "def") {
+        rest
+    } else {
+        let rest = keyword_rest(trimmed, "async")?;
+        keyword_rest(rest.trim_start(), "def")?
+    };
+    let name = leading_ident(rest.trim_start());
+    (!name.is_empty()).then(|| (name.to_owned(), indent))
 }
 
 /// Annotation aliases indexed across files: a name defined to the same
@@ -2047,7 +2225,10 @@ fn extract_depends(value: &str) -> Vec<String> {
         let Some(close) = matching_py_delim(value, open, b'(', b')') else {
             break;
         };
-        out.push(value[open + 1..close].trim().to_owned());
+        // Keep the `Security(...)` wrapper: unlike `Depends(...)`, a Security
+        // dependency is a security scheme by definition, and callers use the
+        // wrapper to tell the two apart.
+        out.push(format!("Security({})", value[open + 1..close].trim()));
         search = close + 1;
     }
     out
@@ -2384,7 +2565,10 @@ fn parse_path_arg(text: &str, joined: &str, base_line: usize, offset: usize) -> 
             value,
             line: line_for_joined_offset(base_line, joined, offset + first),
         },
-        None => PathArg::Dynamic { line: base_line },
+        None => PathArg::Dynamic {
+            line: base_line,
+            expr: trimmed.to_owned(),
+        },
     }
 }
 
@@ -2662,24 +2846,191 @@ impl ConstIndex {
     }
 
     /// Resolve a prefix expression to a static string when it is a literal,
-    /// `None`, or a dotted name bound to exactly one literal in the tree.
+    /// `None`, a dotted name bound to exactly one literal in the tree, or an
+    /// f-string whose interpolations all resolve that way.
     fn resolve_prefix(&self, expr: &str) -> PrefixValue {
         let trimmed = expr.trim();
         if trimmed == "None" {
             return PrefixValue::Static(String::new());
         }
-        if let Some((value, _)) = element_static_value(trimmed) {
+        if let Some(value) = static_string_expr(trimmed, self, &[]) {
             return PrefixValue::Static(value);
+        }
+        if let Some(value) = self.resolve_name(trimmed) {
+            return PrefixValue::Static(value);
+        }
+        PrefixValue::Dynamic
+    }
+
+    /// Resolve one expression (a string literal, or a dotted name bound to
+    /// exactly one literal in the tree) to its static string value.
+    fn resolve_name(&self, expr: &str) -> Option<String> {
+        let trimmed = expr.trim();
+        if trimmed == "None" {
+            return Some(String::new());
+        }
+        if let Some((value, _)) = element_static_value(trimmed) {
+            return Some(value);
         }
         if is_dotted_identifier(trimmed) {
             let last = last_dotted_component(trimmed);
             if let Some(values) = self.by_name.get(last)
                 && values.len() == 1
             {
-                return PrefixValue::Static(values.iter().next().cloned().unwrap_or_default());
+                return values.iter().next().cloned();
             }
         }
-        PrefixValue::Dynamic
+        None
+    }
+}
+
+/// Statically evaluate a Python string expression: plain string literals,
+/// f-strings whose interpolations resolve through `consts`, and implicit
+/// concatenation of both.
+///
+/// `locals` names are runtime values (handler parameters) and never resolve to
+/// a tree constant, even when a same-named constant exists elsewhere.
+fn static_string_expr(element: &str, consts: &ConstIndex, locals: &[&str]) -> Option<String> {
+    let literals = scan_py_literals(element);
+    if literals.is_empty() {
+        return None;
+    }
+    let mut value = String::new();
+    let mut cursor = 0usize;
+    for literal in &literals {
+        if !is_ignorable_gap(&element[cursor..literal.start]) {
+            return None;
+        }
+        match &literal.value {
+            Some(text) => value.push_str(text),
+            None => {
+                let raw = &element[literal.start..literal.end];
+                value.push_str(&evaluate_fstring(raw, consts, locals)?);
+            }
+        }
+        cursor = literal.end;
+    }
+    if !is_ignorable_gap(&element[cursor..]) {
+        return None;
+    }
+    Some(value)
+}
+
+/// Evaluate one f-string literal (`f"..."`, `rf'...'`, triple-quoted included)
+/// when every interpolation is statically resolvable.
+///
+/// Doubled braces are unescaped (`{{id}}` -> `{id}`). A single-brace
+/// interpolation must resolve through [`ConstIndex::resolve_name`] and must
+/// not carry a conversion (`!r`) or format spec (`:...`); anything else keeps
+/// the whole expression dynamic.
+fn evaluate_fstring(raw: &str, consts: &ConstIndex, locals: &[&str]) -> Option<String> {
+    let quote_idx = raw.find(['\'', '"'])?;
+    let prefix = raw[..quote_idx].to_ascii_lowercase();
+    if !prefix.contains('f') {
+        return None;
+    }
+    let quote = raw.as_bytes()[quote_idx];
+    let triple = raw.as_bytes().get(quote_idx + 1) == Some(&quote)
+        && raw.as_bytes().get(quote_idx + 2) == Some(&quote);
+    let delim = if triple { 3 } else { 1 };
+    let content_start = quote_idx + delim;
+    let content_end = raw.len().checked_sub(delim)?;
+    if content_end < content_start {
+        return None;
+    }
+    let content = &raw[content_start..content_end];
+    let bytes = content.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' if bytes.get(i + 1) == Some(&b'{') => {
+                out.push('{');
+                i += 2;
+            }
+            b'}' if bytes.get(i + 1) == Some(&b'}') => {
+                out.push('}');
+                i += 2;
+            }
+            b'{' => {
+                let close = fstring_expr_end(content, i + 1)?;
+                let inner = content[i + 1..close].trim();
+                if inner.is_empty()
+                    || find_top_level_byte(inner, b':').is_some()
+                    || find_top_level_byte(inner, b'!').is_some()
+                {
+                    return None;
+                }
+                let head = inner.split('.').next().unwrap_or(inner).trim();
+                if locals.contains(&head) {
+                    return None;
+                }
+                out.push_str(&consts.resolve_name(inner)?);
+                i = close + 1;
+            }
+            b'}' => return None,
+            _ => {
+                let ch = content[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Offset of the `}` closing the f-string interpolation whose expression starts
+/// at `start`, honoring nested brackets and quoted strings.
+fn fstring_expr_end(content: &str, start: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => i = advance_py_string(content, i),
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' => {
+                depth = depth.checked_sub(1)?;
+                i += 1;
+            }
+            b'}' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Re-evaluate decorator paths that were not plain literals once the
+/// tree-wide constant index is available: `f"{API_PREFIX}/health"` resolves
+/// when `API_PREFIX` is bound to exactly one static string.
+fn resolve_route_paths(parsed: &mut [ParsedFile], consts: &ConstIndex) {
+    for file in parsed {
+        for decl in &mut file.routes {
+            let locals: Vec<&str> = decl
+                .handler
+                .params
+                .iter()
+                .map(|param| param.name.as_str())
+                .collect();
+            let resolved = match &decl.route.path {
+                PathArg::Dynamic { line, expr } => {
+                    static_string_expr(expr, consts, &locals).map(|value| (value, *line))
+                }
+                _ => None,
+            };
+            if let Some((value, line)) = resolved {
+                decl.route.path = PathArg::Static { value, line };
+            }
+        }
     }
 }
 
@@ -2836,6 +3187,40 @@ fn resolve_router_ref_once(
     {
         return Some(found);
     }
+    for (module, name) in symbol_candidates(files, file_idx, expr) {
+        if name.is_empty() {
+            continue;
+        }
+        let Some(file) = modules.resolve(&module) else {
+            continue;
+        };
+        if let Some(found) = find_router(files, file, &name) {
+            return Some(found);
+        }
+        if let Some(found) =
+            resolve_router_ref_guarded(files, modules, file, &name, depth + 1, visiting)
+        {
+            return Some(found);
+        }
+    }
+    // `app = create_app()`: the owner is not a router declaration or import,
+    // but a factory whose returned router is the real object.
+    if segments.len() == 1
+        && let Some(Some(callee)) = files[file_idx].factory_bindings.get(first)
+        && let Some(found) = resolve_factory_ref(files, modules, file_idx, callee, depth, visiting)
+    {
+        return Some(found);
+    }
+    None
+}
+
+/// `(module, symbol)` candidates for a dotted reference, following static
+/// imports (`from app import create_app`, `import app.api as api`).
+fn symbol_candidates(files: &[ParsedFile], file_idx: usize, expr: &str) -> Vec<(String, String)> {
+    let segments: Vec<&str> = expr.split('.').filter(|s| !s.is_empty()).collect();
+    let Some(first) = segments.first().copied() else {
+        return Vec::new();
+    };
     let mut candidates: Vec<(String, String)> = Vec::new();
     for import in &files[file_idx].imports {
         match &import.kind {
@@ -2880,23 +3265,76 @@ fn resolve_router_ref_once(
             }
         }
     }
-    for (module, name) in candidates {
-        if name.is_empty() {
-            continue;
-        }
+    candidates
+}
+
+/// Resolve a factory callee (`create_app`) to the router its function returns.
+///
+/// Every statically known return of the function is resolved; the factory is
+/// only trusted when exactly one router results, so a factory with branches
+/// returning different routers fails closed.
+fn resolve_factory_ref(
+    files: &[ParsedFile],
+    modules: &ModuleIndex,
+    file_idx: usize,
+    expr: &str,
+    depth: usize,
+    visiting: &mut HashSet<(usize, String)>,
+) -> Option<(usize, usize)> {
+    if depth > MAX_ROUTER_RESOLVE_DEPTH {
+        return None;
+    }
+    let mut outcomes: Vec<(usize, usize)> = Vec::new();
+    collect_factory_outcomes(
+        files,
+        modules,
+        file_idx,
+        expr,
+        depth,
+        visiting,
+        &mut outcomes,
+    );
+    for (module, symbol) in symbol_candidates(files, file_idx, expr) {
         let Some(file) = modules.resolve(&module) else {
             continue;
         };
-        if let Some(found) = find_router(files, file, &name) {
-            return Some(found);
-        }
+        collect_factory_outcomes(
+            files,
+            modules,
+            file,
+            &symbol,
+            depth,
+            visiting,
+            &mut outcomes,
+        );
+    }
+    outcomes.sort_unstable();
+    outcomes.dedup();
+    match outcomes.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+fn collect_factory_outcomes(
+    files: &[ParsedFile],
+    modules: &ModuleIndex,
+    file: usize,
+    function: &str,
+    depth: usize,
+    visiting: &mut HashSet<(usize, String)>,
+    outcomes: &mut Vec<(usize, usize)>,
+) {
+    let Some(returns) = files[file].function_returns.get(function) else {
+        return;
+    };
+    for expr in returns {
         if let Some(found) =
-            resolve_router_ref_guarded(files, modules, file, &name, depth + 1, visiting)
+            resolve_router_ref_guarded(files, modules, file, expr, depth + 1, visiting)
         {
-            return Some(found);
+            outcomes.push(found);
         }
     }
-    None
 }
 
 /// Push the `(module, router name)` candidate for a `rest` chain below a
@@ -3266,6 +3704,7 @@ fn discover_repo(
             }
         }
     }
+    resolve_route_paths(&mut parsed, &consts);
     let modules = ModuleIndex::new(&parsed);
     let aliases = AliasIndex::new(&parsed);
     // Auth-scheme variables are module-scoped but usually defined once in a
@@ -3706,14 +4145,51 @@ const AUTH_MARKERS: &[&str] = &[
     "verify_auth",
 ];
 
+/// Name fragments that mark a dependency as an auth guard, matched
+/// case-insensitively anywhere in the dependency expression.
+///
+/// Deliberately narrow: a plain data dependency (`get_db`, `get_settings`,
+/// `common_parameters`) contains none of these. `require` and `parent` cover
+/// guards named for the resource they gate (`require_parent`,
+/// `require_admin`); `auth`, `token`, `current_user`, `get_current`, `login`
+/// and `permission` cover the common guard spellings.
+const AUTH_NAME_MARKERS: &[&str] = &[
+    "auth",
+    "token",
+    "require",
+    "parent",
+    "current_user",
+    "get_current",
+    "login",
+    "permission",
+];
+
+/// Whether a dependency expression looks like an auth guard.
+///
+/// Recognized evidence, in order: a `Security(...)` dependency (FastAPI uses
+/// `Security` only for security schemes); a known security-scheme constructor
+/// or guard name ([`AUTH_MARKERS`]); a variable bound to a security scheme
+/// elsewhere in the tree (`auth_names`); or an auth-ish name fragment
+/// ([`AUTH_NAME_MARKERS`]). Plain data dependencies match none of these.
 fn dependency_is_auth(expr: &str, auth_names: &HashSet<String>) -> bool {
-    if AUTH_MARKERS.iter().any(|marker| expr.contains(marker)) {
+    let trimmed = expr.trim();
+    if trimmed.starts_with("Security(") {
         return true;
     }
-    auth_names.iter().any(|name| {
-        expr.match_indices(name.as_str())
-            .any(|(idx, _)| is_simple_boundary(expr, idx, idx + name.len()))
-    })
+    if AUTH_MARKERS.iter().any(|marker| trimmed.contains(marker)) {
+        return true;
+    }
+    if auth_names.iter().any(|name| {
+        trimmed
+            .match_indices(name.as_str())
+            .any(|(idx, _)| is_simple_boundary(trimmed, idx, idx + name.len()))
+    }) {
+        return true;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    AUTH_NAME_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
 }
 
 /// Whether a route requires authentication according to dependency
@@ -5552,6 +6028,211 @@ app.include_router(router)
                 .routes
                 .iter()
                 .all(|route| route.handler_citation.file == "app/api/main.py")
+        );
+    }
+
+    #[test]
+    fn fstring_route_paths_resolve_through_module_constants() {
+        let source = r#"from fastapi import APIRouter, FastAPI
+
+API_PREFIX = "/api/v1"
+
+app = FastAPI()
+router = APIRouter()
+app.include_router(router)
+
+
+@router.get(f"{API_PREFIX}/health")
+async def health() -> dict:
+    return {}
+
+
+@router.get(f"{API_PREFIX}/projects/{{project_id}}")
+async def project(project_id: str) -> dict:
+    return {}
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(discovery.routes.len(), 2, "{:?}", discovery.routes);
+        find_route(&discovery, Method::Get, "/api/v1/health");
+        // `{{project_id}}` unescapes to a path parameter, not an interpolation.
+        find_route(&discovery, Method::Get, "/api/v1/projects/{project_id}");
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn ambiguous_fstring_constant_stays_dynamic() {
+        let source = r#"from fastapi import FastAPI
+
+API_PREFIX = "/api/v1"
+app = FastAPI()
+
+
+@app.get(f"{API_PREFIX}/items")
+async def items() -> dict:
+    return {}
+"#;
+        let other = "API_PREFIX = \"/v2\"\n";
+        let (_dir, repo) = write_repo(&[("app/main.py", source), ("app/other.py", other)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty(), "{:?}", discovery.routes);
+        let exclusion = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(exclusion.reason, REASON_DYNAMIC_URL);
+    }
+
+    #[test]
+    fn fstring_handler_parameter_stays_dynamic_even_with_same_named_constant() {
+        let source = r#"from fastapi import FastAPI
+
+app = FastAPI()
+item_id = "/constant"
+
+
+@app.get(f"/items/{item_id}")
+async def read_item(item_id: str) -> dict:
+    return {}
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty(), "{:?}", discovery.routes);
+        let exclusion = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(exclusion.reason, REASON_DYNAMIC_URL);
+    }
+
+    #[test]
+    fn factory_returned_app_resolves_include_owner_and_keeps_other_routers_out_of_root() {
+        let app = r#"from fastapi import FastAPI
+
+API_PREFIX = "/api/v1"
+
+
+def create_app() -> FastAPI:
+    app = FastAPI()
+
+    @app.get(f"{API_PREFIX}/health")
+    def health() -> dict:
+        return {}
+
+    return app
+"#;
+        let dashboard = r#"from fastapi import APIRouter
+
+router = APIRouter()
+
+
+@router.api_route("/", methods=["GET", "HEAD"])
+def dashboard() -> dict:
+    return {}
+
+
+@router.api_route("/{path:path}", methods=["GET", "HEAD"])
+def spa(path: str) -> dict:
+    return {}
+"#;
+        let unmounted = r#"from fastapi import APIRouter
+
+router = APIRouter()
+
+
+@router.get("/leak")
+async def leak() -> dict:
+    return {}
+"#;
+        let main = r#"from app.api.app import create_app
+from app.api.dashboard import router as dashboard_router
+
+app = create_app()
+app.include_router(dashboard_router)
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("app/api/__init__.py", ""),
+            ("app/api/app.py", app),
+            ("app/api/dashboard.py", dashboard),
+            ("app/api/main.py", main),
+            ("app/api/unmounted.py", unmounted),
+        ]);
+        let discovery = discover(&repo, &[]);
+        let pairs: Vec<(Method, &str)> = discovery
+            .routes
+            .iter()
+            .map(|route| (route.method, route.path.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (Method::Get, "/api/v1/health"),
+                (Method::Get, "/"),
+                (Method::Head, "/"),
+                (Method::Get, "/{path:path}"),
+                (Method::Head, "/{path:path}"),
+            ],
+            "{:?}",
+            discovery.routes
+        );
+        // The unmounted router is reported, never emitted at the root.
+        let exclusion = find_exclusion(
+            &discovery,
+            Method::Get,
+            &join_route_paths(UNRESOLVED_PREFIX_SEGMENT, "/leak"),
+        );
+        assert_eq!(exclusion.reason, REASON_ROUTER_PREFIX_UNRESOLVED);
+        assert!(
+            !discovery.routes.iter().any(|route| route.path == "/leak"),
+            "unmounted router leaked at the root: {:?}",
+            discovery.routes
+        );
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn auth_name_heuristic_distinguishes_guards_from_data_dependencies() {
+        let source = r#"from fastapi import APIRouter, Depends, FastAPI, Security
+from fastapi.security import HTTPBearer
+
+app = FastAPI()
+router = APIRouter()
+app.include_router(router)
+
+
+@router.get("/parent", dependencies=[Depends(require_parent)])
+async def parent() -> dict:
+    return {}
+
+
+@router.get("/db")
+async def db(session=Depends(get_db)) -> dict:
+    return {}
+
+
+@router.get("/security")
+async def security(creds=Security(HTTPBearer())) -> dict:
+    return {}
+
+
+@router.get("/settings")
+async def settings(settings=Depends(get_settings)) -> dict:
+    return {}
+"#;
+        let (_dir, repo) = write_repo(&[("app/main.py", source)]);
+        let discovery = discover(&repo, &[]);
+        let requires_auth = |path: &str| {
+            find_route(&discovery, Method::Get, path)
+                .security
+                .expect("security hint")
+                .requires_auth
+        };
+        assert!(
+            requires_auth("/parent"),
+            "Depends(require_parent) is a guard"
+        );
+        assert!(
+            !requires_auth("/db"),
+            "Depends(get_db) is a data dependency"
+        );
+        assert!(requires_auth("/security"), "Security(...) is a scheme");
+        assert!(
+            !requires_auth("/settings"),
+            "Depends(get_settings) is a data dependency"
         );
     }
 }

@@ -5,6 +5,8 @@
     "docs/benchmarks/express.mdx",
     "docs/benchmarks/fastapi.mdx",
     "docs/benchmarks/go.mdx",
+    "docs/benchmarks/keystone.mdx",
+    "docs/benchmarks/poocha.mdx",
     "docs/benchmarks/accuracy.mdx",
     "docs/benchmarks/bad-drafts.mdx",
     "docs/benchmarks/agent-cost.mdx"
@@ -633,10 +635,10 @@
       },
       "runDate": "2026-12-20",
       "nasca": {
-        "version": "0.3.0",
-        "commit": "7e23e1d",
+        "version": "0.4.0",
+        "commit": "36aeb3a",
         "workingTree": true,
-        "detail": "nasca 0.3.0 built from this issue #118 working tree with cargo build --locked (./target/debug/nasca). The working tree is based on commit 7e23e1d; the Go adapter was measured uncommitted (this task does not commit or push)."
+        "detail": "the discovery re-measurement (#132/#133) used the nasca 0.4.0 working tree based on commit 36aeb3a (cargo build --locked, ./target/debug/nasca). The original drafting run used nasca 0.3.0 from the issue #118 working tree based on commit 7e23e1d; its route set is unchanged by the re-measurement. The Go adapter was measured uncommitted in both runs (this task does not commit or push)."
       },
       "vimanam": null,
       "scorecard": [
@@ -650,7 +652,7 @@
         },
         {
           "metric": "Route tasks",
-          "result": "`routes_enqueued: 43`, `exclusions: 6` route exclusions, `exclusions_by_reason.test_code: 33`; report `route_coverage`: 42 done / 49 total, 6 excluded, 1 claimed, 0 pending"
+          "result": "`routes_enqueued: 43`, `exclusions: 7` route exclusions, `exclusions_by_reason.test_code: 33`; report `route_coverage`: 42 done / 50 total, 7 excluded, 1 claimed, 0 pending"
         },
         {
           "metric": "Schema tasks",
@@ -679,10 +681,10 @@
       ],
       "routes": {
         "covered": 42,
-        "total": 49,
-        "excluded": 6,
+        "total": 50,
+        "excluded": 7,
         "metric": "Route tasks",
-        "result": "`routes_enqueued: 43`, `exclusions: 6` route exclusions, `exclusions_by_reason.test_code: 33`; report `route_coverage`: 42 done / 49 total, 6 excluded, 1 claimed, 0 pending"
+        "result": "`routes_enqueued: 43`, `exclusions: 7` route exclusions, `exclusions_by_reason.test_code: 33`; report `route_coverage`: 42 done / 50 total, 7 excluded, 1 claimed, 0 pending"
       },
       "schemas": {
         "discovered": 32,
@@ -716,6 +718,10 @@
         {
           "title": "Static prefix resolution only.",
           "detail": "Mounts resolve through same-file closure parameters, package-level variables, and statically returning router factories (including across files and static imports). A computed target, an ambiguous factory return, or a router from an unscanned package fails closed: routes are reported as mountedrouterunresolved exclusions, never rooted. The static alias approximation can conflate two calls of the same factory."
+        },
+        {
+          "title": "Bounded constant folding.",
+          "detail": "Pattern/method arguments fold string literals, + concatenations, package-level const/var string bindings, local bindings in scope, and constants of imported packages through their import alias, to a depth of 8 with cycle detection. Values that come from function calls, parameters, or runtime computation stay dynamicurl exclusions. The Go operation anchor accepts the visible literal chunks of such a concatenation; an operand that is a bare constant identifier is opaque to the citation gate (it cannot read the constant's value from the snippet)."
         },
         {
           "title": "Legacy http.HandleFunc(\"/x\", h) is emitted as one GET operation.",
@@ -762,7 +768,352 @@
         ],
         "short": null
       },
-      "headline": "42/49 route tasks covered · 0/258 elements dropped (0.00%)"
+      "headline": "42/50 route tasks covered · 0/258 elements dropped (0.00%)"
+    },
+    {
+      "id": "keystone",
+      "source": "docs/benchmarks/keystone.mdx",
+      "title": "Keystone Benchmark",
+      "description": "Measured Nasca rust-axum discovery, schema and route drafting, citation-gate, assembly, verification, contract completeness, probe-plan generation and Vimanam check results against the Keystone Rust/axum server.",
+      "target": {
+        "repo": "keystone",
+        "detail": "`keystone` at commit `e3d305287339875b99fdb49205fbc91579e3d48c` (Rust/axum; bench copy at `/home/nryn/work/nasca/.scratch/keystone-run`)",
+        "commit": "e3d305287339875b99fdb49205fbc91579e3d48c"
+      },
+      "runDate": "2026-12-20",
+      "nasca": {
+        "version": "0.4.0",
+        "commit": "36aeb3a",
+        "workingTree": true,
+        "detail": "nasca 0.4.0 (./target/debug/nasca --version), built with cargo build --locked --bin nasca from the current working tree based on commit 36aeb3a (v0.4.0, with uncommitted adapter changes). The run's recorded provenance commit is - (unknown) because the workspace copy is not a git repository."
+      },
+      "vimanam": {
+        "version": "2.7.1",
+        "commit": null
+      },
+      "scorecard": [
+        {
+          "metric": "Target",
+          "result": "`keystone` at commit `e3d305287339875b99fdb49205fbc91579e3d48c` (Rust/axum; bench copy at `/home/nryn/work/nasca/.scratch/keystone-run`)"
+        },
+        {
+          "metric": "Adapter",
+          "result": "`adapters_used: [\"rust-axum\"]`"
+        },
+        {
+          "metric": "Routes covered / total",
+          "result": "27 covered / 27 route tasks (27 done, 0 pending, 0 claimed, 0 excluded); 27 operations across 24 paths; transports `http` 25, `sse` 1, `static_fallback` 1"
+        },
+        {
+          "metric": "Schemas",
+          "result": "32 discovered / 32 drafted and done (`schemas_reachable: 32`, `schemas_parked: 0`, `schema_fallback_all: true`, 18 unknown-seed routes)"
+        },
+        {
+          "metric": "Citation-gate drops",
+          "result": "proposed 200; kept 199; dropped 1 (0.50%, 50 basis points); all `anchorMismatch` (the `GET /*` 200 response, fixed on resubmit under the same claim)"
+        },
+        {
+          "metric": "Evidence mix",
+          "result": "128 `static`, 71 `cited`, 0 `inferred`, 0 `observed` (199 report elements)"
+        },
+        {
+          "metric": "Assembly",
+          "result": "`paths: 24`, `operations: 27`, `schemas: 32`, `evidence_elements: 199`; `openapi.yaml` 14,018 bytes (650 lines), `evidence.json` 65,758 bytes (2,540 lines)"
+        },
+        {
+          "metric": "Verification",
+          "result": "`nasca verify --json`: 199 checked, 199 valid, 0 stale, 0 observed resets, 0 requeued"
+        },
+        {
+          "metric": "Hygiene findings",
+          "result": "`nasca check --vimanam vimanam 2.7.1`: 94 findings (`missing-operation-description` 26, `unused-component-schema` 25, `status-code-mismatch` 22, `missing-response-schema` 21); `requeues_enqueued: 51`"
+        },
+        {
+          "metric": "Probe plan",
+          "result": "`nasca probe --plan-from-spec`: 26 steps, 12 ready, 14 commented (POST bodies inactive by default, 6 path-parameter placeholders unresolved, 1 SSE transport unsupported); no probe run"
+        },
+        {
+          "metric": "Completeness",
+          "result": "119 known / 219 applicable rows documented (54.34%); 100 unknown, 25 absent, 42 not applicable"
+        },
+        {
+          "metric": "Headline caveat",
+          "result": "Responses are status-only (no body schemas) because handlers return `Response` or `axum::Json<serde_json::Value>`; request bodies exist only where a typed `Form<T>` or `Registration` extractor is present; security is not modeled."
+        }
+      ],
+      "routes": {
+        "covered": 27,
+        "total": 27,
+        "excluded": 0,
+        "metric": "Routes covered / total",
+        "result": "27 covered / 27 route tasks (27 done, 0 pending, 0 claimed, 0 excluded); 27 operations across 24 paths; transports `http` 25, `sse` 1, `static_fallback` 1"
+      },
+      "schemas": {
+        "discovered": 32,
+        "drafted": 32,
+        "result": "32 discovered / 32 drafted and done (`schemas_reachable: 32`, `schemas_parked: 0`, `schema_fallback_all: true`, 18 unknown-seed routes)"
+      },
+      "gate": {
+        "proposed": 200,
+        "kept": 199,
+        "dropped": 1,
+        "percent": 0.5
+      },
+      "observed": null,
+      "completeness": {
+        "known": 119,
+        "absent": 25,
+        "unknown": 100,
+        "notApplicable": 42,
+        "denominator": 219,
+        "documented": 54.34,
+        "date": "2026-12-20"
+      },
+      "accuracy": null,
+      "adversarial": null,
+      "cost": {
+        "recorded": false,
+        "note": "not recorded yet (issue #120)"
+      },
+      "headlineCaveat": "Responses are status-only (no body schemas) because handlers return `Response` or `axum::Json<serde_json::Value>`; request bodies exist only where a typed `Form<T>` or `Registration` extractor is present; security is not modeled.",
+      "limitations": [
+        {
+          "title": "No live verification.",
+          "detail": "No server was started, so observed is 0 and every status code is a source-reading claim, not a confirmed one. Several operations use default instead of exact codes."
+        },
+        {
+          "title": "Shallow bodies.",
+          "detail": "Dashboard handlers return axum::Json<serdejson::Value> and auth handlers return Response; OAuth token/revoke handlers read axum::body::Bytes and parse forms by hand. Inline json! bodies were not modeled as inline properties, and $ref array items (for example Vec<ConceptInput>) are emitted as bare {\"type\": \"object\"} because PropertyDraft.items has no $ref."
+        },
+        {
+          "title": "Parameter coverage is partial.",
+          "detail": "All path parameters are typed string with no patterns; the wildcard is unsupported; query parameters are captured only when the name appears as a code identifier (limit, next, clientid, redirecturi), so for example the panels concept filter is not documented."
+        },
+        {
+          "title": "No security model.",
+          "detail": "Session-cookie auth, host checks and rate limits are not representable as a declared OpenAPI security scheme in this run."
+        },
+        {
+          "title": "Adapter discovery limits.",
+          "detail": "18 routes have unknown handler seeds, so reachable-only schema selection fell back to all 32 schemas; three handler names resolved to same-named non-handler definitions (see Drafting notes)."
+        },
+        {
+          "title": "Hygiene and semantic findings are expected, not hidden.",
+          "detail": "94 Vimanam findings and 22 semantic status-code findings are the measurable cost of the minimal drafting policy above; none of them invalidates a kept citation."
+        },
+        {
+          "title": "Probe plan only.",
+          "detail": "14 of 26 steps are commented out: POST steps are inactive by default, path placeholders need concrete values, and the SSE route is not supported by the HTTP probe runner."
+        },
+        {
+          "title": "Not a drift diff.",
+          "detail": "No second Keystone commit was processed, so this page says nothing about contract changes between commits."
+        }
+      ],
+      "limitationsAnchor": "honest-limits",
+      "limitationsHeading": "Honest limits",
+      "reproduce": {
+        "lines": [
+          "# isolated copy pinned to the measured commit (the real repository is untouched)",
+          "mkdir -p .scratch/keystone-run",
+          "rsync -a --exclude .git --exclude target --exclude node_modules --exclude .nasca \\",
+          "  --exclude dist --exclude build /path/to/keystone/ .scratch/keystone-run/",
+          "git -C /path/to/keystone rev-parse HEAD   # e3d305287339875b99fdb49205fbc91579e3d48c",
+          "# build the 0.4.0 working-tree binary and run discovery",
+          "cargo build --locked --bin nasca",
+          "NASCA=/path/to/nasca/target/debug/nasca",
+          "cd .scratch/keystone-run",
+          "$NASCA --repo . init --json",
+          "$NASCA --repo . discover --json",
+          "# claim schema/route tasks one at a time, draft fragments from source_spans, submit:",
+          "# $NASCA --repo . next --kind schema --batch 1 --json",
+          "# $NASCA --repo . submit fragment.json --claim-id \"$CLAIM_ID\" --json",
+          "# (repeat for route tasks)",
+          "$NASCA --repo . assemble --json",
+          "$NASCA --repo . verify --json",
+          "$NASCA --repo . report --json",
+          "$NASCA --repo . probe --plan-from-spec --out nasca.probe.toml",
+          "$NASCA --repo . check --vimanam /path/to/vimanam"
+        ],
+        "short": null
+      },
+      "headline": "27/27 route tasks covered · 1/200 elements dropped (0.50%)"
+    },
+    {
+      "id": "poocha",
+      "source": "docs/benchmarks/poocha.mdx",
+      "title": "Poocha Benchmark",
+      "description": "Measured Nasca FastAPI-adapter discovery, Pydantic schema and route drafting, citation-gate, assembly, verification, completeness and Vimanam hygiene results against the Poocha kids' companion API.",
+      "target": {
+        "repo": "poocha",
+        "detail": "`poocha` at commit `49985eec181d0a352267919d3bc51307591fe21b` (source working tree; see Method)",
+        "commit": "49985eec181d0a352267919d3bc51307591fe21b"
+      },
+      "runDate": "2026-12-20",
+      "nasca": {
+        "version": "0.4.0",
+        "commit": "36aeb3a389019b9e799098db64b65223776fbfc4",
+        "workingTree": true,
+        "detail": "nasca 0.4.0 built with cargo build --locked --bin nasca (CARGOBUILDJOBS=2) from the Nasca working tree based on commit 36aeb3a389019b9e799098db64b65223776fbfc4 (./target/debug/nasca). This documentation change is not committed or pushed."
+      },
+      "vimanam": {
+        "version": "2.7.1",
+        "commit": null
+      },
+      "scorecard": [
+        {
+          "metric": "Target",
+          "result": "`poocha` at commit `49985eec181d0a352267919d3bc51307591fe21b` (source working tree; see Method)"
+        },
+        {
+          "metric": "Adapter",
+          "result": "`adapters_used: [\"fastapi\"]`"
+        },
+        {
+          "metric": "Routes covered / total",
+          "result": "28 covered / 28 route tasks, 0 excluded (`routes_enqueued: 28`); 0 pending, 0 claimed"
+        },
+        {
+          "metric": "Schemas",
+          "result": "32 discovered / 32 drafted (`schemas_enqueued: 32`, 0 parked); `schema_fallback_all: true` from one unknown-seed route (`GET /`)"
+        },
+        {
+          "metric": "Citation-gate drops",
+          "result": "proposed 307; kept 306; dropped 1 (33 bp; 0.33%); 60 tasks, 61 submissions, 1 retry"
+        },
+        {
+          "metric": "Evidence mix",
+          "result": "173 `static`, 133 `cited`, 0 `inferred`, 0 `observed` (306 report elements)"
+        },
+        {
+          "metric": "Assembly",
+          "result": "`paths: 27`, `operations: 28`, `schemas: 32`, `evidence_elements: 307`; `openapi.yaml` 21,034 bytes (938 lines), `evidence.json` 112,190 bytes (4,296 lines)"
+        },
+        {
+          "metric": "Verification",
+          "result": "`nasca verify --json`: 306 checked, 306 valid, 0 stale, 0 observed resets, 0 requeued"
+        },
+        {
+          "metric": "Completeness",
+          "result": "197 known / 255 denominator documented (7,725 bp; 12 absent, 58 unknown, 26 not applicable)"
+        },
+        {
+          "metric": "Probe plan",
+          "result": "28 steps (6 ready, 22 commented); base URL `http://127.0.0.1:8080`; parent-token auth header"
+        },
+        {
+          "metric": "Hygiene",
+          "result": "17 `status-code-mismatch` semantic findings; `nasca check` with Vimanam 2.7.1: 68 findings, 44 requeues (28 `missing-operation-description`, 16 `unused-component-schema`)"
+        },
+        {
+          "metric": "Honest caveats",
+          "result": "List responses carry no body schema; the chat request body is undocumented; two `from` query aliases are unanchorable; decorator-set success statuses are flagged by the semantic check"
+        }
+      ],
+      "routes": {
+        "covered": 28,
+        "total": 28,
+        "excluded": 0,
+        "metric": "Routes covered / total",
+        "result": "28 covered / 28 route tasks, 0 excluded (`routes_enqueued: 28`); 0 pending, 0 claimed"
+      },
+      "schemas": {
+        "discovered": 32,
+        "drafted": 32,
+        "result": "32 discovered / 32 drafted (`schemas_enqueued: 32`, 0 parked); `schema_fallback_all: true` from one unknown-seed route (`GET /`)"
+      },
+      "gate": {
+        "proposed": 307,
+        "kept": 306,
+        "dropped": 1,
+        "percent": 0.33
+      },
+      "observed": null,
+      "completeness": {
+        "known": 197,
+        "absent": 12,
+        "unknown": 58,
+        "notApplicable": 26,
+        "denominator": 255,
+        "documented": 77.25,
+        "date": "2026-12-20"
+      },
+      "accuracy": null,
+      "adversarial": null,
+      "cost": {
+        "recorded": false,
+        "note": "not recorded yet (issue #120)"
+      },
+      "headlineCaveat": "List responses carry no body schema; the chat request body is undocumented; two `from` query aliases are unanchorable; decorator-set success statuses are flagged by the semantic check",
+      "limitations": [
+        {
+          "title": "Array responses have no body schema.",
+          "detail": "ResponseDraft.schemaref names one component, so responsemodel=list[X] cannot be expressed. Seven operations have a 200 without a body schema: the five list-returning parent/kid registry endpoints, the static index (FileResponse), and the chat pass-through."
+        },
+        {
+          "title": "Nested and array $refs are not expressible.",
+          "detail": "PropertyDraft carries a scalar/object/array type, nested inline fields and array items, but no $ref to another component. Array items are {type: object} and dict[str, Any] properties are {type: object}; 12 emitted schemas are consequently unreferenced by any operation."
+        },
+        {
+          "title": "Two from query filters are missing.",
+          "detail": "The identifier anchor cannot match an alias-only parameter name (from declared with alias=\"from\"); one was dropped and fixed by omission, one was omitted up front."
+        },
+        {
+          "title": "The chat request body is undocumented.",
+          "detail": "POST /v1/chat/completions takes an untyped OpenAI-shaped body by design, so there is no model to $ref and no inline body was invented."
+        },
+        {
+          "title": "The security hint under-detects requireparent.",
+          "detail": "security.requiresauth was false on all 28 route payloads, yet 11 operations are parent-gated in source. The drafts cite the Depends(requireparent) line (the citation anchor accepts any require identifier), and the gate verified them; the hint itself is the gap."
+        },
+        {
+          "title": "No response descriptions or operation summaries were drafted.",
+          "detail": "Vimanam flags all 28 operations for it; the 44 requeues are left pending."
+        },
+        {
+          "title": "Static prefix resolution only.",
+          "detail": "Prefixes resolve through static imports and includerouter(..., prefix=\"/v1\"); a computed prefix or nested dynamic router would fail closed rather than be guessed."
+        },
+        {
+          "title": "No runtime or live checks.",
+          "detail": "The app was not started, no probe was run, and there is no multi-commit drift diff. liveverification is unknown for all 28 operations."
+        },
+        {
+          "title": "Single source snapshot.",
+          "detail": "The run measures one working tree at commit 49985ee (with its pre-existing uncommitted changes), not a history."
+        }
+      ],
+      "limitationsAnchor": "honest-limits-and-caveats",
+      "limitationsHeading": "Honest limits and caveats",
+      "reproduce": {
+        "lines": [
+          "# never write into the source checkout; work on a copy",
+          "mkdir -p /home/nryn/work/nasca/.scratch",
+          "rsync -a --delete \\",
+          "  --exclude .git --exclude .venv --exclude venv --exclude __pycache__ \\",
+          "  --exclude node_modules --exclude .nasca --exclude dist --exclude build \\",
+          "  /home/nryn/work/poocha/ /home/nryn/work/nasca/.scratch/poocha-run/",
+          "cd /home/nryn/work/nasca",
+          "export TMPDIR=/home/nryn/work/nasca/.scratch/tmp",
+          "NASCA=./target/debug/nasca",
+          "REPO=.scratch/poocha-run",
+          "$NASCA --repo \"$REPO\" init --json",
+          "$NASCA --repo \"$REPO\" discover --json",
+          "# claim every schema and route task, draft from source_spans, submit:",
+          "# $NASCA --repo \"$REPO\" next --kind schema --batch 1 --lease-secs 86400 --json",
+          "# $NASCA --repo \"$REPO\" next --kind route  --batch 1 --lease-secs 86400 --json",
+          "# $NASCA --repo \"$REPO\" submit - --claim-id \"$CLAIM_ID\" --json < fragment.json",
+          "$NASCA --repo \"$REPO\" assemble --json --title \"Poocha API\"",
+          "$NASCA --repo \"$REPO\" verify --json",
+          "$NASCA --repo \"$REPO\" report --json",
+          "$NASCA --repo \"$REPO\" report --html \"$PWD/.scratch/poocha-run/nasca-report.html\"",
+          "$NASCA --repo \"$REPO\" explain \"GET /v1/devices/{device_id}/portfolio\"",
+          "$NASCA --repo \"$REPO\" probe --plan-from-spec --out \"$PWD/.scratch/poocha-run/nasca.probe.toml\"",
+          "$NASCA --repo \"$REPO\" --json check --vimanam /home/nryn/work/vimanam/target/debug/vimanam"
+        ],
+        "short": null
+      },
+      "headline": "28/28 route tasks covered · 1/307 elements dropped (0.33%)"
     },
     {
       "id": "accuracy",

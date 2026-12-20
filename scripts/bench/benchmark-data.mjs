@@ -18,6 +18,8 @@ export const REPORTS = [
   { id: 'express', file: 'express.mdx' },
   { id: 'fastapi', file: 'fastapi.mdx' },
   { id: 'go', file: 'go.mdx' },
+  { id: 'keystone', file: 'keystone.mdx' },
+  { id: 'poocha', file: 'poocha.mdx' },
   { id: 'accuracy', file: 'accuracy.mdx' },
   { id: 'bad-drafts', file: 'bad-drafts.mdx' },
   { id: 'agent-cost', file: 'agent-cost.mdx' },

@@ -2894,7 +2894,11 @@ fn fastapi_operation_anchor_matches(text: &str, method: &str, path: &str) -> boo
             && let Some((start, end)) = fastapi_path_argument(text, open, close)
             && let Some((declared, after)) = string_literal_at(text, start, AnchorLanguage::Python)
             && after == end
-            && fastapi_path_matches(path, declared)
+            && fastapi_path_matches(
+                path,
+                declared,
+                python_string_start_at(text, start).is_some_and(|literal| literal.is_f),
+            )
         {
             return true;
         }
@@ -3011,7 +3015,7 @@ fn fastapi_api_route_methods(text: &str, open: usize, close: usize) -> Vec<Strin
 }
 
 /// Whether a decorator path anchors the emitted (possibly prefixed) path.
-fn fastapi_path_matches(expected: &str, declared: &str) -> bool {
+fn fastapi_path_matches(expected: &str, declared: &str, is_fstring: bool) -> bool {
     let expected_trimmed = trim_trailing_slash(expected);
     let declared_trimmed = trim_trailing_slash(declared);
     if expected_trimmed == declared_trimmed {
@@ -3034,8 +3038,117 @@ fn fastapi_path_matches(expected: &str, declared: &str) -> bool {
     }
     let expected_norm = normalize_path_template(expected).path;
     let declared_norm = normalize_path_template(declared).path;
-    expected_norm == declared_norm
+    if expected_norm == declared_norm
         || (!declared_norm.is_empty() && expected_norm.ends_with(&declared_norm))
+    {
+        return true;
+    }
+    is_fstring && fastapi_fstring_path_matches(expected, declared)
+}
+
+/// Whether `expected` matches a decorator path spelled as an f-string.
+///
+/// The citation gate sees only the decorator source, not the constants the
+/// f-string interpolates, so each `{...}` interpolation is a wildcard while
+/// every literal fragment must still match in order: a leading fragment is a
+/// prefix, a trailing fragment a suffix, and middle fragments appear in
+/// sequence. `{{`/`}}` are literal braces. A declaration with no non-empty
+/// literal fragment (`f"{path}"`) carries no path evidence and never matches.
+fn fastapi_fstring_path_matches(expected: &str, declared: &str) -> bool {
+    let Some(fragments) = fastapi_fstring_fragments(declared) else {
+        return false;
+    };
+    if fragments.len() == 1 {
+        // No interpolation: the f-string is a plain literal path.
+        return expected.trim_end_matches('/') == fragments[0].trim_end_matches('/');
+    }
+    let last = fragments.len() - 1;
+    let mut position = 0usize;
+    for (idx, fragment) in fragments.iter().enumerate() {
+        if fragment.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            if !expected.starts_with(fragment.as_str()) {
+                return false;
+            }
+            position = fragment.len();
+        } else if idx == last {
+            if !expected[position..].ends_with(fragment.as_str()) {
+                return false;
+            }
+        } else {
+            let Some(offset) = expected[position..].find(fragment.as_str()) else {
+                return false;
+            };
+            position += offset + fragment.len();
+        }
+    }
+    true
+}
+
+/// Literal fragments of an f-string path between its interpolations.
+fn fastapi_fstring_fragments(declared: &str) -> Option<Vec<String>> {
+    let bytes = declared.as_bytes();
+    let mut fragments = vec![String::new()];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' if bytes.get(i + 1) == Some(&b'{') => {
+                fragments.last_mut()?.push('{');
+                i += 2;
+            }
+            b'}' if bytes.get(i + 1) == Some(&b'}') => {
+                fragments.last_mut()?.push('}');
+                i += 2;
+            }
+            b'{' => {
+                let close = fastapi_fstring_expr_end(declared, i + 1)?;
+                fragments.push(String::new());
+                i = close + 1;
+            }
+            b'}' => return None,
+            _ => {
+                let ch = declared[i..].chars().next()?;
+                fragments.last_mut()?.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    (!fragments.iter().all(String::is_empty)).then_some(fragments)
+}
+
+/// Offset of the `}` closing an f-string interpolation, skipping nested
+/// brackets and Python string literals.
+fn fastapi_fstring_expr_end(content: &str, start: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let (_, after) = string_literal_at(content, i, AnchorLanguage::Python)?;
+                i = after;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' => {
+                depth = depth.checked_sub(1)?;
+                i += 1;
+            }
+            b'}' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn trim_trailing_slash(path: &str) -> &str {
@@ -3391,8 +3504,7 @@ fn go_registration_matches(
         };
         let (start, end) = trim_go_range(text, start, end);
         return lower.eq_ignore_ascii_case(method)
-            && string_literal_at(text, start, AnchorLanguage::Go)
-                .is_some_and(|(declared, after)| after == end && go_path_matches(path, declared));
+            && go_pattern_argument_matches(text, start, end, path);
     }
     match lower.as_str() {
         "handle" | "handlefunc" => {
@@ -3400,16 +3512,18 @@ fn go_registration_matches(
                 return false;
             };
             let (start, end) = trim_go_range(text, start, end);
-            let Some((pattern, after)) = string_literal_at(text, start, AnchorLanguage::Go) else {
-                return false;
-            };
-            if after != end {
-                return false;
+            if let Some((pattern, after)) = string_literal_at(text, start, AnchorLanguage::Go)
+                && after == end
+            {
+                let (declared_method, declared_path) = go_pattern_method_and_path(pattern);
+                let method_matches =
+                    declared_method.is_none_or(|declared| declared.eq_ignore_ascii_case(method));
+                return method_matches && go_path_matches(path, declared_path);
             }
-            let (declared_method, declared_path) = go_pattern_method_and_path(pattern);
-            let method_matches =
-                declared_method.is_none_or(|declared| declared.eq_ignore_ascii_case(method));
-            method_matches && go_path_matches(path, declared_path)
+            // A constant concatenation: the full pattern must be consistent
+            // with the claimed operation (method prefix included).
+            let full = format!("{} {}", method.to_ascii_uppercase(), path);
+            go_pattern_argument_matches(text, start, end, &full)
         }
         "method" | "methodfunc" => {
             if args.len() < 2 {
@@ -3422,18 +3536,189 @@ fn go_registration_matches(
             else {
                 return false;
             };
-            let Some((declared_path, p_after)) =
-                string_literal_at(text, p_start, AnchorLanguage::Go)
-            else {
-                return false;
-            };
             m_after == m_end
-                && p_after == p_end
                 && declared_method.eq_ignore_ascii_case(method)
-                && go_path_matches(path, declared_path)
+                && go_pattern_argument_matches(text, p_start, p_end, path)
         }
         _ => false,
     }
+}
+
+/// One operand of a Go string-concatenation pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoPatternSegment<'a> {
+    /// A string literal chunk visible in the source.
+    Literal(&'a str),
+    /// An identifier/selector operand (a constant whose value is not in the
+    /// citation snippet).
+    Wildcard,
+}
+
+/// Split a Go pattern argument into concatenation segments. `None` (fail
+/// closed) when an operand is neither a string literal nor a plain
+/// identifier/selector chain such as `pathSignInCode` or `pkg.Route`.
+fn go_pattern_segments<'a>(
+    text: &'a str,
+    start: usize,
+    end: usize,
+) -> Option<Vec<GoPatternSegment<'a>>> {
+    let mut segments = Vec::new();
+    let mut depth = 0usize;
+    let mut item = start;
+    let bytes = text.as_bytes();
+    let mut i = start;
+    while i <= end {
+        let split =
+            i == end || (depth == 0 && bytes[i] == b'+' && !occurrence_in_string_spans(text, i));
+        if split {
+            let (s, e) = trim_go_range(text, item, i);
+            if s >= e {
+                return None;
+            }
+            if let Some((literal, after)) = string_literal_at(text, s, AnchorLanguage::Go)
+                && after == e
+            {
+                segments.push(GoPatternSegment::Literal(literal));
+            } else if is_go_const_operand(text, s, e) {
+                segments.push(GoPatternSegment::Wildcard);
+            } else {
+                return None;
+            }
+            item = i + 1;
+        } else {
+            match bytes[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    Some(segments)
+}
+
+/// `ident` or `ident.ident` (no call, no indexing): a constant operand.
+fn is_go_const_operand(text: &str, start: usize, end: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    loop {
+        if i >= end || !is_go_ident_start(bytes[i]) {
+            return false;
+        }
+        while i < end && is_go_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if i == end {
+            return true;
+        }
+        if bytes[i] != b'.' {
+            return false;
+        }
+        i += 1;
+    }
+}
+
+/// A `+` at `idx` inside a string literal does not split the expression.
+fn occurrence_in_string_spans(text: &str, idx: usize) -> bool {
+    let spans = find_string_spans(text, AnchorLanguage::Go);
+    spans
+        .iter()
+        .any(|span| idx >= span.content_start && idx < span.content_end)
+}
+
+/// Whether a pattern argument (literal or constant-concatenation) is
+/// consistent with `expected`: literal chunks must appear in order with the
+/// first anchored at the start (unless preceded by a wildcard) and the last
+/// at the end; wildcards stand for constants not visible in the snippet.
+fn go_pattern_argument_matches(text: &str, start: usize, end: usize, expected: &str) -> bool {
+    if let Some((declared, after)) = string_literal_at(text, start, AnchorLanguage::Go)
+        && after == end
+    {
+        return go_path_matches(expected, declared);
+    }
+    let Some(segments) = go_pattern_segments(text, start, end) else {
+        return false;
+    };
+    go_segments_match(&segments, expected)
+}
+
+fn go_segments_match(segments: &[GoPatternSegment<'_>], expected: &str) -> bool {
+    let mut pos = 0usize;
+    let mut wildcard_since_literal = false;
+    let mut last_was_wildcard = false;
+    let method_end = go_expected_method_end(expected);
+    for (index, segment) in segments.iter().enumerate() {
+        let last = index + 1 == segments.len();
+        match segment {
+            GoPatternSegment::Wildcard => {
+                wildcard_since_literal = true;
+                last_was_wildcard = true;
+            }
+            GoPatternSegment::Literal(literal) => {
+                last_was_wildcard = false;
+                if literal.is_empty() {
+                    continue;
+                }
+                if expected[pos..].starts_with(literal) {
+                    pos += literal.len();
+                } else if wildcard_since_literal {
+                    // A gap is only justified by a preceding opaque operand.
+                    let Some(at) = find_go_literal(expected, literal, pos) else {
+                        return false;
+                    };
+                    pos = at + literal.len();
+                } else if pos == 0
+                    && !starts_with_http_method(literal)
+                    && let Some(method_end) = method_end
+                    && expected[method_end..].starts_with(literal)
+                {
+                    // Method-prefixed `Handle` form: the pattern is method-less
+                    // but the operation carries `METHOD /path`.
+                    pos = method_end + literal.len();
+                } else {
+                    return false;
+                }
+                wildcard_since_literal = false;
+                if last && pos != expected.len() {
+                    return false;
+                }
+            }
+        }
+    }
+    last_was_wildcard || pos == expected.len()
+}
+
+/// Offset just past a leading HTTP method token in `expected` (`GET /x` -> 4).
+fn go_expected_method_end(expected: &str) -> Option<usize> {
+    let token_end = expected.find(char::is_whitespace)?;
+    if !is_known_http_method(&expected[..token_end]) {
+        return None;
+    }
+    Some(skip_go_ws(expected, token_end))
+}
+
+/// Whether a literal chunk itself starts with an HTTP method token.
+fn starts_with_http_method(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    let Some(token_end) = trimmed.find(char::is_whitespace) else {
+        return false;
+    };
+    is_known_http_method(&trimmed[..token_end])
+}
+
+/// First occurrence of `literal` at or after `from`, with a path boundary.
+fn find_go_literal(expected: &str, literal: &str, from: usize) -> Option<usize> {
+    let bytes = expected.as_bytes();
+    let mut search = from;
+    while let Some(rel) = expected[search..].find(literal) {
+        let at = search + rel;
+        let boundary = at == 0 || literal.starts_with('/') || bytes[at - 1] == b'/';
+        if boundary {
+            return Some(at);
+        }
+        search = at + 1;
+    }
+    None
 }
 
 fn occurrence_in_string(spans: &[StringSpan], idx: usize, end: usize) -> bool {
@@ -8060,6 +8345,60 @@ async def root() -> dict:
         assert!(verify(second, "POST", "/root").drop_record().is_some());
     }
 
+    #[test]
+    fn operation_anchor_matches_fastapi_fstring_paths() {
+        let python = "\
+@app.get(f\"{API_PREFIX}/health\")
+async def health() -> dict:
+    return {}
+
+@app.get(
+    f\"{API_PREFIX}/projects/{{project_id}}\",
+)
+async def project(project_id: str) -> dict:
+    return {}
+";
+        let (_dir, reader) = repo_with_file("routes.py", python);
+        let rules = AnchorRules::empty();
+        let verify = |span: Citation, method: &str, path: &str| {
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    span,
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+        let health = cite(
+            "routes.py",
+            1,
+            3,
+            "@app.get(f\"{API_PREFIX}/health\")\nasync def health() -> dict:\n    return {}",
+        );
+        assert!(verify(health.clone(), "GET", "/api/v1/health").is_kept());
+        assert!(verify(health.clone(), "GET", "/health").is_kept());
+        assert!(
+            verify(health, "GET", "/api/v1/healthz")
+                .drop_record()
+                .is_some()
+        );
+        let project = cite(
+            "routes.py",
+            5,
+            9,
+            "@app.get(\n    f\"{API_PREFIX}/projects/{{project_id}}\",\n)\nasync def project(project_id: str) -> dict:\n    return {}",
+        );
+        assert!(verify(project.clone(), "GET", "/api/v1/projects/{project_id}").is_kept());
+        assert!(
+            verify(project, "GET", "/api/v1/projects/7")
+                .drop_record()
+                .is_some()
+        );
+    }
+
     fn go_status_symbols(code: u16) -> &'static [&'static str] {
         match code {
             200 => &["http.StatusOK"],
@@ -8141,6 +8480,92 @@ func routes() {
                 "{method} {path} must not anchor"
             );
         }
+    }
+
+    #[test]
+    fn operation_anchor_go_matches_constant_pattern_expressions() {
+        let go = "\
+package main
+
+const (
+    startPath          = \"/start\"
+    RouteDeleteAccount = \"POST /api/account/deletion\"
+)
+
+func routes() {
+    mux.HandleFunc(\"GET \"+startPath, handler)
+    mux.Handle(RouteDeleteAccount, handler)
+    mux.Handle(\"/api/\"+resource, handler)
+    mux.HandleFunc(\"GET \"+buildPath(), handler)
+}
+";
+        let (_dir, reader) = repo_with_file("routes.go", go);
+        let rules = AnchorRules::empty();
+        let verify = |method: &str, path: &str, start: u32, end: u32| {
+            let lines: Vec<&str> = go.lines().collect();
+            let citation = cite(
+                "routes.go",
+                start,
+                end,
+                &lines[start as usize - 1..end as usize].join("\n"),
+            );
+            reader.verify_element_citation(
+                &request(
+                    "route",
+                    ElementKind::Operation,
+                    "/paths",
+                    citation,
+                    AnchorTarget::operation(method, path),
+                ),
+                &rules,
+            )
+        };
+
+        // Literal chunks anchor the method and the known path fragments.
+        assert!(verify("GET", "/start", 9, 9).is_kept());
+        assert!(verify("GET", "/api/items", 11, 11).is_kept());
+        // A constant operand is opaque but still a registration.
+        assert!(verify("POST", "/api/account/deletion", 10, 10).is_kept());
+        for (method, path, line) in [
+            ("POST", "/start", 9),
+            ("GET", "/other", 11),
+            // A call operand is not a constant concatenation: fail closed.
+            ("GET", "/built", 12),
+        ] {
+            let result = verify(method, path, line, line);
+            assert_eq!(
+                result.drop_record().map(|drop| drop.drop_reason),
+                Some(DropReason::AnchorMismatch),
+                "{method} {path} must not anchor"
+            );
+        }
+    }
+
+    #[test]
+    fn operation_anchor_go_requires_a_wildcard_for_literal_gaps() {
+        // Adjacent literal chunks may not skip source text.
+        assert!(go_operation_anchor_matches(
+            "mux.HandleFunc(\"GET /a\"+\"/b\", h)",
+            "GET",
+            "/a/b"
+        ));
+        assert!(!go_operation_anchor_matches(
+            "mux.HandleFunc(\"GET /a\"+\"/b\", h)",
+            "GET",
+            "/aX/b"
+        ));
+        // A constant operand between chunks justifies a gap.
+        assert!(go_operation_anchor_matches(
+            "mux.HandleFunc(\"GET \"+suffix, h)",
+            "GET",
+            "/aX/b"
+        ));
+        // Method-less Handle form still anchors after the operation method.
+        assert!(go_operation_anchor_matches(
+            "mux.Handle(\"/api/\"+resource, h)",
+            "GET",
+            "/api/items"
+        ));
     }
 
     #[test]
