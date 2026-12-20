@@ -1903,7 +1903,8 @@ fn line_ranges(text: &str) -> Vec<(usize, usize)> {
 /// positions:
 ///
 /// - dict/JSON key position: `"<name>"` / `'<name>'` followed by `:`; or
-/// - Rust `serde` rename attribute context: `#[serde(rename = "<name>")]`
+/// - Rust `serde` wire-name attribute context: `#[serde(rename = "<name>")]`,
+///   `#[serde(tag = "<name>")]`, or `#[serde(content = "<name>")]`
 ///   (preserved by rule 4's comment stripping).
 #[must_use]
 pub fn identifier_anchor_matches(text: &str, name: &str) -> bool {
@@ -1918,7 +1919,7 @@ pub fn identifier_anchor_matches_in(text: &str, name: &str, language: AnchorLang
     }
     let strings = find_string_spans(text, language);
     contains_identifier_outside_strings(text, name, &strings, language)
-        || contains_serde_rename(text, name)
+        || contains_serde_wire_name(text, name)
         || contains_quoted_key(text, name, &strings)
         || (language == AnchorLanguage::Go && contains_go_parameter_lookup(text, name, &strings))
 }
@@ -4441,24 +4442,25 @@ fn serde_attribute_regions(text: &str) -> Vec<(usize, usize)> {
     regions
 }
 
-/// Explicit serialization rename inside a preserved `serde` attribute:
-/// `rename = "<name>"` within `#[serde(...)]` / `#![serde(...)]`.
-fn contains_serde_rename(text: &str, name: &str) -> bool {
+/// Wire name of a property declared in a preserved `serde` attribute:
+/// `rename = "<name>"`, `tag = "<name>"` or `content = "<name>"` within
+/// `#[serde(...)]` / `#![serde(...)]`.
+fn contains_serde_wire_name(text: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
     serde_attribute_regions(text)
         .into_iter()
-        .any(|(start, end)| serde_region_has_rename(&text[start..end], name))
+        .any(|(start, end)| serde_region_has_wire_name(&text[start..end], name))
 }
 
-fn serde_region_has_rename(region: &str, name: &str) -> bool {
+fn serde_region_has_wire_name(region: &str, name: &str) -> bool {
     let bytes = region.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let byte = bytes[i];
         // Skip string literals wholesale so text inside `alias = "rename = ..."`
-        // can never be tokenized as a rename key.
+        // can never be tokenized as a wire-name key.
         if byte == b'"' || byte == b'\'' {
             let Some(close) = closing_quote_index(region, i, AnchorLanguage::Rust) else {
                 i += 1;
@@ -4472,7 +4474,7 @@ fn serde_region_has_rename(region: &str, name: &str) -> bool {
             while i < bytes.len() && is_ident_byte(bytes[i]) {
                 i += 1;
             }
-            if &region[start..i] == "rename" {
+            if matches!(&region[start..i], "rename" | "tag" | "content") {
                 let mut j = i;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
@@ -7684,6 +7686,23 @@ pub struct RunSummary {
             );
             assert!(result.is_kept(), "kind {kind:?}: {result:?}");
         }
+    }
+
+    #[test]
+    fn identifier_anchor_accepts_serde_tag_and_content_names() {
+        // A serde tag/content key is a serialization position exactly like
+        // `rename`: the wire name only appears inside a string literal.
+        let attribute = "#[serde(tag = \"kind\", content = \"data\")]";
+        assert!(identifier_anchor_matches(attribute, "kind"));
+        assert!(identifier_anchor_matches(attribute, "data"));
+        // Unrelated names in ordinary string positions still never anchor.
+        assert!(!identifier_anchor_matches(attribute, "other"));
+        // Only the wire-name keys qualify: `alias` is not a serialization
+        // position even inside a serde attribute.
+        assert!(!identifier_anchor_matches(
+            "#[serde(alias = \"kind\")]",
+            "kind"
+        ));
     }
 
     #[test]

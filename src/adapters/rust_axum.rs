@@ -63,15 +63,30 @@
 //! `pin_project`, `pin_project_lite`, `paste`, `bitflags`) is transparent
 //! instead: their brace bodies are scanned for real items.
 //!
-//! Enums are projected into the same property map. Every variant is recorded
-//! by its wire name (unit variants as `string`, newtype variants with the
-//! inner mapping, tuple variants as `array`, struct variants as `object`) as a
-//! discriminator inventory. Tagged enums additionally expose the `tag`
-//! (required string) and, for adjacent tagging, `content` properties;
-//! internally tagged enums also inline the fields of struct variants. Untagged
-//! enums fall back to the Rust variant name because there is no wire
-//! discriminator. Because the current schema contract has no enum/oneOf
-//! element, these properties are the only available projection of an enum.
+//! Enums are projected into the same property map because the schema
+//! contract has no `enum`/`oneOf` element; this is a documented limitation of
+//! the flat property model:
+//!
+//! - Externally tagged enums (serde's default) keep one property per variant
+//!   keyed by wire name: unit variants as `string`, newtype variants with the
+//!   inner mapping, tuple variants as `array`, struct variants as `object`.
+//!   That is exact for payload variants (`{ "Variant": payload }`) and a value
+//!   inventory for unit variants (`"Variant"`).
+//! - `#[serde(tag = "...")]` (internally tagged) enums expose the tag as a
+//!   required string. Struct-variant fields and newtype payloads that resolve
+//!   to a discovered struct are inlined as *optional* properties: a field only
+//!   applies while its tag is selected, so the flat map never claims it is
+//!   always present.
+//! - `#[serde(tag = "...", content = "...")]` (adjacently tagged) enums expose
+//!   the tag (required string) and content (optional object) properties. The
+//!   content shape depends on the tag; its referenced types are unioned.
+//! - `#[serde(untagged)]` enums fall back to the Rust variant name as a
+//!   payload-shape inventory because there is no wire discriminator.
+//!
+//! A flat property map cannot state that a field is impossible under another
+//! tag, so every tagged union is over-approximated: all variant fields are
+//! allowed and none is required. A faithful representation needs a
+//! `oneOf`/`discriminator` element in the schema contract.
 //!
 //! Unsupported or unanchorable forms are reported as [`AdapterExclusion`]s
 //! rather than silently dropped: `.route_service(...)` (`route_service`),
@@ -5524,6 +5539,10 @@ struct PropertyInfo {
     flattened: bool,
     /// Name of the flattened/transparent target type, when it is a named type.
     flatten_target: Option<String>,
+    /// Whether the property belongs to one branch of a tagged enum and
+    /// therefore cannot be required: `resolve_flattened` downgrades it after
+    /// inlining.
+    conditional: bool,
 }
 
 impl PropertyInfo {
@@ -5546,6 +5565,7 @@ impl PropertyInfo {
             type_refs: ty.type_refs.clone(),
             flattened: false,
             flatten_target: None,
+            conditional: false,
         }
     }
 
@@ -5568,6 +5588,7 @@ impl PropertyInfo {
             type_refs: ty.type_refs.clone(),
             flattened: true,
             flatten_target: ty.type_name.clone(),
+            conditional: false,
         }
     }
 }
@@ -5647,6 +5668,15 @@ fn resolve_flattened(drafts: &mut [SchemaDraft]) {
             resolve_properties(index, &raw, &lookup, &mut memo, &mut HashSet::new());
         draft.properties = resolved;
     }
+    // A union branch's field is only present when that branch matches, so it
+    // can never be claimed required in the shared flat schema.
+    for draft in drafts.iter_mut() {
+        for property in &mut draft.properties {
+            if property.conditional {
+                property.required = false;
+            }
+        }
+    }
 }
 
 /// Resolve one schema's properties, returning the properties and whether a
@@ -5686,8 +5716,11 @@ fn resolve_properties(
         let (expanded, child_tainted) =
             resolve_properties(target_index, raw, lookup, memo, visiting);
         tainted |= child_tainted;
-        for property in expanded {
-            push_unique_property(&mut out, property);
+        for mut expanded_property in expanded {
+            if property.conditional {
+                expanded_property.conditional = true;
+            }
+            push_unique_property(&mut out, expanded_property);
         }
     }
     visiting.remove(&index);
@@ -6595,7 +6628,156 @@ fn variant_property(variant: &VariantInfo, all_unit: bool) -> PropertyInfo {
         type_refs: ty.type_refs,
         flattened: false,
         flatten_target: None,
+        conditional: false,
     }
+}
+
+fn push_unique_name(names: &mut Vec<String>, name: &str) {
+    if !names.iter().any(|existing| existing == name) {
+        names.push(name.to_owned());
+    }
+}
+
+/// Synthetic property for a serde `tag`/`content` discriminator key.
+fn discriminator_property(
+    name: &str,
+    schema_type: SchemaType,
+    required: bool,
+    declaration: &Citation,
+) -> PropertyInfo {
+    PropertyInfo {
+        rust_name: name.to_owned(),
+        name: name.to_owned(),
+        schema_type,
+        required,
+        nullable: None,
+        citation: declaration.clone(),
+        item_type: None,
+        type_name: None,
+        type_refs: Vec::new(),
+        flattened: false,
+        flatten_target: None,
+        conditional: false,
+    }
+}
+
+/// Every named type a variant payload can reference. The adjacent `content`
+/// property carries the union because its shape depends on the tag.
+fn variant_payload_refs(variant: &VariantInfo) -> Vec<String> {
+    let mut refs = Vec::new();
+    match &variant.payload {
+        VariantPayload::Struct(fields) => {
+            for field in fields {
+                for name in &field.type_refs {
+                    push_unique_name(&mut refs, name);
+                }
+                if let Some(name) = &field.type_name {
+                    push_unique_name(&mut refs, name);
+                }
+            }
+        }
+        payload => {
+            let ty = payload_type(payload);
+            for name in &ty.type_refs {
+                push_unique_name(&mut refs, name);
+            }
+            if let Some(name) = &ty.type_name {
+                push_unique_name(&mut refs, name);
+            }
+        }
+    }
+    refs
+}
+
+/// Tagged enums: keep the discriminator, never invent variant-key properties.
+///
+/// Internally tagged enums inline their variant fields, marked conditional so
+/// the flat schema can never require a field that only one tag carries.
+fn tagged_enum_properties(
+    container: &SerdeAttrs,
+    tag: &str,
+    variants: &[VariantInfo],
+    declaration: &Citation,
+) -> Vec<PropertyInfo> {
+    let mut properties = vec![discriminator_property(
+        tag,
+        SchemaType::String,
+        true,
+        declaration,
+    )];
+    if let Some(content) = &container.content {
+        let mut content_property =
+            discriminator_property(content, SchemaType::Object, false, declaration);
+        for variant in variants {
+            for name in variant_payload_refs(variant) {
+                push_unique_name(&mut content_property.type_refs, &name);
+            }
+        }
+        properties.push(content_property);
+        return properties;
+    }
+    for variant in variants {
+        match &variant.payload {
+            VariantPayload::Struct(fields) => {
+                for field in fields {
+                    let mut field = field.clone();
+                    field.required = false;
+                    field.conditional = true;
+                    push_unique_property(&mut properties, field);
+                }
+            }
+            VariantPayload::Newtype(ty) if ty.type_name.is_some() => {
+                let mut flatten = PropertyInfo::flatten(
+                    format!("{}::payload", variant.wire_name),
+                    ty,
+                    variant.citation.clone(),
+                );
+                flatten.conditional = true;
+                properties.push(flatten);
+            }
+            _ => {}
+        }
+    }
+    properties
+}
+
+/// serde's default (externally tagged) representation: the variant name is a
+/// real wire key for payload variants and a value inventory for unit ones.
+fn externally_tagged_enum_properties(variants: &[VariantInfo]) -> Vec<PropertyInfo> {
+    let all_unit = variants
+        .iter()
+        .all(|variant| matches!(variant.payload, VariantPayload::Unit));
+    let mut properties: Vec<PropertyInfo> = Vec::new();
+    for variant in variants {
+        let property = variant_property(variant, all_unit);
+        if !properties
+            .iter()
+            .any(|existing| existing.name == property.name)
+        {
+            properties.push(property);
+        }
+    }
+    properties
+}
+
+/// `#[serde(untagged)]` has no wire discriminator: keep the Rust variant name
+/// as the documented payload-shape inventory.
+fn untagged_enum_properties(variants: &[VariantInfo]) -> Vec<PropertyInfo> {
+    let all_unit = variants
+        .iter()
+        .all(|variant| matches!(variant.payload, VariantPayload::Unit));
+    let mut properties: Vec<PropertyInfo> = Vec::new();
+    for variant in variants {
+        let mut property = variant_property(variant, all_unit);
+        property.name = variant.rust_name.clone();
+        if !properties
+            .iter()
+            .any(|existing| existing.name == property.name)
+        {
+            properties.push(property);
+        }
+    }
+    properties
 }
 
 /// Project an enum into the shared-schema property map (see the module docs
@@ -6605,68 +6787,13 @@ fn enum_properties(
     variants: &[VariantInfo],
     declaration: &Citation,
 ) -> Vec<PropertyInfo> {
-    let mut properties = Vec::new();
     if let Some(tag) = &container.tag {
-        properties.push(PropertyInfo {
-            rust_name: tag.clone(),
-            name: tag.clone(),
-            schema_type: SchemaType::String,
-            required: true,
-            nullable: None,
-            citation: declaration.clone(),
-            item_type: None,
-            type_name: None,
-            type_refs: Vec::new(),
-            flattened: false,
-            flatten_target: None,
-        });
-        if let Some(content) = &container.content {
-            properties.push(PropertyInfo {
-                rust_name: content.clone(),
-                name: content.clone(),
-                schema_type: SchemaType::Object,
-                required: false,
-                nullable: None,
-                citation: declaration.clone(),
-                item_type: None,
-                type_name: None,
-                type_refs: Vec::new(),
-                flattened: false,
-                flatten_target: None,
-            });
-        }
+        return tagged_enum_properties(container, tag, variants, declaration);
     }
-    let all_unit = variants
-        .iter()
-        .all(|variant| matches!(variant.payload, VariantPayload::Unit));
-    for variant in variants {
-        let mut property = variant_property(variant, all_unit);
-        if container.untagged {
-            // No wire discriminator exists: keep the Rust variant name.
-            property.name = variant.rust_name.clone();
-        }
-        if !properties
-            .iter()
-            .any(|existing| existing.name == property.name)
-        {
-            properties.push(property);
-        }
+    if container.untagged {
+        return untagged_enum_properties(variants);
     }
-    if container.tag.is_some() && container.content.is_none() {
-        for variant in variants {
-            if let VariantPayload::Struct(fields) = &variant.payload {
-                for field in fields {
-                    if !properties
-                        .iter()
-                        .any(|existing| existing.name == field.name)
-                    {
-                        properties.push(field.clone());
-                    }
-                }
-            }
-        }
-    }
-    properties
+    externally_tagged_enum_properties(variants)
 }
 
 fn parse_enum_item(
@@ -8898,24 +9025,28 @@ pub enum Untagged {
         let payload = find_property(turn, "payload");
         assert!(!payload.required);
         assert_eq!(payload.schema_type, SchemaType::Object);
-        // Variant wire names are kept as a discriminator inventory even for
-        // tagged enums.
+        // Tagged enums do not invent variant-key properties: the wire shape is
+        // `{ type, payload }` and the variant name is a tag value.
         let names: Vec<&str> = turn
             .properties
             .iter()
             .map(|property| property.name.as_str())
             .collect();
-        assert_eq!(names, ["type", "payload", "move", "speak", "end"]);
+        assert_eq!(names, ["type", "payload"]);
 
         let internal = find_draft(&drafts, "InternallyTagged");
         assert!(find_property(internal, "kind").required);
-        assert_eq!(
-            find_property(internal, "at").schema_type,
-            SchemaType::Integer
-        );
-        assert_eq!(
-            find_property(internal, "Started").schema_type,
-            SchemaType::Object
+        let at = find_property(internal, "at");
+        assert_eq!(at.schema_type, SchemaType::Integer);
+        // Variant fields are tag-conditional, so they can never be required.
+        assert!(!at.required);
+        assert!(!find_property(internal, "at").flattened);
+        assert!(
+            !internal
+                .properties
+                .iter()
+                .any(|property| property.name == "Started"),
+            "internally tagged enums must not invent a variant-key property"
         );
 
         let untagged = find_draft(&drafts, "Untagged");
@@ -8933,6 +9064,152 @@ pub enum Untagged {
             find_property(untagged, "Count").schema_type,
             SchemaType::Integer
         );
+    }
+
+    #[test]
+    fn tagged_enum_variant_fields_are_conditional_and_never_required() {
+        let source = r#"#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QuestionInput {
+    Question { prompt: String, options: Vec<String> },
+    Answer { prompt: String, response: String },
+    Skip,
+}
+"#;
+        let drafts = scan_source(source);
+        let question = find_draft(&drafts, "QuestionInput");
+        let names: Vec<&str> = question
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        // The tag is the only real discriminator; variant names are tag
+        // values, not properties.
+        assert_eq!(names, ["kind", "prompt", "options", "response"]);
+        assert!(find_property(question, "kind").required);
+        assert_eq!(
+            find_property(question, "kind").schema_type,
+            SchemaType::String
+        );
+        for name in ["prompt", "options", "response"] {
+            let property = find_property(question, name);
+            assert!(
+                !property.required,
+                "{name} belongs to one tag value and must not be required"
+            );
+            assert!(property.conditional, "{name} must be conditional");
+        }
+        // A field shared by two variants is projected once.
+        assert_eq!(
+            question
+                .properties
+                .iter()
+                .filter(|property| property.name == "prompt")
+                .count(),
+            1
+        );
+        assert_eq!(
+            find_property(question, "options").item_type,
+            Some(SchemaType::String)
+        );
+    }
+
+    #[test]
+    fn adjacent_tag_content_unions_variant_payload_refs() {
+        let source = r#"#[derive(Serialize)]
+pub struct Motion {
+    pub dx: i32,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", content = "data")]
+pub enum TurnOp {
+    Move(Motion),
+    End,
+}
+"#;
+        let drafts = scan_source(source);
+        let turn = find_draft(&drafts, "TurnOp");
+        let names: Vec<&str> = turn
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        assert_eq!(names, ["type", "data"]);
+        assert!(find_property(turn, "type").required);
+        let data = find_property(turn, "data");
+        assert!(!data.required);
+        assert_eq!(data.schema_type, SchemaType::Object);
+        // The content shape depends on the tag: every payload type it can be
+        // is recorded for reachability.
+        assert!(
+            data.type_refs.iter().any(|name| name == "Motion"),
+            "{:?}",
+            data.type_refs
+        );
+    }
+
+    #[test]
+    fn externally_tagged_enum_keeps_variant_keys_for_payloads() {
+        let source = r#"#[derive(Serialize)]
+pub enum Shape {
+    Circle { radius: f64 },
+    Named(Label),
+    Empty,
+}
+"#;
+        let drafts = scan_source(source);
+        let shape = find_draft(&drafts, "Shape");
+        let names: Vec<&str> = shape
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        assert_eq!(names, ["Circle", "Named", "Empty"]);
+        assert_eq!(
+            find_property(shape, "Circle").schema_type,
+            SchemaType::Object
+        );
+        assert_eq!(
+            find_property(shape, "Named").type_name.as_deref(),
+            Some("Label")
+        );
+        assert_eq!(
+            find_property(shape, "Empty").schema_type,
+            SchemaType::String
+        );
+    }
+
+    #[test]
+    fn internally_tagged_newtype_payload_is_flattened_and_conditional() {
+        let source = r#"#[derive(Serialize)]
+pub struct Inner {
+    pub id: u64,
+    pub note: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+pub enum Wrapped {
+    Payload(Inner),
+    Empty,
+}
+"#;
+        let (_dir, repo) = write_repo(&[("src/domain.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        let wrapped = find_schema(&discovery, "Wrapped");
+        assert!(wrapped.property_metadata["kind"].required);
+        // serde inlines the payload's fields next to the tag.
+        let id = &wrapped.property_metadata["id"];
+        assert_eq!(id.schema_type, SchemaType::Integer);
+        assert!(
+            !id.required,
+            "tag-conditional payload field must be optional"
+        );
+        let note = &wrapped.property_metadata["note"];
+        assert_eq!(note.schema_type, SchemaType::String);
+        assert!(!note.required);
+        assert!(!wrapped.property_metadata.contains_key("Payload"));
     }
 
     #[test]
