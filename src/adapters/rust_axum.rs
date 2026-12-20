@@ -86,6 +86,29 @@
 //! remains `http`; its server surface yields 21 operations plus the fallback,
 //! and MCP router files are scanned independently.
 //!
+//! Route path arguments are constant-folded (issue #155): a string literal,
+//! a `const`/`static` binding, enclosing parentheses, and `concat!(...)` of
+//! literals. An unqualified constant resolves lexically in the route's own
+//! file (the innermost block containing the reference wins, so a binding in a
+//! nested module or another function never shadows an outer one), then a
+//! binding in another file; a qualified one (`crate::api::PATH`,
+//! `super::auth::PATH`) maps to that module's file first. Otherwise
+//! equal-valued bindings anywhere in the scanned tree resolve, and ambiguity
+//! or any candidate that cannot fold fails closed. A path expression that
+//! cannot be folded is reported as a `dynamic_url` exclusion at
+//! `/<dynamic-url>`, and one that folds to an invalid path as `invalid_url` at
+//! `/<invalid-url>`, instead of being dropped. A path expression the anchor
+//! gate's comment stripper would truncate (a hashed raw string or a raw
+//! identifier, anywhere in the expression) is reported as
+//! `operation_anchor_unavailable` rather than emitted as a route that can
+//! never anchor. The operation anchor accepts constant path operands: a
+//! constant declared in the citation span is compared exactly, an out-of-span
+//! one is opaque but must stay consistent with the literal chunks, so a
+//! folded registration is not doomed at submission. `any(...)`/all-method
+//! registrations have no `Method` variant in this contract; they stay a
+//! single `GET` `unresolved_method_router` exclusion rather than being
+//! expanded into seven operations.
+//!
 //! # Test-code exclusion
 //!
 //! By default (issue #86) files under any `tests/`, `benches/`, or `examples/`
@@ -121,6 +144,14 @@ const REASON_UNRESOLVED_METHOD_ROUTER: &str = "unresolved_method_router";
 const REASON_METHOD_ROUTER_VARIABLE: &str = "method_router_variable";
 const REASON_OPERATION_SPAN_CAP: &str = "operation_citation_exceeds_span_cap";
 const REASON_OPERATION_ANCHOR_UNAVAILABLE: &str = "operation_anchor_unavailable";
+const REASON_DYNAMIC_URL: &str = "dynamic_url";
+const REASON_INVALID_URL: &str = "invalid_url";
+/// Route path expression that cannot be folded statically; reported instead
+/// of dropping the registration.
+const DYNAMIC_PATH: &str = "/<dynamic-url>";
+/// Route path that folded to a statically known but invalid path; reported
+/// instead of dropping the registration.
+const INVALID_PATH: &str = "/<invalid-url>";
 /// Route path uses a framework form OpenAPI cannot express faithfully
 /// (wildcard/catch-all); reported instead of inventing a path.
 const REASON_UNSUPPORTED_PATH_TEMPLATE: &str = "unsupported_path_template";
@@ -194,6 +225,7 @@ impl FrameworkAdapter for RustAxumAdapter {
         }
 
         let fn_index = build_fn_index(&scanned);
+        let consts = ConstIndex::collect(&scanned);
         let mut routes = Vec::new();
         let mut seen = HashSet::new();
         let mut seen_exclusions = HashSet::new();
@@ -202,8 +234,8 @@ impl FrameworkAdapter for RustAxumAdapter {
                 seen_exclusions.insert(route_key(exclusion.method, &exclusion.path));
             }
         }
-        for (file_idx, file) in scanned.iter().enumerate() {
-            let scan = scan_route_calls(&file.source, &file.lines, &file.rel);
+        for (file_idx, _) in scanned.iter().enumerate() {
+            let scan = scan_route_calls(&scanned, &consts, file_idx);
             for exclusion in scan.exclusions {
                 if seen_exclusions.insert(route_key(exclusion.method, &exclusion.path)) {
                     exclusions.push(exclusion);
@@ -1270,7 +1302,1289 @@ struct MethodCall {
     end: usize,
 }
 
-fn scan_route_calls(source: &str, lines: &LineMap, rel: &str) -> RouteScan {
+// ---------------------------------------------------------------------------
+// Constant folding for route path expressions
+// ---------------------------------------------------------------------------
+
+/// Bound on identifier chains followed while folding a path expression.
+const MAX_CONST_DEPTH: usize = 8;
+
+/// One `const`/`static` declaration's initializer and lexical scope.
+struct ConstBinding {
+    file_idx: usize,
+    expr_start: usize,
+    expr_end: usize,
+    /// Byte range of the block the declaration lives in (the whole file for a
+    /// module-scope item). A binding only shadows a reference inside it.
+    scope_start: usize,
+    scope_end: usize,
+}
+
+/// One name imported by a `use` declaration, with the block it is visible in.
+///
+/// `use` items are items: like `const`, they are in scope for the whole block
+/// that contains them, and an inner block's import shadows an outer binding.
+struct UseBinding {
+    file_idx: usize,
+    /// Offset of the `use` keyword (for cycle bookkeeping and scope checks
+    /// when the imported path is itself resolved).
+    use_offset: usize,
+    /// Byte range of the block the declaration lives in.
+    scope_start: usize,
+    scope_end: usize,
+    /// The imported path's segments (`crate::api::PATH`).
+    segments: Vec<String>,
+}
+
+/// String constants and imported names declared across the scanned tree,
+/// keyed by the last path segment.
+///
+/// Lookup is qualifier-aware ([`ConstIndex::resolve_path`]): an unqualified
+/// name resolves lexically within the route's own file (the innermost block
+/// containing the reference, then an imported binding from another file), a
+/// qualified path (`crate::api::PATH`, `super::auth::PATH`) maps to that
+/// module's file, and otherwise several distinct values for one name are
+/// ambiguous and fail closed (no route is invented).
+#[derive(Default)]
+struct ConstIndex {
+    by_name: HashMap<String, Vec<ConstBinding>>,
+    uses: HashMap<String, Vec<UseBinding>>,
+    /// Inline `mod NAME { ... }` bodies per file, indexed like `files`, so a
+    /// `super::` inside an inline module can leave that module first.
+    inline_mods: Vec<Vec<InlineMod>>,
+}
+
+impl ConstIndex {
+    fn collect(files: &[FileData]) -> Self {
+        let mut index = Self::default();
+        for (file_idx, file) in files.iter().enumerate() {
+            collect_const_bindings(&file.source, file_idx, &mut index.by_name);
+            collect_use_bindings(&file.source, file_idx, &mut index.uses);
+            index.inline_mods.push(collect_inline_mods(&file.source));
+        }
+        index
+    }
+
+    /// Resolve a constant path as seen from `file_idx` at `use_offset` to a
+    /// unique string value.
+    ///
+    /// An unqualified name resolves lexically: the innermost same-file
+    /// binding whose block contains the reference wins (a `mod` or function
+    /// body is a block, so a nested declaration never shadows an outer one
+    /// from outside). With no same-file binding in scope, a binding declared
+    /// in another file (an imported name) is used. A qualified path
+    /// (`crate::api::PATH`, `super::auth::PATH`) resolves the qualifier to the
+    /// module's file(s) first, so a same-file shadow cannot win. Without a
+    /// resolvable qualifier only a tree-wide unique value resolves. Every
+    /// selected candidate must fold: a candidate that fails (cycle,
+    /// non-string initializer) makes the whole lookup fail closed rather
+    /// than being skipped in favour of another value.
+    fn resolve_path(
+        &self,
+        files: &[FileData],
+        file_idx: usize,
+        use_offset: usize,
+        segments: &[String],
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+    ) -> Option<String> {
+        if depth > MAX_CONST_DEPTH {
+            return None;
+        }
+        let name = segments.last()?;
+        let candidates: Vec<&ConstBinding> =
+            if segments.len() == 1 {
+                let bindings = self.by_name.get(name);
+                let in_scope: Vec<&ConstBinding> = bindings
+                    .into_iter()
+                    .flatten()
+                    .filter(|binding| {
+                        binding.file_idx == file_idx
+                            && binding.scope_start <= use_offset
+                            && use_offset < binding.scope_end
+                    })
+                    .collect();
+                let in_scope_uses: Vec<&UseBinding> = self
+                    .uses
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|binding| {
+                        binding.file_idx == file_idx
+                            && binding.scope_start <= use_offset
+                            && use_offset < binding.scope_end
+                    })
+                    .collect();
+                let innermost_const = in_scope.iter().map(|binding| binding.scope_start).max();
+                let innermost_use = in_scope_uses
+                    .iter()
+                    .map(|binding| binding.scope_start)
+                    .max();
+                match (innermost_const, innermost_use) {
+                    // An import in a narrower block wins over an outer constant,
+                    // exactly as rustc resolves the name.
+                    (Some(const_scope), Some(use_scope)) if use_scope > const_scope => {
+                        return self.resolve_use(files, &in_scope_uses, use_scope, depth, visiting);
+                    }
+                    // A constant declared in a narrower block wins over an outer
+                    // import, exactly as rustc resolves the name.
+                    (Some(const_scope), Some(use_scope)) if const_scope > use_scope => in_scope
+                        .into_iter()
+                        .filter(|binding| binding.scope_start == const_scope)
+                        .collect(),
+                    // A `const` and a `use` of one name in the same block is a
+                    // Rust name conflict: fail closed.
+                    (Some(_), Some(_)) => return None,
+                    (Some(_), None) => {
+                        // The innermost enclosing block wins; ties (cfg
+                        // alternatives) must agree on one value.
+                        let innermost = innermost_const.unwrap_or(0);
+                        in_scope
+                            .into_iter()
+                            .filter(|binding| binding.scope_start == innermost)
+                            .collect()
+                    }
+                    (None, Some(use_scope)) => {
+                        return self.resolve_use(files, &in_scope_uses, use_scope, depth, visiting);
+                    }
+                    (None, None) => {
+                        let other_file: Vec<&ConstBinding> = bindings
+                            .into_iter()
+                            .flatten()
+                            .filter(|binding| binding.file_idx != file_idx)
+                            .collect();
+                        if other_file.is_empty() {
+                            return None;
+                        }
+                        other_file
+                    }
+                }
+            } else {
+                let qualifier = &segments[..segments.len() - 1];
+                let inline_mods = self
+                    .inline_mods
+                    .get(file_idx)
+                    .map_or(&[][..], Vec::as_slice);
+                match qualified_module_files(files, file_idx, use_offset, inline_mods, qualifier) {
+                    Some(target) => {
+                        let filtered: Vec<&ConstBinding> =
+                            self.by_name
+                                .get(name)
+                                .into_iter()
+                                .flatten()
+                                .filter(|binding| {
+                                    target.files.contains(files[binding.file_idx].rel.as_str())
+                                })
+                                .filter(|binding| match target.inline_scope {
+                                    Some((open, close)) => {
+                                        binding.scope_start == open && binding.scope_end == close
+                                    }
+                                    // A binding declared directly in an inline module
+                                    // body is a member of that submodule, not of the
+                                    // file module: `super::P` from inside `mod a` must
+                                    // not see `a`'s `P`.
+                                    None => !self.inline_mods.get(binding.file_idx).is_some_and(
+                                        |modules| {
+                                            modules.iter().any(|module| {
+                                                module.open == binding.scope_start
+                                                    && module.close == binding.scope_end
+                                            })
+                                        },
+                                    ),
+                                })
+                                .collect();
+                        if filtered.is_empty() {
+                            return None;
+                        }
+                        filtered
+                    }
+                    None => self.by_name.get(name).into_iter().flatten().collect(),
+                }
+            };
+        let mut value: Option<String> = None;
+        for binding in candidates {
+            if !visiting.insert((binding.file_idx, binding.expr_start)) {
+                // A cycle cannot resolve: fail closed.
+                return None;
+            }
+            let candidate = eval_const_expr(
+                files,
+                self,
+                binding.file_idx,
+                binding.expr_start,
+                binding.expr_end,
+                depth + 1,
+                true,
+                visiting,
+            );
+            visiting.remove(&(binding.file_idx, binding.expr_start));
+            let candidate = candidate?;
+            match &value {
+                Some(existing) if *existing != candidate => return None,
+                Some(_) => {}
+                None => value = Some(candidate),
+            }
+        }
+        value
+    }
+
+    /// Resolve the import selected at the innermost `scope` by resolving the
+    /// path it renames. Several imports at one scope (cfg alternatives) must
+    /// name the same path.
+    fn resolve_use(
+        &self,
+        files: &[FileData],
+        in_scope: &[&UseBinding],
+        scope: usize,
+        depth: usize,
+        visiting: &mut HashSet<(usize, usize)>,
+    ) -> Option<String> {
+        let mut chosen: Option<&UseBinding> = None;
+        for binding in in_scope
+            .iter()
+            .filter(|binding| binding.scope_start == scope)
+        {
+            match chosen {
+                Some(existing) if existing.segments != binding.segments => return None,
+                Some(_) => {}
+                None => chosen = Some(binding),
+            }
+        }
+        let chosen = chosen?;
+        if !visiting.insert((chosen.file_idx, chosen.use_offset)) {
+            // A cycle cannot resolve: fail closed.
+            return None;
+        }
+        let value = self.resolve_path(
+            files,
+            chosen.file_idx,
+            chosen.use_offset,
+            &chosen.segments,
+            depth + 1,
+            visiting,
+        );
+        visiting.remove(&(chosen.file_idx, chosen.use_offset));
+        value
+    }
+}
+
+/// Where a Rust path qualifier points: candidate files, and the inline module
+/// body when the qualifier names one.
+struct ModuleTarget {
+    files: HashSet<String>,
+    /// `(open, close)` of the named inline module body: only bindings declared
+    /// directly in it are members.
+    inline_scope: Option<(usize, usize)>,
+}
+
+/// One inline `mod NAME { ... }` body in a file.
+struct InlineMod {
+    name: String,
+    /// Byte range of the module body (between the braces).
+    open: usize,
+    close: usize,
+    /// Byte range of the block the `mod` item is declared in. Items are in
+    /// scope for their whole block, so the name is visible at every offset in
+    /// this range, including before the declaration.
+    scope_start: usize,
+    scope_end: usize,
+}
+
+/// Result of looking up one path segment among inline `mod` declarations.
+enum InlineLookup<'a> {
+    /// No inline `mod` of that name is in scope.
+    Absent,
+    /// One inline `mod` is in scope (or several cfg alternatives agree on the
+    /// same body).
+    Found(&'a InlineMod),
+    /// Several cfg alternatives disagree on the body: fail closed.
+    Ambiguous,
+}
+
+/// Files that may declare a module named by a Rust path qualifier.
+///
+/// `crate::api::X` resolves to `src/api.rs` or `src/api/mod.rs` (the crate
+/// root is the directory of `main.rs`/`lib.rs`); `super::auth::X` resolves
+/// relative to the parent module of the route's file. Inline `mod` bodies are
+/// walked first: `super` inside `mod a { mod b { ... } }` names `a`, whose
+/// items live in the same file, not the file-based parent that a directory
+/// mapping alone would pick. A qualifier that names a module itself (`self`,
+/// `super`, `crate`) resolves to that module's own file(s), never to every
+/// file in the directory. A plain first segment is a name in the current
+/// module's scope (Rust 2018 uniform paths): an inline `mod` declared in an
+/// enclosing block of the reference shadows a same-named file module (items
+/// are in scope for their whole block), so it is entered instead, and a name
+/// declared inline is never resolved to a file module. When no module file
+/// matches, the caller fails closed instead of guessing from tree-wide name
+/// uniqueness.
+fn qualified_module_files(
+    files: &[FileData],
+    file_idx: usize,
+    ref_offset: usize,
+    inline_mods: &[InlineMod],
+    qualifier: &[String],
+) -> Option<ModuleTarget> {
+    let rel = files.get(file_idx)?.rel.as_str();
+    let base_dir = module_dir(rel).to_owned();
+    // Directory of the module `rel` defines, before any inline modules:
+    // `src/server.rs` defines module `server` in `src/server`, a module root
+    // file (`mod.rs`/`lib.rs`/`main.rs`) already sits in its own directory.
+    let module_own_dir = if is_module_file(rel) {
+        base_dir
+    } else {
+        let stem = rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel)
+            .trim_end_matches(".rs");
+        if base_dir.is_empty() {
+            stem.to_owned()
+        } else {
+            format!("{base_dir}/{stem}")
+        }
+    };
+    // Inline `mod` bodies enclosing the reference, outermost first.
+    let mut chain: Vec<&InlineMod> = inline_mods
+        .iter()
+        .filter(|module| module.open < ref_offset && ref_offset < module.close)
+        .collect();
+    chain.sort_by_key(|module| module.open);
+    // Directory of the module the reference sits in: inline modules add path
+    // components to the directory of their file-based children.
+    let mut dir = chain.iter().fold(module_own_dir, |dir, module| {
+        format!("{dir}/{}", module.name)
+    });
+    let mut remaining = qualifier;
+    // The inline module the qualifier names, when it ends in one.
+    let mut inline_target: Option<&InlineMod> = None;
+    // Whether the path starts with a plain name, resolved lexically at the
+    // reference. `crate`/`self`/`super` start from a module, so only module
+    // members resolve there.
+    let mut plain_start = false;
+    match remaining.first().map(String::as_str) {
+        Some("crate") => {
+            dir = crate_root_dir(files);
+            remaining = &remaining[1..];
+        }
+        Some("self") => {
+            inline_target = chain.last().copied();
+            remaining = &remaining[1..];
+        }
+        Some("super") => {
+            // `super` leaves the innermost module: inline modules first, then
+            // the file-based parent directory.
+            let mut inline_depth = chain.len();
+            while remaining.first().map(String::as_str) == Some("super") {
+                dir = parent_dir(&dir);
+                inline_depth = inline_depth.saturating_sub(1);
+                remaining = &remaining[1..];
+            }
+            inline_target = (inline_depth > 0).then(|| chain[inline_depth - 1]);
+        }
+        // A plain first segment is a child of the current module.
+        _ => plain_start = true,
+    }
+    if remaining.is_empty() {
+        // The qualifier names a module itself.
+        if let Some(module) = inline_target {
+            // Inline modules live in the reference's own file; only bindings
+            // declared directly in the body are members.
+            return Some(ModuleTarget {
+                files: HashSet::from([rel.to_owned()]),
+                inline_scope: Some((module.open, module.close)),
+            });
+        }
+        if qualifier.first().map(String::as_str) == Some("self") {
+            return Some(ModuleTarget {
+                files: HashSet::from([rel.to_owned()]),
+                inline_scope: None,
+            });
+        }
+        let root = crate_root_dir(files);
+        if dir == root || dir.is_empty() {
+            return Some(ModuleTarget {
+                files: ["lib.rs", "main.rs"]
+                    .into_iter()
+                    .map(|name| {
+                        if root.is_empty() {
+                            name.to_owned()
+                        } else {
+                            format!("{root}/{name}")
+                        }
+                    })
+                    .collect(),
+                inline_scope: None,
+            });
+        }
+        return Some(ModuleTarget {
+            files: HashSet::from([format!("{dir}.rs"), format!("{dir}/mod.rs")]),
+            inline_scope: None,
+        });
+    }
+    // Walk the remaining segments. A segment naming an inline `mod` reachable
+    // from the reference is that module, never a same-named file module: an
+    // unqualified path resolves through the innermost block-scoped `mod` at
+    // the reference (a fn-local `mod a` shadows a file `mod a;`), and inside
+    // an inline module only its direct members resolve.
+    let mut context: Option<&InlineMod> = inline_target;
+    for (pos, segment) in remaining.iter().enumerate() {
+        let lookup = match context {
+            Some(parent) => inline_member(inline_mods, parent, segment),
+            None if pos == 0 && plain_start => inline_in_scope(inline_mods, segment, ref_offset),
+            None => InlineLookup::Absent,
+        };
+        let module = match lookup {
+            InlineLookup::Found(module) => module,
+            // Contradictory cfg alternatives: fail closed rather than pick a
+            // body (and never fall back to a file module of that name).
+            InlineLookup::Ambiguous => return None,
+            InlineLookup::Absent => {
+                let joined = remaining[pos..].join("/");
+                let base = if dir.is_empty() {
+                    joined
+                } else {
+                    format!("{dir}/{joined}")
+                };
+                return Some(ModuleTarget {
+                    files: HashSet::from([format!("{base}.rs"), format!("{base}/mod.rs")]),
+                    inline_scope: None,
+                });
+            }
+        };
+        dir = if dir.is_empty() {
+            segment.clone()
+        } else {
+            format!("{dir}/{segment}")
+        };
+        if pos + 1 == remaining.len() {
+            // Inline modules live in the reference's own file; only bindings
+            // declared directly in the body are members.
+            return Some(ModuleTarget {
+                files: HashSet::from([rel.to_owned()]),
+                inline_scope: Some((module.open, module.close)),
+            });
+        }
+        context = Some(module);
+    }
+    None
+}
+
+/// Innermost inline `mod` named `name` declared in a block containing
+/// `offset`, if any.
+fn inline_in_scope<'a>(
+    inline_mods: &'a [InlineMod],
+    name: &str,
+    offset: usize,
+) -> InlineLookup<'a> {
+    pick_inline(
+        inline_mods
+            .iter()
+            .filter(|module| {
+                module.name == name && module.scope_start <= offset && offset < module.scope_end
+            })
+            .collect(),
+    )
+}
+
+/// Inline `mod` named `name` declared directly in `parent`'s body, if any.
+fn inline_member<'a>(
+    inline_mods: &'a [InlineMod],
+    parent: &InlineMod,
+    name: &str,
+) -> InlineLookup<'a> {
+    pick_inline(
+        inline_mods
+            .iter()
+            .filter(|module| {
+                module.name == name
+                    && module.scope_start == parent.open
+                    && module.scope_end == parent.close
+            })
+            .collect(),
+    )
+}
+
+/// Keep the innermost candidates; cfg alternatives must agree on one body.
+fn pick_inline<'a>(candidates: Vec<&'a InlineMod>) -> InlineLookup<'a> {
+    let Some(innermost) = candidates.iter().map(|module| module.scope_start).max() else {
+        return InlineLookup::Absent;
+    };
+    let mut candidates = candidates
+        .into_iter()
+        .filter(|module| module.scope_start == innermost);
+    let Some(first) = candidates.next() else {
+        return InlineLookup::Absent;
+    };
+    if candidates.all(|module| module.open == first.open && module.close == first.close) {
+        InlineLookup::Found(first)
+    } else {
+        InlineLookup::Ambiguous
+    }
+}
+
+/// Directory of the module a file defines (`src/mcp/http.rs` -> `src/mcp`).
+fn module_dir(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// Whether a file is a module root (`mod.rs`, `lib.rs`, `main.rs`).
+fn is_module_file(rel: &str) -> bool {
+    matches!(
+        rel.rsplit('/').next().unwrap_or(rel),
+        "mod.rs" | "lib.rs" | "main.rs"
+    )
+}
+
+fn parent_dir(dir: &str) -> String {
+    dir.rsplit_once('/')
+        .map_or(String::new(), |(parent, _)| parent.to_owned())
+}
+
+/// Directory of the crate root (`src` for a `src/main.rs` project).
+fn crate_root_dir(files: &[FileData]) -> String {
+    for file in files {
+        if matches!(file.rel.as_str(), "src/main.rs" | "src/lib.rs") {
+            return module_dir(&file.rel).to_owned();
+        }
+    }
+    if files.iter().any(|file| file.rel.starts_with("src/")) {
+        "src".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// One open brace while collecting constants: a real block (bindings are
+/// lexically scoped to it) or a transparent item-macro body (never a scope).
+enum ConstBlock {
+    Scope { open: usize, members: Vec<usize> },
+    Transparent,
+}
+
+/// Collect `const`/`static` initializers from one source file.
+///
+/// Macro invocation token trees (including `macro_rules! name { ... }`
+/// templates) are skipped like the schema scanner does (item-defining macros
+/// stay transparent), and `const` generic parameters (`impl<const N: usize>`)
+/// are rejected by their preceding `<`/`,` token. Each binding records the
+/// byte range of the block it lives in so resolution can respect lexical
+/// scope.
+///
+/// Limitation: a brace block inside a transparent item macro is still modeled
+/// as a scope, so a constant declared in a `cfg_if!` branch body is not
+/// visible at module scope; the route then fails closed to an exclusion
+/// instead of resolving.
+fn collect_const_bindings(
+    source: &str,
+    file_idx: usize,
+    by_name: &mut HashMap<String, Vec<ConstBinding>>,
+) {
+    let bytes = source.as_bytes();
+    let mut prev: Option<u8> = None;
+    let mut i = 0usize;
+    let mut pending: Vec<(String, ConstBinding)> = Vec::new();
+    let mut blocks: Vec<ConstBlock> = Vec::new();
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'{' => {
+                blocks.push(ConstBlock::Scope {
+                    open: i,
+                    members: Vec::new(),
+                });
+                prev = Some(b'{');
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                if let Some(ConstBlock::Scope { open, members }) = blocks.pop() {
+                    for member in members {
+                        pending[member].1.scope_start = open;
+                        pending[member].1.scope_end = i;
+                    }
+                }
+                prev = Some(b'}');
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !is_ident_start(bytes[i]) {
+            prev = Some(bytes[i]);
+            i = advance_char(source, i);
+            continue;
+        }
+        let end = scan_ident_end(source, i);
+        let word = &source[i..end];
+        let bang = skip_trivia_until(source, end, bytes.len());
+        if bytes.get(bang) == Some(&b'!') {
+            let mut open = skip_trivia_until(source, bang + 1, bytes.len());
+            // `macro_rules! name { ... }` (and any `name! ident ...` spelling)
+            // puts the macro name between `!` and the token tree. The tree is
+            // a template, never live code, so skip it like `scan_route_calls`.
+            if open < bytes.len() && is_ident_start(bytes[open]) {
+                let name_end = scan_ident_end(source, open);
+                open = skip_trivia_until(source, name_end, bytes.len());
+            }
+            if let Some(&delimiter) = bytes.get(open) {
+                if delimiter == b'{' && TRANSPARENT_ITEM_MACROS.contains(&word) {
+                    blocks.push(ConstBlock::Transparent);
+                    prev = Some(b'{');
+                    i = open + 1;
+                    continue;
+                }
+                let close_byte = match delimiter {
+                    b'{' => Some(b'}'),
+                    b'(' => Some(b')'),
+                    b'[' => Some(b']'),
+                    _ => None,
+                };
+                if let Some(close_byte) = close_byte
+                    && let Some(close) = find_matching_delim(source, open, delimiter, close_byte)
+                {
+                    prev = Some(close_byte);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        if (word == "const" || word == "static")
+            // `&'static str` is a lifetime, not a `static` declaration.
+            && !(word == "static" && prev == Some(b'\''))
+            && !matches!(prev, Some(b'<' | b','))
+            && let Some((name, expr_start, expr_end)) = parse_const_binding(source, end)
+        {
+            let member = pending.len();
+            pending.push((
+                name,
+                ConstBinding {
+                    file_idx,
+                    expr_start,
+                    expr_end,
+                    scope_start: 0,
+                    scope_end: source.len(),
+                },
+            ));
+            if let Some(ConstBlock::Scope { members, .. }) = blocks
+                .iter_mut()
+                .rev()
+                .find(|block| matches!(block, ConstBlock::Scope { .. }))
+            {
+                members.push(member);
+            }
+        }
+        prev = Some(bytes[end - 1]);
+        i = end;
+    }
+    // Unbalanced source: keep the bindings inside the unclosed block scoped.
+    for block in blocks {
+        if let ConstBlock::Scope { open, members } = block {
+            for member in members {
+                pending[member].1.scope_start = open;
+                pending[member].1.scope_end = source.len();
+            }
+        }
+    }
+    for (name, binding) in pending {
+        by_name.entry(name).or_default().push(binding);
+    }
+}
+
+/// Parse `NAME: Type = <expr>;` after a `const`/`static` keyword, returning the
+/// name and the initializer range.
+fn parse_const_binding(source: &str, keyword_end: usize) -> Option<(String, usize, usize)> {
+    let bytes = source.as_bytes();
+    let pos = skip_trivia_until(source, keyword_end, bytes.len());
+    if bytes.get(pos) == Some(&b'{') {
+        // Inline `const { ... }` block, not an item.
+        return None;
+    }
+    let (name_end, name) = scan_logical_ident(source, pos);
+    if name == "mut" {
+        // `static mut` can be reassigned: its initializer is not the value.
+        return None;
+    }
+    if name == "_"
+        || matches!(
+            name.as_str(),
+            "fn" | "unsafe" | "extern" | "impl" | "trait" | "async" | "move" | "where"
+        )
+    {
+        return None;
+    }
+
+    // Type annotation up to the initializer `=`; an item without one ends at
+    // `;`/`}` (trait associated const) and is not a binding.
+    let mut i = name_end;
+    let mut depth = 0usize;
+    let mut eq = None;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'{' | b'}' | b';' if depth == 0 => return None,
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = bytes.get(i + 1).copied().unwrap_or(0);
+                if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' && next != b'>' {
+                    eq = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i = advance_char(source, i);
+    }
+    let eq = eq?;
+
+    // Initializer ends at the top-level `;` of the item.
+    let expr_start = eq + 1;
+    let mut j = expr_start;
+    let mut depth = 0usize;
+    while j < bytes.len() {
+        if let Some(next) = skip_noncode_at(source, j) {
+            j = next;
+            continue;
+        }
+        match bytes[j] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b';' if depth == 0 => {
+                let start = skip_trivia_until(source, expr_start, j);
+                return (start < j).then_some((name, expr_start, j));
+            }
+            _ => {}
+        }
+        j = advance_char(source, j);
+    }
+    None
+}
+
+/// Collect `use` imports from one source file, with their block scope.
+///
+/// Named imports (`use a::b::NAME;`, `use a::b::{NAME, OTHER as X};`) are
+/// recorded; glob imports are not modeled. Macro token trees are skipped like
+/// [`collect_const_bindings`] does, so a template's `use` is never live code.
+fn collect_use_bindings(
+    source: &str,
+    file_idx: usize,
+    by_name: &mut HashMap<String, Vec<UseBinding>>,
+) {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut pending: Vec<(String, UseBinding)> = Vec::new();
+    let mut blocks: Vec<ConstBlock> = Vec::new();
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'{' => {
+                blocks.push(ConstBlock::Scope {
+                    open: i,
+                    members: Vec::new(),
+                });
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                if let Some(ConstBlock::Scope { open, members }) = blocks.pop() {
+                    for member in members {
+                        pending[member].1.scope_start = open;
+                        pending[member].1.scope_end = i;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !is_ident_start(bytes[i]) {
+            i = advance_char(source, i);
+            continue;
+        }
+        let end = scan_ident_end(source, i);
+        let word = &source[i..end];
+        let bang = skip_trivia_until(source, end, bytes.len());
+        if bytes.get(bang) == Some(&b'!') {
+            let mut open = skip_trivia_until(source, bang + 1, bytes.len());
+            if open < bytes.len() && is_ident_start(bytes[open]) {
+                let name_end = scan_ident_end(source, open);
+                open = skip_trivia_until(source, name_end, bytes.len());
+            }
+            if let Some(&delimiter) = bytes.get(open) {
+                if delimiter == b'{' && TRANSPARENT_ITEM_MACROS.contains(&word) {
+                    blocks.push(ConstBlock::Transparent);
+                    i = open + 1;
+                    continue;
+                }
+                let close_byte = match delimiter {
+                    b'{' => Some(b'}'),
+                    b'(' => Some(b')'),
+                    b'[' => Some(b']'),
+                    _ => None,
+                };
+                if let Some(close_byte) = close_byte
+                    && let Some(close) = find_matching_delim(source, open, delimiter, close_byte)
+                {
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        if word == "use"
+            && let Some((bindings, after)) = parse_use_item(source, end)
+        {
+            for (name, segments) in bindings {
+                let member = pending.len();
+                pending.push((
+                    name,
+                    UseBinding {
+                        file_idx,
+                        use_offset: i,
+                        scope_start: 0,
+                        scope_end: source.len(),
+                        segments,
+                    },
+                ));
+                if let Some(ConstBlock::Scope { members, .. }) = blocks
+                    .iter_mut()
+                    .rev()
+                    .find(|block| matches!(block, ConstBlock::Scope { .. }))
+                {
+                    members.push(member);
+                }
+            }
+            i = after;
+            continue;
+        }
+        i = end;
+    }
+    // Unbalanced source: keep the bindings inside the unclosed block scoped.
+    for block in blocks {
+        if let ConstBlock::Scope { open, members } = block {
+            for member in members {
+                pending[member].1.scope_start = open;
+                pending[member].1.scope_end = source.len();
+            }
+        }
+    }
+    for (name, binding) in pending {
+        by_name.entry(name).or_default().push(binding);
+    }
+}
+
+/// Collect inline `mod NAME { ... }` bodies from one source file.
+///
+/// Out-of-line `mod NAME;` declarations are not recorded (their modules are
+/// other files). Each module records the block it is declared in, because an
+/// item is in scope for its whole block (so a fn-local `mod a` shadows a
+/// file `mod a;` at every offset of the fn, including before the `mod`).
+/// Macro token trees are skipped like [`collect_const_bindings`] does, except
+/// transparent item macros (`cfg_if!`), whose bodies are live code.
+fn collect_inline_mods(source: &str) -> Vec<InlineMod> {
+    let bytes = source.as_bytes();
+    let mut mods = Vec::new();
+    // Open braces of the enclosing blocks; `None` is a transparent item-macro
+    // body, which is not a scope.
+    let mut blocks: Vec<Option<usize>> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'{' => {
+                blocks.push(Some(i));
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                blocks.pop();
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !is_ident_start(bytes[i]) {
+            i = advance_char(source, i);
+            continue;
+        }
+        let end = scan_ident_end(source, i);
+        let word = &source[i..end];
+        let bang = skip_trivia_until(source, end, bytes.len());
+        if bytes.get(bang) == Some(&b'!') {
+            let mut open = skip_trivia_until(source, bang + 1, bytes.len());
+            if open < bytes.len() && is_ident_start(bytes[open]) {
+                let name_end = scan_ident_end(source, open);
+                open = skip_trivia_until(source, name_end, bytes.len());
+            }
+            if let Some(&delimiter) = bytes.get(open) {
+                if delimiter == b'{' && TRANSPARENT_ITEM_MACROS.contains(&word) {
+                    blocks.push(None);
+                    i = open + 1;
+                    continue;
+                }
+                let close_byte = match delimiter {
+                    b'{' => Some(b'}'),
+                    b'(' => Some(b')'),
+                    b'[' => Some(b']'),
+                    _ => None,
+                };
+                if let Some(close_byte) = close_byte
+                    && let Some(close) = find_matching_delim(source, open, delimiter, close_byte)
+                {
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        if word == "mod" {
+            let name_start = skip_trivia_until(source, end, bytes.len());
+            if name_start < bytes.len() && is_ident_start(bytes[name_start]) {
+                let (name_end, name) = scan_logical_ident(source, name_start);
+                let open = skip_trivia_until(source, name_end, bytes.len());
+                if bytes.get(open) == Some(&b'{')
+                    && let Some(close) = find_matching_delim(source, open, b'{', b'}')
+                {
+                    let scope_start = blocks.iter().rev().flatten().next().copied().unwrap_or(0);
+                    let scope_end = if scope_start == 0 {
+                        source.len()
+                    } else {
+                        find_matching_delim(source, scope_start, b'{', b'}').unwrap_or(source.len())
+                    };
+                    mods.push(InlineMod {
+                        name,
+                        open,
+                        close,
+                        scope_start,
+                        scope_end,
+                    });
+                    // Keep scanning inside for nested inline modules; the body
+                    // is a block of its own.
+                    blocks.push(Some(open));
+                    i = open + 1;
+                    continue;
+                }
+                i = name_end;
+                continue;
+            }
+        }
+        i = end;
+    }
+    mods
+}
+
+/// One name imported by a `use` tree: the local name and the imported path.
+type UseImport = (String, Vec<String>);
+
+/// Parse a `use` item after its keyword: the names it binds and the offset
+/// after the terminating `;`.
+fn parse_use_item(source: &str, keyword_end: usize) -> Option<(Vec<UseImport>, usize)> {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut i = keyword_end;
+    let mut end = None;
+    while i < bytes.len() {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => {
+                end = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i = advance_char(source, i);
+    }
+    let end = end?;
+    let mut bindings = Vec::new();
+    parse_use_tree(source, keyword_end, end, &mut Vec::new(), &mut bindings);
+    Some((bindings, end + 1))
+}
+
+/// Flatten one `use` tree in `[start, end)` into `(local name, segments)`.
+///
+/// Handles nested groups (`a::{b, c::{d, e as f}}`), aliases, `self` inside a
+/// group and leading `::`. Glob imports are dropped (not modeled).
+fn parse_use_tree(
+    source: &str,
+    start: usize,
+    end: usize,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<UseImport>,
+) {
+    let bytes = source.as_bytes();
+    let mut pos = skip_trivia_until(source, start, end);
+    if pos + 1 < end && bytes[pos] == b':' && bytes[pos + 1] == b':' {
+        pos = skip_trivia_until(source, pos + 2, end);
+    }
+    loop {
+        if pos >= end {
+            return;
+        }
+        if bytes[pos] == b'{' {
+            let Some(close) = find_matching_delim(source, pos, b'{', b'}') else {
+                return;
+            };
+            // Each item of a group resolves from the prefix that led to the
+            // group: a sibling's own path segments must not leak into it.
+            let group_len = prefix.len();
+            for (item_start, item_end) in split_top_level_ranges(source, pos + 1, close, b',') {
+                let item_start = skip_trivia_until(source, item_start, item_end);
+                let item_end = trim_trivia_end(source, item_start, item_end);
+                if item_start < item_end {
+                    prefix.truncate(group_len);
+                    parse_use_tree(source, item_start, item_end, prefix, out);
+                }
+            }
+            prefix.truncate(group_len);
+            return;
+        }
+        if bytes[pos] == b'*' {
+            // Glob import: not modeled.
+            return;
+        }
+        let (segment_end, raw_segment) = scan_logical_ident(source, pos);
+        if raw_segment.is_empty() {
+            return;
+        }
+        // `use a::{self, ...}` imports `a` itself.
+        let self_in_group = raw_segment == "self" && !prefix.is_empty();
+        let segment = if self_in_group {
+            prefix.last().cloned().unwrap_or_default()
+        } else {
+            raw_segment
+        };
+        pos = skip_trivia_until(source, segment_end, end);
+        if pos + 1 < end && bytes[pos] == b':' && bytes[pos + 1] == b':' {
+            prefix.push(segment);
+            pos = skip_trivia_until(source, pos + 2, end);
+            continue;
+        }
+        // Optional `as alias`.
+        let mut local = segment.clone();
+        if pos < end && is_ident_start(bytes[pos]) {
+            let (as_end, word) = scan_logical_ident(source, pos);
+            if word == "as" {
+                let alias_pos = skip_trivia_until(source, as_end, end);
+                let (_, alias) = scan_logical_ident(source, alias_pos);
+                if alias.is_empty() {
+                    return;
+                }
+                local = alias;
+            }
+        }
+        let mut segments = prefix.clone();
+        if !self_in_group {
+            segments.push(segment);
+        }
+        out.push((local, segments));
+        return;
+    }
+}
+
+/// Fold one Rust string expression: literals, constant identifiers, enclosing
+/// parentheses, and `concat!(...)`.
+///
+/// `allow_consts` is false inside `concat!(...)`: Rust's `concat!` only
+/// accepts literals, so a constant operand there is not folded.
+#[allow(clippy::too_many_arguments)] // source span plus folding context and cycle guard
+fn eval_const_expr(
+    files: &[FileData],
+    consts: &ConstIndex,
+    file_idx: usize,
+    start: usize,
+    end: usize,
+    depth: usize,
+    allow_consts: bool,
+    visiting: &mut HashSet<(usize, usize)>,
+) -> Option<String> {
+    if depth > MAX_CONST_DEPTH {
+        return None;
+    }
+    let source = &files[file_idx].source;
+    let mut start = skip_trivia_until(source, start, end);
+    let mut end = trim_trivia_end(source, start, end);
+    if start >= end {
+        return None;
+    }
+    // Strip balanced enclosing parentheses.
+    while source.as_bytes()[start] == b'(' {
+        let close = find_matching_delim(source, start, b'(', b')')?;
+        if skip_trivia_until(source, close + 1, end) != end {
+            break;
+        }
+        start = skip_trivia_until(source, start + 1, close);
+        end = trim_trivia_end(source, start, close);
+        if start >= end {
+            return None;
+        }
+    }
+    if let Some((value, after)) = parse_string_literal_at(source, start, end)
+        && skip_trivia_until(source, after, end) == end
+    {
+        return Some(value);
+    }
+    let (segments, after) = parse_const_path(source, start, end)?;
+    let after = skip_trivia_until(source, after, end);
+    if after == end {
+        if !allow_consts {
+            return None;
+        }
+        return consts.resolve_path(files, file_idx, start, &segments, depth, visiting);
+    }
+    // `concat!(...)` of foldable arguments.
+    if segments.len() == 1 && segments[0] == "concat" && source.as_bytes().get(after) == Some(&b'!')
+    {
+        let open = skip_trivia_until(source, after + 1, end);
+        if source.as_bytes().get(open) == Some(&b'(') {
+            let close = find_matching_delim(source, open, b'(', b')')?;
+            if skip_trivia_until(source, close + 1, end) != end {
+                return None;
+            }
+            let mut value = String::new();
+            for (part_start, part_end) in split_top_level_ranges(source, open + 1, close, b',') {
+                if skip_trivia_until(source, part_start, part_end) >= part_end {
+                    continue;
+                }
+                value.push_str(&eval_const_expr(
+                    files,
+                    consts,
+                    file_idx,
+                    part_start,
+                    part_end,
+                    depth + 1,
+                    false,
+                    visiting,
+                )?);
+            }
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Parse a Rust path (`MCP_PATH`, `super::auth::MCP_PATH`, `crate::x::Y`)
+/// and return its segments plus the offset after the path.
+fn parse_const_path(source: &str, start: usize, end: usize) -> Option<(Vec<String>, usize)> {
+    let bytes = source.as_bytes();
+    let mut pos = skip_trivia_until(source, start, end);
+    if bytes.get(pos) == Some(&b':') && bytes.get(pos + 1) == Some(&b':') {
+        pos += 2;
+    }
+    let mut segments = Vec::new();
+    loop {
+        pos = skip_trivia_until(source, pos, end);
+        if pos >= end || !is_ident_start(bytes[pos]) {
+            return None;
+        }
+        let (ident_end, ident) = scan_logical_ident(source, pos);
+        segments.push(ident);
+        pos = skip_trivia_until(source, ident_end.min(end), end);
+        if pos + 1 < end && bytes[pos] == b':' && bytes[pos + 1] == b':' {
+            pos += 2;
+            continue;
+        }
+        return Some((segments, pos));
+    }
+}
+
+fn trim_trivia_end(source: &str, start: usize, end: usize) -> usize {
+    let bytes = source.as_bytes();
+    let mut end = end;
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    end
+}
+
+/// Split `[start, end)` on a top-level separator byte, skipping strings and
+/// comments.
+fn split_top_level_ranges(
+    source: &str,
+    start: usize,
+    end: usize,
+    separator: u8,
+) -> Vec<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut ranges = Vec::new();
+    let mut depth = 0usize;
+    let mut item = start;
+    let mut i = start;
+    while i < end {
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next.min(end);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            byte if byte == separator && depth == 0 => {
+                ranges.push((item, i));
+                item = i + 1;
+            }
+            _ => {}
+        }
+        i = advance_char(source, i);
+    }
+    ranges.push((item, end));
+    ranges
+}
+
+/// First comma at top level in `[start, end)`, delimiting the path argument of
+/// `.route(path, method_router)` / `.route_service(path, service)`.
+fn find_top_level_comma(source: &str, start: usize, end: usize) -> Option<usize> {
+    split_top_level_ranges(source, start, end, b',')
+        .first()
+        .and_then(|&(_, item_end)| (item_end < end).then_some(item_end))
+}
+
+/// Resolve a path expression to a static string (literal or folded constant).
+fn resolve_path_expr(
+    files: &[FileData],
+    consts: &ConstIndex,
+    file_idx: usize,
+    start: usize,
+    end: usize,
+) -> Option<String> {
+    let mut visiting = HashSet::new();
+    eval_const_expr(files, consts, file_idx, start, end, 0, true, &mut visiting)
+}
+
+fn scan_route_calls(files: &[FileData], consts: &ConstIndex, file_idx: usize) -> RouteScan {
+    let file = &files[file_idx];
+    let source = file.source.as_str();
+    let lines = &file.lines;
+    let rel = file.rel.as_str();
     let method_router_vars = scan_method_router_vars(source);
     let bytes = source.as_bytes();
     let mut scan = RouteScan::new();
@@ -1318,9 +2632,9 @@ fn scan_route_calls(source: &str, lines: &LineMap, rel: &str) -> RouteScan {
                     match ident {
                         "route" => {
                             let parsed = parse_route_call(
-                                source,
-                                lines,
-                                rel,
+                                files,
+                                consts,
+                                file_idx,
                                 i,
                                 after,
                                 close,
@@ -1332,12 +2646,22 @@ fn scan_route_calls(source: &str, lines: &LineMap, rel: &str) -> RouteScan {
                             continue;
                         }
                         "route_service" => {
-                            if let Some(path) = parse_call_path(source, after, close) {
-                                scan.exclusions.push(AdapterExclusion::new(
+                            let start = skip_trivia_until(source, after + 1, close);
+                            let end = find_top_level_comma(source, start, close).unwrap_or(close);
+                            match classify_path_expr(files, consts, file_idx, start, end) {
+                                StaticPath::Valid(path) => scan.exclusions.push(
+                                    AdapterExclusion::new(Method::Get, path, REASON_ROUTE_SERVICE),
+                                ),
+                                StaticPath::Invalid => scan.exclusions.push(AdapterExclusion::new(
                                     Method::Get,
-                                    path,
-                                    REASON_ROUTE_SERVICE,
-                                ));
+                                    INVALID_PATH,
+                                    REASON_INVALID_URL,
+                                )),
+                                StaticPath::Dynamic => scan.exclusions.push(AdapterExclusion::new(
+                                    Method::Get,
+                                    DYNAMIC_PATH,
+                                    REASON_DYNAMIC_URL,
+                                )),
                             }
                             i = close + 1;
                             continue;
@@ -1381,37 +2705,79 @@ fn scan_route_calls(source: &str, lines: &LineMap, rel: &str) -> RouteScan {
     scan
 }
 
-fn parse_call_path(source: &str, open: usize, close: usize) -> Option<String> {
-    let pos = skip_trivia_until(source, open + 1, close);
-    let (path, _) = parse_string_literal_at(source, pos, close)?;
-    is_valid_route_path(&path).then_some(path)
+/// How a route path expression resolved statically.
+enum StaticPath {
+    /// Folded to a valid route path.
+    Valid(String),
+    /// Folded to a string that is not a valid route path.
+    Invalid,
+    /// Could not be folded (runtime value).
+    Dynamic,
+}
+
+/// Classify a path argument: valid literal/constant, statically invalid, or
+/// not statically known.
+fn classify_path_expr(
+    files: &[FileData],
+    consts: &ConstIndex,
+    file_idx: usize,
+    start: usize,
+    end: usize,
+) -> StaticPath {
+    match resolve_path_expr(files, consts, file_idx, start, end) {
+        Some(path) if is_valid_route_path(&path) => StaticPath::Valid(path),
+        Some(_) => StaticPath::Invalid,
+        None => StaticPath::Dynamic,
+    }
 }
 
 fn parse_route_call(
-    source: &str,
-    lines: &LineMap,
-    rel: &str,
+    files: &[FileData],
+    consts: &ConstIndex,
+    file_idx: usize,
     dot_start: usize,
     open: usize,
     close: usize,
     method_router_vars: &HashMap<String, Vec<Method>>,
 ) -> RouteScan {
+    let file = &files[file_idx];
+    let source = file.source.as_str();
+    let lines = &file.lines;
+    let rel = file.rel.as_str();
     let mut result = RouteScan::new();
     let args_end = close;
-    let mut pos = skip_trivia_until(source, open + 1, args_end);
-    let path_pos = pos;
-    let Some((path, after_literal)) = parse_string_literal_at(source, pos, args_end) else {
+    let path_pos = skip_trivia_until(source, open + 1, args_end);
+    let Some(comma) = find_top_level_comma(source, path_pos, args_end) else {
         return result;
     };
-    if !is_valid_route_path(&path) {
-        return result;
-    }
-    pos = skip_trivia_until(source, after_literal, args_end);
-    if pos >= args_end || source.as_bytes()[pos] != b',' {
-        return result;
-    }
-    let methods_start = pos + 1;
+    let path_end = comma;
+    let methods_start = comma + 1;
     let method_calls = parse_method_calls(source, methods_start, args_end);
+
+    let path = match classify_path_expr(files, consts, file_idx, path_pos, path_end) {
+        StaticPath::Valid(path) => path,
+        resolved => {
+            // A path expression that cannot be folded (or is not a route
+            // path) is reported instead of being silently dropped.
+            let (path, reason) = match resolved {
+                StaticPath::Invalid => (INVALID_PATH, REASON_INVALID_URL),
+                _ => (DYNAMIC_PATH, REASON_DYNAMIC_URL),
+            };
+            if method_calls.is_empty() {
+                result
+                    .exclusions
+                    .push(AdapterExclusion::new(Method::Get, path, reason));
+            } else {
+                for call in method_calls {
+                    result
+                        .exclusions
+                        .push(AdapterExclusion::new(call.method, path, reason));
+                }
+            }
+            return result;
+        }
+    };
+
     if method_calls.is_empty() {
         let expr_start = skip_trivia_until(source, methods_start, args_end);
         if expr_start >= args_end {
@@ -1450,11 +2816,13 @@ fn parse_route_call(
         }
         return result;
     }
-    // A hashed raw-string path (`r#"..."#`) is truncated by the fail-closed
-    // comment stripper used by the anchor gate, so it can never anchor.
-    let hashed_raw_path = hashed_raw_string_prefix(&source[path_pos..]);
+    // A spelling the anchor gate's fail-closed comment stripper cuts at `#`
+    // (a hashed raw string `r#"..."#` or a raw identifier `r#type`),
+    // anywhere in the path expression including inside `concat!` or
+    // parentheses, can never anchor.
+    let unanchorable_path = path_expr_unanchorable(source, path_pos, path_end);
     for call in method_calls {
-        if hashed_raw_path {
+        if unanchorable_path {
             result.exclusions.push(AdapterExclusion::new(
                 call.method,
                 path.clone(),
@@ -1462,16 +2830,26 @@ fn parse_route_call(
             ));
             continue;
         }
-        let Some(operation_citation) =
-            select_operation_citation(lines, rel, dot_start, close, path_pos, &call, &path)
-        else {
-            result.exclusions.push(AdapterExclusion::new(
-                call.method,
-                path.clone(),
-                REASON_OPERATION_SPAN_CAP,
-            ));
-            continue;
-        };
+        let operation_citation =
+            match select_operation_citation(lines, rel, dot_start, close, path_pos, &call, &path) {
+                OperationCitation::Selected(citation) => citation,
+                OperationCitation::AnchorUnavailable => {
+                    result.exclusions.push(AdapterExclusion::new(
+                        call.method,
+                        path.clone(),
+                        REASON_OPERATION_ANCHOR_UNAVAILABLE,
+                    ));
+                    continue;
+                }
+                OperationCitation::SpanCap => {
+                    result.exclusions.push(AdapterExclusion::new(
+                        call.method,
+                        path.clone(),
+                        REASON_OPERATION_SPAN_CAP,
+                    ));
+                    continue;
+                }
+            };
         result.routes.push(RouteCall {
             method: call.method,
             path: path.clone(),
@@ -1483,6 +2861,18 @@ fn parse_route_call(
     result
 }
 
+/// Outcome of picking the operation citation for one method call.
+enum OperationCitation {
+    /// The citation spans the declaration (and passes the anchor gate).
+    Selected(Citation),
+    /// The only citation the span cap allows cannot pass the anchor gate, so
+    /// the route must be reported as an exclusion instead of being emitted
+    /// doomed.
+    AnchorUnavailable,
+    /// No candidate span was short enough.
+    SpanCap,
+}
+
 fn select_operation_citation(
     lines: &LineMap,
     rel: &str,
@@ -1491,11 +2881,15 @@ fn select_operation_citation(
     path_pos: usize,
     call: &MethodCall,
     path: &str,
-) -> Option<Citation> {
+) -> OperationCitation {
     let dot_line = lines.line_index(dot_start);
     let close_line = lines.line_index(close);
     if close_line.saturating_sub(dot_line) <= MAX_SPAN_LINE_DIFF as usize {
-        return Some(lines.citation(rel, dot_line, close_line));
+        let citation = lines.citation(rel, dot_line, close_line);
+        if citation_anchors(&citation, call.method, path) {
+            return OperationCitation::Selected(citation);
+        }
+        return OperationCitation::AnchorUnavailable;
     }
     let path_line = lines.line_index(path_pos);
     let method_start_line = lines.line_index(call.start);
@@ -1511,11 +2905,11 @@ fn select_operation_citation(
         if end >= start && end - start <= MAX_SPAN_LINE_DIFF as usize {
             let citation = lines.citation(rel, start, end);
             if citation_anchors(&citation, call.method, path) {
-                return Some(citation);
+                return OperationCitation::Selected(citation);
             }
         }
     }
-    None
+    OperationCitation::SpanCap
 }
 
 /// Whether `text` starts with a raw-string prefix carrying `#` delimiters
@@ -1537,6 +2931,32 @@ fn hashed_raw_string_prefix(text: &str) -> bool {
         i += 1;
     }
     hashes > 0 && bytes.get(i) == Some(&b'"')
+}
+
+/// Whether `[start, end)` contains a hashed raw string (`r#"..."#`) or a raw
+/// identifier (`r#type`) anywhere, not only as the first token: the anchor
+/// gate's comment stripper cuts at `#`, so such a path can never anchor even
+/// when nested in `concat!` or parentheses.
+fn path_expr_unanchorable(source: &str, start: usize, end: usize) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = start;
+    while i < end {
+        if hashed_raw_string_prefix(&source[i..]) {
+            return true;
+        }
+        if let Some(next) = skip_noncode_at(source, i) {
+            i = next.min(end);
+            continue;
+        }
+        if bytes[i] == b'r'
+            && bytes.get(i + 1) == Some(&b'#')
+            && bytes.get(i + 2).is_some_and(|byte| is_ident_start(*byte))
+        {
+            return true;
+        }
+        i = advance_char(source, i);
+    }
+    false
 }
 
 fn citation_anchors(citation: &Citation, method: Method, path: &str) -> bool {
@@ -6264,15 +7684,25 @@ async fn routing_handler() {}
         let raw_exclusion = find_exclusion(&discovery, Method::Get, "/api/raw");
         assert_eq!(raw_exclusion.reason, REASON_OPERATION_ANCHOR_UNAVAILABLE);
 
+        // The complex handler argument contains a hashed raw string
+        // (`raw(r#"..."#)`), which the fail-closed stripper cuts at `#`: the
+        // route declaration can never be balanced for the anchor, so both
+        // operations are reported instead of being emitted doomed.
+        for method in [Method::Get, Method::Post] {
+            let complex_exclusion = find_exclusion(&discovery, method, "/api/complex");
+            assert_eq!(
+                complex_exclusion.reason,
+                REASON_OPERATION_ANCHOR_UNAVAILABLE
+            );
+        }
+
         let pairs = route_pairs(&discovery);
         let expected = vec![
             (Method::Get, "/api/chain".to_owned()),
             (Method::Get, "/api/comment".to_owned()),
-            (Method::Get, "/api/complex".to_owned()),
             (Method::Get, "/api/not-route".to_owned()),
             (Method::Get, "/api/runs".to_owned()),
             (Method::Post, "/api/chain".to_owned()),
-            (Method::Post, "/api/complex".to_owned()),
             (Method::Post, "/api/runs".to_owned()),
             (Method::Patch, "/api/chain".to_owned()),
             (Method::Delete, "/api/operator/presets/{name}".to_owned()),
@@ -6346,13 +7776,6 @@ async fn routing_handler() {}
                 .handler_citation
                 .snippet
                 .contains("async fn routing_handler()")
-        );
-
-        // Unknown/complex handler expression falls back to the route citation.
-        let complex_post = find_route(&discovery, Method::Post, "/api/complex");
-        assert_eq!(
-            complex_post.handler_citation,
-            complex_post.operation_citation
         );
     }
 
@@ -6593,6 +8016,377 @@ async fn post_item() {}
         assert_eq!(fallback.handler_citation, fallback.operation_citation);
         assert_citation_matches(&repo, &fallback.operation_citation);
         assert_operation_citation_passes_gate(&repo, fallback);
+    }
+
+    #[test]
+    fn const_path_operation_citation_passes_gate() {
+        let source = r#"const MCP_PATH: &str = "/mcp";
+fn router() -> Router {
+    Router::new().route(MCP_PATH, get(handle))
+}
+async fn handle() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(
+            route_pairs(&discovery),
+            vec![(Method::Get, "/mcp".to_owned())]
+        );
+        let route = discovery
+            .routes
+            .iter()
+            .find(|route| route.path == "/mcp")
+            .expect("const route");
+        // Before the anchor learned constant operands this was deterministically
+        // dropped at submission (`AnchorMismatch`), so the task never completed.
+        assert_operation_citation_passes_gate(&repo, route);
+    }
+
+    #[test]
+    fn const_paths_fold_across_files() {
+        let auth = "pub const MCP_PATH: &str = \"/mcp\";\n";
+        let http = r#"use super::auth::MCP_PATH;
+pub const ROUTE: &str = "/students/{student}/mcp";
+fn router() -> Router {
+    Router::new()
+        .route(ROUTE, get(handle))
+        .route(MCP_PATH, get(handle_public))
+}
+async fn handle() {}
+async fn handle_public() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/mcp/auth.rs", auth), ("src/mcp/http.rs", http)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(
+            route_pairs(&discovery),
+            vec![
+                (Method::Get, "/mcp".to_owned()),
+                (Method::Get, "/students/{student}/mcp".to_owned()),
+            ]
+        );
+        for route in &discovery.routes {
+            assert_citation_matches(&repo, &route.operation_citation);
+        }
+    }
+
+    #[test]
+    fn unfoldable_path_expression_is_reported_as_dynamic_url() {
+        let source = r#"fn build(path: &str) -> Router {
+    Router::new().route(path, get(handle))
+}
+async fn handle() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty());
+        let exclusion = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(exclusion.reason, REASON_DYNAMIC_URL);
+    }
+
+    #[test]
+    fn ambiguous_const_path_values_fail_closed_as_dynamic() {
+        let main = r#"use crate::a::PATH;
+fn build() -> Router {
+    Router::new().route(PATH, get(handle))
+}
+async fn handle() {}
+"#;
+        // Two cfg alternatives declare the same name with different values:
+        // the import cannot resolve to one value, so it fails closed.
+        let (_dir, repo) = write_repo(&[
+            ("src/main.rs", main),
+            (
+                "src/a.rs",
+                "#[cfg(feature = \"x\")]\npub const PATH: &str = \"/a\";\n#[cfg(not(feature = \"x\"))]\npub const PATH: &str = \"/b\";\n",
+            ),
+        ]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty());
+        let exclusion = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(exclusion.reason, REASON_DYNAMIC_URL);
+    }
+
+    #[test]
+    fn const_path_expressions_fold_concat_and_static_bindings() {
+        let source = r#"const RUNS: &str = concat!("/api", "/runs");
+static HEALTH: &str = "/health";
+fn build() -> Router {
+    Router::new()
+        .route(RUNS, get(runs))
+        .route(HEALTH, get(health))
+}
+async fn runs() {}
+async fn health() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(
+            route_pairs(&discovery),
+            vec![
+                (Method::Get, "/api/runs".to_owned()),
+                (Method::Get, "/health".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parenthesized_const_with_trailing_comment_folds() {
+        let source = r#"const PATH: &str = "/x";
+fn build() -> Router {
+    Router::new().route((PATH) /* trailing */, get(handle))
+}
+async fn handle() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(
+            route_pairs(&discovery),
+            vec![(Method::Get, "/x".to_owned())]
+        );
+    }
+
+    #[test]
+    fn any_method_registration_on_const_path_is_reported_not_expanded() {
+        let source = r#"pub const MCP_PATH: &str = "/mcp";
+fn router() -> Router {
+    Router::new().route(MCP_PATH, any(handle))
+}
+async fn handle() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty());
+        // `any(...)` has no concrete method and no `Method::Any` exists in the
+        // contract: it stays one GET exclusion, at the folded path.
+        let exclusion = find_exclusion(&discovery, Method::Get, "/mcp");
+        assert_eq!(exclusion.reason, REASON_UNRESOLVED_METHOD_ROUTER);
+    }
+
+    #[test]
+    fn const_path_keeps_method_router_variable_exclusions() {
+        let source = r#"const ITEM: &str = "/items/{id}";
+fn build() -> Router {
+    let method_router = get(get_item).post(post_item);
+    Router::new().route(ITEM, method_router)
+}
+async fn get_item() {}
+async fn post_item() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        let get = find_exclusion(&discovery, Method::Get, "/items/{id}");
+        assert_eq!(get.reason, REASON_METHOD_ROUTER_VARIABLE);
+        let post = find_exclusion(&discovery, Method::Post, "/items/{id}");
+        assert_eq!(post.reason, REASON_METHOD_ROUTER_VARIABLE);
+    }
+
+    #[test]
+    fn const_path_templates_and_route_services_keep_their_exclusions() {
+        let source = r#"const FILES: &str = "/files/{*rest}";
+const OPERATOR: &str = "/operator";
+fn build() -> Router {
+    Router::new()
+        .route(FILES, get(files))
+        .route_service(OPERATOR, ServeFile::new("operator.html"))
+}
+async fn files() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        let files = find_exclusion(&discovery, Method::Get, "/files/{*rest}");
+        assert_eq!(files.reason, REASON_UNSUPPORTED_PATH_TEMPLATE);
+        let operator = find_exclusion(&discovery, Method::Get, "/operator");
+        assert_eq!(operator.reason, REASON_ROUTE_SERVICE);
+    }
+
+    #[test]
+    fn const_path_cycles_fail_closed_as_dynamic() {
+        let source = r#"const A: &str = B;
+const B: &str = A;
+fn build() -> Router {
+    Router::new().route(A, get(handle))
+}
+async fn handle() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty());
+        let exclusion = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(exclusion.reason, REASON_DYNAMIC_URL);
+    }
+
+    #[test]
+    fn same_file_const_shadows_a_tree_wide_binding() {
+        let main = r#"const PATH: &str = "/main";
+fn build() -> Router {
+    Router::new().route(PATH, get(handle))
+}
+async fn handle() {}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/main.rs", main),
+            ("src/other.rs", "pub const PATH: &str = \"/other\";\n"),
+        ]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(
+            route_pairs(&discovery),
+            vec![(Method::Get, "/main".to_owned())]
+        );
+        assert!(
+            discovery
+                .exclusions
+                .iter()
+                .all(|exclusion| exclusion.path != "/other")
+        );
+    }
+
+    #[test]
+    fn const_in_macro_rules_template_is_not_folded() {
+        let source = r#"macro_rules! routes {
+    () => {
+        const PATH: &str = "/from-macro";
+    };
+}
+fn build() -> Router {
+    Router::new().route(PATH, get(handle))
+}
+async fn handle() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty());
+        // The template never runs, so PATH has no value: the registration is
+        // dynamic, not `/from-macro`.
+        let exclusion = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(exclusion.reason, REASON_DYNAMIC_URL);
+    }
+
+    #[test]
+    fn qualified_const_path_ignores_same_file_shadow() {
+        let main = r#"const PATH: &str = "/main";
+fn build() -> Router {
+    Router::new().route(crate::api::PATH, get(handle))
+}
+async fn handle() {}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/main.rs", main),
+            ("src/api.rs", "pub const PATH: &str = \"/api\";\n"),
+        ]);
+        let discovery = discover(&repo, &[]);
+        // `crate::api::PATH` names src/api.rs, not the same-file `/main`.
+        assert_eq!(
+            route_pairs(&discovery),
+            vec![(Method::Get, "/api".to_owned())]
+        );
+    }
+
+    #[test]
+    fn qualified_const_paths_map_crate_and_super_modules() {
+        let http = r#"fn build() -> Router {
+    Router::new()
+        .route(super::auth::MCP_PATH, get(handle))
+        .route(crate::api::ROOT, get(root))
+}
+async fn handle() {}
+async fn root() {}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/mcp/http.rs", http),
+            ("src/mcp/auth.rs", "pub const MCP_PATH: &str = \"/mcp\";\n"),
+            ("src/api/mod.rs", "pub const ROOT: &str = \"/api\";\n"),
+        ]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(
+            route_pairs(&discovery),
+            vec![
+                (Method::Get, "/api".to_owned()),
+                (Method::Get, "/mcp".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_const_candidate_fails_the_whole_lookup() {
+        let main = r#"fn build() -> Router {
+    Router::new().route(PATH, get(handle))
+}
+async fn handle() {}
+"#;
+        let (_dir, repo) = write_repo(&[
+            ("src/main.rs", main),
+            (
+                "src/a.rs",
+                "pub const PATH: &str = CYCLE;\npub const CYCLE: &str = PATH;\n",
+            ),
+            ("src/b.rs", "pub const PATH: &str = \"/b\";\n"),
+        ]);
+        let discovery = discover(&repo, &[]);
+        // The cyclic candidate is not skipped in favour of `/b`.
+        assert!(discovery.routes.is_empty());
+        let exclusion = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(exclusion.reason, REASON_DYNAMIC_URL);
+    }
+
+    #[test]
+    fn unfoldable_route_service_is_reported_as_dynamic_url() {
+        let source = r#"fn build(path: &str) -> Router {
+    Router::new().route_service(path, ServeFile::new("x"))
+}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty());
+        let exclusion = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(exclusion.reason, REASON_DYNAMIC_URL);
+    }
+
+    #[test]
+    fn invalid_literal_path_is_invalid_url_not_dynamic() {
+        let source = r#"fn build() -> Router {
+    Router::new().route("no-leading-slash", get(handle))
+}
+async fn handle() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        assert!(discovery.routes.is_empty());
+        let exclusion = find_exclusion(&discovery, Method::Get, INVALID_PATH);
+        assert_eq!(exclusion.reason, REASON_INVALID_URL);
+    }
+
+    #[test]
+    fn static_mut_is_not_folded_to_its_initializer() {
+        let source = r#"static mut HEALTH: &str = "/health";
+fn build() -> Router {
+    Router::new().route(HEALTH, get(handle))
+}
+async fn handle() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        // A `static mut` can be reassigned before the route is registered.
+        assert!(discovery.routes.is_empty());
+        let exclusion = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(exclusion.reason, REASON_DYNAMIC_URL);
+    }
+
+    #[test]
+    fn concat_rejects_constant_identifiers() {
+        let source = r#"const BASE: &str = "/api";
+const RUNS: &str = concat!(BASE, "/runs");
+fn build() -> Router {
+    Router::new().route(RUNS, get(handle))
+}
+async fn handle() {}
+"#;
+        let (_dir, repo) = write_repo(&[("src/server.rs", source)]);
+        let discovery = discover(&repo, &[]);
+        // Rust's `concat!` only accepts literals; folding a constant there
+        // would invent a value the compiler itself rejects.
+        assert!(discovery.routes.is_empty());
+        let exclusion = find_exclusion(&discovery, Method::Get, DYNAMIC_PATH);
+        assert_eq!(exclusion.reason, REASON_DYNAMIC_URL);
     }
 
     #[test]
