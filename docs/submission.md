@@ -359,7 +359,7 @@ Workflows in `.github/workflows/`:
 
 ### 5.7 Automated test confirmation
 
-The latest changes touch Rust sources (`src/app.rs`, `src/cli/commands.rs`, `src/io/vimanam.rs`, tests) and docs. `cargo test --locked` was run on 2026-12-18 and passed: 778 library tests, 64 CLI integration tests, 8 MCP stdio tests, 1 real-binary test (skipped pass when `NASCA_TEST_VIMANAM_BIN` is unset), 0 failures; 2 doc-tests ignored. `cargo +1.96 test --locked` and the unpacked-crate `cargo test --locked` also passed.
+The latest changes touch Rust sources (`src/adapters/{go,fastapi}.rs`, `src/io/citation_reader.rs`, `src/io/probe_runner.rs`, `src/policy.rs`, `src/query.rs`) and docs. `cargo test --locked` was run on 2026-12-20 and passed: 1,089 library tests, 64 CLI integration tests, 13 MCP stdio tests, 1 real-binary test (skipped pass when `NASCA_TEST_VIMANAM_BIN` is unset), 0 failures; 2 doc-tests ignored. `cargo +1.96 test --locked` and the unpacked-crate `cargo test --locked` also passed.
 
 ---
 

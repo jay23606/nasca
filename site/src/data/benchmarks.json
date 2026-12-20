@@ -785,7 +785,7 @@
         "version": "0.4.0",
         "commit": "36aeb3a",
         "workingTree": true,
-        "detail": "nasca 0.4.0 (./target/debug/nasca --version), built with cargo build --locked --bin nasca from the current working tree based on commit 36aeb3a (v0.4.0, with uncommitted adapter changes). The run's recorded provenance commit is - (unknown) because the workspace copy is not a git repository."
+        "detail": "nasca 0.4.0 (./target/debug/nasca --version), built with cargo build --locked --bin nasca from the current working tree based on commit 36aeb3a (v0.4.0, with uncommitted adapter changes, later committed as 552a0b5 plus follow-ups). The run's recorded provenance commit is - (unknown) because the workspace copy is not a git repository."
       },
       "vimanam": {
         "version": "2.7.1",
@@ -954,7 +954,7 @@
         "version": "0.4.0",
         "commit": "36aeb3a389019b9e799098db64b65223776fbfc4",
         "workingTree": true,
-        "detail": "nasca 0.4.0 built with cargo build --locked --bin nasca (CARGOBUILDJOBS=2) from the Nasca working tree based on commit 36aeb3a389019b9e799098db64b65223776fbfc4 (./target/debug/nasca). This documentation change is not committed or pushed."
+        "detail": "nasca 0.4.0 built with cargo build --locked --bin nasca (CARGOBUILDJOBS=2) from the Nasca working tree based on commit 36aeb3a389019b9e799098db64b65223776fbfc4 (./target/debug/nasca), later committed as 552a0b5 plus follow-up adapter fixes. This documentation change is not committed or pushed."
       },
       "vimanam": {
         "version": "2.7.1",
@@ -1063,8 +1063,8 @@
           "detail": "POST /v1/chat/completions takes an untyped OpenAI-shaped body by design, so there is no model to $ref and no inline body was invented."
         },
         {
-          "title": "The security hint under-detects requireparent.",
-          "detail": "security.requiresauth was false on all 28 route payloads, yet 11 operations are parent-gated in source. The drafts cite the Depends(requireparent) line (the citation anchor accepts any require identifier), and the gate verified them; the hint itself is the gap."
+          "title": "The recorded run predates the auth-marker fix.",
+          "detail": "Its security.requiresauth was false on all 28 route payloads, yet 11 operations are parent-gated in source. On the current build 11 of 28 report true (measured on a fresh source copy), so the hint now agrees with the source; the drafts cite the Depends(requireparent) line either way."
         },
         {
           "title": "No response descriptions or operation summaries were drafted.",

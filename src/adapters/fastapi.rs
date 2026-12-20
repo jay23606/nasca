@@ -3014,13 +3014,18 @@ fn fstring_expr_end(content: &str, start: usize) -> Option<usize> {
 /// when `API_PREFIX` is bound to exactly one static string.
 fn resolve_route_paths(parsed: &mut [ParsedFile], consts: &ConstIndex) {
     for file in parsed {
+        // A name bound anywhere in the file (parameter, assignment, loop or
+        // with target) may shadow a module constant, so it is never resolved
+        // from the tree-wide index. Over-blocking only makes a path dynamic.
+        let shadowed = shadowed_names(file);
         for decl in &mut file.routes {
-            let locals: Vec<&str> = decl
+            let mut locals: Vec<&str> = decl
                 .handler
                 .params
                 .iter()
                 .map(|param| param.name.as_str())
                 .collect();
+            locals.extend(shadowed.iter().map(String::as_str));
             let resolved = match &decl.route.path {
                 PathArg::Dynamic { line, expr } => {
                     static_string_expr(expr, consts, &locals).map(|value| (value, *line))
@@ -3032,6 +3037,126 @@ fn resolve_route_paths(parsed: &mut [ParsedFile], consts: &ConstIndex) {
             }
         }
     }
+}
+
+/// Identifiers bound as locals anywhere in one file: `def` parameters and the
+/// left-hand side of `=`, `:=`, `+=`-style, `for` and `with`/`except ... as`.
+///
+/// A conservative superset is fine: every extra name only makes a route path
+/// stay dynamic instead of risking a wrong static path.
+fn shadowed_names(file: &ParsedFile) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    // Indents of the enclosing `def` bodies; a binding only shadows a
+    // module constant when it is local to a function.
+    let mut fn_indents: Vec<usize> = Vec::new();
+    for line in &file.masked {
+        let text = line.text.as_str();
+        let indent = line.indent;
+        let def = text.find("def ");
+        if let Some(def) = def
+            && line.statement
+        {
+            while fn_indents.last().is_some_and(|depth| *depth >= indent) {
+                fn_indents.pop();
+            }
+            if let Some(open) = text[def..].find('(').map(|offset| def + offset)
+                && let Some(close) = matching_py_paren(text, open)
+            {
+                for part in text[open + 1..close].split(',') {
+                    let part = part.trim().trim_start_matches(['*', '/']);
+                    if let Some(name) = leading_identifier(part) {
+                        names.insert(name.to_owned());
+                    }
+                }
+            }
+            fn_indents.push(indent);
+            continue;
+        }
+        if line.statement {
+            while fn_indents.last().is_some_and(|depth| *depth >= indent) {
+                fn_indents.pop();
+            }
+        }
+        if !fn_indents.last().is_some_and(|depth| *depth < indent) {
+            continue;
+        }
+        if let Some(for_pos) = text.find("for ")
+            && let Some(in_pos) = text[for_pos..].find(" in ").map(|offset| for_pos + offset)
+        {
+            for part in text[for_pos + 4..in_pos].split(',') {
+                if let Some(name) = leading_identifier(part.trim()) {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+        let bytes = text.as_bytes();
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte != b'=' || bytes.get(index + 1) == Some(&b'=') {
+                continue;
+            }
+            let mut start = index;
+            while start > 0
+                && (is_py_ident_byte(bytes[start - 1])
+                    || matches!(
+                        bytes[start - 1],
+                        b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b' ' | b'\t'
+                    ))
+            {
+                start -= 1;
+            }
+            for part in text[start..index].split(',') {
+                let part = part
+                    .trim()
+                    .trim_end_matches(['+', '-', '*', '/', '%', '&', '|', '^'])
+                    .trim();
+                let part = part.split(':').next().unwrap_or("").trim();
+                if let Some(name) = leading_identifier(part) {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+        if let Some(as_pos) = text.rfind(" as ")
+            && let Some(name) = leading_identifier(text[as_pos + 4..].trim())
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    names
+}
+
+/// First identifier of `text`, if it starts with one.
+fn leading_identifier(text: &str) -> Option<&str> {
+    let end = text
+        .char_indices()
+        .take_while(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
+        .map(|(index, ch)| index + ch.len_utf8())
+        .last()?;
+    let name = &text[..end];
+    name.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
+        .then_some(name)
+}
+
+fn is_py_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Offset of the `)` closing the `(` at `open` on one line, if any.
+fn matching_py_paren(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    for (index, byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Repo-relative Python modules indexed by dotted module path.

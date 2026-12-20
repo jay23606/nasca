@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Go `net/http` + `chi` discovery adapter with a Go anchor language, and a FastAPI discovery adapter with Pydantic schema extraction (both benchmarked on real repositories).
+- `nasca report --html` self-contained evidence explorer, MCP query tools (`find_operation`, `impact`, `unknowns`, `changes`, `evidence`), an agent-cost benchmark, and a contract-generation approaches comparison.
+
+### Changed
+
+- Go route discovery resolves struct-field routers, constant-folded patterns and multi-name shadowing; FastAPI resolves f-string prefixes and factory-returned routers and recognizes auth-guard dependencies. Unresolvable forms fail closed with exclusions instead of silent zero routes.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added
