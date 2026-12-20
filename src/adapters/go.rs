@@ -74,11 +74,15 @@
 //!   discovered but normalized if it appears), `{id...}` wildcards are
 //!   classified by the shared normalizer (issue #99). Expressible forms stay
 //!   as declared; wildcard/optional forms become exclusions.
-//! - **Handler citations:** same-file (then any-file) `func h(...)`,
-//!   `func (s *Server) h(...)` declarations, `http.HandlerFunc(h)` wrappers and
-//!   simple middleware wrappers resolve to a citation of the declaration's
-//!   signature; inline closures and unresolved handlers fall back to the
-//!   operation citation.
+//! - **Handler citations:** receiver- and binding-aware (issue #152): a
+//!   method value (`s.publish`) resolves through the receiver's declared type
+//!   to the matching method, never to a same-named method on another type;
+//!   bare identifiers resolve as locals/parameters, tracing initializers
+//!   through `http.HandlerFunc(h)`/middleware wrappers, call-site arguments,
+//!   and multi-value factory returns. Imported selectors search only their
+//!   package; inline closures fall back to the operation citation while
+//!   their bodies are still analyzed for schema seeds, and unresolved
+//!   handlers fall back with `schema_seed_unknown`.
 //! - **Operation citations:** the smallest deterministic window (at most 16
 //!   lines) around the registration that passes the Go operation anchor
 //!   (method and path in the same registration). Registrations that cannot be
@@ -100,7 +104,12 @@
 //! `type X struct { ... }` declarations become `deterministic_static` schemas:
 //!
 //! - `json:"name,omitempty"` sets the wire name and optionality; `json:"-"`
-//!   skips a field; a missing tag keeps the Go field name.
+//!   skips a field; a missing tag keeps the Go field name. Multi-name field
+//!   lines emit one property per name (a shared explicit tag is last-wins),
+//!   unexported fields are skipped unless a `json` tag names them, and
+//!   nested anonymous struct fields select only their own brace-depth-zero
+//!   tag so inner tags (including `json:"-"`) never leak onto or drop the
+//!   outer field (issue #151).
 //! - Pointer fields are nullable and optional when tagged `omitempty`.
 //! - Slices/arrays map to `array` with `item_type`, maps to `object`,
 //!   `time.Time`/`uuid.UUID` to `string`, `[]byte` to `string`, and named
@@ -636,6 +645,9 @@ struct FuncDecl {
     signature_end: usize,
     body_open: Option<usize>,
     body_close: Option<usize>,
+    /// Generic function or method (`func f[T any](...)` /
+    /// `func (s *S[T]) m(...)`): handler resolution fails closed.
+    generic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -652,6 +664,9 @@ struct BindingEvent {
     depth: usize,
     scope_end: usize,
     init: Option<(usize, usize)>,
+    /// A plain `=`/compound assignment to an existing binding (as opposed to
+    /// a declaration). Writes inherit the target binding's scope.
+    is_write: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -671,6 +686,9 @@ struct ParsedFile {
     structs: Vec<StructDecl>,
     /// Non-struct `type X ...` declarations: aliases and named types.
     type_aliases: BTreeMap<String, String>,
+    /// Names declared as true aliases (`type X = Y`), as opposed to defined
+    /// types (`type X Y`).
+    true_aliases: BTreeSet<String>,
 }
 
 impl ParsedFile {
@@ -698,16 +716,21 @@ fn parse_go_file(rel: String, source: String, file_index: usize) -> ParsedFile {
     let mut bindings = scan_bindings(&lex.masked);
     for func in &funcs {
         for param in func.params.iter().chain(func.receiver_param.iter()) {
+            if param.name.is_empty() {
+                continue;
+            }
             bindings.push(BindingEvent {
                 offset: param.offset,
                 name: param.name.clone(),
                 depth: brace_depth_at(&lex.masked, param.offset),
                 scope_end: func.body_close.unwrap_or(lex.masked.len()),
                 init: None,
+                is_write: false,
             });
         }
     }
     bindings.sort_by_key(|event| event.offset);
+    apply_plain_write_scopes(&lex.masked, &mut bindings);
     let mut parsed = ParsedFile {
         rel,
         source,
@@ -721,17 +744,20 @@ fn parse_go_file(rel: String, source: String, file_index: usize) -> ParsedFile {
         bindings,
         structs: Vec::new(),
         type_aliases: BTreeMap::new(),
+        true_aliases: BTreeSet::new(),
     };
-    let (structs, type_aliases) = scan_structs(file_index, &parsed);
+    let (structs, type_aliases, true_aliases) = scan_structs(file_index, &parsed);
     parsed.structs = structs;
     parsed.type_aliases = type_aliases;
+    parsed.true_aliases = true_aliases;
     parsed
 }
 
 fn scan_package(masked: &str) -> String {
+    let bytes = masked.as_bytes();
     let mut i = 0usize;
     while i < masked.len() {
-        if masked[i..].starts_with("package") {
+        if bytes[i..].starts_with(b"package") {
             let after = i + "package".len();
             if masked[..i]
                 .chars()
@@ -791,16 +817,696 @@ fn enclosing_block_end(masked: &str, offset: usize) -> usize {
     bytes.len()
 }
 
+/// Offset where a plain `=`/compound assignment binding at `offset` goes out
+/// of scope before target resolution: the close of the enclosing brace block.
+/// `apply_plain_write_scopes` then extends unconditional writes to the written
+/// binding's own scope.
+fn binding_scope_end(masked: &str, offset: usize) -> usize {
+    enclosing_block_end(masked, offset)
+}
+
+/// A Go assignment writes an existing binding, whose value persists in that
+/// variable's scope rather than the assignment's own block. Resolve every
+/// unconditional plain write against the target binding and adopt its scope
+/// and brace depth, so later uses after the block/case/loop still see the
+/// write. Writes directly inside an `if`/`else` branch are conditional (the
+/// branch may not run): they stay scoped to their branch so later uses keep
+/// the earlier binding instead of citing a value that may never be assigned.
+/// A write inside a func literal only propagates when every enclosing literal
+/// is invoked synchronously at its site (a plain IIFE): a `defer`/`go` call,
+/// a callback passed as an argument, or a stored literal may run later, never,
+/// or concurrently, so the write stays local to the literal.
+fn apply_plain_write_scopes(masked: &str, bindings: &mut [BindingEvent]) {
+    if !bindings.iter().any(|event| event.is_write) {
+        return;
+    }
+    let conditional = conditional_branch_ranges(masked);
+    let literals = func_literal_ranges(masked);
+    for i in 0..bindings.len() {
+        if !bindings[i].is_write {
+            continue;
+        }
+        let offset = bindings[i].offset;
+        if conditional
+            .iter()
+            .any(|&(open, close)| open < offset && offset < close)
+        {
+            continue;
+        }
+        if literals.iter().any(|literal| {
+            literal.body_open < offset && offset < literal.body_close && !literal.synchronous
+        }) {
+            continue;
+        }
+        let name = bindings[i].name.clone();
+        let depth = bindings[i].depth;
+        let target = bindings[..i]
+            .iter()
+            .rev()
+            .find(|event| {
+                event.name == name
+                    && event.offset < offset
+                    && offset < event.scope_end
+                    && event.depth <= depth
+            })
+            .map(|event| (event.scope_end, event.depth));
+        if let Some((scope_end, target_depth)) = target {
+            bindings[i].scope_end = scope_end;
+            bindings[i].depth = target_depth;
+        }
+    }
+}
+
+/// Brace ranges `(open, close)` of every `if`/`else` body in the file, used to
+/// keep writes inside conditional branches branch-local.
+fn conditional_branch_ranges(masked: &str) -> Vec<(usize, usize)> {
+    let bytes = masked.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_go_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let Some((word, end)) = ident_at(masked, i) else {
+            i += 1;
+            continue;
+        };
+        match word {
+            "if" => {
+                if let Some(open) = find_header_body_open(masked, skip_ws(masked, end))
+                    && let Some(close) = matching_delim(masked, open, b'{', b'}')
+                {
+                    ranges.push((open, close));
+                }
+                i = end;
+            }
+            "else" => {
+                let after = skip_ws(masked, end);
+                if bytes.get(after) == Some(&b'{')
+                    && let Some(close) = matching_delim(masked, after, b'{', b'}')
+                {
+                    ranges.push((after, close));
+                    i = close + 1;
+                    continue;
+                }
+                i = end;
+            }
+            _ => i = end,
+        }
+    }
+    ranges
+}
+
+/// A function literal body in masked text. `synchronous` is true only when the
+/// literal is immediately invoked (`func() { ... }()`) and is not the operand
+/// of `defer`/`go`: only then does its body run before the next statement.
+struct FuncLiteralRange {
+    body_open: usize,
+    body_close: usize,
+    synchronous: bool,
+}
+
+/// Bodies of func literals in masked text, each flagged as running
+/// synchronously at its own site or not. Nested literals are included: a write
+/// inside one is only synchronous when every enclosing literal is.
+fn func_literal_ranges(masked: &str) -> Vec<FuncLiteralRange> {
+    let bytes = masked.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_go_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let Some((word, end)) = ident_at(masked, i) else {
+            i += 1;
+            continue;
+        };
+        if word != "func" {
+            i = end;
+            continue;
+        }
+        let func_start = i;
+        i = end;
+        if !func_in_expression_position(masked, func_start) {
+            continue;
+        }
+        let after = skip_ws(masked, end);
+        if ident_at(masked, after).is_some() {
+            // `func name(...)`: a declaration, not a literal.
+            continue;
+        }
+        if bytes.get(after) == Some(&b'(')
+            && let Some(close) = matching_delim(masked, after, b'(', b')')
+        {
+            let post = skip_ws(masked, close + 1);
+            // `func (r T) name(...)` is a method declaration, not a literal.
+            if ident_at(masked, post)
+                .is_some_and(|(_, name_end)| bytes.get(skip_ws(masked, name_end)) == Some(&b'('))
+            {
+                i = close + 1;
+                continue;
+            }
+        }
+        let Some(body_open) = func_literal_body_open(masked, after) else {
+            continue;
+        };
+        let Some(body_close) = matching_delim(masked, body_open, b'{', b'}') else {
+            continue;
+        };
+        let deferred_or_go = ident_ending_at(masked, skip_ws_back(masked, func_start))
+            .is_some_and(|word| word == "defer" || word == "go");
+        let after_close = skip_ws(masked, body_close + 1);
+        // Go's semicolon insertion ends the statement after a `}` at end of
+        // line, so a `(` on the next line cannot invoke this literal.
+        let invoked = bytes.get(after_close) == Some(&b'(')
+            && !masked[body_close..after_close].contains('\n');
+        ranges.push(FuncLiteralRange {
+            body_open,
+            body_close,
+            synchronous: invoked && !deferred_or_go,
+        });
+    }
+    ranges
+}
+
+/// Whether the `func` keyword at `offset` starts an expression (a func
+/// literal) rather than a declaration or a function type: the preceding token
+/// must be able to precede an expression.
+fn func_in_expression_position(masked: &str, offset: usize) -> bool {
+    let bytes = masked.as_bytes();
+    let before = skip_ws_back(masked, offset);
+    if before == 0 {
+        return true;
+    }
+    let byte = bytes[before - 1];
+    if is_go_ident_byte(byte) {
+        return ident_ending_at(masked, before)
+            .is_some_and(|word| matches!(word, "return" | "go" | "defer" | "case" | "else"));
+    }
+    !matches!(byte, b')' | b']' | b'}')
+}
+
+/// The identifier ending at `end` in `text`, if one does.
+fn ident_ending_at(text: &str, end: usize) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut start = end;
+    while start > 0 && is_go_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    (start < end).then(|| &text[start..end])
+}
+
+/// Offset of the `{` opening a func literal's body after its signature at
+/// `start`, or None when `start` begins a function type (no body). Stops at the
+/// end of the expression so a bare `func()` type cannot claim a later block.
+fn func_literal_body_open(masked: &str, start: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' if depth > 0 => depth -= 1,
+            b')' | b']' | b',' | b';' | b':' | b'=' | b'\n' | b'}' if depth == 0 => return None,
+            b'{' if depth == 0 => {
+                // `struct{...}`/`interface{...}` in the return type opens a
+                // brace that is not the body.
+                if let Some(word) = ident_ending_at(masked, skip_ws_back(masked, i))
+                    && matches!(word, "struct" | "interface")
+                {
+                    i = matching_delim(masked, i, b'{', b'}')? + 1;
+                    continue;
+                }
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Offset where a declaration binding at `offset` (`:=`, `var`, `const`) goes
+/// out of scope. A `:=` in an `if`/`for`/`switch` header (`if h := ...; cond
+/// {`) is scoped to that statement's block; a declaration in a `switch`/
+/// `select` case-clause body is scoped to its clause; all other declarations
+/// end at the close of their enclosing brace block.
+fn declaration_scope_end(masked: &str, offset: usize) -> usize {
+    control_header_scope_end(masked, offset)
+        .or_else(|| case_clause_body_scope_end(masked, offset))
+        .unwrap_or_else(|| enclosing_block_end(masked, offset))
+}
+
+/// The control keyword starting the statement whose header contains `offset`,
+/// skipping `else` prefixes and same-line statement labels (`Loop: for ...`).
+fn control_header_keyword(masked: &str, offset: usize) -> Option<(&'static str, usize)> {
+    let bytes = masked.as_bytes();
+    let offset = offset.min(bytes.len());
+    let mut depth = 0usize;
+    let mut start = offset;
+    while start > 0 {
+        let byte = bytes[start - 1];
+        match byte {
+            b')' | b']' => depth += 1,
+            b'(' | b'[' => depth = depth.saturating_sub(1),
+            b'\n' if depth == 0 => {
+                // A line break directly after a comma continues a multiline
+                // LHS list (`if x,\n\th := ...`): keep scanning backwards for
+                // the control keyword.
+                let mut prev = start - 1;
+                while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+                    prev -= 1;
+                }
+                if prev == 0 || bytes[prev - 1] != b',' {
+                    break;
+                }
+            }
+            b'{' | b'}' | b';' if depth == 0 => break,
+            _ => {}
+        }
+        start -= 1;
+    }
+    let mut pos = skip_ws(masked, start);
+    loop {
+        if masked[pos..].starts_with("else") && word_boundary(masked, pos, "else") {
+            pos = skip_ws(masked, pos + "else".len());
+            continue;
+        }
+        // Skip same-line statement labels (`Loop: for ...`).
+        if let Some((word, end)) = ident_at(masked, pos)
+            && !matches!(
+                word,
+                "if" | "for" | "switch" | "case" | "default" | "select"
+            )
+        {
+            let colon = skip_ws(masked, end);
+            if bytes.get(colon) == Some(&b':') && bytes.get(colon + 1) != Some(&b'=') {
+                pos = skip_ws(masked, colon + 1);
+                continue;
+            }
+        }
+        break;
+    }
+    let keyword = if masked[pos..].starts_with("if") && word_boundary(masked, pos, "if") {
+        "if"
+    } else if masked[pos..].starts_with("for") && word_boundary(masked, pos, "for") {
+        "for"
+    } else if masked[pos..].starts_with("switch") && word_boundary(masked, pos, "switch") {
+        "switch"
+    } else if masked[pos..].starts_with("case") && word_boundary(masked, pos, "case") {
+        "case"
+    } else if masked[pos..].starts_with("default") && word_boundary(masked, pos, "default") {
+        "default"
+    } else {
+        return None;
+    };
+    Some((keyword, pos))
+}
+
+fn control_header_scope_end(masked: &str, offset: usize) -> Option<usize> {
+    let (keyword, pos) = control_header_keyword(masked, offset)?;
+    if matches!(keyword, "case" | "default") {
+        // `select`/`switch` case-clause bindings are scoped to their clause.
+        return Some(case_clause_scope_end(masked, offset));
+    }
+    let header_start = skip_ws(masked, pos + keyword.len());
+    let body_open = find_header_body_open(masked, header_start)?;
+    let body_close = matching_delim(masked, body_open, b'{', b'}')?;
+    if keyword == "if" {
+        Some(else_chain_end(masked, body_close))
+    } else {
+        Some(body_close)
+    }
+}
+
+/// The `{` opening the body of the `if`/`for`/`switch` statement whose header
+/// contains `offset` (`None` outside a control header or for `case`/`default`).
+fn control_header_body_open(masked: &str, offset: usize) -> Option<usize> {
+    let (keyword, pos) = control_header_keyword(masked, offset)?;
+    if matches!(keyword, "case" | "default") {
+        return None;
+    }
+    let header_start = skip_ws(masked, pos + keyword.len());
+    find_header_body_open(masked, header_start)
+}
+
+/// Scope end for a declaration directly inside a `switch`/`select` case-clause
+/// body: the next `case`/`default` at the clause's brace level or the closing
+/// `}` of the enclosing statement. Returns `None` when `offset` is not directly
+/// in a case clause (nested blocks scope on their own).
+fn case_clause_body_scope_end(masked: &str, offset: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let offset = offset.min(bytes.len());
+    let mut depth = 0usize;
+    let mut i = offset;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'}' => depth += 1,
+            b'{' if depth == 0 => {
+                let block_open = i;
+                let mut clause_seen = false;
+                let mut inner = block_open + 1;
+                let mut inner_depth = 0usize;
+                while inner < offset {
+                    match bytes[inner] {
+                        b'{' => inner_depth += 1,
+                        b'}' => inner_depth = inner_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    if inner_depth == 0
+                        && ((bytes[inner..].starts_with(b"case")
+                            && word_boundary(masked, inner, "case"))
+                            || (bytes[inner..].starts_with(b"default")
+                                && word_boundary(masked, inner, "default")))
+                    {
+                        clause_seen = true;
+                    }
+                    inner += 1;
+                }
+                return clause_seen.then(|| case_clause_scope_end(masked, offset));
+            }
+            b'{' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// End of a `case`/`default` clause starting at `offset`: the next `case` or
+/// `default` at the same brace level, or the closing `}` of the enclosing
+/// `select`/`switch`.
+fn case_clause_scope_end(masked: &str, offset: usize) -> usize {
+    let bytes = masked.as_bytes();
+    let mut depth = 0usize;
+    let mut i = offset.min(bytes.len());
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            _ if depth == 0 => {
+                if bytes[i..].starts_with(b"case") && word_boundary(masked, i, "case") {
+                    return i;
+                }
+                if bytes[i..].starts_with(b"default") && word_boundary(masked, i, "default") {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// First `{` at paren/bracket depth zero at or after `start` (the body of a
+/// control statement header), skipping brace groups that belong to function
+/// literals, composite literals, or inline `struct`/`interface` types.
+fn find_header_body_open(masked: &str, start: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut depth = 0usize;
+    let mut i = start.min(bytes.len());
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if depth == 0 {
+            match byte {
+                b'{' => return Some(i),
+                b'}' => return None,
+                _ => {}
+            }
+            if is_go_ident_start(byte) {
+                let Some((word, word_end)) = ident_at(masked, i) else {
+                    i += 1;
+                    continue;
+                };
+                match word {
+                    "func" if word_boundary(masked, i, "func") => {
+                        let sig_end = skip_func_signature(masked, i)?;
+                        let after = skip_ws(masked, sig_end);
+                        if bytes.get(after) == Some(&b'{') {
+                            let close = matching_delim(masked, after, b'{', b'}')?;
+                            i = close + 1;
+                        } else {
+                            i = sig_end.max(word_end);
+                        }
+                        continue;
+                    }
+                    "struct" | "interface" if word_boundary(masked, i, word) => {
+                        let after = skip_ws(masked, word_end);
+                        if bytes.get(after) == Some(&b'{') {
+                            let close = matching_delim(masked, after, b'{', b'}')?;
+                            let after_type = skip_ws(masked, close + 1);
+                            if bytes.get(after_type) == Some(&b'{') {
+                                let literal_close = matching_delim(masked, after_type, b'{', b'}')?;
+                                i = literal_close + 1;
+                            } else {
+                                i = close + 1;
+                            }
+                        } else {
+                            i = word_end;
+                        }
+                        continue;
+                    }
+                    "map" if word_boundary(masked, i, "map") => {
+                        if let Some(next) = skip_composite_literal(masked, i) {
+                            i = next;
+                        } else {
+                            i = word_end;
+                        }
+                        continue;
+                    }
+                    _ => {
+                        i = word_end;
+                        continue;
+                    }
+                }
+            }
+            if byte == b'['
+                && is_type_prefix_position(masked, i)
+                && let Some(next) = skip_composite_literal(masked, i)
+            {
+                i = next;
+                continue;
+            }
+        }
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether a `[` at `idx` starts a slice/array type rather than indexing.
+fn is_type_prefix_position(masked: &str, idx: usize) -> bool {
+    let bytes = masked.as_bytes();
+    let mut i = idx.min(bytes.len());
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    if i == 0 {
+        return true;
+    }
+    let prev = bytes[i - 1];
+    if is_go_ident_byte(prev) {
+        let mut start = i - 1;
+        while start > 0 && is_go_ident_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        let word = &masked[start..i];
+        return matches!(
+            word,
+            "if" | "for"
+                | "switch"
+                | "range"
+                | "else"
+                | "case"
+                | "return"
+                | "go"
+                | "defer"
+                | "select"
+        );
+    }
+    matches!(
+        prev,
+        b'(' | b'['
+            | b'{'
+            | b','
+            | b';'
+            | b'='
+            | b':'
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'^'
+            | b'<'
+            | b'>'
+            | b'~'
+    )
+}
+
+/// Skip a Go type expression starting at `start`, returning the offset just
+/// past it.
+fn skip_type_expr(masked: &str, start: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut i = skip_ws(masked, start);
+    loop {
+        match bytes.get(i).copied()? {
+            b'*' => {
+                i = skip_ws(masked, i + 1);
+            }
+            b'(' => {
+                let close = matching_delim(masked, i, b'(', b')')?;
+                return Some(close + 1);
+            }
+            b'[' => {
+                let close = matching_delim(masked, i, b'[', b']')?;
+                i = skip_ws(masked, close + 1);
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'-') => {
+                i = skip_ws(masked, i + 2);
+            }
+            _ if masked[i..].starts_with("map") && word_boundary(masked, i, "map") => {
+                i = skip_ws(masked, i + 3);
+                if bytes.get(i) != Some(&b'[') {
+                    return None;
+                }
+                let close = matching_delim(masked, i, b'[', b']')?;
+                i = skip_ws(masked, close + 1);
+            }
+            _ if masked[i..].starts_with("chan") && word_boundary(masked, i, "chan") => {
+                i = skip_ws(masked, i + 4);
+                if bytes.get(i) == Some(&b'<') && bytes.get(i + 1) == Some(&b'-') {
+                    i = skip_ws(masked, i + 2);
+                }
+            }
+            _ if masked[i..].starts_with("func") && word_boundary(masked, i, "func") => {
+                return skip_func_signature(masked, i);
+            }
+            _ if masked[i..].starts_with("struct") && word_boundary(masked, i, "struct") => {
+                let after = skip_ws(masked, i + 6);
+                if bytes.get(after) != Some(&b'{') {
+                    return None;
+                }
+                let close = matching_delim(masked, after, b'{', b'}')?;
+                return Some(close + 1);
+            }
+            _ if masked[i..].starts_with("interface") && word_boundary(masked, i, "interface") => {
+                let after = skip_ws(masked, i + 9);
+                if bytes.get(after) != Some(&b'{') {
+                    return None;
+                }
+                let close = matching_delim(masked, after, b'{', b'}')?;
+                return Some(close + 1);
+            }
+            _ if is_go_ident_start(bytes[i]) => {
+                let (_, mut end) = ident_at(masked, i)?;
+                loop {
+                    let after = skip_ws(masked, end);
+                    if bytes.get(after) == Some(&b'.') {
+                        let seg = skip_ws(masked, after + 1);
+                        let (_, seg_end) = ident_at(masked, seg)?;
+                        end = seg_end;
+                    } else {
+                        break;
+                    }
+                }
+                let after = skip_ws(masked, end);
+                if bytes.get(after) == Some(&b'[')
+                    && let Some(close) = matching_delim(masked, after, b'[', b']')
+                {
+                    end = close + 1;
+                }
+                return Some(end);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// End of a Go function type or literal signature (parameters and optional
+/// result), not including a following body or composite-literal brace.
+fn skip_func_signature(masked: &str, start: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let after = skip_ws(masked, start + "func".len());
+    if bytes.get(after) != Some(&b'(') {
+        return None;
+    }
+    let close = matching_delim(masked, after, b'(', b')')?;
+    let end = close + 1;
+    let next = skip_ws(masked, end);
+    let Some(next_byte) = bytes.get(next).copied() else {
+        return Some(end);
+    };
+    match next_byte {
+        b'(' => {
+            let result_close = matching_delim(masked, next, b'(', b')')?;
+            Some(result_close + 1)
+        }
+        b'{' | b';' | b',' | b')' | b']' | b'}' => Some(end),
+        _ => skip_type_expr(masked, next).map_or(Some(end), Some),
+    }
+}
+
+/// If a composite literal begins at `start` (an array/slice/map/struct/
+/// function type prefix followed by `{...}`), return the offset after its
+/// closing brace.
+fn skip_composite_literal(masked: &str, start: usize) -> Option<usize> {
+    let end = skip_type_expr(masked, start)?;
+    let bytes = masked.as_bytes();
+    let after = skip_ws(masked, end);
+    if bytes.get(after) != Some(&b'{') {
+        return None;
+    }
+    let close = matching_delim(masked, after, b'{', b'}')?;
+    Some(close + 1)
+}
+
+fn else_chain_end(masked: &str, mut close: usize) -> usize {
+    loop {
+        let after = skip_ws(masked, close + 1);
+        if !(masked[after..].starts_with("else") && word_boundary(masked, after, "else")) {
+            return close;
+        }
+        let mut cursor = skip_ws(masked, after + "else".len());
+        if masked[cursor..].starts_with("if") && word_boundary(masked, cursor, "if") {
+            cursor = skip_ws(masked, cursor + "if".len());
+        }
+        let Some(open) = find_header_body_open(masked, cursor) else {
+            return close;
+        };
+        let Some(next_close) = matching_delim(masked, open, b'{', b'}') else {
+            return close;
+        };
+        close = next_close;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Imports, functions, variables, bindings
 // ---------------------------------------------------------------------------
 
 fn scan_imports(lex: &crate::io::go_lex::GoLexed) -> BTreeMap<String, String> {
     let masked = &lex.masked;
+    let bytes = masked.as_bytes();
     let mut imports = BTreeMap::new();
     let mut i = 0usize;
     while i < masked.len() {
-        if !masked[i..].starts_with("import") {
+        if !bytes[i..].starts_with(b"import") {
             i += 1;
             continue;
         }
@@ -834,6 +1540,10 @@ fn scan_imports(lex: &crate::io::go_lex::GoLexed) -> BTreeMap<String, String> {
                 .trim()
                 .trim_end_matches('=')
                 .trim();
+            let alias_text = alias_text
+                .strip_prefix("import")
+                .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                .map_or(alias_text, str::trim);
             let alias = if alias_text.is_empty() {
                 default_import_alias(path)
             } else {
@@ -872,7 +1582,7 @@ fn scan_funcs(masked: &str, file: usize) -> Vec<FuncDecl> {
     let mut funcs = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        if !masked[i..].starts_with("func") {
+        if !bytes[i..].starts_with(b"func") {
             i += 1;
             continue;
         }
@@ -907,6 +1617,7 @@ fn parse_func_decl(masked: &str, start: usize, file: usize) -> Option<FuncDecl> 
     let mut receiver_param = None;
     let mut name = None;
     let mut params = Vec::new();
+    let mut generic = false;
     if bytes.get(cursor) == Some(&b'(') {
         let close = matching_delim(masked, cursor, b'(', b')')?;
         let after = skip_ws(masked, close + 1);
@@ -914,6 +1625,7 @@ fn parse_func_decl(masked: &str, start: usize, file: usize) -> Option<FuncDecl> 
             && masked.as_bytes().get(skip_ws(masked, ident_end)) == Some(&b'(')
         {
             receiver_param = parse_params(masked, cursor).into_iter().next();
+            generic = masked[cursor + 1..close].contains('[');
             receiver = receiver_type_name(&masked[cursor + 1..close]);
             name = Some(ident.to_owned());
             cursor = ident_end;
@@ -930,6 +1642,7 @@ fn parse_func_decl(masked: &str, start: usize, file: usize) -> Option<FuncDecl> 
     if name.is_some() {
         cursor = skip_ws(masked, cursor);
         if bytes.get(cursor) == Some(&b'[') {
+            generic = true;
             cursor = matching_delim(masked, cursor, b'[', b']')? + 1;
         }
         cursor = skip_ws(masked, cursor);
@@ -959,6 +1672,7 @@ fn parse_func_decl(masked: &str, start: usize, file: usize) -> Option<FuncDecl> 
         signature_end: body_open.unwrap_or(cursor),
         body_open,
         body_close,
+        generic,
     })
 }
 
@@ -992,49 +1706,97 @@ fn find_func_body(masked: &str, start: usize) -> Option<usize> {
     None
 }
 
+#[derive(Debug, Clone)]
+struct FieldSpec {
+    /// Declared name, or `None` for an unnamed parameter/result type.
+    name: Option<String>,
+    offset: usize,
+    type_text: String,
+}
+
+/// Parse a Go parameter or result list (the text between `(` and `)`) into
+/// field specs, preserving unnamed types and expanding grouped named fields
+/// (`a, b http.Handler` -> two fields sharing `http.Handler`).
+fn parse_field_specs(masked: &str, start: usize, end: usize) -> Vec<FieldSpec> {
+    let bytes = masked.as_bytes();
+    let mut specs = Vec::new();
+    let mut pending: Vec<(String, usize)> = Vec::new();
+    let flush_pending_as_types =
+        |specs: &mut Vec<FieldSpec>, pending: &mut Vec<(String, usize)>| {
+            for (name, offset) in pending.drain(..) {
+                specs.push(FieldSpec {
+                    name: None,
+                    offset,
+                    type_text: name,
+                });
+            }
+        };
+    for (seg_start, seg_end) in split_top_level(masked, start, end) {
+        let (seg_start, seg_end) = trim_range(masked, seg_start, seg_end);
+        if seg_start >= seg_end {
+            continue;
+        }
+        let mut classified = false;
+        let first_byte = bytes[seg_start];
+        if !matches!(first_byte, b'*' | b'[' | b'(' | b'&' | b'.')
+            && let Some((ident, ident_end)) = ident_at(masked, seg_start)
+            && ident_end <= seg_end
+        {
+            let is_type_keyword = matches!(ident, "map" | "chan" | "func" | "struct" | "interface");
+            let immediate = bytes.get(ident_end).copied();
+            let qualified_or_generic = immediate == Some(b'.') || immediate == Some(b'[');
+            if !is_type_keyword && !qualified_or_generic {
+                let after = skip_ws(masked, ident_end);
+                if after >= seg_end {
+                    // A bare identifier is either a pending name (when a
+                    // later segment carries the type) or an unnamed type.
+                    pending.push((ident.to_owned(), seg_start));
+                    classified = true;
+                } else {
+                    let type_text = masked[after..seg_end].trim().to_owned();
+                    if !type_text.is_empty() {
+                        for (pname, poffset) in pending.drain(..) {
+                            specs.push(FieldSpec {
+                                name: Some(pname),
+                                offset: poffset,
+                                type_text: type_text.clone(),
+                            });
+                        }
+                        specs.push(FieldSpec {
+                            name: Some(ident.to_owned()),
+                            offset: seg_start,
+                            type_text,
+                        });
+                        classified = true;
+                    }
+                }
+            }
+        }
+        if !classified {
+            flush_pending_as_types(&mut specs, &mut pending);
+            specs.push(FieldSpec {
+                name: None,
+                offset: seg_start,
+                type_text: masked[seg_start..seg_end].trim().to_owned(),
+            });
+        }
+    }
+    flush_pending_as_types(&mut specs, &mut pending);
+    specs
+}
+
 fn parse_params(masked: &str, open: usize) -> Vec<ParamDecl> {
     let Some(close) = matching_delim(masked, open, b'(', b')') else {
         return Vec::new();
     };
-    let mut params = Vec::new();
-    for (start, end) in split_top_level(masked, open + 1, close) {
-        let (start, end) = trim_range(masked, start, end);
-        if start >= end {
-            continue;
-        }
-        let mut names = Vec::new();
-        let mut cursor = start;
-        while cursor < end
-            && let Some((name, name_end)) = ident_at(masked, cursor)
-        {
-            let after = skip_ws(masked, name_end);
-            if names.is_empty() && masked.as_bytes().get(after) == Some(&b'.') {
-                // `http.ResponseWriter` is an unnamed parameter type, not a
-                // parameter named `http`.
-                break;
-            }
-            if masked.as_bytes().get(after) == Some(&b',') && after + 1 < end {
-                names.push((name.to_owned(), cursor));
-                cursor = skip_ws(masked, after + 1);
-            } else {
-                names.push((name.to_owned(), cursor));
-                cursor = after.min(end);
-                break;
-            }
-        }
-        if names.is_empty() {
-            continue;
-        }
-        let type_text = masked[cursor.min(end)..end].trim().to_owned();
-        for (name, offset) in names {
-            params.push(ParamDecl {
-                name,
-                offset,
-                type_text: type_text.clone(),
-            });
-        }
-    }
-    params
+    parse_field_specs(masked, open + 1, close)
+        .into_iter()
+        .map(|spec| ParamDecl {
+            name: spec.name.unwrap_or_default(),
+            offset: spec.offset,
+            type_text: spec.type_text,
+        })
+        .collect()
 }
 
 /// Package-level `var` or `const` specifications (`keyword` is `"var"` or
@@ -1052,7 +1814,7 @@ fn scan_top_decls(masked: &str, keyword: &str) -> Vec<TopVar> {
             _ => {}
         }
         if depth == 0
-            && masked[i..].starts_with(keyword)
+            && bytes[i..].starts_with(keyword.as_bytes())
             && masked[..i]
                 .chars()
                 .next_back()
@@ -1190,13 +1952,16 @@ fn scan_bindings(masked: &str) -> Vec<BindingEvent> {
             // initializer so a later use fails closed instead of reusing the
             // value before the write.
             let init_end = expression_end(masked, after + op_len);
-            events.push(BindingEvent {
-                offset: i,
-                name: name.to_owned(),
-                depth: brace_depth_at(masked, i),
-                scope_end: enclosing_block_end(masked, i),
-                init: None,
-            });
+            for (offset, lhs_name) in assignment_lhs_names(masked, after) {
+                events.push(BindingEvent {
+                    offset,
+                    name: lhs_name,
+                    depth: brace_depth_at(masked, offset),
+                    scope_end: binding_scope_end(masked, offset),
+                    init: None,
+                    is_write: true,
+                });
+            }
             i = init_end.max(end);
             continue;
         }
@@ -1208,22 +1973,41 @@ fn scan_bindings(masked: &str) -> Vec<BindingEvent> {
             None
         };
         if let Some(init_start) = init_start {
+            let is_declaration = masked[after..].starts_with(":=");
+            // A control header without a `;` separator (`for _, v := range xs
+            // {`) would otherwise treat the body `{` as part of the
+            // initializer and skip every binding inside the body: stop the
+            // initializer at the body and resume scanning inside it.
+            let mut init_end = expression_end(masked, init_start);
+            let mut resume = None;
+            if let Some(body_open) = control_header_body_open(masked, after)
+                && init_end > body_open
+            {
+                init_end = body_open;
+                resume = Some(body_open + 1);
+            }
             // Keep the raw range: string initializers are masked to spaces and
             // consumers trim against the source.
-            let init_end = expression_end(masked, init_start);
             let init = (init_start < init_end).then_some((init_start, init_end));
             // `p, err := build()` declares every name before the operator;
-            // each shares the same initializer range.
-            for (offset, lhs_name) in lhs_names(masked, i, name) {
+            // each shares the same initializer range. Selector/pointer targets
+            // on the same LHS (`h, s.handler = ...`) are skipped without
+            // dropping the other declared names.
+            for (offset, lhs_name) in assignment_lhs_names(masked, after) {
                 events.push(BindingEvent {
                     offset,
                     name: lhs_name,
                     depth: brace_depth_at(masked, offset),
-                    scope_end: enclosing_block_end(masked, offset),
+                    scope_end: if is_declaration {
+                        declaration_scope_end(masked, offset)
+                    } else {
+                        binding_scope_end(masked, offset)
+                    },
                     init,
+                    is_write: !is_declaration,
                 });
             }
-            i = init_end.max(end);
+            i = resume.unwrap_or(init_end.max(end));
             continue;
         }
         i = end;
@@ -1241,36 +2025,91 @@ fn compound_assign_len(masked: &str, idx: usize) -> Option<usize> {
     .map(|op| op.len())
 }
 
-/// Names of a comma-separated declaration/assignment LHS ending at `offset`.
-fn lhs_names(masked: &str, offset: usize, name: &str) -> Vec<(usize, String)> {
+/// Simple identifier names on the LHS of the assignment operator at
+/// `op_offset` (`h, s.handler = ...` -> `h`). Selector, pointer, and index
+/// targets are writes to existing values, not bindings.
+fn assignment_lhs_names(masked: &str, op_offset: usize) -> Vec<(usize, String)> {
     let bytes = masked.as_bytes();
-    let mut names = vec![(offset, name.to_owned())];
-    let mut cursor = offset;
+    let mut end = op_offset.min(bytes.len());
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    let mut depth = 0usize;
+    while start > 0 {
+        let byte = bytes[start - 1];
+        match byte {
+            b')' | b']' => depth += 1,
+            b'(' | b'[' => depth = depth.saturating_sub(1),
+            b'\n' if depth == 0 => {
+                // A line break directly after a comma continues the LHS list
+                // (`h,\n\ts.handler = ...`): keep scanning backwards.
+                let mut prev = start - 1;
+                while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+                    prev -= 1;
+                }
+                if prev == 0 || bytes[prev - 1] != b',' {
+                    break;
+                }
+            }
+            b'{' | b'}' | b';' if depth == 0 => break,
+            _ => {}
+        }
+        start -= 1;
+    }
+    let mut lhs_start = skip_ws(masked, start);
     loop {
-        let mut back = cursor;
-        while back > 0 && bytes[back - 1].is_ascii_whitespace() {
-            back -= 1;
+        if masked[lhs_start..].starts_with("else") && word_boundary(masked, lhs_start, "else") {
+            lhs_start = skip_ws(masked, lhs_start + "else".len());
+            continue;
         }
-        if back == 0 || bytes[back - 1] != b',' {
-            break;
+        if let Some((word, word_end)) = ident_at(masked, lhs_start) {
+            let after_word = skip_ws(masked, word_end);
+            if bytes.get(after_word) == Some(&b':') && bytes.get(after_word + 1) != Some(&b'=') {
+                lhs_start = skip_ws(masked, after_word + 1);
+                continue;
+            }
+            if word == "case" && after_word > word_end {
+                // A same-line clause declaration (`case 1: h := ...`): skip
+                // the clause expression and its terminating colon. A receive
+                // clause (`case x := <-ch:`) has no colon before the operator,
+                // so `x` stays as the LHS name.
+                let mut depth = 0usize;
+                let mut cursor = after_word;
+                let mut colon = None;
+                while cursor < end {
+                    match bytes[cursor] {
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                        b':' if depth == 0 && bytes.get(cursor + 1) != Some(&b'=') => {
+                            colon = Some(cursor);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    cursor += 1;
+                }
+                lhs_start = skip_ws(masked, colon.map_or(after_word, |pos| pos + 1));
+                continue;
+            }
+            if matches!(word, "if" | "for" | "switch" | "select") && after_word > word_end {
+                lhs_start = after_word;
+                continue;
+            }
         }
-        let mut prev_end = back - 1;
-        while prev_end > 0 && bytes[prev_end - 1].is_ascii_whitespace() {
-            prev_end -= 1;
+        break;
+    }
+    let mut names = Vec::new();
+    for (seg_start, seg_end) in split_top_level(masked, lhs_start, end) {
+        let (seg_start, seg_end) = trim_range(masked, seg_start, seg_end);
+        if seg_start >= seg_end {
+            continue;
         }
-        let mut prev_start = prev_end;
-        while prev_start > 0 && is_go_ident_byte(bytes[prev_start - 1]) {
-            prev_start -= 1;
+        if let Some((name, name_end)) = ident_at(masked, seg_start)
+            && name_end == seg_end
+        {
+            names.push((seg_start, name.to_owned()));
         }
-        if prev_start == prev_end {
-            break;
-        }
-        // A selector (`s.field`) is not a declared name.
-        if prev_start > 0 && bytes[prev_start - 1] == b'.' {
-            break;
-        }
-        names.push((prev_start, masked[prev_start..prev_end].to_owned()));
-        cursor = prev_start;
     }
     names
 }
@@ -1315,8 +2154,9 @@ fn decl_spec_bindings(masked: &str, start: usize, end: usize) -> Vec<BindingEven
             offset,
             name,
             depth: brace_depth_at(masked, offset),
-            scope_end: enclosing_block_end(masked, offset),
+            scope_end: declaration_scope_end(masked, offset),
             init,
+            is_write: false,
         });
     }
     events
@@ -2102,6 +2942,7 @@ impl<'a> RouterGraph<'a> {
         let func = self.resolve_callback_func(file, start, end)?;
         func.params
             .first()
+            .filter(|param| !param.name.is_empty())
             .map(|param| (param.name.clone(), param.offset))
     }
 
@@ -2754,8 +3595,10 @@ fn closure_param(masked: &str, start: usize, end: usize) -> Option<(String, usiz
     }
     let params = parse_params(masked, after);
     params
-        .first()
-        .map(|param| (param.name.clone(), param.offset))
+        .into_iter()
+        .next()
+        .filter(|param| !param.name.is_empty())
+        .map(|param| (param.name, param.offset))
 }
 
 // ---------------------------------------------------------------------------
@@ -3216,6 +4059,9 @@ struct HandlerResolution {
     citation: Citation,
     func: Option<FuncDecl>,
     unknown: bool,
+    /// Wrapper closures whose delegated handler was resolved; their own
+    /// bodies may decode/encode additional payloads.
+    wrapper_closures: Vec<FuncDecl>,
 }
 
 fn func_index(files: &[ParsedFile]) -> HashMap<String, Vec<(usize, usize)>> {
@@ -3233,10 +4079,27 @@ fn func_index(files: &[ParsedFile]) -> HashMap<String, Vec<(usize, usize)>> {
     index
 }
 
+/// Resolve a handler expression to the declaration actually passed to the
+/// router registration call (issue #152).
+///
+/// Resolution is receiver- and binding-aware:
+///
+/// - a method value `s.publish` resolves through the receiver's declared type
+///   (enclosing method receiver, parameter, or local composite literal) to the
+///   matching method, never to a same-named method on another type;
+/// - a bare identifier resolves as a local variable or parameter first,
+///   tracing its initializer (through wrapper calls such as
+///   `http.HandlerFunc(h)`) and, for parameters, the arguments passed at its
+///   call sites;
+/// - a multi-value assignment (`create, err := f(...)`) resolves through the
+///   wrapper's handler argument or the callee's matching return expression;
+/// - an imported package selector (`api.Get`) only searches that package, and
+///   an unresolvable expression falls back to the operation citation.
 fn resolve_handler(
     files: &[ParsedFile],
     module_path: Option<&str>,
     index: &HashMap<String, Vec<(usize, usize)>>,
+    calls: &[Vec<GoCall>],
     file_index: usize,
     expr: Option<(usize, usize)>,
     operation: &Citation,
@@ -3246,102 +4109,1405 @@ fn resolve_handler(
             citation: operation.clone(),
             func: None,
             unknown: true,
+            wrapper_closures: Vec::new(),
         };
     };
-    let file = &files[file_index];
-    let masked = file.masked();
-    let (start, end) = trim_range(masked, start, end);
-    if start >= end {
-        return HandlerResolution {
+    let mut resolver = HandlerResolver {
+        files,
+        module_path,
+        index,
+        calls,
+        visiting: HashSet::new(),
+        steps: 0,
+        param_subst: Vec::new(),
+        wrapper_closures: Vec::new(),
+    };
+    let outcome = resolver.trace(file_index, start, end, 0);
+    let wrapper_closures = if matches!(&outcome, HandlerTrace::Unresolved) {
+        Vec::new()
+    } else {
+        std::mem::take(&mut resolver.wrapper_closures)
+    };
+    match outcome {
+        HandlerTrace::Decl(file, func_index) => {
+            let decl = &files[file].funcs[func_index];
+            HandlerResolution {
+                citation: func_citation(&files[file], decl),
+                func: Some(decl.clone()),
+                unknown: false,
+                wrapper_closures,
+            }
+        }
+        HandlerTrace::Closure(func) => HandlerResolution {
+            citation: operation.clone(),
+            func,
+            unknown: false,
+            wrapper_closures,
+        },
+        HandlerTrace::Unresolved => HandlerResolution {
             citation: operation.clone(),
             func: None,
             unknown: true,
-        };
+            wrapper_closures,
+        },
     }
-    let text = &masked[start..end];
-    if text.starts_with("func") {
-        if let Some(func) = file
-            .funcs
-            .iter()
-            .find(|func| func.start == start && func.name.is_none())
-        {
-            return HandlerResolution {
-                citation: operation.clone(),
-                func: Some(func.clone()),
-                unknown: false,
-            };
+}
+
+const MAX_HANDLER_TRACE_DEPTH: usize = 16;
+const MAX_HANDLER_TRACE_STEPS: usize = 4096;
+
+#[derive(Debug, Clone)]
+enum HandlerTrace {
+    /// Resolved to a declared function or method: `(file index, func index)`.
+    Decl(usize, usize),
+    /// An inline func literal (or `func`-prefixed expression): cited through
+    /// the operation, with the closure kept for schema-seed analysis.
+    Closure(Option<FuncDecl>),
+    /// Not statically resolvable.
+    Unresolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum TraceKey {
+    Expr(usize, usize, usize, Vec<ParamFrame>),
+    Param(usize, usize, usize, Vec<ParamFrame>),
+}
+
+#[derive(Debug, Clone)]
+enum LocalRef {
+    /// Parameter at `(func index, param index)` of the enclosing function.
+    Param(usize, usize),
+    /// Local variable binding event.
+    Binding(BindingEvent),
+    /// The enclosing method's receiver: a value, never a handler reference.
+    Receiver,
+}
+
+#[derive(Debug, Clone)]
+struct CallSite {
+    file: usize,
+    args: Vec<(usize, usize)>,
+}
+
+/// Substitution frame for evaluating a wrapper's return expression in the
+/// context of one call site: parameters of `(file, func_index)` map to the
+/// argument expressions passed by `caller_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ParamFrame {
+    file: usize,
+    func_index: usize,
+    caller_file: usize,
+    args: Vec<(usize, usize)>,
+}
+
+/// Parsed call expression `callee(args...)` covering a whole handler
+/// expression; argument offsets are relative to the expression text.
+struct HandlerCall {
+    callee_end: usize,
+    args: Vec<(usize, usize)>,
+}
+
+fn parse_handler_call(text: &str) -> Option<HandlerCall> {
+    let bytes = text.as_bytes();
+    let (_, first_end) = ident_at(text, 0)?;
+    let mut cursor = first_end;
+    loop {
+        let after = skip_ws(text, cursor);
+        if bytes.get(after) != Some(&b'.') {
+            break;
         }
-        return HandlerResolution {
-            citation: operation.clone(),
-            func: None,
-            unknown: false,
-        };
+        let segment_start = skip_ws(text, after + 1);
+        let (_, segment_end) = ident_at(text, segment_start)?;
+        cursor = segment_end;
     }
-    if let Some((name, name_start)) = trailing_ident(text) {
-        let head = text[..name_start].trim().trim_end_matches('.').trim();
-        let selector_target = if head.is_empty() {
-            None
-        } else if let Some((receiver, _)) = trailing_ident(head) {
-            Some(receiver)
-        } else {
-            None
+    let callee_end = cursor;
+    let open = skip_ws(text, cursor);
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let close = matching_delim(text, open, b'(', b')')?;
+    if skip_ws(text, close + 1) != text.len() {
+        return None;
+    }
+    Some(HandlerCall {
+        callee_end,
+        args: split_top_level(text, open + 1, close),
+    })
+}
+
+struct HandlerResolver<'a> {
+    files: &'a [ParsedFile],
+    module_path: Option<&'a str>,
+    index: &'a HashMap<String, Vec<(usize, usize)>>,
+    calls: &'a [Vec<GoCall>],
+    visiting: HashSet<TraceKey>,
+    steps: usize,
+    param_subst: Vec<ParamFrame>,
+    wrapper_closures: Vec<FuncDecl>,
+}
+
+impl HandlerResolver<'_> {
+    fn trace(&mut self, file_index: usize, start: usize, end: usize, depth: usize) -> HandlerTrace {
+        if depth > MAX_HANDLER_TRACE_DEPTH || self.steps >= MAX_HANDLER_TRACE_STEPS {
+            return HandlerTrace::Unresolved;
+        }
+        self.steps += 1;
+        let (start, end) = {
+            let masked = self.files[file_index].masked();
+            trim_range(masked, start, end)
         };
-        let resolved = match &selector_target {
-            Some(receiver) if file.imports.contains_key(receiver) => {
-                resolve_imported_func(files, module_path, file_index, receiver, &name)
+        if start >= end {
+            return HandlerTrace::Unresolved;
+        }
+        let key = TraceKey::Expr(file_index, start, end, self.param_subst.clone());
+        if !self.visiting.insert(key.clone()) {
+            return HandlerTrace::Unresolved;
+        }
+        let outcome = self.trace_expr(file_index, start, end, depth);
+        self.visiting.remove(&key);
+        outcome
+    }
+
+    fn trace_expr(
+        &mut self,
+        file_index: usize,
+        start: usize,
+        end: usize,
+        depth: usize,
+    ) -> HandlerTrace {
+        let text = self.files[file_index].masked()[start..end]
+            .trim()
+            .to_owned();
+        if text.is_empty() {
+            return HandlerTrace::Unresolved;
+        }
+        if text.starts_with("func") && word_boundary(&text, 0, "func") {
+            let closure = self.files[file_index]
+                .funcs
+                .iter()
+                .find(|func| func.start == start && func.name.is_none())
+                .cloned();
+            return HandlerTrace::Closure(closure);
+        }
+        if let Some(call) = parse_handler_call(&text) {
+            let callee = &text[..call.callee_end];
+            let args: Vec<(usize, usize)> = call
+                .args
+                .iter()
+                .map(|(arg_start, arg_end)| (start + arg_start, start + arg_end))
+                .collect();
+            return self.trace_call(file_index, start, callee, &args, depth);
+        }
+        if let Some((name, name_start)) = trailing_ident(&text) {
+            if name_start > 0 {
+                return self.trace_callee(file_index, &text, start, depth);
             }
-            _ => lookup_func(files, index, file_index, &name),
-        };
-        if let Some(func) = resolved {
-            let decl = &files[func.0].funcs[func.1];
-            let citation = func_citation(&files[func.0], decl);
-            return HandlerResolution {
-                citation,
-                func: Some(decl.clone()),
-                unknown: false,
-            };
+            let is_ident = ident_at(&text, 0)
+                .is_some_and(|(ident, end)| ident == name.as_str() && end == text.len());
+            if !is_ident {
+                return HandlerTrace::Unresolved;
+            }
+            if let Some(local) = self.find_local(file_index, &name, start) {
+                return match local {
+                    LocalRef::Param(func_index, param_index) => {
+                        if let Some((caller_file, arg_start, arg_end)) =
+                            self.substituted_arg(file_index, func_index, param_index)
+                        {
+                            self.trace(caller_file, arg_start, arg_end, depth + 1)
+                        } else {
+                            self.trace_param(file_index, func_index, param_index, depth)
+                        }
+                    }
+                    LocalRef::Binding(event) => self.trace_binding(file_index, &event, depth),
+                    LocalRef::Receiver => HandlerTrace::Unresolved,
+                };
+            }
+            return self.lookup_free_func(file_index, &name).map_or(
+                HandlerTrace::Unresolved,
+                |(file, func)| {
+                    if self.files[file].funcs[func].generic {
+                        HandlerTrace::Unresolved
+                    } else {
+                        HandlerTrace::Decl(file, func)
+                    }
+                },
+            );
         }
-        if selector_target
-            .as_ref()
-            .is_some_and(|receiver| file.imports.contains_key(receiver))
-        {
-            // A selector into an imported package never resolves to an
-            // unrelated same-named local function.
-            return HandlerResolution {
-                citation: operation.clone(),
-                func: None,
-                unknown: true,
-            };
-        }
+        HandlerTrace::Unresolved
     }
-    // Wrapper call: http.HandlerFunc(h), middleware(h). Try the last argument
-    // that resolves to a handler.
-    if text.ends_with(')') {
-        let open = text.find('(');
-        if let Some(open) = open
-            && let Some(close) = matching_delim(text, open, b'(', b')')
+
+    fn trace_call(
+        &mut self,
+        file_index: usize,
+        expr_start: usize,
+        callee: &str,
+        args: &[(usize, usize)],
+        depth: usize,
+    ) -> HandlerTrace {
+        self.trace_call_value(file_index, expr_start, callee, args, depth, 0)
+    }
+
+    /// Trace the handler value produced by `callee(args...)`.
+    ///
+    /// - Explicit handler arguments (converter calls, func literals, function
+    ///   or method references) are resolved directly for stdlib converters
+    ///   such as `http.HandlerFunc(h)`.
+    /// - For a local wrapper taking handler arguments, the wrapper's return
+    ///   expression decides which argument (or which handler) is returned; if
+    ///   that does not resolve to a unique handler, fail closed instead of
+    ///   picking the first argument.
+    /// - With no handler-shaped arguments, a callee is cited only when it has
+    ///   the standard handler signature; otherwise handler-typed local/param
+    ///   arguments are traced, then the callee's return value (factory), and
+    ///   finally the expression fails closed.
+    fn trace_call_value(
+        &mut self,
+        file_index: usize,
+        call_offset: usize,
+        callee: &str,
+        args: &[(usize, usize)],
+        depth: usize,
+        value_index: usize,
+    ) -> HandlerTrace {
+        let mut candidates = self.explicit_handler_args(file_index, args, depth);
+        let callee_decl = self.resolve_callee_decl(file_index, callee, call_offset, depth + 1);
+        let callee_func = callee_decl.map(|(file, index)| {
+            let func = self.files[file].funcs[index].clone();
+            (file, index, func)
+        });
+        if let Some((_, _, func)) = &callee_func
+            && func.generic
         {
-            let args = split_top_level(text, open + 1, close);
-            for (arg_start, arg_end) in args.into_iter().rev() {
-                let resolution = resolve_handler(
-                    files,
-                    module_path,
-                    index,
-                    file_index,
-                    Some((start + arg_start, start + arg_end)),
-                    operation,
-                );
-                if resolution.func.is_some() {
-                    return resolution;
+            return HandlerTrace::Unresolved;
+        }
+        if let Some((decl_file, _, func)) = &callee_func {
+            if !looks_like_handler(self.files, *decl_file, func) {
+                for index in self.handler_typed_arg_indices(file_index, args, Some(func), depth) {
+                    if !candidates.contains(&index) {
+                        candidates.push(index);
+                    }
+                }
+            }
+        } else {
+            for index in self.handler_typed_arg_indices(file_index, args, None, depth) {
+                if !candidates.contains(&index) {
+                    candidates.push(index);
                 }
             }
         }
+        candidates.sort_unstable();
+        if !candidates.is_empty() {
+            if let Some((decl_file, decl_index, _)) = callee_func {
+                // A local wrapper/adaptor: follow its return value to the
+                // argument (or handler) it actually returns, substituting this
+                // call's arguments for the wrapper's parameters. Fail closed
+                // when that is ambiguous or unresolvable.
+                let outcome = self.trace_return_value_for_call(
+                    decl_file,
+                    decl_index,
+                    file_index,
+                    args,
+                    value_index,
+                    depth + 1,
+                );
+                return match outcome {
+                    HandlerTrace::Closure(Some(closure)) => self.trace_wrapper_closure(
+                        file_index,
+                        decl_index,
+                        args,
+                        &candidates,
+                        closure,
+                        depth,
+                    ),
+                    HandlerTrace::Closure(None) => HandlerTrace::Unresolved,
+                    other => other,
+                };
+            }
+            if candidates.len() == 1 {
+                let (arg_start, arg_end) = args[candidates[0]];
+                return self.trace(file_index, arg_start, arg_end, depth + 1);
+            }
+            return HandlerTrace::Unresolved;
+        }
+        if let Some((decl_file, decl_index, func)) = callee_func {
+            if looks_like_handler(self.files, decl_file, &func) {
+                return HandlerTrace::Decl(decl_file, decl_index);
+            }
+            let outcome = self.trace_return_value_for_call(
+                decl_file,
+                decl_index,
+                file_index,
+                args,
+                value_index,
+                depth + 1,
+            );
+            if !matches!(outcome, HandlerTrace::Unresolved) {
+                return outcome;
+            }
+        }
+        HandlerTrace::Unresolved
     }
-    HandlerResolution {
-        citation: operation.clone(),
-        func: None,
-        unknown: true,
+
+    fn substituted_arg(
+        &self,
+        file_index: usize,
+        func_index: usize,
+        param_index: usize,
+    ) -> Option<(usize, usize, usize)> {
+        for frame in self.param_subst.iter().rev() {
+            if frame.file == file_index && frame.func_index == func_index {
+                let &(arg_start, arg_end) = frame.args.get(param_index)?;
+                return Some((frame.caller_file, arg_start, arg_end));
+            }
+        }
+        None
     }
+
+    fn trace_return_value_for_call(
+        &mut self,
+        callee_file: usize,
+        callee_index: usize,
+        caller_file: usize,
+        args: &[(usize, usize)],
+        value_index: usize,
+        depth: usize,
+    ) -> HandlerTrace {
+        self.param_subst.push(ParamFrame {
+            file: callee_file,
+            func_index: callee_index,
+            caller_file,
+            args: args.to_vec(),
+        });
+        let outcome = self.trace_return_value(callee_file, callee_index, value_index, depth);
+        self.param_subst.pop();
+        outcome
+    }
+
+    /// A wrapper that returns a closure (`return http.HandlerFunc(func(...) {
+    /// next.ServeHTTP(...) })`) delegates to one of its captured handler
+    /// arguments. Trace that argument instead of analyzing only the wrapper
+    /// closure body (which has no direct decode/encode calls). Ambiguous or
+    /// unrecognized closures fail closed.
+    fn trace_wrapper_closure(
+        &mut self,
+        caller_file: usize,
+        wrapper_index: usize,
+        args: &[(usize, usize)],
+        candidates: &[usize],
+        closure: FuncDecl,
+        depth: usize,
+    ) -> HandlerTrace {
+        let wrapper_file = closure.file;
+        let (Some(open), Some(close)) = (closure.body_open, closure.body_close) else {
+            return HandlerTrace::Unresolved;
+        };
+        let masked = self.files[wrapper_file].masked();
+        let bytes = masked.as_bytes();
+        let end = close.min(bytes.len());
+        let mut referenced: Vec<usize> = Vec::new();
+        let mut i = open.saturating_add(1);
+        while i < end {
+            if !is_go_ident_start(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            let Some((ident, ident_end)) = ident_at(masked, i) else {
+                i += 1;
+                continue;
+            };
+            let mut prev = i;
+            while prev > open && bytes[prev - 1].is_ascii_whitespace() {
+                prev -= 1;
+            }
+            if prev > open && bytes[prev - 1] == b'.' {
+                i = ident_end;
+                continue;
+            }
+            let after_ident = skip_ws(masked, ident_end);
+            if bytes.get(after_ident) == Some(&b':') && bytes.get(after_ident + 1) != Some(&b'=') {
+                // A composite-literal field key (`Key{next: 1}`) names a field,
+                // not a use of the captured handler parameter.
+                i = ident_end;
+                continue;
+            }
+            if let Some(LocalRef::Param(func_index, param_index)) =
+                self.find_local(wrapper_file, ident, i)
+                && func_index == wrapper_index
+                && candidates.contains(&param_index)
+                && !referenced.contains(&param_index)
+            {
+                referenced.push(param_index);
+            }
+            i = ident_end;
+        }
+        if referenced.len() == 1 {
+            let index = referenced[0];
+            if let Some(&(arg_start, arg_end)) = args.get(index) {
+                let outcome = self.trace(caller_file, arg_start, arg_end, depth + 1);
+                if !matches!(&outcome, HandlerTrace::Unresolved)
+                    && !self.wrapper_closures.iter().any(|existing| {
+                        existing.file == closure.file && existing.start == closure.start
+                    })
+                {
+                    self.wrapper_closures.push(closure);
+                }
+                return outcome;
+            }
+        }
+        HandlerTrace::Unresolved
+    }
+
+    fn trace_callee(
+        &mut self,
+        file_index: usize,
+        callee: &str,
+        offset: usize,
+        depth: usize,
+    ) -> HandlerTrace {
+        self.resolve_callee_decl(file_index, callee, offset, depth)
+            .map_or(HandlerTrace::Unresolved, |(file, func)| {
+                if self.files[file].funcs[func].generic {
+                    HandlerTrace::Unresolved
+                } else {
+                    HandlerTrace::Decl(file, func)
+                }
+            })
+    }
+
+    fn resolve_callee_decl(
+        &self,
+        file_index: usize,
+        callee: &str,
+        offset: usize,
+        depth: usize,
+    ) -> Option<(usize, usize)> {
+        let callee = callee.trim();
+        let (name, name_start) = trailing_ident(callee)?;
+        if name_start > 0 {
+            let head = callee[..name_start].trim().trim_end_matches('.').trim();
+            let (receiver, _) = trailing_ident(head)?;
+            if head != receiver {
+                return None;
+            }
+            if self.files[file_index].imports.contains_key(&receiver) {
+                return resolve_imported_func(
+                    self.files,
+                    self.module_path,
+                    file_index,
+                    &receiver,
+                    &name,
+                );
+            }
+            let type_name = self.infer_var_type(file_index, &receiver, offset, depth + 1)?;
+            return self.lookup_method(file_index, &type_name, &name);
+        }
+        self.lookup_free_func(file_index, &name)
+    }
+
+    /// Arguments of a wrapper call that are themselves explicit handler
+    /// values: `http.HandlerFunc(h)`, a func literal, or a function/method
+    /// reference. Local variables are not treated as explicit handler
+    /// arguments (they may be plain parameters of a handler factory).
+    fn explicit_handler_args(
+        &self,
+        file_index: usize,
+        args: &[(usize, usize)],
+        depth: usize,
+    ) -> Vec<usize> {
+        let mut found = Vec::new();
+        for (index, &(arg_start, arg_end)) in args.iter().enumerate() {
+            let text = {
+                let masked = self.files[file_index].masked();
+                let (start, end) = trim_range(masked, arg_start, arg_end);
+                masked[start..end].trim().to_owned()
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if text.starts_with("func") && word_boundary(&text, 0, "func") {
+                found.push(index);
+                continue;
+            }
+            if let Some(call) = parse_handler_call(&text) {
+                let callee = &text[..call.callee_end];
+                if let Some((name, name_start)) = trailing_ident(callee)
+                    && name_start > 0
+                {
+                    let head = callee[..name_start].trim().trim_end_matches('.').trim();
+                    if let Some((head, _)) = trailing_ident(head)
+                        && self.files[file_index].imports.contains_key(&head)
+                        && matches!(name.as_str(), "HandlerFunc" | "Handler")
+                    {
+                        found.push(index);
+                    }
+                }
+                continue;
+            }
+            if let Some((name, name_start)) = trailing_ident(&text) {
+                if name_start == 0 {
+                    let is_ident = ident_at(&text, 0)
+                        .is_some_and(|(ident, end)| ident == name.as_str() && end == text.len());
+                    if is_ident
+                        && self.find_local(file_index, &name, arg_start).is_none()
+                        && self
+                            .lookup_free_func(file_index, &name)
+                            .is_some_and(|(file, func)| {
+                                looks_like_handler(self.files, file, &self.files[file].funcs[func])
+                            })
+                    {
+                        found.push(index);
+                    }
+                } else {
+                    let head = text[..name_start].trim().trim_end_matches('.').trim();
+                    if let Some((receiver, _)) = trailing_ident(head)
+                        && head == receiver
+                        && !self.files[file_index].imports.contains_key(&receiver)
+                        && self
+                            .infer_var_type(file_index, &receiver, arg_start, depth)
+                            .and_then(|ty| self.lookup_method(file_index, &ty, &name))
+                            .is_some_and(|(file, func)| {
+                                looks_like_handler(self.files, file, &self.files[file].funcs[func])
+                            })
+                    {
+                        found.push(index);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Argument indices whose value is handler-shaped, using the callee's
+    /// parameter types when known and otherwise inspecting local/parameter
+    /// types. Locals and parameters are deliberately excluded from
+    /// [`Self::explicit_handler_args`] (they may be plain factory arguments),
+    /// so wrappers such as `middleware(localHandler)` need this pass.
+    fn handler_typed_arg_indices(
+        &self,
+        file_index: usize,
+        args: &[(usize, usize)],
+        callee: Option<&FuncDecl>,
+        depth: usize,
+    ) -> Vec<usize> {
+        let mut found = Vec::new();
+        for (index, &(arg_start, arg_end)) in args.iter().enumerate() {
+            let param = callee.and_then(|func| func.params.get(index));
+            let is_handler = match param {
+                Some(param) => is_handler_type_text(&param.type_text),
+                None => self.arg_is_handler_typed(file_index, arg_start, arg_end, depth),
+            };
+            if is_handler {
+                found.push(index);
+            }
+        }
+        found
+    }
+
+    fn arg_is_handler_typed(
+        &self,
+        file_index: usize,
+        arg_start: usize,
+        arg_end: usize,
+        depth: usize,
+    ) -> bool {
+        let masked = self.files[file_index].masked();
+        let (start, end) = trim_range(masked, arg_start, arg_end);
+        let text = masked[start..end].trim();
+        let Some((name, name_end)) = ident_at(text, 0) else {
+            return false;
+        };
+        if name_end != text.len() {
+            return false;
+        }
+        match self.find_local(file_index, name, start) {
+            Some(LocalRef::Param(func_index, param_index)) => self.files[file_index]
+                .funcs
+                .get(func_index)
+                .and_then(|func| func.params.get(param_index))
+                .is_some_and(|param| is_handler_type_text(&param.type_text)),
+            Some(LocalRef::Binding(_)) => self
+                .infer_var_type(file_index, name, start, depth + 1)
+                .is_some_and(|type_name| is_handler_type_text(&type_name)),
+            Some(LocalRef::Receiver) | None => false,
+        }
+    }
+
+    fn find_local(&self, file_index: usize, name: &str, use_offset: usize) -> Option<LocalRef> {
+        let file = &self.files[file_index];
+        let enclosing = enclosing_funcs(file, use_offset);
+        let use_depth = brace_depth_at(file.masked(), use_offset);
+        for &func_index in &enclosing {
+            let func = &file.funcs[func_index];
+            let Some((body_open, body_close)) = func.body_open.zip(func.body_close) else {
+                continue;
+            };
+            let event = file
+                .bindings
+                .iter()
+                .filter(|event| {
+                    event.name == name
+                        && event.offset >= body_open
+                        && event.offset < body_close
+                        && event.offset <= use_offset
+                        && use_offset < event.scope_end
+                        && event.depth <= use_depth
+                })
+                .max_by_key(|event| event.offset);
+            if let Some(event) = event {
+                return Some(LocalRef::Binding(event.clone()));
+            }
+            if let Some(param_index) = func.params.iter().position(|param| param.name == name) {
+                return Some(LocalRef::Param(func_index, param_index));
+            }
+            if let Some(param) = &func.receiver_param
+                && param.name == name
+            {
+                // The method receiver is a value, never a handler reference.
+                return Some(LocalRef::Receiver);
+            }
+        }
+        None
+    }
+
+    fn trace_param(
+        &mut self,
+        file_index: usize,
+        func_index: usize,
+        param_index: usize,
+        depth: usize,
+    ) -> HandlerTrace {
+        let func = self.files[file_index].funcs[func_index].clone();
+        let key = TraceKey::Param(
+            file_index,
+            func.start,
+            param_index,
+            self.param_subst.clone(),
+        );
+        if !self.visiting.insert(key.clone()) {
+            return HandlerTrace::Unresolved;
+        }
+        let outcome = if func.name.is_some() {
+            let mut resolved: Option<(usize, usize)> = None;
+            // `Some(None)` records a closure with no scanned declaration
+            // (`Closure(None)`); `Some(Some(func))` records its identity.
+            let mut closure: Option<Option<FuncDecl>> = None;
+            let mut conflict = false;
+            for site in self.find_call_sites(&func) {
+                let Some(&(arg_start, arg_end)) = site.args.get(param_index) else {
+                    continue;
+                };
+                match self.trace(site.file, arg_start, arg_end, depth + 1) {
+                    HandlerTrace::Decl(file, func) => {
+                        if closure.is_some() {
+                            conflict = true;
+                            break;
+                        }
+                        if let Some(existing) = resolved {
+                            if existing != (file, func) {
+                                conflict = true;
+                                break;
+                            }
+                        } else {
+                            resolved = Some((file, func));
+                        }
+                    }
+                    HandlerTrace::Closure(func) => {
+                        let identity = func.as_ref().map(|func| (func.file, func.start));
+                        match &closure {
+                            Some(existing) => {
+                                let existing_identity =
+                                    existing.as_ref().map(|func| (func.file, func.start));
+                                if existing_identity != identity {
+                                    conflict = true;
+                                    break;
+                                }
+                            }
+                            None => {
+                                if resolved.is_some() {
+                                    conflict = true;
+                                    break;
+                                }
+                                closure = Some(func);
+                            }
+                        }
+                    }
+                    HandlerTrace::Unresolved => {}
+                }
+            }
+            if conflict {
+                HandlerTrace::Unresolved
+            } else {
+                match resolved {
+                    Some((file, func)) => HandlerTrace::Decl(file, func),
+                    None => closure.flatten().map_or(HandlerTrace::Unresolved, |func| {
+                        HandlerTrace::Closure(Some(func))
+                    }),
+                }
+            }
+        } else {
+            HandlerTrace::Unresolved
+        };
+        self.visiting.remove(&key);
+        outcome
+    }
+
+    fn find_call_sites(&self, func: &FuncDecl) -> Vec<CallSite> {
+        let Some(name) = &func.name else {
+            return Vec::new();
+        };
+        let mut sites = Vec::new();
+        let decl_file = &self.files[func.file];
+        let dir = parent_dir(&decl_file.rel);
+        let package = &decl_file.package;
+        if let Some(receiver_type) = &func.receiver {
+            for (file_index, file_calls) in self.calls.iter().enumerate() {
+                let file = &self.files[file_index];
+                if parent_dir(&file.rel) != dir || &file.package != package {
+                    continue;
+                }
+                for call in file_calls {
+                    if call.callee != *name {
+                        continue;
+                    }
+                    let Some(receiver) = &call.receiver else {
+                        continue;
+                    };
+                    if !receiver.fields.is_empty() {
+                        continue;
+                    }
+                    if self
+                        .infer_var_type(file_index, &receiver.base, call.dot, 0)
+                        .as_deref()
+                        == Some(receiver_type.as_str())
+                    {
+                        sites.push(CallSite {
+                            file: file_index,
+                            args: call.args.clone(),
+                        });
+                    }
+                }
+            }
+            return sites;
+        }
+        for (file_index, file) in self.files.iter().enumerate() {
+            if parent_dir(&file.rel) != dir || &file.package != package {
+                continue;
+            }
+            let masked = file.masked();
+            let bytes = masked.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if !bytes[i..].starts_with(name.as_bytes()) {
+                    i += 1;
+                    continue;
+                }
+                if !word_boundary(masked, i, name) {
+                    i += name.len();
+                    continue;
+                }
+                let after = skip_ws(masked, i + name.len());
+                if bytes.get(after) != Some(&b'(') {
+                    i += name.len();
+                    continue;
+                }
+                // A function or method declaration (`func name(...)`,
+                // `func (r *T) name(...)`) is not a call site.
+                if file.funcs.iter().any(|decl| {
+                    decl.name.as_deref() == Some(name.as_str())
+                        && decl.start <= i
+                        && i <= decl.signature_end
+                }) {
+                    i += name.len();
+                    continue;
+                }
+                // A call shadowed by a local variable or parameter is not a
+                // call to the package function.
+                if self.find_local(file_index, name, i).is_some() {
+                    i += name.len();
+                    continue;
+                }
+                let mut prev = i;
+                while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+                    prev -= 1;
+                }
+                // A selector method call (`a.register(...)`) is not a
+                // package-function call. Do not treat a preceding `)` from a
+                // previous statement as attachment: `NewServeMux()\nregister(...)`
+                // is still a call to the package function.
+                if prev > 0 && bytes[prev - 1] == b'.' {
+                    i += name.len();
+                    continue;
+                }
+                if prev > 0 {
+                    let mut word_start = prev;
+                    while word_start > 0 && is_go_ident_byte(bytes[word_start - 1]) {
+                        word_start -= 1;
+                    }
+                    if word_start < prev && &masked[word_start..prev] == "func" {
+                        i += name.len();
+                        continue;
+                    }
+                }
+                if let Some(close) = matching_delim(masked, after, b'(', b')') {
+                    sites.push(CallSite {
+                        file: file_index,
+                        args: split_top_level(masked, after + 1, close),
+                    });
+                    i = close + 1;
+                    continue;
+                }
+                i += name.len();
+            }
+        }
+        sites
+    }
+
+    fn trace_binding(
+        &mut self,
+        file_index: usize,
+        event: &BindingEvent,
+        depth: usize,
+    ) -> HandlerTrace {
+        let Some((init_start, init_end)) = event.init else {
+            return HandlerTrace::Unresolved;
+        };
+        let (lhs_index, lhs_count, rhs_multi, selected) = {
+            let masked = self.files[file_index].masked();
+            let (lhs_index, lhs_count) = binding_lhs_position(masked, event);
+            let (start, end) = trim_range(masked, init_start, init_end);
+            let parts = split_top_level(masked, start, end);
+            let rhs_multi = lhs_count > 1 && parts.len() > 1;
+            let selected = if rhs_multi {
+                parts
+                    .get(lhs_index)
+                    .map(|&(part_start, part_end)| trim_range(masked, part_start, part_end))
+            } else {
+                None
+            };
+            (lhs_index, lhs_count, rhs_multi, selected)
+        };
+        if rhs_multi {
+            return match selected {
+                Some((start, end)) => self.trace(file_index, start, end, depth + 1),
+                None => HandlerTrace::Unresolved,
+            };
+        }
+        let init_text = {
+            let masked = self.files[file_index].masked();
+            let (start, end) = trim_range(masked, init_start, init_end);
+            masked[start..end].trim().to_owned()
+        };
+        if init_text.is_empty() {
+            return HandlerTrace::Unresolved;
+        }
+        if let Some(call) = parse_handler_call(&init_text) {
+            let (trim_start, _) = {
+                let masked = self.files[file_index].masked();
+                trim_range(masked, init_start, init_end)
+            };
+            let callee = &init_text[..call.callee_end];
+            let args: Vec<(usize, usize)> = call
+                .args
+                .iter()
+                .map(|(arg_start, arg_end)| (trim_start + arg_start, trim_start + arg_end))
+                .collect();
+            let callee_offset = trim_start + call.callee_end;
+            let value_index = if lhs_count > 1 { lhs_index } else { 0 };
+            return self.trace_call_value(
+                file_index,
+                callee_offset,
+                callee,
+                &args,
+                depth,
+                value_index,
+            );
+        }
+        if lhs_count > 1 {
+            return HandlerTrace::Unresolved;
+        }
+        let (start, end) = {
+            let masked = self.files[file_index].masked();
+            trim_range(masked, init_start, init_end)
+        };
+        self.trace(file_index, start, end, depth + 1)
+    }
+
+    fn trace_return_value(
+        &mut self,
+        file_index: usize,
+        func_index: usize,
+        value_index: usize,
+        depth: usize,
+    ) -> HandlerTrace {
+        let Some((body_open, body_close)) = self.files[file_index].funcs[func_index]
+            .body_open
+            .zip(self.files[file_index].funcs[func_index].body_close)
+        else {
+            return HandlerTrace::Unresolved;
+        };
+        let candidates: Vec<(usize, usize)> = {
+            let masked = self.files[file_index].masked();
+            let bytes = masked.as_bytes();
+            let mut out = Vec::new();
+            let mut i = body_open;
+            while i < body_close.min(bytes.len()) {
+                if !bytes[i..].starts_with(b"return") || !word_boundary(masked, i, "return") {
+                    i += 1;
+                    continue;
+                }
+                let after = i + "return".len();
+                if enclosing_funcs(&self.files[file_index], i).first() != Some(&func_index) {
+                    i = after;
+                    continue;
+                }
+                let expr_start = skip_ws(masked, after);
+                let expr_end = expression_end(masked, expr_start);
+                let parts = split_top_level(masked, expr_start, expr_end);
+                if let Some(&(part_start, part_end)) = parts.get(value_index) {
+                    let (part_start, part_end) = trim_range(masked, part_start, part_end);
+                    if part_start < part_end && masked[part_start..part_end].trim() != "nil" {
+                        out.push((part_start, part_end));
+                    }
+                }
+                i = expr_end.max(after);
+            }
+            out
+        };
+        let mut resolved: Option<(usize, usize)> = None;
+        let mut closure: Option<Option<FuncDecl>> = None;
+        for (start, end) in candidates {
+            match self.trace(file_index, start, end, depth + 1) {
+                HandlerTrace::Decl(file, func) => {
+                    if closure.is_some() {
+                        return HandlerTrace::Unresolved;
+                    }
+                    if let Some(existing) = resolved {
+                        if existing != (file, func) {
+                            return HandlerTrace::Unresolved;
+                        }
+                    } else {
+                        resolved = Some((file, func));
+                    }
+                }
+                HandlerTrace::Closure(func) => {
+                    let identity = func.as_ref().map(|func| (func.file, func.start));
+                    match &closure {
+                        Some(existing) => {
+                            let existing_identity =
+                                existing.as_ref().map(|func| (func.file, func.start));
+                            if existing_identity != identity {
+                                return HandlerTrace::Unresolved;
+                            }
+                        }
+                        None => {
+                            if resolved.is_some() {
+                                return HandlerTrace::Unresolved;
+                            }
+                            closure = Some(func);
+                        }
+                    }
+                }
+                HandlerTrace::Unresolved => return HandlerTrace::Unresolved,
+            }
+        }
+        match resolved {
+            Some((file, func)) => HandlerTrace::Decl(file, func),
+            None => closure.flatten().map_or(HandlerTrace::Unresolved, |func| {
+                HandlerTrace::Closure(Some(func))
+            }),
+        }
+    }
+
+    fn infer_var_type(
+        &self,
+        file_index: usize,
+        name: &str,
+        use_offset: usize,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > MAX_HANDLER_TRACE_DEPTH {
+            return None;
+        }
+        let file = &self.files[file_index];
+        let enclosing = enclosing_funcs(file, use_offset);
+        let use_depth = brace_depth_at(file.masked(), use_offset);
+        for &func_index in &enclosing {
+            let func = &file.funcs[func_index];
+            let Some((body_open, body_close)) = func.body_open.zip(func.body_close) else {
+                continue;
+            };
+            let event = file
+                .bindings
+                .iter()
+                .filter(|event| {
+                    event.name == name
+                        && event.offset >= body_open
+                        && event.offset < body_close
+                        && event.offset <= use_offset
+                        && use_offset < event.scope_end
+                        && event.depth <= use_depth
+                })
+                .max_by_key(|event| event.offset);
+            if let Some(event) = event {
+                let (init_start, init_end) = event.init?;
+                return self.infer_init_type(file_index, event, init_start, init_end, depth);
+            }
+            if let Some(param) = &func.receiver_param
+                && param.name == name
+            {
+                return leading_type_name(&param.type_text);
+            }
+            if let Some(param) = func.params.iter().find(|param| param.name == name) {
+                return leading_type_name(&param.type_text);
+            }
+        }
+        let var = file.top_vars.iter().find(|var| var.name == name)?;
+        let (start, end) = var.init?;
+        let masked = file.masked();
+        let (start, end) = trim_range(masked, start, end);
+        if start >= end {
+            return None;
+        }
+        leading_composite_type(masked, start)
+    }
+
+    fn infer_init_type(
+        &self,
+        file_index: usize,
+        event: &BindingEvent,
+        init_start: usize,
+        init_end: usize,
+        depth: usize,
+    ) -> Option<String> {
+        let masked = self.files[file_index].masked();
+        let (init_start, init_end) = trim_range(masked, init_start, init_end);
+        let text = masked[init_start..init_end].trim().to_owned();
+        if text.is_empty() || text.starts_with("func") {
+            return None;
+        }
+        if let Some(call) = parse_handler_call(&text) {
+            let (lhs_index, lhs_count) = binding_lhs_position(masked, event);
+            let callee = &text[..call.callee_end];
+            let value_index = if lhs_count > 1 { lhs_index } else { 0 };
+            if let Some((name, name_start)) = trailing_ident(callee)
+                && name_start > 0
+            {
+                let head = callee[..name_start].trim().trim_end_matches('.').trim();
+                if let Some((head, _)) = trailing_ident(head)
+                    && self.files[file_index].imports.contains_key(&head)
+                    && matches!(name.as_str(), "HandlerFunc" | "Handler")
+                {
+                    return Some(format!("{head}.{name}"));
+                }
+            }
+            let (decl_file, decl_index) = self.resolve_callee_decl(
+                file_index,
+                callee,
+                init_start + call.callee_end,
+                depth + 1,
+            )?;
+            let func = &self.files[decl_file].funcs[decl_index];
+            let types = func_result_types(&self.files[decl_file], func);
+            return types.get(value_index).and_then(|ty| leading_type_name(ty));
+        }
+        if let Some(ty) = leading_composite_type(masked, init_start) {
+            return Some(ty);
+        }
+        if let Some((name, name_end)) = ident_at(&text, 0)
+            && name_end == text.len()
+        {
+            return self.infer_var_type(file_index, name, init_start, depth + 1);
+        }
+        None
+    }
+
+    fn lookup_method(
+        &self,
+        file_index: usize,
+        type_name: &str,
+        name: &str,
+    ) -> Option<(usize, usize)> {
+        if type_name.contains('.') {
+            // A qualified receiver type (`http.Handler`, `other.Server`)
+            // belongs to another package (or is an interface whose concrete
+            // type is dynamic): never match a same-named local type.
+            return None;
+        }
+        let candidates = self.index.get(name)?;
+        let dir = parent_dir(&self.files[file_index].rel);
+        let package = &self.files[file_index].package;
+        candidates.iter().copied().find(|(file, func)| {
+            self.files[*file].funcs[*func].receiver.as_deref() == Some(type_name)
+                && parent_dir(&self.files[*file].rel) == dir
+                && &self.files[*file].package == package
+        })
+    }
+
+    fn lookup_free_func(&self, file_index: usize, name: &str) -> Option<(usize, usize)> {
+        let candidates = self.index.get(name)?;
+        let dir = parent_dir(&self.files[file_index].rel);
+        let package = &self.files[file_index].package;
+        candidates.iter().copied().find(|(file, func)| {
+            self.files[*file].funcs[*func].receiver.is_none()
+                && parent_dir(&self.files[*file].rel) == dir
+                && &self.files[*file].package == package
+        })
+    }
+}
+
+/// Enclosing functions of `offset` in `file`, innermost first.
+fn enclosing_funcs(file: &ParsedFile, offset: usize) -> Vec<usize> {
+    let mut funcs: Vec<(usize, usize)> = file
+        .funcs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, func)| {
+            let open = func.body_open?;
+            let close = func.body_close?;
+            (open <= offset && offset <= close).then_some((open, index))
+        })
+        .collect();
+    funcs.sort_by_key(|(open, _)| std::cmp::Reverse(*open));
+    funcs.into_iter().map(|(_, index)| index).collect()
+}
+
+/// Position and count of a binding's name in a comma-separated assignment or
+/// declaration LHS (`a, b := f()` -> `b` is index 1 of 2).
+fn binding_lhs_position(masked: &str, event: &BindingEvent) -> (usize, usize) {
+    let Some((init_start, _)) = event.init else {
+        return (0, 1);
+    };
+    let bytes = masked.as_bytes();
+    let mut i = init_start;
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    if i == 0 || bytes[i - 1] != b'=' {
+        return (0, 1);
+    }
+    i -= 1;
+    while i > 0 && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b':') {
+        i -= 1;
+    }
+    let lhs_end = i;
+    let mut lhs_start = lhs_end;
+    while lhs_start > 0 {
+        let prev = bytes[lhs_start - 1];
+        if prev == b'\n' {
+            // Continue across a line break directly after a comma
+            // (`h,\n\ts.handler = ...`).
+            let mut before = lhs_start - 1;
+            while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                before -= 1;
+            }
+            if before > 0 && bytes[before - 1] == b',' {
+                lhs_start -= 1;
+                continue;
+            }
+            break;
+        }
+        if matches!(prev, b';' | b'{' | b'}') {
+            break;
+        }
+        lhs_start -= 1;
+    }
+    let lhs = &masked[lhs_start..lhs_end];
+    let mut index = 0usize;
+    let mut count = 0usize;
+    for (start, end) in split_top_level(lhs, 0, lhs.len()) {
+        let (start, end) = trim_range(lhs, start, end);
+        if start >= end {
+            continue;
+        }
+        if lhs_start + start == event.offset {
+            index = count;
+        }
+        count += 1;
+    }
+    (index, count.max(1))
+}
+
+/// Resolve local true type aliases (`type RW = http.ResponseWriter`) used in
+/// a handler signature, preserving pointer indirection and staying bounded and
+/// cycle-safe. Returns the resolved type spelling together with the file index
+/// whose imports qualify it (the alias-defining file, or `file_index` when no
+/// alias was followed). Defined types (`type RW http.ResponseWriter`, no `=`)
+/// are not aliases and are not resolved.
+fn resolve_handler_type_alias(
+    files: &[ParsedFile],
+    file_index: usize,
+    text: &str,
+) -> (String, usize) {
+    let mut current = strip_outer_parens(text).to_owned();
+    let mut defining_file = file_index;
+    let dir = parent_dir(&files[file_index].rel);
+    let package = &files[file_index].package;
+    for _ in 0..8 {
+        let trimmed = strip_outer_parens(&current);
+        let (stars, core) = split_leading_stars(trimmed);
+        let Some((name, end)) = ident_at(core, 0) else {
+            break;
+        };
+        if skip_ws(core, end) != core.len() {
+            break;
+        }
+        let mut found = None;
+        for (idx, file) in files.iter().enumerate() {
+            if (idx == file_index || (parent_dir(&file.rel) == dir && &file.package == package))
+                && file.true_aliases.contains(name)
+                && let Some(alias) = file.type_aliases.get(name)
+            {
+                found = Some((alias.trim().to_owned(), idx));
+                break;
+            }
+        }
+        let Some((alias, alias_file)) = found else {
+            break;
+        };
+        if alias == trimmed {
+            break;
+        }
+        defining_file = alias_file;
+        let alias = strip_outer_parens(alias.trim());
+        let (alias_stars, alias_core) = split_leading_stars(alias);
+        current = format!("{}{}", "*".repeat(stars + alias_stars), alias_core);
+    }
+    (current, defining_file)
+}
+
+/// Strip parentheses wrapping the whole type spelling (`(http.ResponseWriter)`
+/// -> `http.ResponseWriter`), as permitted in Go type aliases.
+fn strip_outer_parens(text: &str) -> &str {
+    let mut current = text.trim();
+    while current.starts_with('(')
+        && matching_delim(current, 0, b'(', b')') == Some(current.len() - 1)
+    {
+        current = current[1..current.len() - 1].trim();
+    }
+    current
+}
+
+fn split_leading_stars(text: &str) -> (usize, &str) {
+    let mut rest = text.trim();
+    let mut count = 0usize;
+    while let Some(stripped) = rest.strip_prefix('*') {
+        count += 1;
+        rest = stripped.trim_start();
+    }
+    (count, rest)
+}
+
+fn is_net_http_type(files: &[ParsedFile], file_index: usize, text: &str, type_name: &str) -> bool {
+    let (stars, core) = split_leading_stars(text);
+    if type_name == "Request" {
+        if stars != 1 {
+            return false;
+        }
+    } else if stars != 0 {
+        return false;
+    }
+    let Some((pkg, rest)) = core.split_once('.') else {
+        return false;
+    };
+    if rest.trim() != type_name {
+        return false;
+    }
+    let pkg = pkg.trim();
+    match files[file_index].imports.get(pkg) {
+        Some(path) => path == "net/http",
+        None => pkg == "http",
+    }
+}
+
+/// Whether a declared function has the standard Go HTTP handler signature
+/// `(http.ResponseWriter, *http.Request)` and no results (a function with the
+/// handler parameters but a handler result is a factory, not a handler).
+fn looks_like_handler(files: &[ParsedFile], file_index: usize, func: &FuncDecl) -> bool {
+    if func.generic
+        || func.params.len() != 2
+        || !func_result_types(&files[file_index], func).is_empty()
+    {
+        return false;
+    }
+    let (writer, writer_file) =
+        resolve_handler_type_alias(files, file_index, &func.params[0].type_text);
+    let (request, request_file) =
+        resolve_handler_type_alias(files, file_index, &func.params[1].type_text);
+    is_net_http_type(files, writer_file, &writer, "ResponseWriter")
+        && is_net_http_type(files, request_file, &request, "Request")
+}
+
+/// Whether a declared type spelling names an HTTP handler value
+/// (`http.Handler`, `http.HandlerFunc`, a local `Handler` type, or a
+/// handler-signature function type).
+fn is_handler_type_text(text: &str) -> bool {
+    let trimmed = text.trim().trim_start_matches('*').trim();
+    let last = trimmed.rsplit('.').next().unwrap_or(trimmed);
+    matches!(last, "Handler" | "HandlerFunc") || trimmed.starts_with("func(")
+}
+
+/// Declared result types of `func` in source order, with result names
+/// stripped (`(*AtlasAPI, http.Handler, error)` -> `["*AtlasAPI",
+/// "http.Handler", "error"]`).
+fn func_result_types(file: &ParsedFile, func: &FuncDecl) -> Vec<String> {
+    let Some(body_open) = func.body_open else {
+        return Vec::new();
+    };
+    let masked = file.masked();
+    let bytes = masked.as_bytes();
+    let mut cursor = skip_ws(masked, func.start + "func".len());
+    if bytes.get(cursor) == Some(&b'(') {
+        let Some(close) = matching_delim(masked, cursor, b'(', b')') else {
+            return Vec::new();
+        };
+        cursor = skip_ws(masked, close + 1);
+        if let Some((_, name_end)) = ident_at(masked, cursor) {
+            cursor = skip_ws(masked, name_end);
+            if bytes.get(cursor) == Some(&b'[')
+                && let Some(close) = matching_delim(masked, cursor, b'[', b']')
+            {
+                cursor = skip_ws(masked, close + 1);
+            }
+            if bytes.get(cursor) == Some(&b'(')
+                && let Some(close) = matching_delim(masked, cursor, b'(', b')')
+            {
+                cursor = skip_ws(masked, close + 1);
+            }
+        }
+    } else if let Some((_, name_end)) = ident_at(masked, cursor) {
+        cursor = skip_ws(masked, name_end);
+        if bytes.get(cursor) == Some(&b'[')
+            && let Some(close) = matching_delim(masked, cursor, b'[', b']')
+        {
+            cursor = skip_ws(masked, close + 1);
+        }
+        if bytes.get(cursor) == Some(&b'(')
+            && let Some(close) = matching_delim(masked, cursor, b'(', b')')
+        {
+            cursor = skip_ws(masked, close + 1);
+        }
+    } else {
+        return Vec::new();
+    }
+    if cursor >= body_open {
+        return Vec::new();
+    }
+    let (result_start, result_end) = trim_range(masked, cursor, body_open);
+    if result_start >= result_end {
+        return Vec::new();
+    }
+    let (inner_start, inner_end) = if bytes.get(result_start) == Some(&b'(')
+        && let Some(close) = matching_delim(masked, result_start, b'(', b')')
+        && skip_ws(masked, close + 1) >= result_end
+    {
+        (result_start + 1, close)
+    } else {
+        (result_start, result_end)
+    };
+    parse_field_specs(masked, inner_start, inner_end)
+        .into_iter()
+        .map(|spec| spec.type_text)
+        .collect()
 }
 
 fn trailing_ident(text: &str) -> Option<(String, usize)> {
@@ -3355,21 +5521,6 @@ fn trailing_ident(text: &str) -> Option<(String, usize)> {
         start -= 1;
     }
     (start < end).then(|| (text[start..end].to_owned(), start))
-}
-
-fn lookup_func(
-    files: &[ParsedFile],
-    index: &HashMap<String, Vec<(usize, usize)>>,
-    file_index: usize,
-    name: &str,
-) -> Option<(usize, usize)> {
-    let candidates = index.get(name)?;
-    candidates
-        .iter()
-        .copied()
-        .find(|(file, _)| *file == file_index)
-        .or_else(|| candidates.first().copied())
-        .filter(|_| files.get(file_index).is_some())
 }
 
 /// Resolve `pkg.Name` where `pkg` is an import alias: search the imported
@@ -3433,17 +5584,26 @@ fn leading_type_name(text: &str) -> Option<String> {
     if rest.as_bytes().get(after) == Some(&b'.')
         && let Some((second, _)) = ident_at(rest, skip_ws(rest, after + 1))
     {
-        return Some(second.to_owned());
+        return Some(format!("{name}.{second}"));
     }
     Some(name.to_owned())
+}
+
+/// Schema names are unqualified (`Input`), so a qualified Go type spelling
+/// (`models.Input`) is reduced to its last segment when seeding schemas.
+fn unqualified_seed_name(name: &str) -> String {
+    name.rsplit('.').next().unwrap_or(name).to_owned()
 }
 
 /// Collect `name -> type` for locals and parameters visible in a handler body.
 fn collect_local_types(func: &FuncDecl, body: &str) -> HashMap<String, String> {
     let mut locals = HashMap::new();
     for param in &func.params {
+        if param.name.is_empty() {
+            continue;
+        }
         if let Some(name) = leading_type_name(&param.type_text) {
-            locals.insert(param.name.clone(), name);
+            locals.insert(param.name.clone(), unqualified_seed_name(&name));
         }
     }
     let bytes = body.as_bytes();
@@ -3471,7 +5631,7 @@ fn collect_local_types(func: &FuncDecl, body: &str) -> HashMap<String, String> {
                     },
             );
             if let Some(type_name) = leading_composite_type(body, init) {
-                locals.insert(name.to_owned(), type_name);
+                locals.insert(name.to_owned(), unqualified_seed_name(&type_name));
             }
             i = init.max(end);
             continue;
@@ -3482,7 +5642,7 @@ fn collect_local_types(func: &FuncDecl, body: &str) -> HashMap<String, String> {
                 let type_start = skip_ws(body, var_end);
                 let type_end = expression_end(body, type_start);
                 if let Some(type_name) = leading_type_name(&body[type_start..type_end]) {
-                    locals.insert(var_name.to_owned(), type_name);
+                    locals.insert(var_name.to_owned(), unqualified_seed_name(&type_name));
                 }
                 i = type_end;
                 continue;
@@ -3508,11 +5668,13 @@ fn leading_composite_type(text: &str, idx: usize) -> Option<String> {
     let mut name = name.to_owned();
     while rest.as_bytes().get(cursor) == Some(&b'.') {
         let (segment, segment_end) = ident_at(rest, skip_ws(rest, cursor + 1))?;
-        name = segment.to_owned();
+        name.push('.');
+        name.push_str(segment);
         cursor = segment_end;
     }
     let next = skip_ws(rest, cursor);
-    let type_like = name.chars().next().is_some_and(char::is_uppercase) && !name.starts_with("New");
+    let last = name.rsplit('.').next().unwrap_or(&name);
+    let type_like = last.chars().next().is_some_and(char::is_uppercase) && !last.starts_with("New");
     match rest.as_bytes().get(next) {
         Some(b'{') => Some(name),
         Some(b'(') if type_like => Some(name),
@@ -3588,7 +5750,7 @@ fn analyze_seeds(
                     .next()
                     .unwrap_or("");
                 if let Some(type_name) = leading_composite_type(body, arg_start) {
-                    seeds.insert(type_name);
+                    seeds.insert(unqualified_seed_name(&type_name));
                 } else if let Some(type_name) = locals.get(target_name) {
                     seeds.insert(type_name.clone());
                 } else if !target_name.is_empty()
@@ -3642,58 +5804,126 @@ struct StructDecl {
 fn scan_structs(
     file_index: usize,
     file: &ParsedFile,
-) -> (Vec<StructDecl>, BTreeMap<String, String>) {
+) -> (Vec<StructDecl>, BTreeMap<String, String>, BTreeSet<String>) {
     let masked = file.masked();
     let bytes = masked.as_bytes();
     let mut structs = Vec::new();
     let mut aliases = BTreeMap::new();
+    let mut true_aliases = BTreeSet::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        if !masked[i..].starts_with("type") || !word_boundary(masked, i, "type") {
+        if !bytes[i..].starts_with(b"type") || !word_boundary(masked, i, "type") {
             i += 1;
             continue;
         }
         let after = skip_ws(masked, i + "type".len());
-        let Some((name, name_end)) = ident_at(masked, after) else {
+        if bytes.get(after) == Some(&b'(') {
+            // Grouped declaration: `type ( A = ... \n B struct { ... } )`.
+            let Some(group_close) = matching_delim(masked, after, b'(', b')') else {
+                i = after + 1;
+                continue;
+            };
+            let mut cursor = skip_ws(masked, after + 1);
+            while cursor < group_close {
+                cursor = skip_ws(masked, cursor);
+                if cursor >= group_close {
+                    break;
+                }
+                if ident_at(masked, cursor).is_none() {
+                    cursor += 1;
+                    continue;
+                }
+                let next = scan_type_spec(
+                    file,
+                    file_index,
+                    cursor,
+                    cursor,
+                    group_close,
+                    &mut structs,
+                    &mut aliases,
+                    &mut true_aliases,
+                );
+                cursor = next.max(cursor + 1);
+            }
+            i = group_close + 1;
+            continue;
+        }
+        if ident_at(masked, after).is_none() {
             i += "type".len();
             continue;
-        };
-        let mut cursor = skip_ws(masked, name_end);
-        if bytes.get(cursor) == Some(&b'[')
-            && let Some(close) = matching_delim(masked, cursor, b'[', b']')
-        {
-            cursor = skip_ws(masked, close + 1);
         }
-        if let Some(eq) = masked[cursor..].strip_prefix('=') {
-            cursor = skip_ws(masked, cursor + 1 + (masked[cursor..].len() - eq.len()));
-        }
-        if masked[cursor..].starts_with("struct") {
-            let brace = skip_ws(masked, cursor + "struct".len());
-            if bytes.get(brace) == Some(&b'{')
-                && let Some(close) = matching_delim(masked, brace, b'{', b'}')
-            {
-                let fields = parse_struct_fields(file, brace + 1, close);
-                structs.push(StructDecl {
-                    file: file_index,
-                    name: name.to_owned(),
-                    start: i,
-                    brace_open: brace,
-                    fields,
-                });
-                i = close + 1;
-                continue;
-            }
-        }
-        let end = expression_end(masked, cursor);
-        let type_text = masked[cursor..end].trim();
-        if !type_text.is_empty() {
-            aliases
-                .entry(name.to_owned())
-                .or_insert_with(|| type_text.to_owned());
-        }
-        i = end.max(name_end);
+        i = scan_type_spec(
+            file,
+            file_index,
+            after,
+            i,
+            masked.len(),
+            &mut structs,
+            &mut aliases,
+            &mut true_aliases,
+        )
+        .max(after + 1);
     }
-    (structs, aliases)
+    (structs, aliases, true_aliases)
+}
+
+/// Parse one `type` specification starting at `spec_start` (the declared name)
+/// and bounded by `limit` (the end of the grouped declaration or the file).
+/// Returns the offset just past the specification.
+#[allow(clippy::too_many_arguments)]
+fn scan_type_spec(
+    file: &ParsedFile,
+    file_index: usize,
+    spec_start: usize,
+    struct_start: usize,
+    limit: usize,
+    structs: &mut Vec<StructDecl>,
+    aliases: &mut BTreeMap<String, String>,
+    true_aliases: &mut BTreeSet<String>,
+) -> usize {
+    let masked = file.masked();
+    let bytes = masked.as_bytes();
+    let Some((name, name_end)) = ident_at(masked, spec_start) else {
+        return spec_start + 1;
+    };
+    let mut cursor = skip_ws(masked, name_end);
+    if bytes.get(cursor) == Some(&b'[')
+        && let Some(close) = matching_delim(masked, cursor, b'[', b']')
+    {
+        cursor = skip_ws(masked, close + 1);
+    }
+    let mut is_alias = false;
+    if bytes.get(cursor) == Some(&b'=') {
+        is_alias = true;
+        cursor = skip_ws(masked, cursor + 1);
+    }
+    if masked[cursor..].starts_with("struct") && word_boundary(masked, cursor, "struct") {
+        let brace = skip_ws(masked, cursor + "struct".len());
+        if bytes.get(brace) == Some(&b'{')
+            && let Some(close) = matching_delim(masked, brace, b'{', b'}')
+        {
+            let fields = parse_struct_fields(file, brace + 1, close);
+            structs.push(StructDecl {
+                file: file_index,
+                name: name.to_owned(),
+                start: struct_start,
+                brace_open: brace,
+                fields,
+            });
+            return close + 1;
+        }
+    }
+    let end = expression_end(masked, cursor).min(limit);
+    let type_text = masked[cursor..end].trim();
+    if !type_text.is_empty() {
+        aliases
+            .entry(name.to_owned())
+            .or_insert_with(|| type_text.to_owned());
+        if is_alias {
+            true_aliases.insert(name.to_owned());
+        }
+    }
+    end.max(name_end)
 }
 
 fn parse_struct_fields(file: &ParsedFile, open: usize, close: usize) -> Vec<RawField> {
@@ -3727,7 +5957,7 @@ fn parse_struct_fields(file: &ParsedFile, open: usize, close: usize) -> Vec<RawF
         if depth == 0
             && !byte.is_ascii_whitespace()
             && field_start.is_none()
-            && !masked[i..].starts_with("//")
+            && !bytes[i..].starts_with(b"//")
         {
             field_start = Some(i);
         }
@@ -3752,12 +5982,38 @@ fn parse_raw_field(file: &ParsedFile, start: usize, end: usize) -> Option<RawFie
     if text.is_empty() {
         return None;
     }
-    let tag = file
-        .lex
-        .strings
-        .iter()
-        .find(|span| span.quote == b'`' && span.start >= start && span.start < raw_end)
-        .map(|span| span.content(&file.source).to_owned());
+    // The field's own tag is a backtick string at brace depth zero relative
+    // to the field start: a nested anonymous struct type
+    // (`Usage *struct{...} `json:"usage"``) carries its inner fields' tags
+    // inside `{...}`, and those must not leak onto the outer field even when
+    // the outer field itself is untagged (issue #151).
+    let tag = {
+        let bytes = masked.as_bytes();
+        let mut depth = 0usize;
+        let mut tag = None;
+        let mut i = start;
+        while i < raw_end.min(bytes.len()) {
+            if let Some(span) = file
+                .lex
+                .strings
+                .iter()
+                .find(|span| span.quote == b'`' && span.start == i && span.start < raw_end)
+            {
+                if depth == 0 {
+                    tag = Some(span.content(&file.source).to_owned());
+                }
+                i = span.end.max(i + 1);
+                continue;
+            }
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+        }
+        tag
+    };
     let bytes = text.as_bytes();
     let mut names = Vec::new();
     let first = ident_at(text, 0);
@@ -4086,38 +6342,50 @@ impl SchemaResolver<'_> {
                 embedded.push(field.type_text.clone());
                 continue;
             }
-            let base_name = if is_embedded {
-                leading_type_name(&field.type_text).unwrap_or_else(|| field.type_text.clone())
+            let base_names: Vec<String> = if is_embedded {
+                vec![leading_type_name(&field.type_text).unwrap_or_else(|| field.type_text.clone())]
             } else {
-                field.names[0].0.clone()
+                field.names.iter().map(|(name, _)| name.clone()).collect()
             };
+            let explicit_tag_name = tag.as_ref().and_then(|tag| tag.name.clone());
             let mut info = map_go_type(&field.type_text, self.aliases, self.schema_names, 0);
             if tag.as_ref().is_some_and(|tag| tag.as_string) {
                 info.schema_type = SchemaType::String;
             }
-            let wire_name = tag
-                .as_ref()
-                .and_then(|tag| tag.name.clone())
-                .unwrap_or_else(|| base_name.clone());
             let required = !tag.as_ref().is_some_and(|tag| tag.omitempty) && !info.pointer;
             let nullable = info.pointer;
-            let property = AdapterProperty {
-                rust_name: base_name,
-                wire_name: wire_name.clone(),
-                schema_type: info.schema_type,
-                required,
-                nullable: Some(nullable),
-                item_type: info.item_type,
-                type_name: info.type_name,
-                type_refs: info.type_refs,
-            };
             let start = file.line_of(field.start);
             let mut end = file.line_of(field.end.saturating_sub(1));
             if end - start > MAX_SPAN_LINE_DIFF as usize {
                 end = start;
             }
-            props.insert(wire_name.clone(), property);
-            spans.insert(wire_name, file.citation(start, end));
+            // One property per declared name (`Slots, PerMinute int` declares
+            // two fields sharing a type). Unexported fields are not serialized
+            // by `encoding/json` unless a `json` tag names them explicitly
+            // (issue #151).
+            for base_name in base_names {
+                if !is_embedded
+                    && explicit_tag_name.is_none()
+                    && !base_name.chars().next().is_some_and(char::is_uppercase)
+                {
+                    continue;
+                }
+                let wire_name = explicit_tag_name
+                    .clone()
+                    .unwrap_or_else(|| base_name.clone());
+                let property = AdapterProperty {
+                    rust_name: base_name,
+                    wire_name: wire_name.clone(),
+                    schema_type: info.schema_type,
+                    required,
+                    nullable: Some(nullable),
+                    item_type: info.item_type,
+                    type_name: info.type_name.clone(),
+                    type_refs: info.type_refs.clone(),
+                };
+                props.insert(wire_name.clone(), property);
+                spans.insert(wire_name, file.citation(start, end));
+            }
         }
         for embedded_type in embedded {
             let Some(base) = leading_type_name(&embedded_type) else {
@@ -4461,6 +6729,7 @@ fn discover_repo(
                         &parsed,
                         module_path.as_deref(),
                         &handlers,
+                        &calls,
                         file_index,
                         registration.handler,
                         &operation_citation,
@@ -4469,12 +6738,26 @@ fn discover_repo(
                         .func
                         .as_ref()
                         .and_then(|func| Some((func.body_open?, func.body_close?)));
-                    let (seeds, seed_unknown, nearby) = analyze_seeds(
+                    let (mut seeds, mut seed_unknown, mut nearby) = analyze_seeds(
                         &parsed[handler.func.as_ref().map_or(file_index, |func| func.file)],
                         handler.func.as_ref(),
                         body,
                         &schema_spans,
                     );
+                    for wrapper in &handler.wrapper_closures {
+                        let wrapper_body = wrapper.body_open.zip(wrapper.body_close);
+                        let (extra_seeds, extra_unknown, extra_nearby) = analyze_seeds(
+                            &parsed[wrapper.file],
+                            Some(wrapper),
+                            wrapper_body,
+                            &schema_spans,
+                        );
+                        seeds.extend(extra_seeds);
+                        seed_unknown |= extra_unknown;
+                        nearby.extend(extra_nearby);
+                    }
+                    seeds.sort();
+                    seeds.dedup();
                     let mut route = AdapterRoute::new(
                         *method,
                         path.clone(),
@@ -5044,6 +7327,37 @@ func routes() {
     }
 
     #[test]
+    fn unnamed_chi_route_callback_param_fails_closed() {
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import (
+    "net/http"
+    "github.com/go-chi/chi/v5"
+)
+
+func routes() {
+    r := chi.NewRouter()
+    r.Route("/items", func(chi.Router) {
+    })
+    r.Get("/health", health)
+}
+
+func health(w http.ResponseWriter, r *http.Request) {}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        assert_eq!(route_paths(&discovery), ["GET /health"]);
+        let exclusion = find_exclusion(
+            &discovery,
+            Method::Get,
+            "/items/<mounted-router-unresolved>",
+        );
+        assert_eq!(exclusion.reason, REASON_MOUNTED_ROUTER_UNRESOLVED);
+    }
+
+    #[test]
     fn mounts_compose_across_files_and_package_variables() {
         let (_dir, repo) = write_repo(&[
             ("go.mod", "module example.com/app\n"),
@@ -5465,6 +7779,151 @@ func routes(s *Server) {
     }
 
     #[test]
+    fn handler_resolution_is_receiver_and_binding_aware() {
+        // Issue #152: `a.publish` resolves through `*api`'s receiver (never to
+        // `DetailService.publish` in an earlier file), a wrapper local built
+        // from `http.HandlerFunc(h.create)` resolves to `QuestionAPI.create`
+        // (never to the same-file `api.create`), and a parameter passed to a
+        // factory call resolves through the factory's return values.
+        let (_dir, repo) = write_repo(&[
+            (
+                "a_detail.go",
+                r#"package main
+
+type DetailService struct{}
+
+func (s *DetailService) publish(job int) {
+}
+"#,
+            ),
+            (
+                "b_routes.go",
+                r#"package main
+
+import "net/http"
+
+type api struct{}
+
+func (a *api) publish(w http.ResponseWriter, r *http.Request) {
+}
+
+func (a *api) create(w http.ResponseWriter, r *http.Request) {
+}
+
+func (a *api) handler(create http.Handler, atlasCreate http.Handler) http.Handler {
+	routes := http.NewServeMux()
+	routes.HandleFunc("POST /works/{work}/publish", a.publish)
+	routes.Handle("POST /works/{work}/questions", create)
+	routes.Handle("POST /works/{work}/atlas/detail", atlasCreate)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		routes.ServeHTTP(w, r)
+	})
+}
+
+func (a *api) register(create http.Handler, atlasCreate http.Handler) http.Handler {
+	return a.handler(create, atlasCreate)
+}
+
+func wire() http.Handler {
+	h := &QuestionAPI{}
+	create, _ := protect(http.HandlerFunc(h.create))
+	_, atlasCreate, _ := newAtlas()
+	a := &api{}
+	return a.register(create, atlasCreate)
+}
+
+func protect(next http.Handler) (http.Handler, error) {
+	return next, nil
+}
+"#,
+            ),
+            (
+                "c_atlas.go",
+                r#"package main
+
+import "net/http"
+
+type AtlasAPI struct{}
+
+func newAtlas() (*AtlasAPI, http.Handler, error) {
+	a := &AtlasAPI{}
+	return a, http.HandlerFunc(a.createDetail), nil
+}
+
+func (a *AtlasAPI) createDetail(w http.ResponseWriter, r *http.Request) {
+}
+
+type QuestionAPI struct{}
+
+func (h *QuestionAPI) create(w http.ResponseWriter, r *http.Request) {
+}
+"#,
+            ),
+        ]);
+        let discovery = discover(&repo);
+        assert_all_citations(&repo, &discovery);
+
+        let publish = find_route(&discovery, Method::Post, "/works/{work}/publish");
+        assert!(
+            publish
+                .handler_citation
+                .snippet
+                .contains("func (a *api) publish"),
+            "wrong owner cited: {:?}",
+            publish.handler_citation
+        );
+
+        let questions = find_route(&discovery, Method::Post, "/works/{work}/questions");
+        assert!(
+            questions
+                .handler_citation
+                .snippet
+                .contains("func (h *QuestionAPI) create"),
+            "wrong owner cited: {:?}",
+            questions.handler_citation
+        );
+
+        let atlas = find_route(&discovery, Method::Post, "/works/{work}/atlas/detail");
+        assert!(
+            atlas
+                .handler_citation
+                .snippet
+                .contains("func (a *AtlasAPI) createDetail"),
+            "wrong owner cited: {:?}",
+            atlas.handler_citation
+        );
+    }
+
+    #[test]
+    fn handler_resolution_fails_closed_on_unknown_receivers() {
+        // A receiver whose declared type cannot be resolved is never matched
+        // to an unrelated same-named method on another type: the citation
+        // falls back to the operation and the handler stays unknown.
+        let (_dir, repo) = write_repo(&[(
+            "main.go",
+            r#"package main
+
+import "net/http"
+
+type DetailService struct{}
+
+func (s *DetailService) publish(job int) {
+}
+
+func routes() {
+	var mystery interface{ publish(http.ResponseWriter, *http.Request) }
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /works/{work}/publish", mystery.publish)
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        let route = find_route(&discovery, Method::Post, "/works/{work}/publish");
+        assert_eq!(route.handler_citation, route.operation_citation);
+        assert!(route.schema_seed_unknown);
+    }
+
+    #[test]
     fn unknown_decode_targets_mark_schema_seeds_unknown() {
         let (_dir, repo) = write_repo(&[(
             "main.go",
@@ -5560,6 +8019,58 @@ type User struct {
         assert_eq!(props["ref"].schema_type, SchemaType::String);
         assert!(!props.contains_key("Ignored"));
         assert!(props.contains_key("Untagged"));
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn struct_fields_cover_multi_names_unexported_and_nested_anonymous_structs() {
+        // Issue #151: one property per declared name on a multi-name line,
+        // unexported fields skipped unless a json tag names them, and a
+        // nested anonymous struct keeping its own json tag (inner tags must
+        // not leak onto the outer field).
+        let (_dir, repo) = write_repo(&[(
+            "models.go",
+            r#"package models
+
+type admission struct {
+	gate   string
+	pace   int
+	open   bool   `json:"open"`
+	Slots, PerMinute int
+}
+
+type envelope struct {
+	ID    string `json:"id"`
+	Usage *struct {
+		Input *int64 `json:"input_tokens"`
+	} `json:"usage"`
+}
+"#,
+        )]);
+        let discovery = discover(&repo);
+        let admission = discovery
+            .schemas
+            .iter()
+            .find(|schema| schema.name == "admission")
+            .expect("admission schema");
+        let names: Vec<&str> = admission
+            .property_metadata
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, ["PerMinute", "Slots", "open"]);
+        assert!(admission.property_spans.contains_key("PerMinute"));
+
+        let envelope = discovery
+            .schemas
+            .iter()
+            .find(|schema| schema.name == "envelope")
+            .expect("envelope schema");
+        let props = &envelope.property_metadata;
+        let names: Vec<&str> = props.keys().map(String::as_str).collect();
+        assert_eq!(names, ["id", "usage"]);
+        assert_eq!(props["usage"].rust_name, "Usage");
+        assert_eq!(props["usage"].nullable, Some(true));
         assert_all_citations(&repo, &discovery);
     }
 
@@ -6471,5 +8982,83 @@ func handler(w http.ResponseWriter, r *http.Request) {}
             "{:?}",
             discovery.exclusions
         );
+    }
+
+    #[test]
+    fn call_site_scan_skips_method_declarations() {
+        let source = r#"package main
+
+import "net/http"
+
+func attach(mux *http.ServeMux, h http.Handler) {
+	mux.Handle("GET /x", h)
+}
+
+type T struct{}
+
+func (t *T) attach(mux *http.ServeMux, h http.Handler) {
+	mux.Handle("GET /y", h)
+}
+
+func wire(mux *http.ServeMux) {
+	attach(mux, http.HandlerFunc(real))
+}
+
+func real(w http.ResponseWriter, r *http.Request) {}
+"#;
+        let parsed = [parse_go_file("main.go".to_owned(), source.to_owned(), 0)];
+        let calls: Vec<Vec<GoCall>> = parsed
+            .iter()
+            .map(|file| scan_calls(file.masked()))
+            .collect();
+        let index = func_index(&parsed);
+        let resolver = HandlerResolver {
+            files: &parsed,
+            module_path: None,
+            index: &index,
+            calls: &calls,
+            visiting: HashSet::new(),
+            steps: 0,
+            param_subst: Vec::new(),
+            wrapper_closures: Vec::new(),
+        };
+        let attach = parsed[0]
+            .funcs
+            .iter()
+            .find(|func| func.name.as_deref() == Some("attach") && func.receiver.is_none())
+            .expect("attach func");
+        let sites = resolver.find_call_sites(attach);
+        assert_eq!(
+            sites.len(),
+            1,
+            "method declaration counted as call site: {sites:?}"
+        );
+    }
+
+    #[test]
+    fn grouped_named_results_expand_to_each_type() {
+        let source = r#"package main
+
+import "net/http"
+
+func pair() (first, second http.Handler) { return nil, nil }
+func single() (h http.Handler) { return nil }
+"#;
+        let parsed = [parse_go_file("main.go".to_owned(), source.to_owned(), 0)];
+        let pair = parsed[0]
+            .funcs
+            .iter()
+            .find(|func| func.name.as_deref() == Some("pair"))
+            .expect("pair func");
+        assert_eq!(
+            func_result_types(&parsed[0], pair),
+            ["http.Handler", "http.Handler"]
+        );
+        let single = parsed[0]
+            .funcs
+            .iter()
+            .find(|func| func.name.as_deref() == Some("single"))
+            .expect("single func");
+        assert_eq!(func_result_types(&parsed[0], single), ["http.Handler"]);
     }
 }

@@ -1024,11 +1024,65 @@ calls in sorted repo-relative file order:
   `router_unresolved` exclusion for router-specific calls (`Handle`,
   `HandleFunc`, `Method`, `Route`, `Mount`, `Group`), while `Get`/`Post`/...
   stay quiet.
-- **Handler citations:** same-file (then any-file) `func h(...)`,
-  `func (s *Server) h(...)`, `http.HandlerFunc(h)`, and simple middleware
-  wrappers resolve to a signature citation; inline closures and unresolved
-  handlers fall back to the operation citation. A selector into an imported
-  package never resolves to an unrelated same-named local function.
+- **Handler citations (issue #152):** the handler span resolves to the
+  declaration actually passed to the registration. A method value
+  (`s.publish`) resolves through the receiver's declared type (enclosing
+  method receiver, parameter, or local composite literal) to the matching
+  method and never to a same-named method on another type. A bare identifier
+  resolves as a local variable or parameter first: initializers are traced
+  through wrapper calls (`http.HandlerFunc(h)`, middleware), parameters are
+  traced to the arguments passed at their call sites (restricted to the
+  declaration's package directory and name; this applies to named functions
+  only, so a parameter of an inline func literal is not traced and fails
+  closed), and multi-value assignments
+  (`create, err := f(...)`) through the callee's matching return expression.
+  A local wrapper's return expression is evaluated with the current call's
+  arguments substituted for its parameters, so one middleware used with
+  different handlers resolves each registration independently; a wrapper
+  returning a closure that delegates to a captured handler argument
+  (`next.ServeHTTP(...)`) traces that argument and merges the closure body's
+  own decode/encode seeds with the delegated handler's. Handler signatures
+  recognize unnamed parameters and true local type aliases (single or grouped
+  `type` declarations such as `type RW = http.ResponseWriter`; defined types
+  such as `type RW http.ResponseWriter` are not treated as aliases, and an
+  alias's package qualifier is resolved against the imports of the file that
+  defines the alias), require a `*http.Request` parameter, and accept only
+  `net/http` imports; a function with handler parameters that returns a
+  handler is treated as a factory and traced through its return expression.
+  Imported package selectors (`api.Get`)
+  search only that package. Inline closures fall back to the operation
+  citation but their bodies are still analyzed for schema seeds.
+  An *unresolved* handler expression falls back to the operation citation with
+  `schema_seed_unknown`; a resolved handler can still carry
+  `schema_seed_unknown` when one of its decode/encode targets has an unknown
+  type. Resolution fails closed (operation citation,
+  `schema_seed_unknown`) for constructs it does not model: promoted methods
+  through embedded structs, method chains, cross-package receiver method
+  values, package-level `var handler = http.HandlerFunc(f)`, named-result
+  factories with naked returns, generic functions/methods (bare or
+  instantiated), middleware closures that do not directly reference a
+  captured handler parameter (for example storing it in an intermediate
+  variable in the wrapper body outside the closure; a closure-local alias
+  such as `h := next` still references it), and non-ASCII identifiers in
+  handler names or parameters. Short declarations (`:=`) in control headers,
+  including labeled statements, function-literal/composite-literal headers,
+  and select/switch case clauses, are scoped to their statement or clause;
+  plain assignments (`=`) in control headers write the outer variable and
+  remain in scope after the statement; declarations in switch/select
+  case-clause bodies stay within their clause. Plain writes are treated as
+  having executed for later uses when they sit in loop bodies, switch/select
+  case bodies, plain blocks or else-if headers, even though those regions may
+  run zero times (a write after `break`/`return` also propagates); only
+  `if`/`else` branch bodies are conditional. A write inside a func literal
+  propagates only when every enclosing literal is immediately invoked
+  (`func() { ... }()`) and is not the operand of `defer`/`go`; deferred,
+  goroutine, stored, returned or callback literals keep the write local to the
+  literal, even when a callback happens to be called synchronously. A
+  parenthesized IIFE `(func() { ... })()` is also treated as non-synchronous. Selector
+  assignments (`s.handler = ...`) are not treated as local bindings; writes
+  through pointer/index aliases of a local handler are not tracked. A resolved
+  handler's qualified parameter/local type (`models.Input`) seeds the
+  unqualified discovered schema name (`Input`).
 - **Operation citations:** the smallest deterministic window (at most 16 lines)
   around the registration that passes the Go operation anchor (method and path
   in the same registration). Registrations that cannot be anchored within the
@@ -1053,7 +1107,18 @@ parameter field).
 
 - `json:"name,omitempty"` sets the wire name and optionality; `json:"-"` skips
   the field; without a tag the Go field name is used (and `rust_name` keeps the
-  Go field for anchors).
+  Go field for anchors). A multi-name field line (`Slots, PerMinute int`)
+  emits one property per declared name sharing the type and tag (issue #151);
+  when those names share one explicit `json` tag (for example `A, B string`
+  with a single `json:"x"` tag), the last declared name wins.
+- Unexported fields are skipped unless a `json` tag names them explicitly
+  (issue #151). `encoding/json` never serializes unexported fields even when
+  tagged; emitting a tagged unexported field is a deliberate Nasca choice
+  following issue #151's expectation and diverges from `encoding/json`.
+- A field whose type is a nested anonymous struct (plain, pointer, or slice)
+  keeps only its own tag at brace depth zero; inner field tags never leak onto
+  the outer field, and an untagged outer field keeps its Go field name even
+  when an inner field is tagged `json:"-"` (issue #151).
 - Pointer fields are nullable; `omitempty` or a pointer makes a field not
   required; `,string` maps to `string`.
 - Mappings: Go strings/`time.Time`/`uuid.UUID`/`[]byte` → `string`;
@@ -1063,8 +1128,9 @@ parameter field).
 - Embedded structs are inlined when discovered in the same run (own fields win,
   cycles cut); embedded fields with a JSON tag stay one referenced property.
 - Schemas are deduplicated by name in sorted file order and sorted by name.
-  Generics are not specialized and `MarshalJSON` implementations are not
-  interpreted.
+  Generics are not specialized, `MarshalJSON` implementations are not
+  interpreted, and struct tags are recognized only as raw backtick strings
+  (interpreted-string tags are ignored).
 
 ### Status symbols and implicit-OK markers
 
