@@ -1,7 +1,5 @@
 //! Express (JavaScript / TypeScript) adapter.
 //!
-//! See `docs/implementation.md`, section 4.
-//!
 //! # Scope
 //!
 //! Express applications declare routes with method calls on an application or

@@ -1,7 +1,5 @@
 //! `.nasca/state.db` storage layer (SQLite WAL).
 //!
-//! See `docs/implementation.md`, section 6.
-//!
 //! # Conventions
 //!
 //! - The database lives at `<repo>/.nasca/state.db` and is opened in SQLite

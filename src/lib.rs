@@ -1,7 +1,7 @@
 //! Nasca: draw the lines on the ground; Vimanam flies over them.
 //!
 //! Library crate backing the `nasca` binary. The module tree mirrors the
-//! three-layer architecture in `docs/implementation.md`:
+//! three-layer architecture:
 //!
 //! - [`core`]: pure, rule-for-rule mirrors of the Lean models in `formal/`
 //! - [`accuracy`]: pure scoring of an assembled contract against a

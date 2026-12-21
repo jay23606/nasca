@@ -1,7 +1,5 @@
 //! Shared service layer backing both the CLI and the stdio MCP server.
 //!
-//! See `docs/implementation.md`, sections 2 and 7.
-//!
 //! # Task payloads
 //!
 //! Discovery enqueues Phase 1.5 schema tasks before Phase 2 route tasks. The

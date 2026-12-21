@@ -1,7 +1,5 @@
 //! Typed MCP tool wrappers over [`crate::app::App`].
 //!
-//! See `docs/implementation.md`, section 7.
-//!
 //! # Workspace model
 //!
 //! Every tool operates against the repository root configured when the server

@@ -1,7 +1,5 @@
 //! Sole writer of OpenAPI 3.1.0 YAML and the `evidence.json` sidecar.
 //!
-//! See `docs/implementation.md`, sections 5 and 8.
-//!
 //! Models never write raw OpenAPI YAML. They submit typed `DraftFragment`
 //! payloads; [`crate::core::citation`] / [`crate::io::citation_reader`] verify
 //! every citation deterministically; and this module is the only place that

@@ -1,7 +1,5 @@
 //! Citation verification rules mirroring `formal/NascaProofs/Citation.lean`.
 //!
-//! See `docs/implementation.md`, sections 3 and 5.
-//!
 //! This module is 100% pure: zero I/O, zero HTTP, zero filesystem access.
 //! The filesystem, repo-confinement, line-range, snippet and anchor checks are
 //! computed by `src/io/citation_reader.rs` and reduced to [`CitationFacts`].

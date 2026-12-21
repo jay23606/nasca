@@ -1,8 +1,6 @@
 //! Runner for the external `vimanam` CLI dependency and Contract v2 hygiene
 //! derivation.
 //!
-//! See `docs/implementation.md`, section 8.
-//!
 //! # CLI contract
 //!
 //! This module shells out to the configured `vimanam` binary with only fixed

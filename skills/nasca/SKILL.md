@@ -202,8 +202,6 @@ Every cited element carries
 
 ## Reference
 
-- `docs/implementation.md` — blueprint: §5 `DraftFragment` contract and
-  citation gate, §7 CLI/MCP surface and `nasca_spec_repo` prompt.
 - `docs/tasks.md` — build plan.
 - Guides: [`docs/cli-and-mcp.mdx`](../../docs/cli-and-mcp.mdx),
   [`docs/evidence-and-citations.mdx`](../../docs/evidence-and-citations.mdx),

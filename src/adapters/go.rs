@@ -1,7 +1,5 @@
 //! Go adapter for `net/http` (`http.ServeMux`) and `chi` routers.
 //!
-//! See `docs/implementation.md`, section 4.
-//!
 //! # Scope
 //!
 //! Go HTTP servers register handlers either on the standard library

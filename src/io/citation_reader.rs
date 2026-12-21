@@ -1,7 +1,5 @@
 //! Repo-confined snippet reading and deterministic citation gate (rules 1–4).
 //!
-//! See `docs/implementation.md`, section 5 ("Citation Gate Rules").
-//!
 //! # Layer boundary
 //!
 //! This module owns every filesystem decision of the citation gate — repo

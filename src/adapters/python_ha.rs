@@ -1,7 +1,5 @@
 //! Python Home Assistant `aiohttp` adapter (primary target: home-assistant/core).
 //!
-//! See `docs/implementation.md`, section 4.
-//!
 //! # Scope
 //!
 //! Scans `HomeAssistantView` subclasses in `--include`-scoped `.py` files and

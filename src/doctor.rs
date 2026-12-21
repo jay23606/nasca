@@ -1,6 +1,6 @@
 //! `nasca doctor`: repository and integration readiness checks.
 //!
-//! See `docs/implementation.md`, section 7, and issue #113.
+//! See issue #113.
 //!
 //! Unlike the other CLI commands, `doctor` never opens the workspace through
 //! [`crate::app::App`]: that would create `.nasca/state.db` and migrate it to

@@ -1,6 +1,6 @@
 //! Citation-gated `register-route` fallback adapter.
 //!
-//! See `docs/implementation.md`, section 4 ("Fallback") and issue #48.
+//! See issue #48.
 //!
 //! The fallback lets an agent register a route missed by deterministic
 //! adapters (unsupported frameworks or dynamically computed routes). It is

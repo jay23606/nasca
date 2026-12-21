@@ -1,7 +1,5 @@
 //! Human and `--json` CLI surface over [`crate::app::App`].
 //!
-//! See `docs/implementation.md`, section 7.
-//!
 //! # Surface (T4.4)
 //!
 //! `clap` parses the subcommands implemented on the shared service layer:

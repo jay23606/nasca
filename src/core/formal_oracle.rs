@@ -1,7 +1,6 @@
 //! Differential oracle replay for `formal/oracle/*.json`.
 //!
-//! Run via `cargo test --lib formal_oracle`. See `docs/implementation.md`,
-//! section 3.
+//! Run via `cargo test --lib formal_oracle`.
 //!
 //! The committed oracle JSON files are embedded at compile time with
 //! `include_str!`, so the tests never read the filesystem at runtime and do not

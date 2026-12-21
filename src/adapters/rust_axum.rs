@@ -1,7 +1,5 @@
 //! Rust `axum` + `serde` adapter (primary target: Kindread).
 //!
-//! See `docs/implementation.md`, section 4.
-//!
 //! T3.6 owns route and transport discovery: a balanced-token scanner for
 //! `.route(...)`, `.fallback(...)`, `.fallback_service(...)`, `.route_service(...)`
 //! and `.merge(...)` plus transport classification from handler definitions

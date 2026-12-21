@@ -1,7 +1,5 @@
 //! Probe verdict reconciliation mirroring `formal/NascaProofs/Probe.lean`.
 //!
-//! See `docs/implementation.md`, sections 3 and 9.
-//!
 //! This module is 100% pure: zero I/O, zero HTTP, zero filesystem access.
 //! Every decision function mirrors the Lean model rule-for-rule so that the
 //! differential oracle can replay `formal/oracle/Probe.json` and compare

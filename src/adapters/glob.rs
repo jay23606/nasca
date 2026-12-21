@@ -1,7 +1,5 @@
 //! Std-only glob matching for `--include` patterns.
 //!
-//! See `docs/implementation.md`, sections 4 and 5.
-//!
 //! # Pattern semantics
 //!
 //! Patterns match repo-relative paths using `/` separators (a `\` in a *path*

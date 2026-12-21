@@ -1,7 +1,5 @@
 //! Ordered HTTP probe runner with variable capture and localhost safety lock.
 //!
-//! See `docs/implementation.md`, section 9.
-//!
 //! This module owns the probe-plan parser and the localhost safety lock
 //! (T5.1), the ordered HTTP runner with environment-variable expansion of
 //! `[auth]`, `{{var}}` capture/substitution, bounded response handling, and

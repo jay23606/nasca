@@ -1,7 +1,5 @@
 //! Framework adapter trait and registry.
 //!
-//! See `docs/implementation.md`, sections 4 and 5.
-//!
 //! # Layer boundary
 //!
 //! This module owns framework-specific *static* discovery only. It builds on

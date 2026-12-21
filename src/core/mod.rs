@@ -1,7 +1,7 @@
 //! Pure core models, rule-for-rule mirrors of `formal/NascaProofs/`.
 //!
 //! Everything in this module is 100% pure: zero I/O, zero HTTP, zero
-//! filesystem access. See `docs/implementation.md`, section 3.
+//! filesystem access.
 
 pub mod citation;
 pub mod dependency;

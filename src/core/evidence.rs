@@ -1,7 +1,5 @@
 //! Evidence grades and merge rules mirroring `formal/NascaProofs/Evidence.lean`.
 //!
-//! See `docs/implementation.md`, section 3.
-//!
 //! This module is 100% pure: zero I/O, zero HTTP, zero filesystem access.
 //! Every decision function mirrors the Lean model rule-for-rule so that the
 //! differential oracle can replay `formal/oracle/Evidence.json` and compare

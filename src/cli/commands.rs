@@ -1,7 +1,5 @@
 //! CLI subcommand definitions and handlers over [`crate::app::App`].
 //!
-//! See `docs/implementation.md`, section 7.
-//!
 //! # Command surface (T4.4 + T4.5)
 //!
 //! This module owns the commands backed by the [`crate::app::App`] service

@@ -1,7 +1,5 @@
 //! FastAPI adapter for Python API applications.
 //!
-//! See `docs/implementation.md`, section 4.
-//!
 //! # Scope
 //!
 //! Scans `--include`-scoped `.py` files for FastAPI route declarations and

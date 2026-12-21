@@ -1,7 +1,5 @@
 //! Stdio MCP server over `rmcp`.
 //!
-//! See `docs/implementation.md`, section 7.
-//!
 //! # Transport and framing
 //!
 //! The server uses `rmcp`'s stdio transport (`rmcp::transport::stdio`), which
@@ -865,7 +863,7 @@ mod tests {
             "nasca_unknowns",
             "nasca_changes",
             "nasca_evidence",
-            "docs/implementation.md",
+            "docs/cli-and-mcp.mdx",
             "output-mode skill",
             "vimanam diff",
             "vimanam history",

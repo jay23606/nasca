@@ -1,6 +1,6 @@
 # Task index
 
-[Board](https://github.com/users/nrynss/projects/4) · [Implementation plan](implementation.md) · [Overview](../README.md)
+[Board](https://github.com/users/nrynss/projects/4) · [Overview](../README.md)
 
 Dependencies are also recorded as GitHub issue relationships. Tasks without prerequisites can start independently.
 

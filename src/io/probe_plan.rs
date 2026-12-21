@@ -1,7 +1,5 @@
 //! Generate a `nasca.probe.toml` skeleton from the assembled spec data.
 //!
-//! See `docs/implementation.md`, section 9.
-//!
 //! # Source of truth
 //!
 //! Plan generation derives its operations and component schemas from the
