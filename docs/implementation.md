@@ -2,7 +2,7 @@
 
 > **Nasca draws the lines on the ground; Vimanam flies over them.**
 
-Build-ready specification for **`github.com/noemaforge/nasca`** (crate/binary `nasca`). The project was built with an agentic Implementation/Review/Remediation loop driven from OpenCode sessions (Fireworks Nexus Auto for the opening phase, then OpenCode Go models); see `docs/submission.md` for the honest provider breakdown.
+Build-ready specification for **`github.com/noemaforge/nasca`** (crate/binary `nasca`). The project was built with an agentic Implementation/Review/Remediation loop driven from OpenCode sessions (Fireworks Nexus Auto for the opening phase, then OpenCode Go models).
 
 ---
 
@@ -10,7 +10,7 @@ Build-ready specification for **`github.com/noemaforge/nasca`** (crate/binary `n
 
 - **Goal:** Point Nasca at a codebase with no API spec and produce an **OpenAPI 3.1.0** document (`openapi.yaml`) where every operation, parameter, header, schema field, status code, and auth requirement cites the `file:line` it came from — and optional live probing upgrades fields from `cited` to `observed`.
 - **Repo & crate:** `noemaforge/nasca` (crate/binary `nasca`; 0.4.0 published to crates.io).
-- **Build method:** agentic Implementation/Review/Remediation loops from OpenCode (Nexus Auto opening phase, then OpenCode Go models; see `docs/submission.md`).
+- **Build method:** agentic Implementation/Review/Remediation loops from OpenCode (Nexus Auto opening phase, then OpenCode Go models).
 - **Zero LLM calls in the binary:** `nasca` contains no model client and requires no API key. Reading handlers and drafting descriptions runs in the user's coding agent (`nexus claude`, `nexus codex`, `nexus opencode`) over **MCP** or **CLI**.
 - **Output format:** Clean **OpenAPI 3.1.0** (`openapi.yaml`) + JSON Pointer–indexed **`evidence.json`** sidecar by default (`--inline-evidence` adds `x-evidence` extensions on request).
 - **Vimanam integration:** External CLI dependency on a **configurable `vimanam` binary** (explicit `--vimanam` / MCP `vimanam` argument, else `NASCA_VIMANAM_BIN`, else `vimanam` on `PATH`; not bundled as a Rust crate dependency and no version is hardcoded — readiness is capability-probed via `vimanam surface`; current release line is 2.7.1 from `main`). Nasca remains useful standalone if `vimanam` is absent, and uses `vimanam surface` for structural hygiene (`#167`, `#238`, `#241`), skill trees (`#239`), and multi-commit breaking-change diffs (`#246`, `#209`).

@@ -30,7 +30,6 @@ exclude = [
     "/scripts",
     "/.github",
     "/site",
-    "/docs/submission.md",
     "/dist-workspace.toml",
     "/RELEASING.md",
 ]
