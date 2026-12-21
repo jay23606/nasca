@@ -25,31 +25,7 @@ OpenAPI 3.1 contract, verifies source citations, and records what has been
 confirmed at runtime. No model calls inside Nasca. No API key required by the
 binary.
 
-The only contract is the code, and hand-writing OpenAPI from it drifts. Nasca
-lets your agent do the reading and drafting, then checks every claim against
-the repository with a deterministic Rust core before anything is emitted.
-
 <SourceToContractDemo />
-
-<div class="nasca-meta not-content">
-  <span class="nasca-pill">v0.5.1</span>
-  <span>Rust 1.96+ · OpenAPI 3.1.0 · CLI + stdio MCP · zero LLM calls in the binary</span>
-</div>
-
-<div class="nasca-metric-strip not-content">
-  <div class="nasca-metric-cell">
-    <span class="nasca-metric-value is-accent">0.30%</span>
-    <span class="nasca-metric-label">citation-gate drop rate on Kindread: 6 of 1,976 proposed, all <code>anchorMismatch</code></span>
-  </div>
-  <div class="nasca-metric-cell">
-    <span class="nasca-metric-value">25 / 28</span>
-    <span class="nasca-metric-label">route tasks covered across 24 paths on Kindread (3 excluded, 0 missed)</span>
-  </div>
-  <div class="nasca-metric-cell">
-    <span class="nasca-metric-value">257</span>
-    <span class="nasca-metric-label">elements upgraded to <code>observed:1</code> by live probing, citations preserved</span>
-  </div>
-</div>
 
 ## Start here
 
@@ -65,8 +41,13 @@ the repository with a deterministic Rust core before anything is emitted.
     href="/nasca/walkthrough/"
   />
   <LinkCard
+    title="Why Nasca"
+    description="What it guarantees, the measured evidence, and where the Lean 4 trust boundary sits."
+    href="/nasca/why-nasca/"
+  />
+  <LinkCard
     title="Agent setup guides"
-    description="Connect Nasca's stdio MCP server to Claude Code, Codex, Cursor, or OpenCode with exact config snippets."
+    description="Connect Nasca's stdio MCP server to Claude Code, Codex, Cursor, OpenCode, or Nexus."
     href="/nasca/setup-guides/"
   />
   <LinkCard
@@ -74,34 +55,12 @@ the repository with a deterministic Rust core before anything is emitted.
     description="Every subcommand, flag, JSON payload shape, exit code, MCP tool and prompt, and workspace lifecycle rule."
     href="/nasca/cli-and-mcp/"
   />
+  <LinkCard
+    title="Nexus / Fireworks AI"
+    description="Why Nasca fits a fast-inference agent loop, and how to configure it."
+    href="/nasca/nexus-fireworks-ai/"
+  />
 </CardGrid>
-
-## Why Nasca
-
-- **Bring your own agent.** `nasca` has no model client. Point your agent at
-  `nasca mcp --repo .`, or use the CLI: `nasca next --kind schema --batch 1`,
-  then `nasca submit - --claim-id "$CLAIM_ID" < fragment.json`.
-- **Trace every structural claim.** Every operation, parameter, schema, field,
-  status code, header, and security requirement is a JSON Pointer in
-  `evidence.json` with its `file:line`.
-- **Reject unsupported drafts.** The citation gate checks repository
-  confinement, line range and the 16-line span cap, verbatim snippets,
-  comment stripping, and element anchors, and accounts for every element as
-  `proposed = kept + dropped`.
-- **Verify against reality.** `nasca probe` runs an explicit TOML plan under
-  a localhost lock, upgrades confirmed elements to `observed:N` while keeping
-  their citations, and requeues mismatches instead of silently upgrading them.
-- **Keep contracts current.** `nasca assemble` re-verifies before writing,
-  `nasca verify` reports stale or relocated citations, and Vimanam `diff`
-  catches breaking changes downstream.
-
-## Trust boundary
-
-The deterministic core is mirrored by Lean 4 proofs (no Mathlib) for evidence,
-citations, discovery, merge, and probing, with committed differential oracle
-vectors replayed in CI. See [Nasca ❤️ Lean](/nasca/nasca-hearts-lean/) for the
-theorem table, or the [trust model](/nasca/trust-model/) for what each layer
-guarantees and does not.
 
 ## Install
 
@@ -109,5 +68,4 @@ guarantees and does not.
 
 Every option above builds from source; the
 [Installation](/nasca/installation/) page covers each one, which prebuilt
-binaries each GitHub release ships, and how to verify the binary. Measured
-end-to-end runs live on the [benchmarks](/nasca/benchmarks/) page.
+binaries each GitHub release ships, and how to verify the binary.

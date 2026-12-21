@@ -21,6 +21,7 @@ const pages = [
   'walkthrough.mdx',
   'nasca-and-vimanam.mdx',
   'nexus-fireworks-ai.mdx',
+  'why-nasca.mdx',
   'contract-generation-approaches.mdx',
   'setup-guides.mdx',
   'evidence-and-citations.mdx',

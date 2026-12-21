@@ -1,0 +1,74 @@
+---
+title: "Why Nasca"
+description: "What Nasca is for, what it guarantees, and where the trust boundary sits: the rationale, the measured evidence, and the Lean 4 proofs."
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+You inherited a service with real HTTP routes and no API spec — or one nobody
+trusts any more. Routes hide in framework registration calls, request and
+response shapes are spread across handlers and shared types, and the only
+contract is the code. Hand-writing OpenAPI means re-reading all of it and
+letting it drift; asking a model to write it produces a plausible document
+with no provenance. Nasca lets your coding agent do the reading and drafting,
+then checks every claim against the repository with a deterministic Rust core
+before anything is emitted.
+
+## What Nasca gives you
+
+1. **Bring your own agent.** `nasca` has no model client. Your agent claims a
+   task, reads its `source_spans`, and submits typed `DraftFragment` JSON over
+   stdio MCP (`nasca mcp --repo .`) or the CLI: `nasca next --kind schema
+   --batch 1`, then `nasca submit - --claim-id "$CLAIM_ID" < fragment.json`.
+2. **Trace every structural claim.** Every operation, parameter, schema,
+   field, status code, header, and security requirement is recorded in
+   `evidence.json` under a canonical JSON Pointer with the `file:line` it came
+   from.
+3. **Reject unsupported drafts.** The citation gate checks repository
+   confinement, line range and the 16-line span cap, verbatim snippets,
+   comment stripping, and element anchors, and accounts for every element as
+   `proposed = kept + dropped`.
+4. **Verify against reality.** `nasca probe` runs an explicit TOML plan under
+   a localhost lock (a remote host needs both `--allow-remote` and
+   `--confirm-remote`), upgrades confirmed elements to `observed:N` while
+   keeping their citations, and requeues mismatches instead of silently
+   upgrading them.
+5. **Keep contracts current.** `nasca assemble` re-verifies before writing,
+   `nasca verify` reports stale or relocated citations, observed resets, and
+   tasks to requeue, and Vimanam `diff` catches breaking changes downstream.
+
+## Measured, not estimated
+
+<div class="nasca-metric-strip not-content">
+  <div class="nasca-metric-cell">
+    <span class="nasca-metric-value is-accent">0.30%</span>
+    <span class="nasca-metric-label">citation-gate drop rate on Kindread: 6 of 1,976 proposed, all <code>anchorMismatch</code></span>
+  </div>
+  <div class="nasca-metric-cell">
+    <span class="nasca-metric-value">25 / 28</span>
+    <span class="nasca-metric-label">route tasks covered across 24 paths on Kindread (3 excluded, 0 missed)</span>
+  </div>
+  <div class="nasca-metric-cell">
+    <span class="nasca-metric-value">257</span>
+    <span class="nasca-metric-label">elements upgraded to <code>observed:1</code> by live probing, citations preserved</span>
+  </div>
+</div>
+
+Every number on the benchmark pages comes from a recorded end-to-end run; see
+[Benchmarks](/nasca/benchmarks/) for the method and the full reports.
+
+## Trust boundary: Lean 4 proofs
+
+The deterministic core is mirrored by Lean 4.37.0 proofs (no Mathlib) under
+[`formal/`](https://github.com/noemaforge/nasca/blob/main/formal/README.md) for
+evidence, citations, discovery, merge, and probing: theorem table, model
+boundaries, axiom audit, and check commands. The committed differential oracle
+vectors replay under `cargo test --lib formal_oracle`, so the Rust core that
+ships stays tied to the models that were proved. The
+[Nasca ❤️ Lean](/nasca/nasca-hearts-lean/) page has the theorem table and model
+boundaries, and the [trust model](/nasca/trust-model/) states what each layer
+guarantees and does not.
+
+<Badge text="Deterministic core" variant="note" />
+<Badge text="No model calls" variant="success" />
+<Badge text="Apache-2.0" variant="default" />
