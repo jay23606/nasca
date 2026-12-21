@@ -17,7 +17,7 @@
 //! schema index. [`build_claim_payload`] turns a claimed [`Task`] into the
 //! uniform [`ClaimPayload`] returned by `next`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,16 +31,19 @@ use crate::adapters::fallback::{self, RegisterRouteError, RegisterRouteRequest};
 use crate::adapters::glob::MAX_BRACE_EXPANSIONS;
 use crate::adapters::{
     AdapterError, AdapterProperty, AdapterRegistry, AdapterSchema, CombinedAnchorRules,
-    GlobPattern, REASON_UNREACHABLE_SCHEMA, RegistryDiscovery, SecurityHint, route_key,
+    GlobPattern, REASON_TEST_CODE, REASON_UNREACHABLE_SCHEMA, RegistryDiscovery, SecurityHint,
+    route_key,
 };
 pub use crate::adapters::{DiscoverOptions, SchemaSelection};
-use crate::completeness::derive_completeness;
 pub use crate::completeness::{
     CompletenessReport, CompletenessRow, CompletenessStatus, CompletenessTally,
 };
+use crate::completeness::{derive_completeness, task_route_key};
 use crate::core::citation::{CitationFacts, DropReason};
 use crate::core::dependency::{Dependency, DependencyKind, DependencyStatus};
-use crate::core::discovery::{Candidate, DiscoverySource, Method, Transport, merge_discovered};
+use crate::core::discovery::{
+    Candidate, DiscoverySource, Method, RouteKey, Transport, merge_discovered,
+};
 use crate::core::evidence::{ElementKind, Evidence};
 use crate::core::fragment::{
     Citation, DraftFragment, FragmentError, FragmentKind, ParameterLocation, PropertyDraft,
@@ -2008,7 +2011,19 @@ impl Rate {
 /// Counts `route` tasks by lifecycle status plus deterministic adapter
 /// exclusions, which discovery records as `kind = requeue`, `status =
 /// excluded`, id `exclude:<METHOD> <path>`. `total` is the sum of `done`,
-/// `pending`, `claimed`, and `excluded`.
+/// `pending`, `claimed`, and `excluded`. Exclusion rows are counted once per
+/// canonical `(Method, path)` route (issue #161): an exclusion row whose
+/// canonical key is already accounted by a route task row, or by an earlier
+/// exclusion row, does not add to `total` and is reported as `unaccounted`
+/// instead, so `total + unaccounted` equals the number of stored
+/// route-operation rows (route tasks plus non-test-code adapter exclusion
+/// rows). Route task rows themselves are counted as stored: a re-discovery
+/// that respells a path placeholder can leave two route rows for one
+/// canonical operation, and both count (their ids use the raw spelling).
+/// Operations the
+/// adapter collapsed before recording any row (multiple dynamic views behind
+/// one exclusion entry, or views it never recognized) are invisible to the
+/// report layer and never appear in either count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteCoverage {
     /// Total route work items (`done + pending + claimed + excluded`).
@@ -2021,8 +2036,15 @@ pub struct RouteCoverage {
     pub claimed: usize,
     /// Excluded route rows (adapter exclusions plus any excluded route task).
     pub excluded: usize,
+    /// Exclusion rows that do not add a distinct canonical route (their
+    /// `(Method, path)` key is already counted by a route task or an earlier
+    /// exclusion row), so the operations they stand for cannot be attributed
+    /// to a distinct route in `total`.
+    #[serde(default)]
+    pub unaccounted: usize,
     /// Exclusion reason breakdown from stored requeue payloads (`unknown`
-    /// when an excluded row has no parseable payload).
+    /// when an excluded row has no parseable payload). Only rows counted
+    /// under `excluded` contribute.
     pub excluded_reasons: BTreeMap<String, usize>,
 }
 
@@ -4589,8 +4611,18 @@ impl App {
             pending: 0,
             claimed: 0,
             excluded: 0,
+            unaccounted: 0,
             excluded_reasons: BTreeMap::new(),
         };
+        // Canonical identities already accounted by a route task row; an
+        // exclusion row for one of these keys is a collapsed duplicate, not a
+        // distinct operation (issue #161).
+        let route_task_keys: HashSet<RouteKey> = tasks
+            .iter()
+            .filter(|task| task.kind == TaskKind::Route)
+            .filter_map(task_route_key)
+            .collect();
+        let mut exclusion_keys: HashSet<RouteKey> = HashSet::new();
         let mut hygiene = HygieneStats {
             requeue_tasks: 0,
             pending: 0,
@@ -4607,9 +4639,29 @@ impl App {
                 && task.id.starts_with("exclude:");
             if is_route_exclusion {
                 // Adapter route exclusions are route coverage, not hygiene work.
-                coverage.excluded += 1;
                 let reason = task_requeue_reason(task).unwrap_or_else(|| "unknown".to_owned());
-                *coverage.excluded_reasons.entry(reason).or_default() += 1;
+                if reason == REASON_TEST_CODE {
+                    // Skipped test sources are not API operations. They are
+                    // not stored as task rows today; if one ever is, it must
+                    // not inflate the route surface.
+                    continue;
+                }
+                // One count per canonical route: the first exclusion row for a
+                // key that no route task covers adds to `excluded`; later rows
+                // for the same key are collapsed duplicates and are surfaced
+                // as `unaccounted` instead of silently inflating `total`.
+                match task_route_key(task) {
+                    Some(key) if route_task_keys.contains(&key) => {
+                        coverage.unaccounted += 1;
+                    }
+                    Some(key) if !exclusion_keys.insert(key) => {
+                        coverage.unaccounted += 1;
+                    }
+                    _ => {
+                        coverage.excluded += 1;
+                        *coverage.excluded_reasons.entry(reason).or_default() += 1;
+                    }
+                }
                 continue;
             }
             match task.kind {

@@ -2456,8 +2456,13 @@ fn print_report_human(report: &Report) -> Result<(), CliError> {
         format_breakdown(&schemas.excluded_reasons)
     ));
     out.push_str(&format!(
-        "route coverage: total={} done={} pending={} claimed={} excluded={}\n",
-        coverage.total, coverage.done, coverage.pending, coverage.claimed, coverage.excluded,
+        "route coverage: total={} done={} pending={} claimed={} excluded={} unaccounted={}\n",
+        coverage.total,
+        coverage.done,
+        coverage.pending,
+        coverage.claimed,
+        coverage.excluded,
+        coverage.unaccounted,
     ));
     out.push_str(&format!(
         "  excluded reasons: {}\n",

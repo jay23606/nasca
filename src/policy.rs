@@ -1551,6 +1551,7 @@ allow_regressions_vs_baseline = true
                 pending: 2,
                 claimed: 1,
                 excluded: 0,
+                unaccounted: 0,
                 excluded_reasons: std::collections::BTreeMap::from([
                     ("mounted_router_unresolved".to_owned(), 2usize),
                     ("route_service".to_owned(), 1),

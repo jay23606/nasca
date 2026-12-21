@@ -403,6 +403,7 @@ fn render_route_coverage(out: &mut String, coverage: &RouteCoverage) {
             ("Pending", quantity(coverage.pending)),
             ("Claimed", quantity(coverage.claimed)),
             ("Excluded", quantity(coverage.excluded)),
+            ("Unaccounted", quantity(coverage.unaccounted)),
         ],
     );
     map_table(out, "Excluded by reason", &coverage.excluded_reasons);

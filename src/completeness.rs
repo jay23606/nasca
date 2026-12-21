@@ -32,13 +32,13 @@
 //! payloads, `verified_fragments` drafts and evidence, `probe_runs` summaries,
 //! and the `meta` adapter list); discovery and adapters are never re-run.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::REASON_UNREACHABLE_SCHEMA;
+use crate::adapters::{REASON_UNREACHABLE_SCHEMA, route_key};
 use crate::app::{FragmentEvidence, RouteTaskPayload, SchemaTaskPayload, TaskPayload};
-use crate::core::discovery::{Method, Transport};
+use crate::core::discovery::{Method, RouteKey, Transport};
 use crate::core::fragment::{
     DraftFragment, ParameterLocation, PropertyDraft, RouteFragment, SchemaFragment,
 };
@@ -254,6 +254,7 @@ pub fn derive_completeness(
     let reachability = route_reachability(tasks, &stored, &payloads, &route_ids);
 
     let mut rows = RowSet::default();
+    let mut seen_exclusions: HashSet<RouteKey> = HashSet::new();
     for task in tasks {
         match task.kind {
             TaskKind::Route => classify_route(
@@ -271,9 +272,13 @@ pub fn derive_completeness(
                 reachability,
                 &mut rows,
             ),
-            TaskKind::Requeue => {
-                classify_exclusion(task, payloads.get(task.id.as_str()), &route_ids, &mut rows)
-            }
+            TaskKind::Requeue => classify_exclusion(
+                task,
+                payloads.get(task.id.as_str()),
+                &route_ids,
+                &mut seen_exclusions,
+                &mut rows,
+            ),
         }
     }
     if !tasks.is_empty() {
@@ -282,18 +287,25 @@ pub fn derive_completeness(
     rows.finish()
 }
 
-/// Canonical `(METHOD, path)` identity of an adapter exclusion row.
-fn exclusion_identity(task: &Task) -> Option<(String, String)> {
+/// Canonical `(Method, path)` identity of a route task or adapter exclusion row.
+///
+/// Both rows store `"<METHOD> <path>"` in `target_key`. Placeholder spellings
+/// of the same template (`/api/runs/{id}`, `/api/runs/:id`,
+/// `/api/runs/{run_id}`) share one canonical [`RouteKey`], matching the route
+/// merge and the report's route coverage (issue #161).
+#[must_use]
+pub fn task_route_key(task: &Task) -> Option<RouteKey> {
     let (method, path) = task.target_key.split_once(' ')?;
-    Some((method.to_owned(), path.to_owned()))
+    let method = Method::parse(method).ok()?;
+    Some(route_key(method, path))
 }
 
 /// Route identities that already have a route task row.
-fn route_identities(tasks: &[Task]) -> BTreeSet<(String, String)> {
+fn route_identities(tasks: &[Task]) -> HashSet<RouteKey> {
     tasks
         .iter()
         .filter(|task| task.kind == TaskKind::Route)
-        .filter_map(exclusion_identity)
+        .filter_map(task_route_key)
         .collect()
 }
 
@@ -352,7 +364,7 @@ fn route_reachability(
     tasks: &[Task],
     stored: &BTreeMap<String, StoredFragment>,
     payloads: &BTreeMap<&str, TaskPayload>,
-    route_ids: &BTreeSet<(String, String)>,
+    route_ids: &HashSet<RouteKey>,
 ) -> RouteReachability {
     let routes: Vec<&Task> = tasks
         .iter()
@@ -380,7 +392,7 @@ fn route_reachability(
             // An exclusion for a route that also has a route task is already
             // covered by that task; otherwise only positively non-API
             // exclusions are non-blocking.
-            !(exclusion_identity(task).is_some_and(|id| route_ids.contains(&id))
+            !(task_route_key(task).is_some_and(|id| route_ids.contains(&id))
                 || !exclusion_blocks_reachability(reason))
         });
     if unresolved {
@@ -1293,7 +1305,8 @@ fn classify_fields(
 fn classify_exclusion(
     task: &Task,
     payload: Option<&TaskPayload>,
-    route_ids: &BTreeSet<(String, String)>,
+    route_ids: &HashSet<RouteKey>,
+    seen_exclusions: &mut HashSet<RouteKey>,
     rows: &mut RowSet,
 ) {
     if !task.id.starts_with("exclude:") {
@@ -1304,15 +1317,20 @@ fn classify_exclusion(
         // Skipped test sources are not operations.
         return;
     }
-    let identity = exclusion_identity(task);
-    if identity
-        .as_ref()
-        .is_some_and(|identity| route_ids.contains(identity))
-    {
-        // One row per route identity: the route task's own rows win.
-        return;
+    let identity = task_route_key(task);
+    if let Some(identity) = identity.as_ref() {
+        if route_ids.contains(identity) {
+            // One row per canonical route: the route task's own rows win.
+            return;
+        }
+        if !seen_exclusions.insert(*identity) {
+            // A duplicate exclusion row for a canonical route already
+            // represented here (the report's `unaccounted` bucket): it adds
+            // no distinct operation row.
+            return;
+        }
     }
-    let pointer = identity.as_ref().and_then(|(method, path)| {
+    let pointer = task.target_key.split_once(' ').and_then(|(method, path)| {
         Method::parse(method)
             .ok()
             .map(|method| route_pointer(method.as_str(), path))

@@ -1225,6 +1225,7 @@ probes: runs=0 finished=0 unfinished=0
     "pending": 0,
     "claimed": 0,
     "excluded": 1,
+    "unaccounted": 0,
     "excluded_reasons": {
       "route_service": 1
     }
@@ -1536,7 +1537,12 @@ probes: runs=0 finished=0 unfinished=0
   absent).
 - `route_coverage`: `done`, `pending`, `claimed`, and `excluded` route task
   counts plus adapter exclusions, with `total = done + pending + claimed +
-  excluded`. `excluded_reasons` maps parsed exclusion payload reasons
+  excluded`. Exclusion rows are counted once per canonical `(Method, path)`
+  route; an exclusion row whose canonical key is already accounted by a route
+  task row or an earlier exclusion row is reported as `unaccounted` instead of
+  adding to `total`, so `total + unaccounted` equals the stored
+  route-operation rows (older reports deserialize `unaccounted` as `0`).
+  `excluded_reasons` maps parsed exclusion payload reasons
   (`unknown` when absent). Adapter route exclusions are stored as `requeue`
   tasks with status `excluded` and id `exclude:METHOD /path`.
 - `drop_rate`: `dropped` is the append-only drop count; `kept` is the sum of

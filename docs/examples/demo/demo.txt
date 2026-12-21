@@ -116,7 +116,7 @@ prerecorded typed drafts, a loopback probe, no model calls
   /paths/POST ~1users/responses/201 [cited] src/main.rs:28
 
 [7/10] report
-  route coverage: total=2 done=2 pending=0 claimed=0 excluded=0
+  route coverage: total=2 done=2 pending=0 claimed=0 excluded=0 unaccounted=0
   schema coverage: total=2 done=2 pending=0 claimed=0 excluded=0 parked=0
   drop rate: dropped=2 kept=14 proposed=16 (1250 bp)
     by drop reason: anchorMismatch=1, snippetMismatch=1

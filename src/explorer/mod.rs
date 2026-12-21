@@ -802,6 +802,7 @@ mod tests {
                 pending: 0,
                 claimed: 0,
                 excluded: 0,
+                unaccounted: 0,
                 excluded_reasons: BTreeMap::new(),
             },
             drop_rate: crate::app::DropRate {

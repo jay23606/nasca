@@ -688,8 +688,13 @@ fn report_lines(report: &Report) -> Vec<String> {
     let completeness = &report.completeness.totals;
     vec![
         format!(
-            "route coverage: total={} done={} pending={} claimed={} excluded={}",
-            routes.total, routes.done, routes.pending, routes.claimed, routes.excluded
+            "route coverage: total={} done={} pending={} claimed={} excluded={} unaccounted={}",
+            routes.total,
+            routes.done,
+            routes.pending,
+            routes.claimed,
+            routes.excluded,
+            routes.unaccounted
         ),
         format!(
             "schema coverage: total={} done={} pending={} claimed={} excluded={} parked={}",

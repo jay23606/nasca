@@ -1,6 +1,6 @@
 schemas: total=2 done=2 pending=0 claimed=0 excluded=0 reachable=2 parked=0
   excluded reasons: (none)
-route coverage: total=2 done=2 pending=0 claimed=0 excluded=0
+route coverage: total=2 done=2 pending=0 claimed=0 excluded=0 unaccounted=0
   excluded reasons: (none)
 drop rate: dropped=2 kept=14 proposed=16 (1250 bp)
   by element kind: operation=1, statusCode=1
