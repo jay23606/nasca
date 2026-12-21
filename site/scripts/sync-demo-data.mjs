@@ -220,9 +220,10 @@ function parseRouteAttempts(lines) {
 function parseReport(lines) {
   const report = { lines };
   for (const line of lines) {
-    let match = /^route coverage: total=(\d+) done=(\d+) pending=(\d+) claimed=(\d+) excluded=(\d+)$/.exec(
-      line,
-    );
+    let match =
+      /^route coverage: total=(\d+) done=(\d+) pending=(\d+) claimed=(\d+) excluded=(\d+)(?: unaccounted=(\d+))?$/.exec(
+        line,
+      );
     if (match) {
       report.routeCoverage = {
         total: Number(match[1]),
@@ -230,6 +231,7 @@ function parseReport(lines) {
         pending: Number(match[3]),
         claimed: Number(match[4]),
         excluded: Number(match[5]),
+        unaccounted: Number(match[6] ?? 0),
       };
       continue;
     }

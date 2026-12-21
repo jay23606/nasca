@@ -15,6 +15,7 @@
     "pending": 0,
     "claimed": 0,
     "excluded": 0,
+    "unaccounted": 0,
     "excluded_reasons": {}
   },
   "drop_rate": {
