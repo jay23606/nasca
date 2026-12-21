@@ -202,7 +202,6 @@ Every cited element carries
 
 ## Reference
 
-- `docs/tasks.md` — build plan.
 - Guides: [`docs/cli-and-mcp.mdx`](../../docs/cli-and-mcp.mdx),
   [`docs/evidence-and-citations.mdx`](../../docs/evidence-and-citations.mdx),
   [`docs/adapters.mdx`](../../docs/adapters.mdx), and
