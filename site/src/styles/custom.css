@@ -1343,7 +1343,10 @@ header.header {
 /* Landing: a quiet first screen. The splash hero fills the viewport (minus the
    nav and the scroll cue), so everything else is found by scrolling. */
 .hero {
-  min-height: calc(100svh - var(--sl-nav-height) - 5rem);
+  /* Short of the viewport on purpose: the scroll cue and the top of the
+     glance strip stay visible, so the first screen invites a scroll instead
+     of reading as empty. */
+  min-height: calc(100svh - var(--sl-nav-height) - 20rem);
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -1385,11 +1388,18 @@ header.header {
 .nasca-glance {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-rows: 1fr;
+  align-items: stretch;
   gap: 1rem;
   margin: 0 0 2rem;
 }
 
 .nasca-glance-item {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  box-sizing: border-box;
+  min-height: 7.5rem;
   border: 1px solid var(--nasca-border);
   border-radius: 0.5rem;
   background: var(--nasca-surface);
