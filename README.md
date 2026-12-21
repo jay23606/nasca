@@ -507,7 +507,7 @@ The documentation pages below are published at **[vimanam.dev/nasca](https://vim
 - **[Live probing](https://vimanam.dev/nasca/probing/)** — probe plan TOML, the localhost lock, reconciliation, sanitization, and persistence.
 - **[Benchmarks](https://vimanam.dev/nasca/benchmarks/)** — the generated benchmark dashboard (repo and Nasca commits, run dates, completeness, known limitations, and reproduce commands) plus the **[Kindread](https://vimanam.dev/nasca/benchmarks/kindread/)**, **[Home Assistant](https://vimanam.dev/nasca/benchmarks/home-assistant/)**, **[Express](https://vimanam.dev/nasca/benchmarks/express/)**, **[FastAPI](https://vimanam.dev/nasca/benchmarks/fastapi/)**, **[Go](https://vimanam.dev/nasca/benchmarks/go/)**, **[Keystone](https://vimanam.dev/nasca/benchmarks/keystone/)**, **[Poocha](https://vimanam.dev/nasca/benchmarks/poocha/)**, **[Accuracy](https://vimanam.dev/nasca/benchmarks/accuracy/)**, **[Adversarial draft scorecard](https://vimanam.dev/nasca/benchmarks/bad-drafts/)**, and **[Agent cost](https://vimanam.dev/nasca/benchmarks/agent-cost/)** reports.
 - **[Nasca ❤️ Lean](https://vimanam.dev/nasca/nasca-hearts-lean/)** — Lean 4 models, the differential oracle, drift and axiom checks, and the theorem table.
-- **[Release notes](https://vimanam.dev/nasca/release-notes/v0-4-0/)** — what shipped in each release; see also [`CHANGELOG.md`](CHANGELOG.md).
+- **[Release notes](https://vimanam.dev/nasca/release-notes/v0-5-0/)** — what shipped in each release; see also [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Evidence grades
 
@@ -545,6 +545,12 @@ fields are additive, so consumers that only read `elements` keep working.
 
 Measured end-to-end runs on real repositories; every number comes from the
 linked reports.
+
+Note on `exclusions`: these summaries were measured before Nasca 0.5.0, when
+`exclusions` counted route-task exclusions only. From 0.5.0, `discover` reports
+`exclusions` as the sum of `exclusions_by_reason`, so those historical runs
+would also include their `test_code` exclusions (which create no task rows).
+The recorded numbers are left unchanged.
 
 ### Kindread (`ai-ville`)
 

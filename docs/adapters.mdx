@@ -103,8 +103,9 @@ pub struct AdapterDiscovery {
   `status = excluded`; they are counted under route coverage, never claimed by
   `nasca next`, and never treated as hygiene requeue work. Test-code
   exclusions (`reason = "test_code"`) carry a repo-relative source file path
-  and are reported in `AdapterDiscovery.exclusions` and
-  `DiscoverSummary.exclusions_by_reason`; they create no task rows.
+  and are reported in `AdapterDiscovery.exclusions`, `DiscoverSummary.exclusions_by_reason`,
+  and `DiscoverSummary.exclusions` (which equals the sum of
+  `exclusions_by_reason`); they create no task rows.
 - `AdapterError` is a string error type. An adapter failure aborts the whole
   registry discovery with a message naming the adapter.
 - `title` / `version` are optional OpenAPI metadata seeds declared by the
@@ -149,13 +150,14 @@ nested generics such as `Vec<Foo>`, `Option<Vec<Bar>>`, `HashMap<String, Foo>`,
   `Record<string, Foo>`).
 
 - **Fail-open unknown seeds:** if any discovered route has
-  `schema_seed_unknown == true` (inline/missing handler, unresolved `impl
-  Trait`/`Response` body or `Json(...)` payload, or unannotated Python view
-  handler), reachable mode keeps every discovered schema and reports `schema_fallback_all: true`,
+  `schema_seed_unknown == true` (unresolved handler expression or inline body
+  with no recognized response write, unresolved `impl Trait`/`Response` body
+  or `Json(...)` payload, or unannotated Python view handler), reachable mode
+  keeps every discovered schema and reports `schema_fallback_all: true`,
   `unknown_seed_routes`, and a human warning. This prevents silently dropping
   a `$ref` a route might need. Rust `impl IntoResponse` bodies with inline
-  JSON literals are resolved as no-schema rather than unknown; unresolved
-  bodies remain unknown.
+  JSON literals and Express literal-response handlers are resolved as
+  no-schema rather than unknown; unresolved bodies remain unknown.
 - **Parked representation:** unreachable schemas stay visible as
   `TaskKind::Schema` rows with `status = excluded` and
   `SchemaTaskPayload.excluded_reason = "unreachable_schema"` (not a separate
@@ -367,10 +369,10 @@ skip it and record each skipped source in `AdapterDiscovery.exclusions` as
 
 `nasca discover --include-tests` or MCP `nasca_discover` with
 `include_tests: true` opts back into scanning them. Test-code exclusions are
-not enqueued as `exclude:` route tasks; `DiscoverSummary.exclusions` still
-counts route-exclusion tasks, while `DiscoverSummary.exclusions_by_reason`
-counts every adapter-reported exclusion entry by reason (`test_code`,
-`route_service`, ...).
+not enqueued as `exclude:` route tasks; `DiscoverSummary.exclusions` equals the
+sum of `exclusions_by_reason` and counts every adapter-reported exclusion
+entry, including `test_code` file exclusions and route exclusions such as
+`route_service`.
 
 ### Route and transport discovery
 
@@ -381,13 +383,22 @@ repo-relative path). It skips string literals, char literals, comments, and
 - **`.route(path, method_router)`** in single-line, multiline, and chained
   forms, for example
   `.route("/api/operator/presets/{name}", delete(delete_operator_preset))` and
-  `get(get_runs).post(post_run)`. The path is the first string-literal argument
-  and must be a valid route path. Top-level method calls are `get`, `post`,
-  `put`, `patch`, `delete`, `head`, and `options`. A method handler is resolved
-  by function name (same-file definition first, then first collected definition)
-  or treated as inline code for closures, `move`/`async` handlers, or inline
-  expressions. Unknown handlers fall back to `http` with the operation
-  citation as the handler citation.
+  `get(get_runs).post(post_run)`. The path is constant-folded from a string
+  literal, a `const`/`static` binding, enclosing parentheses, or `concat!(...)`
+  of literals: an unqualified constant resolves lexically in the route's own
+  file (the innermost block containing the reference wins) and then in another
+  file; a qualified path (`crate::api::PATH`, `super::auth::PATH`, `self::...`)
+  maps to that module's file first (inline `mod` declarations are considered,
+  and enclosing inline modules are walked for `super`); otherwise equal-valued
+  bindings anywhere in the scanned tree resolve. Ambiguity or any failed
+  candidate fails closed. An unfoldable path expression is reported as a
+  `dynamic_url` exclusion at `/<dynamic-url>`, and one that folds to an invalid
+  path as `invalid_url` at `/<invalid-url>`, instead of being dropped.
+  Top-level method calls are `get`, `post`, `put`, `patch`, `delete`, `head`,
+  and `options`. A method handler is resolved by function name (same-file
+  definition first, then first collected definition) or treated as inline code
+  for closures, `move`/`async` handlers, or inline expressions. Unknown handlers
+  fall back to `http` with the operation citation as the handler citation.
 - **`.fallback(...)` and `.fallback_service(...)`:** emit one canonical
   `GET /*` route task with transport `static_fallback`. The operation citation
   must anchor the balanced fallback declaration; if it cannot, the route
@@ -405,19 +416,28 @@ repo-relative path). It skips string literals, char literals, comments, and
   router are discovered with their local path (for example `/users`, not
   `/api/users`).
 - **`.route_service(...)`:** excluded with `GET <path>` and reason
-  `route_service`.
+  `route_service`. The path is constant-folded like `.route(...)`; an
+  unfoldable `route_service` path is reported as a `dynamic_url` exclusion at
+  `/<dynamic-url>` instead.
 - **Unsupported method routers:** a `.route` whose router argument is a
   `let`-bound method-router variable produces one exclusion per bound method
   with reason `method_router_variable`; any other unresolved method-router
   expression produces a `GET <path>` exclusion with reason
-  `unresolved_method_router`.
-- **Hashed raw-string paths** (`r#"..."#` and friends) are excluded with
-  reason `operation_anchor_unavailable`, because the fail-closed comment
-  stripper truncates them and they cannot anchor.
+  `unresolved_method_router`. `any(...)`/all-method registrations have no
+  `Method` variant in this contract and stay a single `GET <path>`
+  `unresolved_method_router` exclusion rather than being expanded into seven
+  operations.
+- **Hashed raw strings and raw identifiers:** a hashed raw string
+  (`r#"..."#` and friends) or a raw identifier (`r#type`) anywhere in the path
+  expression is excluded with reason `operation_anchor_unavailable`, because
+  the fail-closed comment stripper truncates them and they cannot anchor.
 - **Over-cap declarations:** if no citation window of at most 16 lines
   (line difference at most 15) around the `.route(...)` declaration passes the
   operation anchor, the route is excluded with reason
-  `operation_citation_exceeds_span_cap`.
+  `operation_citation_exceeds_span_cap`. The operation anchor resolves const
+  path operands: a const declared in the citation span is compared exactly,
+  while an out-of-span const is opaque but must stay consistent with the
+  literal chunks, so folded registrations are not dropped at submission.
 
 Duplicate discovered routes are deduplicated by canonical route key in sorted
 file order (first wins). Exclusions are likewise deduplicated by canonical key.
@@ -475,12 +495,18 @@ Additional rules:
   cycles cut. External shapes such as `serde_json::Value`, maps, or types from
   other crates contribute no named fields; this is a documented static
   discovery limitation.
-- Enums are projected into the same property map: unit variants as `string`,
-  newtype variants with the inner mapping, tuple variants as `array`, and
-  struct variants as `object` (a discriminator inventory). Tagged enums add
-  `tag` (required string) and, for adjacent tagging, `content`; internally
-  tagged enums inline struct-variant fields; untagged enums fall back to the
-  Rust variant name.
+- Enums are projected into the same flat property map because the schema
+  contract has no `enum`/`oneOf` element. Externally tagged enums keep one
+  property per variant key (unit variants `string`, newtype variants with the
+  inner mapping, tuple variants `array`, struct variants `object`);
+  `#[serde(tag = "...")]` exposes the tag as a required `string` and inlines
+  struct-variant fields (and resolvable newtype payloads) as **optional**
+  properties, never required; `#[serde(tag = "...", content = "...")]` exposes
+  a required tag `string` and an optional `content` object whose referenced
+  types are unioned; `#[serde(untagged)]` keeps the Rust variant name
+  inventory. The flat property model over-approximates every tagged union (all
+  variant fields are allowed, none is required) because the schema contract has
+  no `oneOf`/`discriminator` element; this is a documented limitation.
 - Macro invocation token trees (`quote!`, `json!`, and similar) are skipped so
   they cannot produce phantom schemas. A documented allowlist of item-defining
   macros (`cfg_if`, `pin_project`, `pin_project_lite`, `paste`, `bitflags`)
@@ -558,9 +584,14 @@ Python's 8-column stops.
 
 Route declarations:
 
-- **`url = "..."`:** single, double, or raw string literal, or one parenthesized
-  multiline literal. Each static URL produces one route per declared HTTP
-  method.
+- **`url = "..."`:** single, double, or raw string literal, one parenthesized
+  multiline literal, or a module-level string constant, concatenation, or
+  simple f-string folded to a static path. Module constants are resolved
+  across repo-local imports even when the imported module is outside the
+  include scope (for example a repo-local `homeassistant/const.py`), and the
+  standard `homeassistant.const` `URL_API*` table is used only for names no
+  repo-local module defines. Each static URL
+  produces one route per declared HTTP method.
 - **`extra_urls = [...]` or `extra_urls = (...)`:** multiline lists/tuples are
   split on top-level commas. An entry is accepted only when it is exactly
   static string literal(s) (implicit string concatenation is joined).
@@ -591,17 +622,23 @@ Transport classification uses base-class, path, and handler evidence only
 Citation windows: for each `(method, path)`, the adapter picks the smallest
 deterministic window among the class header, URL/`extra_urls` declaration,
 and handler signature (lines differ by at most 15) that passes the Python
-operation anchor. The handler citation is the handler definition through the
-end of its signature (the opening colon). Views whose path and handler cannot
-share a cited span fail closed as exclusions:
+operation anchor. Every declared HTTP method is emitted for a view: multi-method
+views and folded-constant URLs use a capped handler/URL citation that the
+citation reader verifies against the enclosing class block instead of failing
+as `operation_citation_exceeds_span_cap`. The handler citation is the handler
+definition through the end of its signature (the opening colon). Views whose
+path and handler cannot share a cited span fail closed as exclusions:
 
 - `missing_url`: `GET /*` for a view with no `url`.
 - `dynamic_url`: declared method on `/<dynamic-url>` for a computed/f-string
-  `url` or a dynamic `extra_urls` entry.
+  `url` or a dynamic `extra_urls` entry. When more than one view has a
+  genuinely dynamic `url`, each gets a distinct per-view path
+  (`/<dynamic-url>/<ViewClass>`) instead of collapsing into one exclusion row.
 - `missing_methods`: `GET <url>` for a view with a URL but no HTTP methods.
 - `invalid_url`: `/*` for a URL that is not a valid route path.
 - `operation_citation_exceeds_span_cap` when no window of at most 16 lines can
-  contain both path and handler.
+  contain both path and handler and the enclosing-class fallback does not
+  apply.
 - `operation_anchor_unavailable` for other anchor failures and when the path
   and handler are inherited from different files (no single span can anchor
   both).
@@ -623,9 +660,11 @@ Included `.py` files are scanned deterministically for:
 - **`@dataclass` / `@dataclass(...)`** classes with annotated fields and
   plain defaults or `field(default=...)` / `field(default_factory=...)`.
   A field is required when it has no default.
-- **`vol.Schema({...})`** helper definitions assigned to a variable or
-  returned from a named function, with literal, `vol.Required`, and
-  `vol.Optional` keys and voluptuous validator type mapping.
+- **`vol.Schema({...})` and `probatio.Schema({...})`** helper definitions
+  assigned to a variable or returned from a named function, with literal,
+  `Required`, and `Optional` keys and voluptuous/probatio validator type
+  mapping (`probatio.All`/`Any`/nested `Schema` wrappers around dict literals
+  are unwrapped).
 
 Schemas are deduplicated by name (first in deterministic file/line order
 wins) and sorted by name. Each schema carries an exact declaration citation,
@@ -634,9 +673,13 @@ keeping the field name/key inside the span), and per-property
 `AdapterProperty` metadata keyed by the same name with `rust_name == wire_name`
 for Python fields/keys, `nullable` when the annotation is
 `Optional[...]`/`T | None`, and `type_refs` carrying nested generic references
-(`list`, `Optional`, `dict`, unions). View handlers also record
-`schema_seeds` from parameter/return annotations; handlers with no annotations
-set `schema_seed_unknown` so reachable discovery falls back to all schemas.
+(`list`, `Optional`, `dict`, unions). View handlers record `schema_seeds` from
+parameter/return annotations with framework/transport types filtered out
+(`web.Request`, `web.Response`, etc. are not seeds) and `list[...]`/
+`Optional[...]` unwrapped to the payload type, plus return annotations of
+top-level/class functions called from handler bodies and annotated local
+variables. A handler with no annotations at all sets `schema_seed_unknown` so
+reachable discovery falls back to all schemas.
 
 ### Status symbols and implicit-OK markers
 
@@ -745,7 +788,8 @@ Included files are scanned in sorted repo-relative path order:
   to `function h`, `async function h`, `function* h`, or
   `const/let/var h = async (...) => ...` / function expressions and cites the
   declaration line(s). Inline handlers, member expressions, imported handlers,
-  and unresolved names fall back to the operation citation.
+  and unresolved names fall back to the operation citation; inline handler
+  bodies are still analyzed for schema seeds (below).
 - **Operation citations:** the smallest deterministic window (at most 16 lines)
   containing the route declaration that passes the JavaScript operation anchor
   (route path plus method in the same call chain). Declarations that cannot be
@@ -765,14 +809,23 @@ Phase 1.5 schema discovery scans TypeScript `interface X { ... }` and
   `boolean`, `array`, `object`, `null`), `required` (`?` or `| undefined` /
   `| null` makes a property optional), `nullable` (`| null` only), array
   `item_type`, and named `type_name`/`type_refs`;
+- string and numeric literal-union type aliases map to `string`/`number`;
+  alias-to-alias references resolve to a fixed point, cycles clear dangling
+  `type_name`/`type_refs`, and the literal values are not enumerated because
+  the schema contract has no enum field;
 - `extends` chains are merged (base properties inherited, own properties win),
   with exact declaration and per-property spans within the 16-line cap;
 - schemas are deduplicated by name in sorted file order and sorted by name;
-- handler annotations `Request<Params, ResBody, ReqBody, Query>` and
-  `Response<Body>` seed every referenced discovered schema in their generic
-  arguments (`schema_seeds`). Plain JavaScript handlers or inline handlers with
-  no `Request`/`Response` annotation set `schema_seed_unknown` so reachable
-  selection fails open.
+- handler schema seeds are inferred for inline handlers: `Request<Params,
+  ResBody, ReqBody, Query>`/`Response<Body>` generics (with `req.body`,
+  `query`, and `params` members modeled), response writes on the Response
+  receiver (`res.json`/`send`/`end`/`sendStatus`/`redirect`/`sendFile`/`write`,
+  including chained, optional, and bracket forms), `as` assertions,
+  class-typed values (fields, constructors, destructuring, imported and
+  cross-file declaring types), typed locals, and called-function returns.
+  Anything unresolved sets `schema_seed_unknown` so reachable selection fails
+  open instead of claiming a known-empty result; a handler whose response is a
+  literal or otherwise fully analyzed is known with no seeds.
 
 JSDoc `@typedef` blocks and runtime validators (zod, joi, express-validator,
 etc.) are not interpreted; the adapter does not extract schemas from object
@@ -860,6 +913,12 @@ hidden names plus `target`, `node_modules`, `vendor`, `__pycache__`, `.venv`,
   f-strings are resolved against the tree-wide constant index, so a function
   parameter that shadows a module constant of the same name is not
   distinguished from it.
+- **Shadow-aware route paths:** decorator and `api_route` path expressions
+  resolve literals, dotted constants, and f-strings through the tree-wide
+  constant index, but any name bound locally anywhere in the file (a handler
+  parameter, assignment, loop target, or `with`/`except ... as` target)
+  shadows a module constant and keeps the path dynamic instead of resolving to
+  a wrong literal.
 - **Routers with no mount:** a router that is never included is never served
   at the root; its routes are `router_prefix_unresolved` exclusions instead of
   unprefixed routes.

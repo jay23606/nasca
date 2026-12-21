@@ -1,0 +1,135 @@
+---
+title: "Nasca 0.5.0"
+description: "An adapter-correctness release: Go schema fields and handler spans, rust-axum const route paths and tagged serde enums, Express literal unions and handler inference, python-ha payload seeds and constant URLs, FastAPI metadata and hidden operations, and the discover exclusions field change."
+sidebar:
+  label: "0.5.0"
+  order: 0
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Nasca 0.5.0 is an adapter-correctness release. It fixes discovery in the four
+existing adapters that needed it most - Go, `rust-axum`, Express, and
+`python-ha` - and brings in earlier FastAPI and Go hardening. There are no new
+adapters and, as before, the binary makes no model calls: a coding agent drafts
+typed `DraftFragment` JSON over the CLI or MCP, and the deterministic Rust core
+verifies, drops, and emits.
+
+For the full list, see the [0.5.0 changelog entry](https://github.com/noemaforge/nasca/blob/main/CHANGELOG.md#050---2026-12-21).
+
+Install the current version from crates.io with `cargo install nasca --locked`;
+see [Installation](../installation.mdx) for source builds and prebuilt binary
+status.
+
+## Go adapter
+
+<Badge text="Fixed" variant="danger" />
+
+- **Schema fields (issue #151):** a multi-name field line such as
+  `Slots, PerMinute int` emits one property per declared name sharing the type
+  and tag; unexported fields are skipped unless a `json` tag names them
+  explicitly; and a nested anonymous struct keeps only its own
+  brace-depth-zero tag, so inner field tags never leak onto the outer field.
+- **Handler spans (issue #152):** handler expressions resolve to the
+  declaration actually passed to the registration - through receiver types,
+  local bindings, wrapper calls, and call-site arguments - with fail-closed
+  fallbacks for constructs the resolver cannot follow. Handler citations and
+  dependencies now point at the real handler instead of a same-named method on
+  another type.
+
+## rust-axum adapter
+
+<Badge text="Fixed" variant="danger" />
+
+- **Const route paths (issue #155):** route paths fold string literals,
+  `const`/`static` bindings, parentheses, and `concat!(...)` of literals,
+  including qualified `crate::`/`super::`/`self::` module paths and inline
+  modules. Unfoldable paths become `dynamic_url` exclusions instead of
+  disappearing, invalid folded paths become `invalid_url`, hashed raw strings
+  or raw identifiers become `operation_anchor_unavailable`, and the operation
+  anchor resolves const path operands so folded registrations are not dropped
+  at submission.
+- **Tagged serde enums (issue #156):** internally tagged enums expose the tag
+  as a required string and inline variant fields as optional properties;
+  adjacently tagged enums expose the required tag plus an optional `content`
+  object whose referenced types are unioned. External and untagged projections
+  keep their variant-key inventory.
+
+## Express adapter
+
+<Badge text="Fixed" variant="danger" />
+
+- **Literal unions (issue #157):** string and numeric literal-union type
+  aliases map to `string`/`number`, alias chains resolve to a fixed point, and
+  cycles clear dangling type names and references. The literal values are not
+  enumerated because the schema contract has no enum field.
+- **Handler schema seeds (issue #157):** inline handlers are analyzed for
+  schema seeds from `Request`/`Response` generics, receiver-aware response
+  writes (`res.json`/`send`/`end`/`sendStatus`/`redirect`/`sendFile`/`write`,
+  including chained, optional, and bracket forms), `as` assertions, typed
+  locals, class-typed values (fields, constructors, destructuring, imported and
+  cross-file declaring types), and called-function returns. Anything unresolved
+  sets `schema_seed_unknown` and fails open; fully analyzed literal-response
+  handlers are known with no seeds.
+
+## python-ha adapter
+
+<Badge text="Fixed" variant="danger" />
+
+- **Payload seeds (issue #160):** handler `schema_seeds` come from
+  parameter/return annotations with framework types filtered out, with
+  `list[...]`/`Optional[...]` unwrapped to the payload type, plus return
+  annotations of top-level/class functions called from handler bodies and
+  annotated local variables.
+- **`probatio.Schema` helpers (issue #160):** `probatio.Schema({...})` helper
+  definitions are discovered alongside `vol.Schema`, unwrapping
+  `probatio.All`/`Any`/nested `Schema` wrappers around dict literals.
+- **Multi-method views and constant URLs (issue #160):** `url` accepts
+  module-level constants, concatenations, and simple f-strings, including
+  standard `homeassistant.const` `URL_API*` constants when `const.py` is
+  outside scope. Every declared HTTP method is emitted for a view, with
+  multi-method and folded-URL views verified against the enclosing class block
+  instead of failing the span cap, and multiple dynamic-URL views get distinct
+  per-view exclusion paths.
+
+## FastAPI and Go hardening
+
+<Badge text="Fixed" variant="danger" />
+
+- **FastAPI app metadata and hidden operations (issue #135):**
+  `FastAPI(title=..., version=...)` seeds `info.title`/`info.version` from
+  literals, uniquely bound dotted constants, or static f-strings, and routes
+  hidden with `include_in_schema=False` on the decorator, router/app, or an
+  `include_router` mount become `hidden_from_schema` exclusions.
+- **Earlier FastAPI and Go fixes:** FastAPI resolves f-string prefixes,
+  factory-returned routers, and auth-guard dependency hints; Go resolves
+  struct-field routers, constant-folded patterns, and shadowing; and FastAPI
+  route paths are shadow-aware, so a locally bound name never resolves through
+  a module constant.
+
+## `exclusions` field change
+
+<Badge text="Changed" variant="note" />
+
+`discover --json` now reports `exclusions` as the sum of
+`exclusions_by_reason`. It counts every adapter-reported exclusion, including
+`test_code` file exclusions, while `test_code` exclusions still create no rows
+in `tasks` and `tasks_total` continues to report task rows. Benchmark pages
+measured before 0.5.0 are annotated with this change and keep their recorded
+numbers.
+
+## Known limits
+
+- **rust-axum tagged enums are an over-approximated flat model.** The schema
+  contract has no `oneOf`/`discriminator` element, so every tagged union allows
+  all variant fields and requires none of them; a faithful representation
+  waits on that contract element.
+- **Handler inference and seed resolution fail open.** Unresolved Express
+  handler values, unannotated Python handlers, and unresolved Go/rust-axum
+  handlers set `schema_seed_unknown`, so reachable-only schema selection keeps
+  every discovered schema (`schema_fallback_all: true`) rather than risk
+  dropping a `$ref`. Routes whose path or handler cannot be anchored still fail
+  closed as exclusions.
+- **Literal union values are not enumerated.** Express literal-union aliases
+  map to their primitive type, and the contract's schema element has no enum
+  field to carry the individual literal values.

@@ -7,14 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+## [0.5.0] - 2026-12-21
 
-- Go `net/http` + `chi` discovery adapter with a Go anchor language, and a FastAPI discovery adapter with Pydantic schema extraction (both benchmarked on real repositories).
-- `nasca report --html` self-contained evidence explorer, MCP query tools (`find_operation`, `impact`, `unknowns`, `changes`, `evidence`), an agent-cost benchmark, and a contract-generation approaches comparison.
+### Fixed
+
+- Go schema field extraction (issue #151): emit one property per declared name
+  on multi-name fields, skip unexported fields unless explicitly JSON-tagged,
+  and keep nested anonymous-struct tags scoped to the outer field
+  (brace-depth-zero tag selection).
+- Go handler spans (issue #152): resolve handler expressions to the declaration
+  actually passed to the registration through receiver, binding, wrapper, and
+  call-site analysis, with fail-closed fallbacks for constructs it cannot
+  follow, so handler citations and dependencies point at the real handler.
+- rust-axum const route paths (issue #155): fold `const`/`static` path
+  expressions (including `concat!`, parentheses, and qualified
+  `crate::`/`super::`/`self::` module paths), report unfoldable and invalid
+  paths as `dynamic_url`/`invalid_url` exclusions instead of dropping them, and
+  teach the operation anchor to resolve const path operands so folded
+  registrations anchor at submission.
+- rust-axum tagged serde enums (issue #156): project internally and adjacently
+  tagged enums with a required tag property and optional variant fields/payload
+  refs instead of always-required sibling properties; external and untagged
+  projections keep their variant-key inventory, and the serde identifier anchor
+  accepts tag/content wire names.
+- Express literal unions and handler schema seeds (issue #157): map
+  string/numeric literal-union aliases to `string`/`number` (resolving alias
+  chains to a fixed point and clearing cyclic references), infer inline-handler
+  schema seeds from `Request`/`Response` generics, receiver-aware response
+  writes, `as` assertions, typed locals, class fields/constructors/destructuring,
+  and called-function returns, and fail open with `schema_seed_unknown` only
+  when a value cannot be resolved.
+- python-ha payload seeds and constant URLs (issue #160): follow list/Optional
+  wrapped and called-function return annotations plus annotated locals for
+  handler `schema_seeds` (filtering framework types), discover
+  `probatio.Schema` helpers (unwrapping `probatio.All`/`Any`/nested `Schema`),
+  fold constant, concatenated, and f-string URLs including standard
+  `homeassistant.const` `URL_API*` fallbacks, emit every method of multi-method
+  views via an enclosing-class anchor fallback, and report multiple dynamic-URL
+  views with distinct per-view exclusion paths.
+- FastAPI app metadata and hidden operations (issue #135): seed
+  `info.title`/`info.version` from `FastAPI(title=..., version=...)` (literal,
+  uniquely bound dotted constant, or static f-string) and report
+  `include_in_schema=False` routes (decorator, router/app, or `include_router`
+  mount) as `hidden_from_schema` exclusions.
+- FastAPI and Go hardening: resolve f-string prefixes, factory-returned
+  routers, and auth-guard dependency hints in FastAPI, and struct-field
+  routers, constant-folded patterns, and shadowing in Go; keep FastAPI route
+  paths shadow-aware so a locally bound name never resolves through a module
+  constant.
 
 ### Changed
 
-- Go route discovery resolves struct-field routers, constant-folded patterns and multi-name shadowing; FastAPI resolves f-string prefixes and factory-returned routers and recognizes auth-guard dependencies. Unresolvable forms fail closed with exclusions instead of silent zero routes.
+- `discover` `exclusions` now equals the sum of `exclusions_by_reason`: it
+  counts every adapter-reported exclusion including `test_code` file
+  exclusions, while `test_code` exclusions still create no rows in `tasks` and
+  `tasks_total` continues to report task rows.
+- rust-axum tagged enum schemas now expose the required tag and optional
+  variant fields (and a unioned optional `content` object for adjacent
+  tagging) instead of always-required variant siblings or invented variant-key
+  properties; the flat property model over-approximates every tagged union
+  because the schema contract has no `oneOf`/`discriminator`.
+- Express reachable-schema selection is now seeded by handler inference (typed
+  annotations, response writes, class values, and called-function returns);
+  routes are marked `schema_seed_unknown` only when inference genuinely cannot
+  resolve them, so fully analyzed literal-response handlers no longer trigger
+  fail-open selection.
 
 ## [0.4.0] - 2026-12-20
 
@@ -385,7 +442,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CLI and MCP reference, evidence and citations, adapters, probing, benchmarks,
   and the Lean proofs.
 
-[Unreleased]: https://github.com/noemaforge/nasca/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/noemaforge/nasca/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/noemaforge/nasca/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/noemaforge/nasca/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/noemaforge/nasca/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/noemaforge/nasca/compare/v0.1.1...v0.2.0

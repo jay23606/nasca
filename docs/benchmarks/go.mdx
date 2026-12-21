@@ -68,6 +68,10 @@ guarantee is stated in the [trust model](../trust-model.mdx).
   submission used the same claim id; nothing was dropped.
 - **Install/dependencies:** the benchmark did not build or run the Go code;
   Nasca is a static scanner and needs no Go runtime.
+- **Exclusions field (0.5.0):** this run was measured before Nasca 0.5.0, when
+  `exclusions` counted route-task exclusions only. From 0.5.0, `exclusions`
+  equals the sum of `exclusions_by_reason`, so for this run it would include
+  the `test_code` exclusions (which still create no task rows).
 - **Discovery re-measurement (issues #132/#133):** after struct-field router
   receivers and constant-pattern folding landed, `discover` was re-run on the
   same chi commit. The route set is identical (the same 43 operations), the

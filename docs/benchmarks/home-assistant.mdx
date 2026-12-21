@@ -86,6 +86,7 @@ of the downstream `vimanam` skill tree from the verified spec.
   fragment was resubmitted under the same `claim_id` (drop-retry
   semantics).
 - **Provenance:** Measured 2026-12-17. Source under test is `home-assistant/core` at commit `974e452dfbf6fea1a497b79173a9abb4c988dcf7`. Nasca is `nasca 0.1.0`, built from `noemaforge/nasca` commit `219806a` with `cargo build --locked`. Vimanam for the recorded `nasca check` and skill-tree commands was the explicitly selected `/home/nryn/work/vimanam/target/debug/vimanam` (`noemaforge/vimanam` `main` at `b0cab19`; observed `vimanam --version` -> `vimanam 2.7.1`); that path is this run's configured binary selection, not a Nasca requirement (selection precedence: explicit `--vimanam`/MCP argument > `NASCA_VIMANAM_BIN` > `vimanam` on `PATH`, with the version read dynamically from `--version`). Bench workspaces `/tmp/opencode/home-assistant-core`, `/tmp/opencode/ha-full`, `/tmp/opencode/ha-bench-before`, `/tmp/opencode/ha-config`, and `/tmp/opencode/ha-venv` are this-session artifacts, not canonical repository paths; the temporary bearer-token env file was `/tmp`-local, mode `0600`, and removed after the probe.
+- **Exclusions field (0.5.0):** this run was measured before Nasca 0.5.0, when `exclusions` counted route-task exclusions only. From 0.5.0, `exclusions` equals the sum of `exclusions_by_reason`, so for this run it would include the `test_code` exclusions (which still create no task rows).
 
 ### Scoping proof
 

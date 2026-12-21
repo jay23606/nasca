@@ -66,6 +66,10 @@ do not guarantee is stated in the [trust model](../trust-model.mdx).
   was dropped, so no retry was needed.
 - **Install/dependencies:** the benchmark did not create a virtualenv or run the
   FastAPI app; Nasca is a static scanner and needs no Python runtime.
+- **Exclusions field (0.5.0):** this run was measured before Nasca 0.5.0, when
+  `exclusions` counted route-task exclusions only. From 0.5.0, `exclusions`
+  equals the sum of `exclusions_by_reason`, so for this run it would include
+  the `test_code` exclusions (which still create no task rows).
 
 ## Discovery
 
