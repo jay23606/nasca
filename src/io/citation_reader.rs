@@ -5741,13 +5741,19 @@ fn serde_region_has_wire_name(region: &str, name: &str) -> bool {
 ///
 /// The tag value is a string *value*, not a quoted key, so the generic
 /// quoted-key rule never accepts it; this rule mirrors the Go adapter's
-/// `parse_json_tag` (name is the part before the first comma).
+/// `parse_json_tag` (name is the part before the first comma). Only tags in
+/// struct-field position count: a raw string that is the operand of an
+/// assignment, call argument, or statement (`var s = ...`, `return ...`) is
+/// not a field tag, so it never anchors a property name.
 fn contains_go_json_tag_wire_name(text: &str, name: &str, spans: &[StringSpan]) -> bool {
     if name.is_empty() {
         return false;
     }
     spans.iter().any(|span| {
         if span.quote != b'`' {
+            return false;
+        }
+        if !go_struct_tag_position(text, span.content_start.saturating_sub(1)) {
             return false;
         }
         let tag = &text[span.content_start..span.content_end];
@@ -5780,49 +5786,106 @@ fn contains_go_json_tag_wire_name(text: &str, name: &str, spans: &[StringSpan]) 
     })
 }
 
+/// Whether the raw string opening at `open` sits in struct-tag position: the
+/// trailing token of its line, with a declaration-shaped prefix (no
+/// assignment, argument, or statement keyword before it).
+fn go_struct_tag_position(text: &str, open: usize) -> bool {
+    let line_start = text[..open].rfind('\n').map_or(0, |at| at + 1);
+    let prefix = text[line_start..open].trim();
+    let trimmed = prefix.as_bytes();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(
+        trimmed[trimmed.len() - 1],
+        b'=' | b'(' | b',' | b'+' | b'[' | b'{' | b':'
+    ) || prefix.ends_with(":=")
+    {
+        return false;
+    }
+    ![
+        "var", "const", "return", "func", "if", "for", "switch", "case",
+    ]
+    .iter()
+    .any(|keyword| {
+        prefix == *keyword
+            || prefix
+                .strip_prefix(keyword)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    })
+}
+
 /// Pydantic field alias wire name: `alias="<name>"` (or `alias = '<name>'`)
 /// as a keyword argument of a `Field`/`Query`/`Path`/`Header`/`Cookie`/
 /// `Body`/`Form`/`File` call (the Python analogue of a serde rename).
+///
+/// The value accepts the same static literal forms the adapter's
+/// `element_static_value` accepts: single/double-quoted literals, implicit
+/// adjacent-literal concatenation, raw prefixes (`r"..."`), and
+/// triple-quoted literals. F-strings and non-literal expressions never
+/// anchor.
 fn contains_python_alias_wire_name(text: &str, name: &str, spans: &[StringSpan]) -> bool {
     if name.is_empty() {
         return false;
     }
     let bytes = text.as_bytes();
-    spans.iter().any(|span| {
-        if span.quote != b'"' && span.quote != b'\'' {
-            return false;
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find("alias") {
+        let idx = search + rel;
+        let end = idx + "alias".len();
+        search = end;
+        // The keyword occurrence must be an identifier outside strings.
+        if !left_ident_boundary_in(text, idx, AnchorLanguage::Python)
+            || !right_ident_boundary_in(text, end, AnchorLanguage::Python)
+            || occurrence_in_string(spans, idx, end)
+        {
+            continue;
         }
-        if &text[span.content_start..span.content_end] != name {
-            return false;
+        // Skip whitespace and expect `=` (not `==`).
+        let mut j = end;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
         }
-        // The opening quote must be preceded by `alias =` (whitespace allowed).
-        let mut i = span.content_start.saturating_sub(1);
-        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-            i -= 1;
+        if bytes.get(j) != Some(&b'=') || bytes.get(j + 1) == Some(&b'=') {
+            continue;
         }
-        if i == 0 || bytes[i - 1] != b'=' {
-            return false;
+        j += 1;
+        // Evaluate a whitespace-separated sequence of static string
+        // literals (implicit concatenation) and compare the joined value.
+        let mut joined = String::new();
+        let mut saw_literal = false;
+        let mut fstring = false;
+        while j < bytes.len() {
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let Some(start) = python_string_start_at(text, j) else {
+                break;
+            };
+            if start.is_f {
+                fstring = true;
+                break;
+            }
+            let (content_start, content_end, after) = scan_python_string_literal(text, start);
+            joined.push_str(&text[content_start..content_end]);
+            saw_literal = true;
+            j = after;
         }
-        i -= 1;
-        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-            i -= 1;
+        if !fstring
+            && saw_literal
+            && joined == name
+            // ... and the enclosing call must be a Pydantic field call.
+            && enclosing_callee(&text[..idx], spans).is_some_and(|callee| {
+                matches!(
+                    callee.rsplit('.').next().unwrap_or(callee),
+                    "Field" | "Query" | "Path" | "Header" | "Cookie" | "Body" | "Form" | "File"
+                )
+            })
+        {
+            return true;
         }
-        let end = i;
-        while i > 0 && is_ident_byte(bytes[i - 1]) {
-            i -= 1;
-        }
-        if &text[i..end] != "alias" || !left_ident_boundary_in(text, i, AnchorLanguage::Python) {
-            return false;
-        }
-        // ... and the enclosing call must be a Pydantic field call.
-        let before = &text[..span.content_start.saturating_sub(1)];
-        enclosing_callee(before, spans).is_some_and(|callee| {
-            matches!(
-                callee.rsplit('.').next().unwrap_or(callee),
-                "Field" | "Query" | "Path" | "Header" | "Cookie" | "Body" | "Form" | "File"
-            )
-        })
-    })
+    }
+    false
 }
 
 /// Bounded token presence outside string literals: if the token starts (ends)
@@ -9225,11 +9288,6 @@ pub struct RunSummary {
             AnchorLanguage::Python
         ));
         assert!(!identifier_anchor_matches_in(
-            "Field(alias=\"\"\"x\"\"\")",
-            "x",
-            AnchorLanguage::Python
-        ));
-        assert!(!identifier_anchor_matches_in(
             "s = \"Field(alias=\\\"x\\\")\"",
             "x",
             AnchorLanguage::Python
@@ -9240,6 +9298,40 @@ pub struct RunSummary {
             "Field(description=\"a ( b\", alias=\"parenBeforeWire\")",
             "parenBeforeWire",
             AnchorLanguage::Python
+        ));
+        // The adapter's other static alias literal forms anchor too:
+        // implicit adjacent-literal concatenation, triple-quoted, and raw.
+        assert!(identifier_anchor_matches_in(
+            "Field(alias=\"concat\" \"Name\")",
+            "concatName",
+            AnchorLanguage::Python
+        ));
+        assert!(identifier_anchor_matches_in(
+            "Field(alias=\"\"\"tripleName\"\"\")",
+            "tripleName",
+            AnchorLanguage::Python
+        ));
+        assert!(identifier_anchor_matches_in(
+            "Field(alias=r\"rawName\")",
+            "rawName",
+            AnchorLanguage::Python
+        ));
+        // A raw string that is not in struct-tag position (assignment or
+        // statement operand) never anchors a Go property name.
+        assert!(!identifier_anchor_matches_in(
+            "var s = `json:\"character_ids\"`",
+            "character_ids",
+            AnchorLanguage::Go
+        ));
+        assert!(!identifier_anchor_matches_in(
+            "return `json:\"character_ids\"`",
+            "character_ids",
+            AnchorLanguage::Go
+        ));
+        assert!(!identifier_anchor_matches_in(
+            "f(`json:\"character_ids\"`)",
+            "character_ids",
+            AnchorLanguage::Go
         ));
         // A Unicode identifier prefix is not the `alias` keyword.
         assert!(!identifier_anchor_matches_in(

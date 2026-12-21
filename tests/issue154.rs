@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use nasca::adapters::{
-    AdapterDiscovery, AdapterProperty, FastApiAdapter, FrameworkAdapter, GoAdapter,
+    AdapterDiscovery, AdapterProperty, FastApiAdapter, FrameworkAdapter, GoAdapter, RustAxumAdapter,
 };
 use nasca::app::{App, DiscoverOptions, SchemaSelection};
 use nasca::core::fragment::{Citation, DraftFragment, PropertyDraft, SchemaFragment, SourceKind};
@@ -66,6 +66,38 @@ class Order(BaseModel):
 @app.get("/orders")
 def list_orders() -> Order:
     return Order(name="x", nickname="y")
+"#;
+
+const AXUM_CARGO: &str = r#"[package]
+name = "fixture"
+
+[dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+"#;
+
+const AXUM_RENAME_ALL_SOURCE: &str = r#"use axum::{routing::get, Json, Router};
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSummary {
+    pub run_id: String,
+    pub created_at: String,
+    pub http_server: String,
+}
+
+pub fn build() -> Router {
+    Router::new().route("/api/runs", get(get_runs))
+}
+
+async fn get_runs() -> Json<RunSummary> {
+    Json(RunSummary {
+        run_id: "run".to_owned(),
+        created_at: "now".to_owned(),
+        http_server: "http".to_owned(),
+    })
+}
 "#;
 
 fn write_repo(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
@@ -280,4 +312,32 @@ fn portable_verify_anchors_pydantic_field_alias_wire_names() {
     assert_eq!(order.property_metadata["nickName"].rust_name, "nickname");
 
     assert_portable_verify_clean(&repo, &discovery, "Order", &["fullName", "nickName"]);
+}
+
+#[test]
+fn portable_verify_anchors_serde_rename_all_wire_names() {
+    let (_dir, repo) = write_repo(&[
+        ("Cargo.toml", AXUM_CARGO),
+        ("src/server.rs", AXUM_RENAME_ALL_SOURCE),
+    ]);
+    let discovery = RustAxumAdapter.discover(&repo, &[]).expect("discover");
+    let summary = discovery
+        .schemas
+        .iter()
+        .find(|schema| schema.name == "RunSummary")
+        .expect("RunSummary schema");
+    for (wire, declared) in [
+        ("runId", "run_id"),
+        ("createdAt", "created_at"),
+        ("httpServer", "http_server"),
+    ] {
+        assert_eq!(summary.property_metadata[wire].rust_name, declared);
+    }
+
+    assert_portable_verify_clean(
+        &repo,
+        &discovery,
+        "RunSummary",
+        &["runId", "createdAt", "httpServer"],
+    );
 }

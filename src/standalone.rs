@@ -1516,12 +1516,13 @@ fn identifier_anchor_with_case_spellings(text: &str, name: &str, language: Ancho
 
 /// Alternative identifier spellings produced by serde's common
 /// `rename_all` conventions: PascalCase, camelCase, SCREAMING_SNAKE_CASE,
-/// kebab-case, and snake_case (the input spelling is excluded).
+/// kebab-case, and snake_case (the input spelling is excluded). Words come
+/// from `_`/`-` separators *and* camelCase/PascalCase case boundaries, so a
+/// wire name like `runId` also retries the declared `run_id` spelling (an
+/// uppercase run followed by a lowercase letter ends a word: `HTTPServer`
+/// splits into `HTTP` + `Server`).
 fn serde_rename_spellings(name: &str) -> Vec<String> {
-    let words: Vec<&str> = name
-        .split(['_', '-'])
-        .filter(|word| !word.is_empty())
-        .collect();
+    let words = split_rename_words(name);
     if words.is_empty() {
         return Vec::new();
     }
@@ -1551,6 +1552,40 @@ fn serde_rename_spellings(name: &str) -> Vec<String> {
     spellings.sort();
     spellings.dedup();
     spellings
+}
+
+/// Words of a serialized name: split on `_`/`-` separators and on
+/// camelCase/PascalCase case boundaries. A lowercase-to-uppercase
+/// transition starts a new word, and an uppercase run followed by a
+/// lowercase letter ends the previous word (`IDs` -> [`I`, `Ds`]).
+fn split_rename_words(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut chars = name.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '_' || ch == '-' {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let is_upper = ch.is_uppercase();
+        let boundary = !current.is_empty()
+            && is_upper
+            && (current
+                .chars()
+                .next_back()
+                .is_some_and(|last| last.is_lowercase())
+                || chars.peek().is_some_and(|next| next.is_lowercase()));
+        if boundary {
+            words.push(std::mem::take(&mut current));
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
 }
 
 /// Best-effort element classification for an evidence pointer that is not an
@@ -1841,6 +1876,17 @@ x-static-fallback:
             serde_rename_spellings("everyone"),
             vec!["EVERYONE".to_owned(), "Everyone".to_owned()]
         );
+        // camelCase wire names retry the declared snake_case spelling.
+        let spellings = serde_rename_spellings("runId");
+        for expected in ["run_id", "run-id", "RunId", "RUN_ID"] {
+            assert!(spellings.contains(&expected.to_owned()), "{spellings:?}");
+        }
+        // Acronym runs split before the final lowercase letter.
+        let spellings = serde_rename_spellings("httpServer");
+        for expected in ["http_server", "HttpServer", "HTTP_SERVER", "http-server"] {
+            assert!(spellings.contains(&expected.to_owned()), "{spellings:?}");
+        }
+        assert!(serde_rename_spellings("characterIDs").contains(&"CharacterIDs".to_owned()));
     }
 
     #[test]
