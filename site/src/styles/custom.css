@@ -1343,19 +1343,18 @@ header.header {
 /* Landing: a quiet first screen. The splash hero fills the viewport (minus the
    nav and the scroll cue), so everything else is found by scrolling. */
 .hero {
-  /* Short of the viewport on purpose: the scroll cue and the top of the
-     glance strip stay visible, so the first screen invites a scroll instead
-     of reading as empty. */
-  min-height: calc(100svh - var(--sl-nav-height) - 20rem);
+  /* Natural height: the boxes and the one-line explainer follow immediately,
+     so the top of the page carries no reserved empty space. */
+  min-height: auto;
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: flex-start;
 }
 
 .nasca-scroll-cue {
   display: flex;
   justify-content: center;
-  padding: 0.5rem 0 2rem;
+  padding: 0.25rem 0 1rem;
   color: var(--sl-color-gray-3);
   font-size: 1.4rem;
   line-height: 1;
