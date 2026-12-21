@@ -3144,6 +3144,9 @@ pub fn identifier_anchor_matches_in(text: &str, name: &str, language: AnchorLang
         || contains_serde_wire_name(text, name)
         || contains_quoted_key(text, name, &strings)
         || (language == AnchorLanguage::Go && contains_go_parameter_lookup(text, name, &strings))
+        || (language == AnchorLanguage::Go && contains_go_json_tag_wire_name(text, name, &strings))
+        || (language == AnchorLanguage::Python
+            && contains_python_alias_wire_name(text, name, &strings))
 }
 
 /// Go parameter lookup in a string position: `URLParam(r, "id")`,
@@ -5718,6 +5721,95 @@ fn serde_region_has_wire_name(region: &str, name: &str) -> bool {
         i += 1;
     }
     false
+}
+
+/// Go struct-tag wire name: `json:"<name>"` or `json:"<name>,omitempty"`
+/// inside a raw-string struct tag (the Go analogue of a serde rename).
+///
+/// The tag value is a string *value*, not a quoted key, so the generic
+/// quoted-key rule never accepts it; this rule mirrors the Go adapter's
+/// `parse_json_tag` (name is the part before the first comma).
+fn contains_go_json_tag_wire_name(text: &str, name: &str, spans: &[StringSpan]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    spans.iter().any(|span| {
+        if span.quote != b'`' {
+            return false;
+        }
+        let tag = &text[span.content_start..span.content_end];
+        let mut search = 0usize;
+        while let Some(rel) = tag[search..].find("json:\"") {
+            let start = search + rel + "json:\"".len();
+            let rest = &tag[start..];
+            let bytes = rest.as_bytes();
+            let mut end = 0usize;
+            while end < bytes.len() {
+                if bytes[end] == b'\\' {
+                    end += 2;
+                    continue;
+                }
+                if bytes[end] == b'"' {
+                    break;
+                }
+                end += 1;
+            }
+            let value = &rest[..end.min(rest.len())];
+            if value.split(',').next().unwrap_or("") == name {
+                return true;
+            }
+            search = start + end.min(rest.len());
+            if search >= tag.len() {
+                break;
+            }
+        }
+        false
+    })
+}
+
+/// Pydantic field alias wire name: `alias="<name>"` (or `alias = '<name>'`)
+/// as a keyword argument of a `Field`/`Query`/`Path`/`Header`/`Cookie`/
+/// `Body`/`Form`/`File` call (the Python analogue of a serde rename).
+fn contains_python_alias_wire_name(text: &str, name: &str, spans: &[StringSpan]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    spans.iter().any(|span| {
+        if span.quote != b'"' && span.quote != b'\'' {
+            return false;
+        }
+        if &text[span.content_start..span.content_end] != name {
+            return false;
+        }
+        // The opening quote must be preceded by `alias =` (whitespace allowed).
+        let mut i = span.content_start.saturating_sub(1);
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i == 0 || bytes[i - 1] != b'=' {
+            return false;
+        }
+        i -= 1;
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        let end = i;
+        while i > 0 && is_ident_byte(bytes[i - 1]) {
+            i -= 1;
+        }
+        if &text[i..end] != "alias" {
+            return false;
+        }
+        // ... and the enclosing call must be a Pydantic field call.
+        let before = &text[..span.content_start.saturating_sub(1)];
+        enclosing_callee(before).is_some_and(|callee| {
+            matches!(
+                callee.rsplit('.').next().unwrap_or(callee),
+                "Field" | "Query" | "Path" | "Header" | "Cookie" | "Body" | "Form" | "File"
+            )
+        })
+    })
 }
 
 /// Bounded token presence outside string literals: if the token starts (ends)
@@ -9037,6 +9129,70 @@ pub struct RunSummary {
         assert!(!identifier_anchor_matches(
             "#[serde(alias = \"kind\")]",
             "kind"
+        ));
+    }
+
+    #[test]
+    fn identifier_anchor_accepts_go_json_tags_and_python_field_aliases() {
+        // Go struct tag: the wire name is a string value inside a raw-string
+        // tag, not a quoted key.
+        let go = "type Beat struct {\n\tCharacterIDs []string `json:\"character_ids\"`\n\tName string `json:\"name,omitempty\"`\n\tOther string `json:\"other\"`\n}\n";
+        assert!(identifier_anchor_matches_in(
+            go,
+            "character_ids",
+            AnchorLanguage::Go
+        ));
+        assert!(identifier_anchor_matches_in(go, "name", AnchorLanguage::Go));
+        assert!(!identifier_anchor_matches_in(
+            go,
+            "character",
+            AnchorLanguage::Go
+        ));
+        assert!(!identifier_anchor_matches_in(
+            go,
+            "other_name",
+            AnchorLanguage::Go
+        ));
+        // A plain string mentioning the name is not a tag position.
+        assert!(!identifier_anchor_matches_in(
+            "var s = \"json:\\\"character_ids\\\"\"",
+            "character_ids",
+            AnchorLanguage::Go
+        ));
+
+        // Pydantic Field(alias=...) and Annotated[..., Field(alias=...)].
+        let py = "class Order(BaseModel):\n    name: str = Field(alias=\"fullName\")\n    nickname: Annotated[str, Field(alias='nickName')]\n    plain: str = Field(alias = \"spaced\")\n";
+        assert!(identifier_anchor_matches_in(
+            py,
+            "fullName",
+            AnchorLanguage::Python
+        ));
+        assert!(identifier_anchor_matches_in(
+            py,
+            "nickName",
+            AnchorLanguage::Python
+        ));
+        assert!(identifier_anchor_matches_in(
+            py,
+            "spaced",
+            AnchorLanguage::Python
+        ));
+        assert!(!identifier_anchor_matches_in(
+            py,
+            "full",
+            AnchorLanguage::Python
+        ));
+        // alias= outside a Pydantic field call does not anchor.
+        assert!(!identifier_anchor_matches_in(
+            "foo(alias=\"fullName\")",
+            "fullName",
+            AnchorLanguage::Python
+        ));
+        // The alias rule is Python-only.
+        assert!(!identifier_anchor_matches_in(
+            py,
+            "fullName",
+            AnchorLanguage::Go
         ));
     }
 
