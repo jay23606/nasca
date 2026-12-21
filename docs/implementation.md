@@ -1657,7 +1657,7 @@ Documentation lives inside `noemaforge/nasca` and is written alongside each buil
 
 ---
 
-## 12. Build Order (Nexus Auto opening phase, then OpenCode Go)
+## 12. Build Order
 
 1. **Lean 4.37.0 Specs & Oracle (`formal/`):**
    Initialize `noemaforge/nasca`, write `Evidence`, `Citation`, `Discovery`, `Merge`, `Probe`, `Audit`, `OracleExport`, and `formal/README.md`. Pass `lake build --wfail`, axiom audit, and generate `formal/oracle/*.json`.
