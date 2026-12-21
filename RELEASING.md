@@ -9,7 +9,8 @@ Two paths exist today:
   there is no GitHub release for it.
 - **v0.2.0 and later** are built and published by the cargo-dist release
   workflow on tag push (v0.2.0 is the first successful cargo-dist release).
-  crates.io publishing is still manual.
+  v0.5.1 was the last crate published by hand; from the next release the
+  workflow also publishes to crates.io.
 
 ## Automated releases (v0.2.0 and later)
 
@@ -81,8 +82,11 @@ on `v*` tags.
   skipped for prereleases). After that, `brew install noemaforge/tap/nasca`
   installs the prebuilt binary.
 
-It does **not** publish to crates.io. That stays a separate manual step (see
-below), so a version can never reach crates.io without a human deciding to.
+It also publishes the crate to crates.io: the `publish-crate` job (added to the
+generated workflow by `scripts/generate-release.py`) runs `cargo publish
+--locked` once the GitHub release succeeds, and skips the upload when that
+version is already on crates.io, so re-runs are safe. It requires the
+`CARGO_REGISTRY_TOKEN` repository or organization secret.
 
 > **Green-CI guard.** The plan job runs `scripts/require-green-ci.py` before any
 > dist command, so the tagged commit must have a successful full `CI` run on
@@ -127,9 +131,14 @@ Actions run, but it does not fail the job, so a green run does not prove the
 site updated. After a release, check that the run actually executed "Deploy to
 Cloudflare Workers" and spot-check `https://vimanam.dev/nasca/`.
 
-### 4. Publish to crates.io (manual)
+### 4. Publish to crates.io (automatic; manual fallback)
 
-Create a token at <https://crates.io/settings/tokens> (scopes: `publish-new`,
+The release workflow publishes the crate after the GitHub release succeeds, so
+normally there is nothing to do here. `CARGO_REGISTRY_TOKEN` must exist as a
+repository or organization secret; without it the job fails loudly.
+
+If the job failed (or you are publishing a version the workflow never saw),
+create a token at <https://crates.io/settings/tokens> (scopes: `publish-new`,
 `publish-update`) and either run `cargo login` (stores it in
 `~/.cargo/credentials.toml`) or export `CARGO_REGISTRY_TOKEN` for the session.
 Never commit the token.
