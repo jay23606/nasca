@@ -718,8 +718,22 @@ pub fn operation_anchor_matches_in(
     }
     let classes = class_block_slices(text);
     if !classes.is_empty() {
+        if language == AnchorLanguage::Python {
+            let empty = PythonConstMap::new();
+            return classes.iter().any(|block| {
+                python_class_body_routes(block, &empty, false).is_some_and(|routes| {
+                    routes.paths.iter().any(|candidate| candidate == path)
+                        && routes
+                            .handler_names
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(method))
+                })
+            });
+        }
         return classes.iter().any(|block| {
-            block_route_paths(block, language).contains(&path)
+            block_route_paths(block, language)
+                .iter()
+                .any(|candidate| candidate == path)
                 && handler_definition_matches(block, method, language)
         });
     }
@@ -1393,22 +1407,1257 @@ fn rust_path_parts_match(parts: &[RustPathPart], expected: &str) -> bool {
     last_was_wildcard || pos == expected.len()
 }
 
+/// Standard `homeassistant.const` URL constants used when the constant
+/// module itself is outside the scanned include scope.
+const PYTHON_FRAMEWORK_STRING_CONSTANTS: &[(&str, &str)] = &[
+    ("URL_ROOT", "/"),
+    ("URL_API", "/api/"),
+    ("URL_API_STREAM", "/api/stream"),
+    ("URL_API_CORE_STATE", "/api/core/state"),
+    ("URL_API_CONFIG", "/api/config"),
+    ("URL_API_STATES", "/api/states"),
+    ("URL_API_STATES_ENTITY", "/api/states/{}"),
+    ("URL_API_EVENTS", "/api/events"),
+    ("URL_API_EVENTS_EVENT", "/api/events/{}"),
+    ("URL_API_SERVICES", "/api/services"),
+    ("URL_API_SERVICES_SERVICE", "/api/services/{}/{}"),
+    ("URL_API_COMPONENTS", "/api/components"),
+    ("URL_API_ERROR_LOG", "/api/error_log"),
+    ("URL_API_LOG_OUT", "/api/log_out"),
+    ("URL_API_TEMPLATE", "/api/template"),
+];
+
+/// Resolve a known Home Assistant string constant by bare name.
+pub(crate) fn python_framework_string_constant(name: &str) -> Option<&'static str> {
+    PYTHON_FRAMEWORK_STRING_CONSTANTS
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|(_, value)| *value)
+}
+
+/// One import binding scanned from a Python module's top-level statements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PythonImportBinding {
+    /// Module path for `from X import Y` (X), or the imported module path for
+    /// `import X as Y` (`is_module = true`).
+    pub(crate) module: String,
+    /// Imported name for `from X import Y` (ignored for module imports).
+    pub(crate) imported: String,
+    pub(crate) alias: String,
+    pub(crate) is_module: bool,
+}
+
+/// One top-level module binding event, recorded in source order.
+#[derive(Clone, Debug)]
+pub(crate) enum PythonTopLevelEvent {
+    Import(PythonImportBinding),
+    Assignment(String, String),
+}
+
+/// Top-level binding events (imports and assignments, in source order) of one
+/// Python module.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PythonModuleScan {
+    pub(crate) events: Vec<PythonTopLevelEvent>,
+}
+
+impl PythonModuleScan {
+    /// Iterate the module's import bindings in source order.
+    pub(crate) fn imports(&self) -> impl Iterator<Item = &PythonImportBinding> {
+        self.events.iter().filter_map(|event| match event {
+            PythonTopLevelEvent::Import(binding) => Some(binding),
+            PythonTopLevelEvent::Assignment(..) => None,
+        })
+    }
+}
+
+/// Resolved static string constants of one Python module.
+pub(crate) type PythonConstMap = HashMap<String, String>;
+
+fn py_trim_outer_parens(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim();
+        if !trimmed.starts_with('(') {
+            return trimmed;
+        }
+        if matching_paren(trimmed, 0, AnchorLanguage::Python) == Some(trimmed.len() - 1) {
+            text = &trimmed[1..trimmed.len() - 1];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn py_skip_string_at(text: &str, idx: usize) -> Option<usize> {
+    if !text.is_char_boundary(idx) {
+        return None;
+    }
+    skip_string_literal_at(text, idx, AnchorLanguage::Python)
+}
+
+fn py_split_top_level_plus(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0isize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = py_skip_string_at(text, i) {
+            i = after.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'+' if depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+fn py_is_simple_identifier(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && text
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+}
+
+fn py_is_dotted_identifier(text: &str) -> bool {
+    text.split('.').all(py_is_simple_identifier)
+}
+
+/// Remove `#` comments while preserving byte length and string contents.
+fn py_strip_comments_preserve_len(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        if source.is_char_boundary(i)
+            && let Some(start) = python_string_start_at(source, i)
+        {
+            let (_, _, after) = scan_python_string_literal(source, start);
+            let after = after.max(i + 1).min(source.len());
+            out.push_str(&source[i..after]);
+            i = after;
+            continue;
+        }
+        let Some(ch) = source[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn py_eval_adjacent_string_literals(
+    text: &str,
+    consts: &PythonConstMap,
+    allow_fstrings: bool,
+) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut saw = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if !text.is_char_boundary(i) {
+            return None;
+        }
+        let start = python_string_start_at(text, i)?;
+        let (content_start, content_end, after) = scan_python_string_literal(text, start);
+        if content_end >= bytes.len() {
+            return None;
+        }
+        if start.is_f {
+            if !allow_fstrings {
+                return None;
+            }
+            out.push_str(&py_eval_fstring_const(
+                &text[content_start..content_end],
+                consts,
+            )?);
+        } else {
+            out.push_str(&text[content_start..content_end]);
+        }
+        saw = true;
+        i = after.max(i + 1);
+    }
+    saw.then_some(out)
+}
+
+/// Evaluate an expression made only of plain string literals (implicit
+/// concatenation allowed, f-strings rejected).
+pub(crate) fn eval_python_static_string_literal(expr: &str) -> Option<String> {
+    let clean = py_strip_comments_preserve_len(expr);
+    let trimmed = py_trim_outer_parens(clean.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+    py_eval_adjacent_string_literals(trimmed, &PythonConstMap::new(), false)
+}
+
+/// Evaluate a static Python constant expression: string literal(s), `+`
+/// concatenation, simple f-strings, or dotted constant lookups.
+pub(crate) fn eval_python_const_expr(expr: &str, consts: &PythonConstMap) -> Option<String> {
+    let clean = py_strip_comments_preserve_len(expr);
+    let trimmed = py_trim_outer_parens(clean.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(value) = py_eval_adjacent_string_literals(trimmed, consts, true) {
+        return Some(value);
+    }
+    let parts = py_split_top_level_plus(trimmed);
+    if parts.len() > 1 {
+        let mut out = String::new();
+        for part in parts {
+            out.push_str(&eval_python_const_expr(part, consts)?);
+        }
+        return Some(out);
+    }
+    if py_is_dotted_identifier(trimmed) {
+        return consts.get(trimmed).cloned();
+    }
+    None
+}
+
+fn py_eval_fstring_const(body: &str, consts: &PythonConstMap) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                out.push('{');
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                out.push('}');
+            }
+            '{' => {
+                let mut field = String::new();
+                let mut closed = false;
+                for next in chars.by_ref() {
+                    if next == '}' {
+                        closed = true;
+                        break;
+                    }
+                    field.push(next);
+                }
+                if !closed {
+                    return None;
+                }
+                out.push_str(&eval_python_const_expr(&field, consts)?);
+            }
+            _ => out.push(ch),
+        }
+    }
+    Some(out)
+}
+
+pub(crate) fn python_module_name(rel: &str) -> String {
+    let mut_path = rel.strip_suffix(".py").unwrap_or(rel);
+    let stripped = mut_path.strip_suffix("/__init__").unwrap_or(mut_path);
+    let stripped = if stripped == "__init__" { "" } else { stripped };
+    stripped.replace('/', ".")
+}
+
+fn python_current_package(rel: &str) -> String {
+    let module = python_module_name(rel);
+    if rel.ends_with("__init__.py") {
+        module
+    } else if let Some(pos) = module.rfind('.') {
+        module[..pos].to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn resolve_python_import_module(rel: &str, module_part: &str) -> String {
+    let module_part = module_part.trim();
+    let dots = module_part.chars().take_while(|ch| *ch == '.').count();
+    let rest = &module_part[dots..];
+    if dots == 0 {
+        return rest.to_owned();
+    }
+    let mut package = python_current_package(rel);
+    for _ in 1..dots {
+        if let Some(pos) = package.rfind('.') {
+            package.truncate(pos);
+        } else {
+            package.clear();
+        }
+    }
+    if rest.is_empty() {
+        package
+    } else if package.is_empty() {
+        rest.to_owned()
+    } else {
+        format!("{package}.{rest}")
+    }
+}
+
+/// End byte offset of the logical Python statement starting at `start`.
+/// Parenthesized multiline expressions and backslash continuations are
+/// included; comments are ignored.
+fn python_logical_statement_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 0isize;
+    let mut i = start.min(bytes.len());
+    while i < bytes.len() {
+        if let Some(after) = py_skip_string_at(text, i) {
+            i = after.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return bytes.len();
+                }
+                if depth <= 0 {
+                    return i;
+                }
+                i += 1;
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'\n' if depth <= 0 => {
+                let mut k = i;
+                if k > 0 && bytes[k - 1] == b'\r' {
+                    k -= 1;
+                }
+                if k == 0 || bytes[k - 1] != b'\\' {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn py_find_top_level_colon(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0isize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = py_skip_string_at(text, i) {
+            i = after.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b':' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scan a Python module's top-level assignments and imports. Multiline
+/// logical statements (parenthesized or backslash-continued) are supported.
+pub(crate) fn scan_python_module(rel: &str, source: &str) -> PythonModuleScan {
+    let clean = py_strip_comments_preserve_len(source);
+    let lines = line_ranges(&clean);
+    let mut events = Vec::new();
+    let mut line_idx = 0usize;
+    while line_idx < lines.len() {
+        let (start, end) = lines[line_idx];
+        let line = &clean[start..end];
+        let trimmed_line = line.trim_start();
+        if trimmed_line.is_empty() || line.len() != trimmed_line.len() {
+            line_idx += 1;
+            continue;
+        }
+        let stmt_end = python_logical_statement_end(&clean, start);
+        let stmt = clean[start..stmt_end].trim();
+        let mut next = line_idx + 1;
+        while next < lines.len() && lines[next].0 < stmt_end {
+            next += 1;
+        }
+        let mut handled = false;
+        if let Some(rest) = stmt.strip_prefix("from ") {
+            if let Some(import_pos) = rest.find(" import ") {
+                let module_part = rest[..import_pos].trim();
+                let module = resolve_python_import_module(rel, module_part);
+                let mut names = rest[import_pos + " import ".len()..].trim();
+                if let Some(inner) = names.strip_prefix('(') {
+                    names = inner.strip_suffix(')').unwrap_or(inner).trim();
+                }
+                for part in names.split(',') {
+                    let part = part.trim();
+                    if part.is_empty() || part == "*" {
+                        continue;
+                    }
+                    let mut tokens = part.split_whitespace();
+                    let Some(imported) = tokens.next() else {
+                        continue;
+                    };
+                    let alias = match (tokens.next(), tokens.next()) {
+                        (Some("as"), Some(alias)) => alias,
+                        _ => imported,
+                    };
+                    events.push(PythonTopLevelEvent::Import(PythonImportBinding {
+                        module: module.clone(),
+                        imported: imported.to_owned(),
+                        alias: alias.to_owned(),
+                        is_module: false,
+                    }));
+                }
+            }
+            handled = true;
+        } else if let Some(rest) = stmt.strip_prefix("import ") {
+            for part in rest.split(',') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                let mut tokens = part.split_whitespace();
+                let Some(module) = tokens.next() else {
+                    continue;
+                };
+                // `import pkg.consts` binds the dotted name `pkg.consts` (not
+                // just `pkg`), so unaliased dotted imports keep their full
+                // module path as the lookup prefix.
+                let alias = match (tokens.next(), tokens.next()) {
+                    (Some("as"), Some(alias)) => alias,
+                    _ => module,
+                };
+                events.push(PythonTopLevelEvent::Import(PythonImportBinding {
+                    module: module.to_owned(),
+                    imported: String::new(),
+                    alias: alias.to_owned(),
+                    is_module: true,
+                }));
+            }
+            handled = true;
+        } else if stmt.starts_with("def ")
+            || stmt.starts_with("async ")
+            || stmt.starts_with("class ")
+            || stmt.starts_with('@')
+        {
+            handled = true;
+        }
+        if !handled && let Some(eq) = find_top_level_assign_eq(stmt) {
+            let left_raw = stmt[..eq].trim();
+            let left = match py_find_top_level_colon(left_raw) {
+                Some(colon) => left_raw[..colon].trim(),
+                None => left_raw,
+            };
+            if py_is_simple_identifier(left) {
+                let expr = stmt[eq + 1..].trim();
+                if !expr.is_empty() {
+                    events.push(PythonTopLevelEvent::Assignment(
+                        left.to_owned(),
+                        expr.to_owned(),
+                    ));
+                }
+            }
+        }
+        line_idx = next.max(line_idx + 1);
+    }
+    PythonModuleScan { events }
+}
+
+fn python_scan_defines(scan: &PythonModuleScan, name: &str) -> bool {
+    scan.events.iter().any(|event| match event {
+        PythonTopLevelEvent::Assignment(candidate, _) => candidate == name,
+        PythonTopLevelEvent::Import(binding) => binding.alias == name,
+    })
+}
+
+/// Apply one import binding to `map` from the previous pass's `snapshot`
+/// resolution.
+///
+/// `import X` / `import X as Y` (`is_module`) re-exports every constant of X
+/// under `Y.<name>`; `from X import Y` binds X's `Y` constant, with the
+/// built-in `homeassistant.const` table substituted only for names the module
+/// itself does not define (mirrored for module imports).
+fn apply_python_import_binding(
+    binding: &PythonImportBinding,
+    snapshot: &HashMap<String, PythonConstMap>,
+    module_scans: &HashMap<String, PythonModuleScan>,
+    map: &mut PythonConstMap,
+) {
+    if binding.is_module {
+        if let Some(target) = snapshot.get(&binding.module) {
+            for (key, value) in target {
+                map.insert(format!("{}.{}", binding.alias, key), value.clone());
+            }
+        }
+        if binding.module == "homeassistant.const" {
+            for (name, value) in PYTHON_FRAMEWORK_STRING_CONSTANTS {
+                if !python_const_module_defines(module_scans, name) {
+                    map.insert(format!("{}.{}", binding.alias, name), (*value).to_owned());
+                }
+            }
+        }
+        return;
+    }
+    if binding.module == "homeassistant.const" {
+        let defined = module_scans
+            .get("homeassistant.const")
+            .is_some_and(|scan| python_scan_defines(scan, &binding.imported));
+        if !defined && let Some(value) = python_framework_string_constant(&binding.imported) {
+            map.insert(binding.alias.clone(), value.to_owned());
+        }
+    }
+    if let Some(target) = snapshot.get(&binding.module)
+        && let Some(value) = target.get(&binding.imported)
+    {
+        map.insert(binding.alias.clone(), value.clone());
+    }
+    let submodule = format!("{}.{}", binding.module, binding.imported);
+    if let Some(target) = snapshot.get(&submodule) {
+        for (key, value) in target {
+            map.insert(format!("{}.{}", binding.alias, key), value.clone());
+        }
+    }
+}
+
+/// Whether the scanned `homeassistant.const` module (repo-local or absent)
+/// defines `name` itself; the built-in table only fills the gaps.
+fn python_const_module_defines(
+    module_scans: &HashMap<String, PythonModuleScan>,
+    name: &str,
+) -> bool {
+    module_scans
+        .get("homeassistant.const")
+        .is_some_and(|scan| python_scan_defines(scan, name))
+}
+
+/// Fixed-point resolution of every scanned module's static string constants.
+///
+/// Python executes top-level statements in source order, so each pass applies
+/// one module's import and assignment events sequentially: an assignment later
+/// in the file overrides an earlier import binding (and vice versa), and the
+/// last foldable assignment wins. Import events read the previous pass's
+/// snapshot, keeping cycles convergent.
+fn resolve_python_const_maps(
+    module_scans: &HashMap<String, PythonModuleScan>,
+) -> HashMap<String, PythonConstMap> {
+    let mut resolved: HashMap<String, PythonConstMap> = module_scans
+        .keys()
+        .map(|module| (module.clone(), PythonConstMap::new()))
+        .collect();
+    let mut modules: Vec<String> = module_scans.keys().cloned().collect();
+    modules.sort();
+    for _ in 0..16 {
+        let snapshot = resolved.clone();
+        let mut next: HashMap<String, PythonConstMap> = HashMap::with_capacity(module_scans.len());
+        let mut changed = false;
+        for module in &modules {
+            let scan = &module_scans[module];
+            let mut map = PythonConstMap::new();
+            for event in &scan.events {
+                match event {
+                    PythonTopLevelEvent::Import(binding) => {
+                        apply_python_import_binding(binding, &snapshot, module_scans, &mut map);
+                    }
+                    PythonTopLevelEvent::Assignment(name, expr) => {
+                        // A non-foldable assignment removes any earlier static
+                        // value for that name (Python's last binding is what
+                        // the class body would observe).
+                        match eval_python_const_expr(expr, &map) {
+                            Some(value) => {
+                                map.insert(name.clone(), value);
+                            }
+                            None => {
+                                map.remove(name);
+                            }
+                        }
+                    }
+                }
+            }
+            if snapshot.get(module) != Some(&map) {
+                changed = true;
+            }
+            next.insert(module.clone(), map);
+        }
+        resolved = next;
+        if !changed {
+            break;
+        }
+    }
+    resolved
+}
+
+/// Resolve module-level Python string constants for the given source files,
+/// following imports across files in the set.
+#[cfg(test)]
+pub(crate) fn build_python_const_maps(sources: &[(String, String)]) -> Vec<PythonConstMap> {
+    let module_names: Vec<String> = sources
+        .iter()
+        .map(|(rel, _)| python_module_name(rel))
+        .collect();
+    let mut module_scans: HashMap<String, PythonModuleScan> = HashMap::new();
+    for ((rel, source), module) in sources.iter().zip(module_names.iter()) {
+        if !module_scans.contains_key(module) {
+            module_scans.insert(module.clone(), scan_python_module(rel, source));
+        }
+    }
+    let resolved = resolve_python_const_maps(&module_scans);
+    module_names
+        .iter()
+        .map(|module| resolved.get(module).cloned().unwrap_or_default())
+        .collect()
+}
+
+fn load_repo_python_module(repo_root: &Path, module: &str) -> Option<(String, String)> {
+    let segments: Vec<&str> = module.split('.').collect();
+    if segments.is_empty() || segments.iter().any(|part| !py_is_simple_identifier(part)) {
+        return None;
+    }
+    let base = segments.join("/");
+    for rel in [format!("{base}.py"), format!("{base}/__init__.py")] {
+        let full = repo_root.join(&rel);
+        let Ok(canonical) = fs::canonicalize(&full) else {
+            continue;
+        };
+        if !canonical.starts_with(repo_root) || !canonical.is_file() {
+            continue;
+        }
+        let Ok(source) = fs::read_to_string(&canonical) else {
+            continue;
+        };
+        return Some((rel, source));
+    }
+    None
+}
+
+/// Resolve module-level Python string constants for the given source files,
+/// following repo-local imports (bounded) so the adapter and the citation
+/// reader fold the same values even when imported modules sit outside the
+/// discovery include scope (e.g. a repo-local `homeassistant/const.py`).
+///
+/// All given sources are scanned; imported modules not among them are loaded
+/// from `repo_root` transitively, bounded to 128 extra modules. Returns one
+/// map per input source, in input order.
+pub(crate) fn resolve_python_const_maps_for_repo(
+    repo_root: &Path,
+    sources: &[(String, String)],
+) -> Vec<PythonConstMap> {
+    let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let mut scans: HashMap<String, PythonModuleScan> = HashMap::new();
+    let mut queue: Vec<String> = Vec::new();
+    let mut queued_modules: HashSet<String> = HashSet::new();
+    fn queue_binding(
+        binding: &PythonImportBinding,
+        queue: &mut Vec<String>,
+        queued: &mut HashSet<String>,
+    ) {
+        let mut candidates = vec![binding.module.clone()];
+        if !binding.is_module {
+            candidates.push(format!("{}.{}", binding.module, binding.imported));
+        }
+        for candidate in candidates {
+            if candidate.is_empty() {
+                continue;
+            }
+            if queued.insert(candidate.clone()) {
+                queue.push(candidate);
+            }
+        }
+    }
+    for (rel, source) in sources {
+        let module = python_module_name(rel);
+        if scans.contains_key(&module) {
+            continue;
+        }
+        let scan = scan_python_module(rel, source);
+        for binding in scan.imports() {
+            queue_binding(binding, &mut queue, &mut queued_modules);
+        }
+        scans.insert(module, scan);
+    }
+    let mut loaded = 0usize;
+    while let Some(candidate) = queue.pop() {
+        if loaded >= 128 || candidate.is_empty() || scans.contains_key(&candidate) {
+            continue;
+        }
+        let Some((rel, source)) = load_repo_python_module(&canonical_root, &candidate) else {
+            continue;
+        };
+        let module = python_module_name(&rel);
+        if scans.contains_key(&module) {
+            continue;
+        }
+        loaded += 1;
+        let scan = scan_python_module(&rel, &source);
+        for binding in scan.imports() {
+            queue_binding(binding, &mut queue, &mut queued_modules);
+        }
+        scans.insert(module, scan);
+    }
+    let resolved = resolve_python_const_maps(&scans);
+    sources
+        .iter()
+        .map(|(rel, _)| {
+            resolved
+                .get(&python_module_name(rel))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Resolve module-level Python constants for a cited file inside the repo,
+/// following repo-local imports (bounded) so the reader and adapter fold the
+/// same values.
+pub(crate) fn resolve_python_consts_for_repo(
+    repo_root: &Path,
+    cited_rel: &str,
+    cited_source: &str,
+) -> PythonConstMap {
+    resolve_python_const_maps_for_repo(
+        repo_root,
+        &[(cited_rel.to_owned(), cited_source.to_owned())],
+    )
+    .into_iter()
+    .next()
+    .unwrap_or_default()
+}
+
+fn find_top_level_assign_eq(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0isize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = py_skip_string_at(text, i) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = bytes.get(i + 1).copied().unwrap_or(0);
+                if !matches!(prev, b'=' | b'!' | b'<' | b'>' | b':') && next != b'=' {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A Python `class ...:` indentation-scoped block (1-based line range).
+struct PythonClassBlock<'a> {
+    start_line: usize,
+    end_line: usize,
+    text: &'a str,
+}
+
+/// Line index (0-based within `text`) containing the colon ending a class
+/// header that starts at `start_line`.
+fn python_class_header_end_line(text: &str, lines: &[(usize, usize)], start_line: usize) -> usize {
+    let Some(&(start, _)) = lines.get(start_line) else {
+        return start_line;
+    };
+    let bytes = text.as_bytes();
+    let mut depth = 0isize;
+    let mut i = start;
+    while i < bytes.len() {
+        if let Some(after) = py_skip_string_at(text, i) {
+            i = after.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b':' if depth == 0 => {
+                return lines
+                    .iter()
+                    .position(|&(line_start, line_end)| line_start <= i && i <= line_end)
+                    .unwrap_or(start_line);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    start_line
+}
+
+/// Extract Python `class ...:` blocks from comment-stripped text. A block runs
+/// from the `class` line through the last non-blank line indented deeper than
+/// the `class` line.
+fn python_class_blocks(text: &str) -> Vec<PythonClassBlock<'_>> {
+    let lines = line_ranges(text);
+    let mut blocks = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (start, end) = lines[i];
+        let line = &text[start..end];
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if trimmed.starts_with("class ") || trimmed.starts_with("class\t") {
+            let header_end = python_class_header_end_line(text, &lines, i);
+            let mut j = header_end + 1;
+            let mut last_content = i;
+            while j < lines.len() {
+                let (line_start, line_end) = lines[j];
+                let body_line = &text[line_start..line_end];
+                if body_line.trim().is_empty() {
+                    j += 1;
+                    continue;
+                }
+                let body_trimmed = body_line.trim_start();
+                let body_indent = body_line.len() - body_trimmed.len();
+                if body_indent <= indent {
+                    break;
+                }
+                last_content = j;
+                j += 1;
+            }
+            blocks.push(PythonClassBlock {
+                start_line: i + 1,
+                end_line: last_content + 1,
+                text: &text[start..lines[last_content].1],
+            });
+            i = last_content + 1;
+        } else {
+            i += 1;
+        }
+    }
+    blocks
+}
+
+struct PythonClassBodyLayout {
+    body_start: usize,
+    body_end: usize,
+    body_indent: usize,
+}
+
+fn python_class_body_layout(
+    block: &str,
+    lines: &[(usize, usize)],
+) -> Option<PythonClassBodyLayout> {
+    let first = lines.first()?;
+    let first_line = &block[first.0..first.1];
+    let trimmed = first_line.trim_start();
+    if !(trimmed.starts_with("class ") || trimmed.starts_with("class\t")) {
+        return None;
+    }
+    let class_indent = first_line.len() - trimmed.len();
+    let header_end = python_class_header_end_line(block, lines, 0);
+    let mut body_start = None;
+    let mut body_indent = None;
+    let mut body_end = header_end;
+    let mut j = header_end + 1;
+    while j < lines.len() {
+        let line = &block[lines[j].0..lines[j].1];
+        if line.trim().is_empty() {
+            j += 1;
+            continue;
+        }
+        let line_trimmed = line.trim_start();
+        let indent = line.len() - line_trimmed.len();
+        if indent <= class_indent {
+            break;
+        }
+        if body_start.is_none() {
+            body_start = Some(j);
+            body_indent = Some(indent);
+        }
+        body_end = j;
+        j += 1;
+    }
+    Some(PythonClassBodyLayout {
+        body_start: body_start?,
+        body_end,
+        body_indent: body_indent?,
+    })
+}
+
+fn py_leading_ident(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut end = 0usize;
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    &text[..end]
+}
+
+fn python_def_line_name(trimmed: &str) -> Option<&str> {
+    let rest = if let Some(after_async) = trimmed.strip_prefix("async") {
+        if !after_async.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let after_async = after_async.trim_start();
+        let after_def = after_async.strip_prefix("def")?;
+        if !after_def.starts_with(char::is_whitespace) && !after_def.starts_with('(') {
+            return None;
+        }
+        after_def
+    } else {
+        let after_def = trimmed.strip_prefix("def")?;
+        if !after_def.starts_with(char::is_whitespace) && !after_def.starts_with('(') {
+            return None;
+        }
+        after_def
+    };
+    let name = py_leading_ident(rest.trim_start());
+    (!name.is_empty()).then_some(name)
+}
+
+fn is_python_handler_method_name(name: &str) -> bool {
+    matches!(
+        name,
+        "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "websocket"
+    )
+}
+
+fn py_matching_bracket(text: &str, open_idx: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_idx) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        if let Some(after) = py_skip_string_at(text, i) {
+            i = after.max(i + 1);
+            continue;
+        }
+        if bytes[i] == open {
+            depth += 1;
+        } else if bytes[i] == close {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split `text` on commas at bracket depth 0, skipping string literals.
+fn py_split_top_level_commas(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0isize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = py_skip_string_at(text, i) {
+            i = after.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// Static route paths of a class `extra_urls = [...]` / `(...)` declaration.
+///
+/// Mirrors the adapter's `parse_extra_urls`: the bracket must directly follow
+/// `=`, the region is split on top-level commas, and an element counts only
+/// when it consists solely of static string literals (implicit concatenation
+/// joined). Concatenation operands, f-strings, ternaries and other dynamic
+/// elements are rejected rather than mined for literal fragments.
+fn python_extra_url_literal_paths(expr: &str) -> Vec<String> {
+    let clean = py_strip_comments_preserve_len(expr);
+    let trimmed = clean.trim();
+    let (open, close) = match trimmed.as_bytes().first() {
+        Some(b'[') => (b'[', b']'),
+        Some(b'(') => (b'(', b')'),
+        _ => return Vec::new(),
+    };
+    let Some(close_idx) = py_matching_bracket(trimmed, 0, open, close) else {
+        return Vec::new();
+    };
+    let inner = &trimmed[1..close_idx];
+    let empty = PythonConstMap::new();
+    let mut paths = Vec::new();
+    for element in py_split_top_level_commas(inner) {
+        let element = element.trim();
+        if element.is_empty() {
+            continue;
+        }
+        if let Some(value) = py_eval_adjacent_string_literals(element, &empty, false) {
+            paths.push(value);
+        }
+    }
+    paths
+}
+
+/// Primary span-anchor extraction for a class `url =` value: evaluate the whole
+/// RHS as a static Python expression with no module constants (plain string
+/// literals, implicit concatenation, `+` concatenation of literals and
+/// constant-only f-strings). A literal prefix of a dynamic expression
+/// (`"/api/real" + suffix`, a ternary, ...) yields `None` instead of anchoring
+/// the prefix.
+fn python_bare_url_literal(expr: &str) -> Option<String> {
+    let clean = py_strip_comments_preserve_len(expr);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    eval_python_const_expr(trimmed, &PythonConstMap::new())
+}
+
+struct PythonClassBodyRoutes {
+    paths: Vec<String>,
+    url_folded: bool,
+    handler_names: Vec<String>,
+}
+
+/// Extract class-body-level route paths, handler method names, and whether
+/// the class `url` RHS is a non-literal expression (folded constant). Method
+/// bodies and nested classes are skipped by requiring class-body indentation.
+fn python_class_body_routes(
+    block: &str,
+    consts: &PythonConstMap,
+    resolve_consts: bool,
+) -> Option<PythonClassBodyRoutes> {
+    let lines = line_ranges(block);
+    let layout = python_class_body_layout(block, &lines)?;
+    let mut last_url_path: Option<String> = None;
+    let mut url_folded = false;
+    let mut extra_paths: Vec<String> = Vec::new();
+    let mut handler_names: Vec<String> = Vec::new();
+    let mut idx = layout.body_start;
+    while idx <= layout.body_end {
+        let (line_start, line_end) = lines[idx];
+        let line = &block[line_start..line_end];
+        if line.trim().is_empty() {
+            idx += 1;
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if indent != layout.body_indent {
+            idx += 1;
+            continue;
+        }
+        if let Some(name) = python_def_line_name(trimmed) {
+            let lower = name.to_ascii_lowercase();
+            if is_python_handler_method_name(&lower) && !handler_names.contains(&lower) {
+                handler_names.push(lower);
+            }
+            idx += 1;
+            continue;
+        }
+        let stmt_end = python_logical_statement_end(block, line_start).min(block.len());
+        let stmt = &block[line_start..stmt_end];
+        let stmt_trimmed = stmt.trim_start();
+        let ident = py_leading_ident(stmt_trimmed);
+        if ident == "url" || ident == "extra_urls" {
+            let ident_start = stmt.len() - stmt_trimmed.len();
+            let ident_end = ident_start + ident.len();
+            if let Some(eq) = assignment_eq_position(stmt, ident_end) {
+                let expr = stmt[eq + 1..].trim();
+                if ident == "url" {
+                    if resolve_consts {
+                        let literal = eval_python_static_string_literal(expr);
+                        url_folded = literal.is_none();
+                        last_url_path = eval_python_const_expr(expr, consts);
+                    } else {
+                        url_folded = false;
+                        last_url_path = python_bare_url_literal(expr);
+                    }
+                } else {
+                    extra_paths = python_extra_url_literal_paths(expr);
+                }
+            }
+        }
+        let mut next = idx + 1;
+        while next < lines.len() && lines[next].0 < stmt_end {
+            next += 1;
+        }
+        idx = next.max(idx + 1);
+    }
+    let mut paths = Vec::new();
+    if let Some(path) = last_url_path {
+        paths.push(path);
+    }
+    for path in extra_paths {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    Some(PythonClassBodyRoutes {
+        paths,
+        url_folded,
+        handler_names,
+    })
+}
+
+fn python_class_operation_anchor_matches(
+    full_text: &str,
+    consts: &PythonConstMap,
+    start_line: u32,
+    end_line: u32,
+    method: &str,
+    path: &str,
+) -> bool {
+    if method.is_empty() || path.is_empty() {
+        return false;
+    }
+    let stripped_full = strip_comments(full_text, false);
+    let span_lines: Vec<&str> = stripped_full.lines().collect();
+    let first = (start_line as usize).saturating_sub(1);
+    let last = (end_line as usize).min(span_lines.len());
+    if first >= last {
+        return false;
+    }
+    let span_text = span_lines[first..last].join("\n");
+    if !handler_definition_matches(&span_text, method, AnchorLanguage::Python) {
+        return false;
+    }
+    let blocks = python_class_blocks(&stripped_full);
+    let Some(block) = blocks
+        .iter()
+        .filter(|block| {
+            block.start_line <= start_line as usize && end_line as usize <= block.end_line
+        })
+        .min_by_key(|block| block.end_line - block.start_line)
+    else {
+        return false;
+    };
+    let Some(routes) = python_class_body_routes(block.text, consts, true) else {
+        return false;
+    };
+    if !routes
+        .handler_names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(method))
+    {
+        return false;
+    }
+    // Mirror the adapter's fallback gate: only multi-method views or folded
+    // constant URLs may be anchored from the full class block when the URL is
+    // absent from the cited span. A single-method literal-URL view must carry
+    // the URL in the cited span.
+    if routes.handler_names.len() <= 1 && !routes.url_folded {
+        return false;
+    }
+    routes.paths.iter().any(|candidate| candidate == path)
+}
+
 /// Extract route-path string values assigned in a class or fallback block:
-/// the string assigned to `url =` plus any string entries in an
+/// the value assigned to `url =` plus any static entries in an
 /// `extra_urls = [...]` list or tuple. Handler-body strings are never
 /// considered.
-fn block_route_paths(block: &str, language: AnchorLanguage) -> Vec<&str> {
+///
+/// Python applies the same static-only rule as the class-body anchor: the
+/// whole RHS is evaluated with no module constants, so a literal fragment of
+/// a concatenated or dynamic expression (`url = "/api/real" + suffix`) never
+/// anchors. Other languages read the first string literal of the assignment,
+/// matching their historical span anchors.
+fn block_route_paths(block: &str, language: AnchorLanguage) -> Vec<String> {
     let spans = find_string_spans(block, language);
     let mut paths = Vec::new();
-    if let Some(value) = assignment_string_value(block, "url", &spans, language) {
-        paths.push(value);
+    if language == AnchorLanguage::Python {
+        if let Some(value) = python_assignment_url_path(block, &spans) {
+            paths.push(value);
+        }
+        paths.extend(python_assignment_extra_url_paths(block, &spans));
+        return paths;
     }
-    paths.extend(assignment_string_list_values(
-        block,
-        "extra_urls",
-        &spans,
-        language,
-    ));
+    if let Some(value) = assignment_string_value(block, "url", &spans, language) {
+        paths.push(value.to_owned());
+    }
+    for value in assignment_string_list_values(block, "extra_urls", &spans, language) {
+        paths.push(value.to_owned());
+    }
+    paths
+}
+
+/// Fully static `url =` value in a Python block (no module constants):
+/// the whole RHS must evaluate, mirroring [`python_bare_url_literal`].
+fn python_assignment_url_path(block: &str, spans: &[StringSpan]) -> Option<String> {
+    let empty = PythonConstMap::new();
+    let mut start = 0;
+    while let Some(rel) = block[start..].find("url") {
+        let idx = start + rel;
+        let end = idx + "url".len();
+        if left_ident_boundary(block, idx)
+            && right_ident_boundary(block, end)
+            && !occurrence_in_string(spans, idx, end)
+            && let Some(eq) = assignment_eq_position(block, end)
+        {
+            let stmt_end = python_logical_statement_end(block, eq + 1);
+            let expr = block[eq + 1..stmt_end].trim();
+            if let Some(value) = eval_python_const_expr(expr, &empty) {
+                return Some(value);
+            }
+        }
+        start = next_char_boundary(block, idx);
+        if start >= block.len() {
+            break;
+        }
+    }
+    None
+}
+
+/// Static `extra_urls = [...]` entries in a Python block, mirroring
+/// [`python_extra_url_literal_paths`].
+fn python_assignment_extra_url_paths(block: &str, spans: &[StringSpan]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut start = 0;
+    while let Some(rel) = block[start..].find("extra_urls") {
+        let idx = start + rel;
+        let end = idx + "extra_urls".len();
+        if left_ident_boundary(block, idx)
+            && right_ident_boundary(block, end)
+            && !occurrence_in_string(spans, idx, end)
+            && let Some(eq) = assignment_eq_position(block, end)
+        {
+            let stmt_end = python_logical_statement_end(block, eq + 1);
+            paths.extend(python_extra_url_literal_paths(
+                block[eq + 1..stmt_end].trim(),
+            ));
+        }
+        start = next_char_boundary(block, idx);
+        if start >= block.len() {
+            break;
+        }
+    }
     paths
 }
 
@@ -1541,7 +2790,9 @@ fn fallback_operation_matches(
         return false;
     }
     blocks.iter().any(|block| {
-        block_route_paths(block, language).contains(&path)
+        block_route_paths(block, language)
+            .iter()
+            .any(|candidate| candidate == path)
             && handler_definition_matches(block, method, language)
     })
 }
@@ -1843,39 +3094,10 @@ fn preceded_by_def_keyword(text: &str, idx: usize) -> bool {
 /// text. A block runs from the `class` line through the last non-blank line
 /// indented deeper than the `class` line.
 fn class_block_slices(text: &str) -> Vec<&str> {
-    let lines = line_ranges(text);
-    let mut slices = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let (start, end) = lines[i];
-        let line = &text[start..end];
-        let trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
-        if trimmed.starts_with("class ") || trimmed.starts_with("class\t") {
-            let mut j = i + 1;
-            let mut last_content = i;
-            while j < lines.len() {
-                let (line_start, line_end) = lines[j];
-                let body_line = &text[line_start..line_end];
-                if body_line.trim().is_empty() {
-                    j += 1;
-                    continue;
-                }
-                let body_trimmed = body_line.trim_start();
-                let body_indent = body_line.len() - body_trimmed.len();
-                if body_indent <= indent {
-                    break;
-                }
-                last_content = j;
-                j += 1;
-            }
-            slices.push(&text[start..lines[last_content].1]);
-            i = last_content + 1;
-        } else {
-            i += 1;
-        }
-    }
-    slices
+    python_class_blocks(text)
+        .into_iter()
+        .map(|block| block.text)
+        .collect()
 }
 
 fn line_ranges(text: &str) -> Vec<(usize, usize)> {
@@ -4846,6 +6068,13 @@ pub struct CitationReader {
     repo_root: PathBuf,
     /// Successful reads keyed by cited path.
     cache: Mutex<BTreeMap<String, Arc<CachedSource>>>,
+    /// Resolved Python module constants keyed by cited path. Follows the same
+    /// per-reader snapshot semantics as `cache` (cleared by `invalidate` for
+    /// the path and by `clear_cache` for all paths).
+    python_consts: Mutex<BTreeMap<String, Arc<PythonConstMap>>>,
+    /// Number of actual (non-cached) Python const-map resolutions, for tests.
+    #[cfg(test)]
+    python_const_resolutions: std::sync::atomic::AtomicUsize,
 }
 
 impl Clone for CitationReader {
@@ -4855,9 +6084,20 @@ impl Clone for CitationReader {
             .lock()
             .map(|entries| entries.clone())
             .unwrap_or_default();
+        let python_consts = self
+            .python_consts
+            .lock()
+            .map(|entries| entries.clone())
+            .unwrap_or_default();
         Self {
             repo_root: self.repo_root.clone(),
             cache: Mutex::new(cache),
+            python_consts: Mutex::new(python_consts),
+            #[cfg(test)]
+            python_const_resolutions: std::sync::atomic::AtomicUsize::new(
+                self.python_const_resolutions
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
         }
     }
 }
@@ -4880,6 +6120,9 @@ impl CitationReader {
         Ok(Self {
             repo_root: canonical,
             cache: Mutex::new(BTreeMap::new()),
+            python_consts: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            python_const_resolutions: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -4898,6 +6141,9 @@ impl CitationReader {
         if let Ok(mut cache) = self.cache.lock() {
             cache.remove(cited);
         }
+        if let Ok(mut consts) = self.python_consts.lock() {
+            consts.remove(cited);
+        }
     }
 
     /// Drop every cached source read, so subsequent lookups re-read from the
@@ -4907,6 +6153,9 @@ impl CitationReader {
     pub fn clear_cache(&self) {
         if let Ok(mut cache) = self.cache.lock() {
             cache.clear();
+        }
+        if let Ok(mut consts) = self.python_consts.lock() {
+            consts.clear();
         }
     }
 
@@ -4958,6 +6207,84 @@ impl CitationReader {
         anchor: Option<LanguageAnchorPredicate<'_>>,
     ) -> CitationCheck {
         self.check(citation, anchor, false)
+    }
+
+    /// Full-file Python HomeAssistantView operation-anchor fallback: when a
+    /// citation span contains the handler definition but not the class URL
+    /// (a multi-method view farther apart than the span cap, or a folded
+    /// constant URL), verify the path and handler in the enclosing class block
+    /// of the same file.
+    fn python_operation_anchor_fallback(
+        &self,
+        citation: &Citation,
+        method: &str,
+        path: &str,
+    ) -> bool {
+        if !citation.file.ends_with(".py") {
+            return false;
+        }
+        let Ok(cached) = self.load_source(&citation.file) else {
+            return false;
+        };
+        let full_text = String::from_utf8_lossy(&cached.content);
+        let consts = self.python_consts_for(&citation.file, &full_text);
+        python_class_operation_anchor_matches(
+            &full_text,
+            &consts,
+            citation.start_line,
+            citation.end_line,
+            method,
+            path,
+        )
+    }
+
+    /// Resolve (or reuse) the module-level Python constants of one cited file.
+    /// Keyed by cited path for the reader's lifetime, mirroring the source
+    /// cache snapshot semantics: `invalidate` / `clear_cache` drop entries.
+    fn python_consts_for(&self, cited: &str, full_text: &str) -> Arc<PythonConstMap> {
+        if let Ok(cache) = self.python_consts.lock()
+            && let Some(cached) = cache.get(cited).cloned()
+        {
+            return cached;
+        }
+        let map = Arc::new(resolve_python_consts_for_repo(
+            &self.repo_root,
+            cited,
+            full_text,
+        ));
+        #[cfg(test)]
+        self.python_const_resolutions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut cache) = self.python_consts.lock() {
+            cache.insert(cited.to_owned(), Arc::clone(&map));
+        }
+        map
+    }
+
+    #[cfg(test)]
+    fn python_const_resolution_count(&self) -> usize {
+        self.python_const_resolutions
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Verify an operation citation without a snippet, including the Python
+    /// HomeAssistantView full-file class fallback.
+    #[must_use]
+    pub fn verify_operation_citation_without_snippet(
+        &self,
+        citation: &Citation,
+        method: &str,
+        path: &str,
+        anchor: Option<LanguageAnchorPredicate<'_>>,
+    ) -> CitationCheck {
+        let mut check = self.check(citation, anchor, false);
+        if check.failure == Some(CitationFailure::AnchorMismatch)
+            && self.python_operation_anchor_fallback(citation, method, path)
+        {
+            check.facts.anchor_matches = true;
+            check.failure = None;
+        }
+        check
     }
 
     /// Verify one element against the full citation gate (rules 1–5).
@@ -5057,7 +6384,15 @@ impl CitationReader {
         let anchor = |text: &str, language: AnchorLanguage| {
             rules.matches_in(element.kind, &element.target, text, language)
         };
-        let check = self.check(citation, Some(&anchor), true);
+        let mut check = self.check(citation, Some(&anchor), true);
+        if check.failure == Some(CitationFailure::AnchorMismatch)
+            && element.kind == ElementKind::Operation
+            && let AnchorTarget::Operation { method, path } = &element.target
+            && self.python_operation_anchor_fallback(citation, method, path)
+        {
+            check.facts.anchor_matches = true;
+            check.failure = None;
+        }
         let outcome = if is_description && !description_gate_ok {
             // The Description parent gate is enforced for every source kind,
             // overriding the DeterministicStatic exemption. An earlier rule
@@ -8876,6 +10211,95 @@ let id = 1;
     }
 
     #[test]
+    fn python_const_resolver_folds_multiline_concat_fstrings_and_last_wins() {
+        let source = r#"
+API_BASE = (
+    "/api/"
+    "multi"
+)
+API_BASE = "/api/new"
+PATH = API_BASE + "/things"
+FSTR = f"{API_BASE}/f"
+IMPLICIT = "/a" "/b"
+NONSTR = 42
+"#;
+        let maps = build_python_const_maps(&[("pkg/mod.py".to_owned(), source.to_owned())]);
+        let consts = &maps[0];
+        assert_eq!(consts.get("API_BASE").map(String::as_str), Some("/api/new"));
+        assert_eq!(
+            consts.get("PATH").map(String::as_str),
+            Some("/api/new/things")
+        );
+        assert_eq!(consts.get("FSTR").map(String::as_str), Some("/api/new/f"));
+        assert_eq!(consts.get("IMPLICIT").map(String::as_str), Some("/a/b"));
+        assert!(!consts.contains_key("NONSTR"));
+    }
+
+    #[test]
+    fn python_const_resolver_follows_imports_and_prefers_user_const() {
+        let sources = vec![
+            (
+                "homeassistant/const.py".to_owned(),
+                "URL_API_STATES = \"/api/custom-states\"\nURL_API_COMPONENTS = \"/api/custom-components\"\nURL_API_STATES_ENTITY = 42\n".to_owned(),
+            ),
+            ("pkg/__init__.py".to_owned(), String::new()),
+            (
+                "pkg/consts.py".to_owned(),
+                "API_BASE = \"/api\"\nAPI_PATH = API_BASE + \"/things\"\n".to_owned(),
+            ),
+            (
+                "pkg/views.py".to_owned(),
+                "from homeassistant.const import URL_API_STATES, URL_API_COMPONENTS, URL_API_STATES_ENTITY\nfrom .consts import API_PATH\nurl = API_PATH\nstates = URL_API_STATES\ncomponents = URL_API_COMPONENTS\nentity = URL_API_STATES_ENTITY\n".to_owned(),
+            ),
+        ];
+        let maps = build_python_const_maps(&sources);
+        let views = &maps[3];
+        assert_eq!(views.get("url").map(String::as_str), Some("/api/things"));
+        assert_eq!(
+            views.get("states").map(String::as_str),
+            Some("/api/custom-states")
+        );
+        assert_eq!(
+            views.get("components").map(String::as_str),
+            Some("/api/custom-components")
+        );
+        // User const.py defines URL_API_STATES_ENTITY as a non-string: the
+        // built-in table must not be substituted.
+        assert!(!views.contains_key("entity"));
+    }
+
+    #[test]
+    fn python_const_resolver_uses_builtin_when_user_const_absent() {
+        let source = "from homeassistant.const import URL_API_STATES\nurl = URL_API_STATES\n";
+        let maps = build_python_const_maps(&[("components/view.py".to_owned(), source.to_owned())]);
+        assert_eq!(maps[0].get("url").map(String::as_str), Some("/api/states"));
+    }
+
+    #[test]
+    fn python_const_resolver_loads_repo_imports_for_the_reader() {
+        let dir = tempdir().expect("tempdir");
+        let files = [
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/consts.py",
+                "API_BASE = \"/api\"\nAPI_PATH = API_BASE + \"/things\"\n",
+            ),
+            (
+                "pkg/views.py",
+                "from .consts import API_PATH\nurl = API_PATH\n",
+            ),
+        ];
+        for (rel, content) in files {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, content).expect("write");
+        }
+        let cited = fs::read_to_string(dir.path().join("pkg/views.py")).expect("read");
+        let consts = resolve_python_consts_for_repo(dir.path(), "pkg/views.py", &cited);
+        assert_eq!(consts.get("url").map(String::as_str), Some("/api/things"));
+    }
+
+    #[test]
     fn operation_anchor_scopes_python_ha_classes() {
         let python = "\
 class RunsView(HomeAssistantView):
@@ -11099,6 +12523,110 @@ status = f\"{d[\"404\"]}\"
         assert!(clone.verify_citation(&new, &|_| true).passed());
         clone.clear_cache();
         assert!(!clone.verify_citation(&new, &|_| true).passed());
+    }
+
+    #[test]
+    fn citation_reader_caches_python_const_maps_across_fallbacks() {
+        let dir = tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("pkg")).expect("create package");
+        fs::write(dir.path().join("pkg/__init__.py"), "").expect("write init");
+        fs::write(
+            dir.path().join("pkg/consts.py"),
+            "API_PATH = \"/api/things\"\n",
+        )
+        .expect("write consts");
+        let source = "from homeassistant.components.http import HomeAssistantView\nfrom .consts import API_PATH\n\n\nclass ThingsView(HomeAssistantView):\n    url = API_PATH\n\n    async def get(self, request):\n        return None\n\n    async def post(self, request):\n        return None\n";
+        fs::write(dir.path().join("pkg/views.py"), source).expect("write views");
+        let lines: Vec<&str> = source.lines().collect();
+        let post_line = lines
+            .iter()
+            .position(|line| line.contains("async def post"))
+            .expect("post handler") as u32
+            + 1;
+        let reader = CitationReader::new(dir.path()).expect("reader");
+        let rules = AnchorRules::empty();
+        let citation = cite(
+            "pkg/views.py",
+            post_line,
+            post_line,
+            "    async def post(self, request):",
+        );
+        let request = ElementRequest::new(
+            "POST /api/things",
+            ElementKind::Operation,
+            "/paths",
+            SourceKind::LlmDraft,
+            citation.clone(),
+            AnchorTarget::operation("POST", "/api/things"),
+        );
+        // Handler-only citations for a multi-method view rely on the
+        // full-file Python const fallback; repeated checks over the same
+        // cited file must reuse one cached const map.
+        for _ in 0..5 {
+            assert!(
+                reader.verify_element_citation(&request, &rules).is_kept(),
+                "post handler fallback must pass"
+            );
+        }
+        assert_eq!(
+            reader.python_const_resolution_count(),
+            1,
+            "const map must be resolved once per cited path"
+        );
+        // Invalidation drops the cached map and forces one fresh resolution.
+        reader.invalidate("pkg/views.py");
+        assert!(reader.verify_element_citation(&request, &rules).is_kept());
+        assert_eq!(reader.python_const_resolution_count(), 2);
+        // Portable verification shares the cached map.
+        reader.clear_cache();
+        let portable = reader.verify_operation_citation_without_snippet(
+            &citation,
+            "POST",
+            "/api/things",
+            Some(&|text: &str, language: AnchorLanguage| {
+                operation_anchor_matches_template(text, "POST", "/api/things", language)
+            }),
+        );
+        assert!(portable.passed(), "{portable:?}");
+        assert!(reader.verify_element_citation(&request, &rules).is_kept());
+        assert_eq!(reader.python_const_resolution_count(), 3);
+    }
+
+    #[test]
+    fn python_const_resolver_applies_top_level_events_in_source_order() {
+        // An assignment before a later import loses to the import (Python's
+        // last binding wins).
+        let dir = tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("pkg")).expect("create package");
+        fs::write(dir.path().join("pkg/__init__.py"), "").expect("write init");
+        fs::write(
+            dir.path().join("pkg/consts.py"),
+            "API_PATH = \"/api/from-import\"\n",
+        )
+        .expect("write consts");
+        let source = "API_PATH = \"/api/local\"\nfrom .consts import API_PATH\nurl = API_PATH\n";
+        let cited_rel = "pkg/views.py";
+        fs::write(dir.path().join(cited_rel), source).expect("write views");
+        let consts = resolve_python_consts_for_repo(dir.path(), cited_rel, source);
+        assert_eq!(
+            consts.get("url").map(String::as_str),
+            Some("/api/from-import")
+        );
+
+        // An import before a later assignment loses to the assignment.
+        let source = "from .consts import API_PATH\nAPI_PATH = \"/api/override\"\nurl = API_PATH\n";
+        fs::write(dir.path().join(cited_rel), source).expect("rewrite views");
+        let consts = resolve_python_consts_for_repo(dir.path(), cited_rel, source);
+        assert_eq!(consts.get("url").map(String::as_str), Some("/api/override"));
+
+        // Module import without alias binds the full dotted prefix.
+        let module_source = "import pkg.consts\nurl = pkg.consts.API_PATH\n";
+        fs::write(dir.path().join(cited_rel), module_source).expect("rewrite views");
+        let consts = resolve_python_consts_for_repo(dir.path(), cited_rel, module_source);
+        assert_eq!(
+            consts.get("url").map(String::as_str),
+            Some("/api/from-import")
+        );
     }
 
     // ------------------------------------------------------------------

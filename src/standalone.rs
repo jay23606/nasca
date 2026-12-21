@@ -442,17 +442,29 @@ pub fn run(options: &StandaloneOptions) -> Result<StandaloneReport, StandaloneEr
                         end_line: citation.end_line,
                         snippet: String::new(),
                     };
-                    let predicate = |text: &str, language: AnchorLanguage| match &target {
+                    let check = match &target {
                         Some(AnchorTarget::Operation { method, path }) => {
-                            operation_anchor_matches_template(text, method, path, language)
+                            let predicate = |text: &str, language: AnchorLanguage| {
+                                operation_anchor_matches_template(text, method, path, language)
+                            };
+                            reader.verify_operation_citation_without_snippet(
+                                &source,
+                                method,
+                                path,
+                                Some(&predicate),
+                            )
                         }
-                        Some(AnchorTarget::Identifier(name)) => {
-                            identifier_anchor_with_case_spellings(text, name, language)
+                        _ => {
+                            let predicate = |text: &str, language: AnchorLanguage| match &target {
+                                Some(AnchorTarget::Identifier(name)) => {
+                                    identifier_anchor_with_case_spellings(text, name, language)
+                                }
+                                Some(target) => rules.matches_in(gate_kind, target, text, language),
+                                None => true,
+                            };
+                            reader.verify_citation_without_snippet(&source, Some(&predicate))
                         }
-                        Some(target) => rules.matches_in(gate_kind, target, text, language),
-                        None => true,
                     };
-                    let check = reader.verify_citation_without_snippet(&source, Some(&predicate));
                     if let Some(reason) = check.drop_reason() {
                         stale = Some(StandaloneStale {
                             pointer: pointer.clone(),

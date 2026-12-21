@@ -13,8 +13,10 @@
 //! with tabs expanded to Python's 8-column stops.
 //!
 //! - `url = "/api/..."` (single/double quotes, raw strings, or one
-//!   parenthesized multiline literal). Each static URL produces one route per
-//!   declared HTTP method.
+//!   parenthesized multiline literal), or a module-level string constant /
+//!   concat / simple f-string folded to a static path (including standard
+//!   `homeassistant.const` `URL_API*` constants). Each static URL produces one
+//!   route per declared HTTP method.
 //! - `extra_urls = [...]` / `extra_urls = (...)` (multiline lists/tuples): the
 //!   bracket region is split on top-level commas and an element is accepted
 //!   only when it is exactly static string literal(s) (implicit
@@ -63,8 +65,9 @@
 //! # Exclusions
 //!
 //! - a view with no `url`: `GET /*` with reason `missing_url`;
-//! - a computed/f-string `url`: `<declared method> /<dynamic-url>` with reason
-//!   `dynamic_url` (the concrete path is unknowable statically);
+//! - a computed/f-string `url` that cannot be folded: `<declared method>
+//!   /<dynamic-url>` with reason `dynamic_url` (multiple dynamic views get a
+//!   per-view path suffix so they are not collapsed);
 //! - a dynamic `extra_urls` entry: `<declared method> /<dynamic-url>` with
 //!   reason `dynamic_url`;
 //! - a view with a URL but no HTTP methods: `GET <url>` with reason
@@ -90,9 +93,10 @@
 //!   `Generic[T]`, and inheritance from another discovered `TypedDict`);
 //! - `@dataclass` / `@dataclass(...)` classes (annotated fields with plain
 //!   defaults or `field(default=...)` / `field(default_factory=...)`); and
-//! - `vol.Schema({...})` helper definitions assigned to a variable or returned
-//!   from a named function, with literal/`vol.Required`/`vol.Optional` keys and
-//!   voluptuous validator type mapping.
+//! - `vol.Schema({...})` / `probatio.Schema({...})` helper definitions assigned
+//!   to a variable or returned from a named function, with
+//!   literal/`Required`/`Optional` keys and voluptuous/probatio validator type
+//!   mapping (`probatio.All`/`Any` wrapping a schema dict is unwrapped).
 //!
 //! Schemas are deduplicated by name (first in deterministic file/line order
 //! wins) and sorted by name. Each schema carries an exact declaration citation,
@@ -117,7 +121,9 @@ use std::path::{Path, PathBuf};
 use crate::core::discovery::{Method, RouteKey, Transport};
 use crate::core::fragment::{Citation, SchemaType, SourceKind, is_valid_route_path};
 use crate::io::citation_reader::{
-    AnchorLanguage, MAX_SPAN_LINE_DIFF, operation_anchor_matches_in, strip_comments,
+    AnchorLanguage, MAX_SPAN_LINE_DIFF, PythonConstMap, eval_python_const_expr,
+    eval_python_static_string_literal, operation_anchor_matches_in, python_module_name,
+    resolve_python_const_maps_for_repo, scan_python_module, strip_comments,
 };
 
 use super::{
@@ -947,6 +953,9 @@ struct MethodDecl {
     /// True when the handler has no determinable annotations; reachable-only
     /// schema selection then fails open to all schemas.
     schema_seed_unknown: bool,
+    /// First line after the handler body (exclusive), used to follow payload
+    /// return annotations from calls inside the handler body.
+    body_end_line: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -955,6 +964,8 @@ struct ClassDecl {
     bases: Vec<String>,
     header_line: usize,
     url: UrlValue,
+    /// True when `url` was folded from a module constant or concatenation.
+    url_folded: bool,
     extra_urls: Option<ExtraUrlDecl>,
     /// `None` when undeclared (inherit from a base, then default `True`).
     requires_auth: Option<bool>,
@@ -967,10 +978,11 @@ struct ParsedFile {
     lines: Vec<String>,
     masked: Vec<MaskedLine>,
     classes: Vec<ClassDecl>,
+    framework_imports: HashMap<String, String>,
 }
 
 enum ClassAttr {
-    Url(UrlValue),
+    Url(UrlValue, bool),
     ExtraUrls(ExtraUrlDecl),
     RequiresAuth(Option<bool>),
     Name(Option<String>),
@@ -980,9 +992,16 @@ enum ClassAttr {
 // File parsing
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn parse_file(rel: &str, source: &str) -> ParsedFile {
+    let consts = single_file_consts(rel, source);
+    parse_file_with_consts(rel, source, &consts)
+}
+
+fn parse_file_with_consts(rel: &str, source: &str, consts: &PyConstMap) -> ParsedFile {
     let lines: Vec<String> = source.lines().map(str::to_owned).collect();
     let masked = mask_source(source);
+    let framework_imports = python_framework_import_aliases(rel, source);
     let mut classes = Vec::new();
     let mut i = 0usize;
     while i < masked.len() {
@@ -1027,6 +1046,7 @@ fn parse_file(rel: &str, source: &str) -> ParsedFile {
             bases,
             header_line: i,
             url: UrlValue::Missing,
+            url_folded: false,
             extra_urls: None,
             requires_auth: None,
             name_attr: None,
@@ -1040,14 +1060,17 @@ fn parse_file(rel: &str, source: &str) -> ParsedFile {
             if !masked_line.statement || masked_line.indent != body_indent {
                 continue;
             }
-            if let Some(method) = parse_method(bounded, &lines, line_idx) {
+            if let Some(method) = parse_method(bounded, &lines, line_idx, &framework_imports) {
                 // Signature continuation lines are not statements, so the
                 // loop skips them on its own.
                 class.methods.push(method);
                 continue;
             }
-            match parse_attribute(bounded, &lines, line_idx) {
-                Some(ClassAttr::Url(value)) => class.url = value,
+            match parse_attribute(bounded, &lines, line_idx, consts) {
+                Some(ClassAttr::Url(value, folded)) => {
+                    class.url = value;
+                    class.url_folded = folded;
+                }
                 Some(ClassAttr::ExtraUrls(value)) => class.extra_urls = Some(value),
                 Some(ClassAttr::RequiresAuth(value)) => class.requires_auth = value,
                 Some(ClassAttr::Name(value)) => class.name_attr = value,
@@ -1062,6 +1085,7 @@ fn parse_file(rel: &str, source: &str) -> ParsedFile {
         lines,
         masked,
         classes,
+        framework_imports,
     }
 }
 
@@ -1140,7 +1164,12 @@ fn push_base(bases: &mut Vec<String>, current: &mut String) {
     current.clear();
 }
 
-fn parse_method(masked: &[MaskedLine], lines: &[String], line_idx: usize) -> Option<MethodDecl> {
+fn parse_method(
+    masked: &[MaskedLine],
+    lines: &[String],
+    line_idx: usize,
+    framework_imports: &HashMap<String, String>,
+) -> Option<MethodDecl> {
     let text = &masked[line_idx].text;
     let trimmed = text.trim_start();
     // `def name(` or `async def name(` at this statement's indent.
@@ -1168,8 +1197,20 @@ fn parse_method(masked: &[MaskedLine], lines: &[String], line_idx: usize) -> Opt
         None if name == "websocket" => (Method::Get, true),
         None => return None,
     };
-    let (schema_seeds, schema_seed_unknown) =
-        parse_handler_annotations(masked, lines, line_idx, open_col, close, sig_end_line);
+    let (schema_seeds, schema_seed_unknown) = parse_handler_annotations(
+        masked,
+        lines,
+        line_idx,
+        open_col,
+        close,
+        sig_end_line,
+        framework_imports,
+    );
+    let def_indent = masked[line_idx].indent;
+    let body_end_line = masked[sig_end_line + 1..]
+        .iter()
+        .position(|line| line.statement && line.indent <= def_indent)
+        .map_or(masked.len(), |offset| sig_end_line + 1 + offset);
     Some(MethodDecl {
         method,
         def_line: line_idx,
@@ -1177,7 +1218,146 @@ fn parse_method(masked: &[MaskedLine], lines: &[String], line_idx: usize) -> Opt
         is_websocket_handler,
         schema_seeds,
         schema_seed_unknown,
+        body_end_line,
     })
+}
+
+/// Framework/transport annotation types that are never payload schemas.
+fn is_framework_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Request"
+            | "Response"
+            | "StreamResponse"
+            | "FileResponse"
+            | "WebSocketResponse"
+            | "JSONResponse"
+            | "HTTPException"
+            | "HTTPBadRequest"
+            | "NoReturn"
+            | "Any"
+            | "None"
+            | "NoneType"
+            | "Awaitable"
+            | "Coroutine"
+            | "Callable"
+            | "Task"
+            | "Future"
+            | "Queue"
+    )
+}
+
+fn is_python_framework_module(module: &str) -> bool {
+    module == "aiohttp"
+        || module.starts_with("aiohttp.")
+        || module == "typing"
+        || module == "typing_extensions"
+        || module == "asyncio"
+        || module == "collections.abc"
+        || module == "http"
+        || module == "homeassistant.components.http"
+}
+
+/// Aliases bound by `from <framework module> import <original> [as <alias>]`,
+/// keyed by the bound name (the alias when present, otherwise the original
+/// name) and mapped to the original imported name. A bound name is a payload
+/// candidate only when its original name is not a framework type.
+fn python_framework_import_aliases(rel: &str, source: &str) -> HashMap<String, String> {
+    scan_python_module(rel, source)
+        .imports()
+        .filter(|binding| !binding.is_module && is_python_framework_module(&binding.module))
+        .map(|binding| (binding.alias.clone(), binding.imported.clone()))
+        .collect()
+}
+
+/// Whether `annotation` contains a bare (not attribute-qualified) occurrence
+/// of identifier `name`: `Request` in `tuple[Request, web.Request]` is bare,
+/// while both occurrences in `tuple[web.Request, a.Request]` are qualified.
+fn annotation_has_unqualified_ref(annotation: &str, name: &str) -> bool {
+    let bytes = annotation.as_bytes();
+    let name_bytes = name.as_bytes();
+    if name_bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(ch) = annotation[i..].chars().next() else {
+            break;
+        };
+        if annotation.is_char_boundary(i)
+            && i + name_bytes.len() <= bytes.len()
+            && annotation[i..].starts_with(name)
+        {
+            let end = i + name_bytes.len();
+            let left_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            let right_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+            if left_ok && right_ok {
+                let mut back = i;
+                while back > 0 && bytes[back - 1].is_ascii_whitespace() {
+                    back -= 1;
+                }
+                if back == 0 || bytes[back - 1] != b'.' {
+                    return true;
+                }
+            }
+        }
+        i += ch.len_utf8();
+    }
+    false
+}
+
+/// Filter framework/transport annotation types: a name that a framework
+/// module bound (directly or through an alias) is filtered by its original
+/// imported name, and a framework name is otherwise filtered only when every
+/// occurrence in the annotation is attribute-qualified (`web.Response`). A
+/// bare identifier that may name a user schema is kept.
+fn is_filtered_framework_ref(
+    name: &str,
+    annotation: &str,
+    framework_imports: &HashMap<String, String>,
+) -> bool {
+    let imported_framework = framework_imports.contains_key(name);
+    let original = framework_imports.get(name).map_or(name, String::as_str);
+    is_framework_type_name(original)
+        && (imported_framework || !annotation_has_unqualified_ref(annotation, name))
+}
+
+fn push_schema_seed(
+    seeds: &mut Vec<String>,
+    name: String,
+    annotation: &str,
+    framework_imports: &HashMap<String, String>,
+) {
+    if !is_filtered_framework_ref(&name, annotation, framework_imports) && !seeds.contains(&name) {
+        seeds.push(name);
+    }
+}
+
+/// Return annotation text after the closing `)` up to the signature colon.
+fn signature_return_text(
+    masked: &[MaskedLine],
+    lines: &[String],
+    close: (usize, usize),
+    sig_end_line: usize,
+) -> Option<String> {
+    let (colon_line, colon_col) = find_signature_colon(masked, close, sig_end_line)?;
+    let mut ret = if colon_line == close.0 {
+        lines[close.0].get(close.1 + 1..colon_col)?.to_owned()
+    } else {
+        let mut text = lines[close.0].get(close.1 + 1..)?.to_owned();
+        for line in lines.iter().take(colon_line).skip(close.0 + 1) {
+            text.push('\n');
+            text.push_str(line);
+        }
+        text.push('\n');
+        text.push_str(&lines[colon_line][..colon_col]);
+        text
+    };
+    if let Some(rest) = ret.trim_start().strip_prefix("->") {
+        ret = rest.to_owned();
+    }
+    let ret = strip_outer_parens(ret.trim());
+    (!ret.is_empty()).then(|| ret.to_owned())
 }
 
 /// Extract handler parameter/return annotations from a view method signature
@@ -1190,6 +1370,7 @@ fn parse_handler_annotations(
     open_col: usize,
     close: (usize, usize),
     sig_end_line: usize,
+    framework_imports: &HashMap<String, String>,
 ) -> (Vec<String>, bool) {
     let mut seeds: Vec<String> = Vec::new();
     let mut has_annotation = false;
@@ -1210,43 +1391,270 @@ fn parse_handler_annotations(
             has_annotation = true;
             let parsed = parse_annotation(annotation);
             for name in parsed.ty.type_refs {
-                if !seeds.contains(&name) {
-                    seeds.push(name);
-                }
+                push_schema_seed(&mut seeds, name, annotation, framework_imports);
             }
         }
     }
-    // Return annotation: text after the closing `)` up to the signature colon.
-    if let Some((colon_line, colon_col)) = find_signature_colon(masked, close, sig_end_line) {
-        let mut ret = if colon_line == close.0 {
-            lines[close.0][close.1 + 1..colon_col].to_owned()
-        } else {
-            let mut text = lines[close.0][close.1 + 1..].to_owned();
-            for line in lines.iter().take(colon_line).skip(close.0 + 1) {
-                text.push('\n');
-                text.push_str(line);
-            }
-            text.push('\n');
-            text.push_str(&lines[colon_line][..colon_col]);
-            text
-        };
-        if let Some(rest) = ret.trim_start().strip_prefix("->") {
-            ret = rest.to_owned();
-        }
-        let ret = strip_outer_parens(ret.trim());
-        if !ret.is_empty() {
-            has_annotation = true;
-            let parsed = parse_annotation(ret);
-            for name in parsed.ty.type_refs {
-                if !seeds.contains(&name) {
-                    seeds.push(name);
-                }
-            }
+    if let Some(ret) = signature_return_text(masked, lines, close, sig_end_line) {
+        has_annotation = true;
+        let parsed = parse_annotation(&ret);
+        for name in parsed.ty.type_refs {
+            push_schema_seed(&mut seeds, name, &ret, framework_imports);
         }
     }
     seeds.sort();
     seeds.dedup();
     (seeds, !has_annotation)
+}
+
+fn ignored_payload_call_name(name: &str) -> bool {
+    matches!(
+        name,
+        "get"
+            | "post"
+            | "put"
+            | "patch"
+            | "delete"
+            | "head"
+            | "options"
+            | "json"
+            | "json_message"
+            | "text"
+            | "read"
+            | "query"
+            | "append"
+            | "extend"
+            | "items"
+            | "keys"
+            | "values"
+            | "pop"
+            | "split"
+            | "strip"
+            | "lower"
+            | "upper"
+            | "format"
+            | "startswith"
+            | "endswith"
+            | "replace"
+            | "join"
+            | "parse_datetime"
+            | "as_local"
+            | "as_utc"
+            | "start_of_local_day"
+            | "add_executor_job"
+            | "isinstance"
+            | "sorted"
+            | "cast"
+            | "dict"
+            | "list"
+            | "set"
+            | "str"
+            | "int"
+            | "float"
+            | "bool"
+            | "len"
+            | "range"
+            | "enumerate"
+            | "zip"
+            | "asdict"
+            | "context"
+            | "permissions"
+            | "permission"
+            | "check_entity"
+            | "get_entity"
+    )
+}
+
+/// Call names appearing in masked Python code (dotted calls contribute their
+/// last component).
+fn scan_python_call_names(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i = scan_ident_end(text, i);
+        let mut last = &text[start..i];
+        loop {
+            let dot = skip_ws(text, i);
+            if bytes.get(dot) != Some(&b'.') {
+                break;
+            }
+            let next = skip_ws(text, dot + 1);
+            if !bytes.get(next).is_some_and(|byte| is_ident_start(*byte)) {
+                break;
+            }
+            let end = scan_ident_end(text, next);
+            last = &text[next..end];
+            i = end;
+        }
+        let open = skip_ws(text, i);
+        if bytes.get(open) == Some(&b'(') && !ignored_payload_call_name(last) {
+            out.push(last.to_owned());
+        }
+        if i <= start {
+            i = start + 1;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Index return-annotation seeds of top-level and class-level functions by
+/// name (nested functions are skipped to avoid unrelated closure returns).
+fn collect_return_seed_index(files: &[ParsedFile]) -> HashMap<String, Vec<String>> {
+    let mut index: HashMap<String, Vec<String>> = HashMap::new();
+    for file in files {
+        let functions = collect_function_ranges(&file.masked);
+        for function in &functions {
+            let nested = functions.iter().any(|other| {
+                other.def_line != function.def_line
+                    && other.body_start <= function.def_line
+                    && function.def_line < other.body_end
+            });
+            if nested {
+                continue;
+            }
+            let line_idx = function.def_line;
+            let text = &file.masked[line_idx].text;
+            let Some(def_pos) = text.find("def") else {
+                continue;
+            };
+            let name_start = skip_ws(text, def_pos + "def".len());
+            let name_end = scan_ident_end(text, name_start);
+            if name_end <= name_start {
+                continue;
+            }
+            let Some(rel_open) = text[name_end..].find('(') else {
+                continue;
+            };
+            let open_col = name_end + rel_open;
+            let Some(close) = find_matching_bracket(&file.masked, line_idx, open_col, b'(', b')')
+            else {
+                continue;
+            };
+            let Some(sig_end) = find_colon_after(&file.masked, close) else {
+                continue;
+            };
+            let Some(ret) = signature_return_text(&file.masked, &file.lines, close, sig_end) else {
+                continue;
+            };
+            let mut seeds = Vec::new();
+            for name in parse_annotation(&ret).ty.type_refs {
+                push_schema_seed(&mut seeds, name, &ret, &file.framework_imports);
+            }
+            if seeds.is_empty() {
+                continue;
+            }
+            let entry = index.entry(function.name.clone()).or_default();
+            for seed in seeds {
+                if !entry.contains(&seed) {
+                    entry.push(seed);
+                }
+            }
+        }
+    }
+    for seeds in index.values_mut() {
+        seeds.sort();
+        seeds.dedup();
+    }
+    index
+}
+
+/// Follow payload return annotations from calls and local annotations in view
+/// handler bodies, adding discovered schema names to the route seeds.
+fn augment_handler_schema_seeds(files: &mut [ParsedFile], schema_names: &HashSet<String>) {
+    if schema_names.is_empty() {
+        return;
+    }
+    let return_index = collect_return_seed_index(files);
+    let mut updates: Vec<(usize, usize, usize, Vec<String>)> = Vec::new();
+    for (file_idx, file) in files.iter().enumerate() {
+        for (class_idx, class) in file.classes.iter().enumerate() {
+            for (method_idx, method) in class.methods.iter().enumerate() {
+                let start = method.sig_end_line + 1;
+                let end = method.body_end_line.min(file.lines.len());
+                if start >= end {
+                    continue;
+                }
+                let body_masked: String = file.masked[start..end]
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut added = Vec::new();
+                for call in scan_python_call_names(&body_masked) {
+                    if let Some(refs) = return_index.get(&call) {
+                        for name in refs {
+                            if schema_names.contains(name) && !added.contains(name) {
+                                added.push(name.clone());
+                            }
+                        }
+                    }
+                }
+                for line in &file.lines[start..end] {
+                    let trimmed = line.trim_start();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with('#')
+                        || trimmed.starts_with('@')
+                        || keyword_rest(trimmed, "if").is_some()
+                        || keyword_rest(trimmed, "elif").is_some()
+                        || keyword_rest(trimmed, "else").is_some()
+                        || keyword_rest(trimmed, "for").is_some()
+                        || keyword_rest(trimmed, "while").is_some()
+                        || keyword_rest(trimmed, "with").is_some()
+                        || keyword_rest(trimmed, "return").is_some()
+                        || keyword_rest(trimmed, "raise").is_some()
+                        || keyword_rest(trimmed, "yield").is_some()
+                        || keyword_rest(trimmed, "assert").is_some()
+                        || keyword_rest(trimmed, "def").is_some()
+                        || keyword_rest(trimmed, "async").is_some()
+                        || keyword_rest(trimmed, "class").is_some()
+                    {
+                        continue;
+                    }
+                    let name = leading_ident(trimmed);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let after_name = trimmed[name.len()..].trim_start();
+                    let Some(rest) = after_name.strip_prefix(':') else {
+                        continue;
+                    };
+                    let annotation = strip_annotation_default(rest.trim()).trim();
+                    if annotation.is_empty() {
+                        continue;
+                    }
+                    for seed in parse_annotation(annotation).ty.type_refs {
+                        if schema_names.contains(&seed)
+                            && !is_filtered_framework_ref(
+                                &seed,
+                                annotation,
+                                &file.framework_imports,
+                            )
+                            && !added.contains(&seed)
+                        {
+                            added.push(seed);
+                        }
+                    }
+                }
+                if !added.is_empty() {
+                    updates.push((file_idx, class_idx, method_idx, added));
+                }
+            }
+        }
+    }
+    for (file_idx, class_idx, method_idx, added) in updates {
+        let method = &mut files[file_idx].classes[class_idx].methods[method_idx];
+        method.schema_seeds.extend(added);
+        method.schema_seeds.sort();
+        method.schema_seeds.dedup();
+    }
 }
 
 /// Strip a parameter default (`Foo = None`) at top-level `=`.
@@ -1355,7 +1763,12 @@ fn method_for_name(name: &str) -> Option<Method> {
     }
 }
 
-fn parse_attribute(masked: &[MaskedLine], lines: &[String], line_idx: usize) -> Option<ClassAttr> {
+fn parse_attribute(
+    masked: &[MaskedLine],
+    lines: &[String],
+    line_idx: usize,
+    consts: &PyConstMap,
+) -> Option<ClassAttr> {
     let text = &masked[line_idx].text;
     let trimmed = text.trim_start();
     let ident = leading_ident(trimmed);
@@ -1367,7 +1780,10 @@ fn parse_attribute(masked: &[MaskedLine], lines: &[String], line_idx: usize) -> 
     let ident_end = ident_start + ident.len();
     let eq = find_assignment_eq(text, ident_end)?;
     match ident {
-        "url" => Some(ClassAttr::Url(parse_url_value(masked, lines, line_idx, eq))),
+        "url" => {
+            let (value, folded) = parse_url_value(masked, lines, line_idx, eq, consts);
+            Some(ClassAttr::Url(value, folded))
+        }
         "name" => match parse_literal_after(&lines[line_idx], eq + 1) {
             LiteralValue::Static(value) => Some(ClassAttr::Name(Some(value))),
             LiteralValue::Dynamic => Some(ClassAttr::Name(None)),
@@ -1387,42 +1803,83 @@ fn parse_attribute(masked: &[MaskedLine], lines: &[String], line_idx: usize) -> 
     }
 }
 
+type PyConstMap = PythonConstMap;
+
+#[cfg(test)]
+fn single_file_consts(rel: &str, source: &str) -> PyConstMap {
+    crate::io::citation_reader::build_python_const_maps(&[(rel.to_owned(), source.to_owned())])
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
 /// Parse a `url = ...` value: one static literal, possibly wrapped in
-/// parentheses across lines; anything computed is [`UrlValue::Dynamic`].
+/// parentheses across lines, or a constant/concat expression folded from
+/// module-level string constants. Anything else is [`UrlValue::Dynamic`].
 fn parse_url_value(
     masked: &[MaskedLine],
     lines: &[String],
     line_idx: usize,
     eq: usize,
-) -> UrlValue {
+    consts: &PyConstMap,
+) -> (UrlValue, bool) {
     let text = &masked[line_idx].text;
     let pos = skip_ws(text, eq + 1);
-    if text.as_bytes().get(pos) == Some(&b'(') {
-        let Some((close_line, close_col)) =
+    if text.as_bytes().get(pos) == Some(&b'(')
+        && let Some((close_line, close_col)) =
             find_matching_bracket(masked, line_idx, pos, b'(', b')')
-        else {
-            return UrlValue::Dynamic;
-        };
+    {
         let joined = lines[line_idx..=close_line].join("\n");
         let close_offset: usize = lines[line_idx..close_line]
             .iter()
             .map(|line| line.len() + 1)
             .sum::<usize>()
             + close_col;
-        return match element_static_value(&joined[pos + 1..close_offset]) {
-            Some((path, first)) => UrlValue::Static {
-                path,
-                line: line_idx + joined[..pos + 1 + first].matches('\n').count(),
-            },
-            None => UrlValue::Dynamic,
-        };
+        if let Some((path, first)) = element_static_value(&joined[pos + 1..close_offset]) {
+            return (
+                UrlValue::Static {
+                    path,
+                    line: line_idx + joined[..pos + 1 + first].matches('\n').count(),
+                },
+                false,
+            );
+        }
     }
-    match parse_literal_after(&lines[line_idx], eq + 1) {
-        LiteralValue::Static(path) => UrlValue::Static {
-            path,
-            line: line_idx,
-        },
-        LiteralValue::Dynamic => UrlValue::Dynamic,
+    if let LiteralValue::Static(path) = parse_literal_after(&lines[line_idx], eq + 1) {
+        return (
+            UrlValue::Static {
+                path,
+                line: line_idx,
+            },
+            false,
+        );
+    }
+    let end = logical_statement_end(masked, line_idx);
+    let joined = lines[line_idx..=end.min(lines.len().saturating_sub(1))].join("\n");
+    let Some(expr) = joined.get(eq + 1..) else {
+        return (UrlValue::Dynamic, false);
+    };
+    // Plain string literals (including implicit adjacent-literal
+    // concatenation) are a static, non-folded URL, matching the reader's
+    // `url_folded` classification.
+    if let Some(path) = eval_python_static_string_literal(expr) {
+        return (
+            UrlValue::Static {
+                path,
+                line: line_idx,
+            },
+            false,
+        );
+    }
+    match eval_python_const_expr(expr, consts) {
+        Some(path) => (
+            UrlValue::Static {
+                path,
+                line: line_idx,
+            },
+            true,
+        ),
+        None => (UrlValue::Dynamic, false),
     }
 }
 
@@ -1575,7 +2032,9 @@ struct OwnedMethod {
 /// One class with base-chain inheritance resolved.
 struct ResolvedView {
     is_view: bool,
+    class_name: String,
     url: UrlValue,
+    url_folded: bool,
     url_owner: ClassId,
     extra_urls: Option<ExtraUrlDecl>,
     extra_owner: ClassId,
@@ -1660,11 +2119,13 @@ fn resolve_views(files: &[ParsedFile]) -> Vec<Vec<ResolvedView>> {
             });
 
             let mut url = UrlValue::Missing;
+            let mut url_folded = false;
             let mut url_owner = id;
             for owner in &chain {
-                let candidate = &files[owner.file].classes[owner.class].url;
-                if *candidate != UrlValue::Missing {
-                    url = candidate.clone();
+                let class = &files[owner.file].classes[owner.class];
+                if class.url != UrlValue::Missing {
+                    url = class.url.clone();
+                    url_folded = class.url_folded;
                     url_owner = *owner;
                     break;
                 }
@@ -1711,7 +2172,9 @@ fn resolve_views(files: &[ParsedFile]) -> Vec<Vec<ResolvedView>> {
 
             per_file.push(ResolvedView {
                 is_view,
+                class_name: files[file_idx].classes[class_idx].name.clone(),
                 url,
+                url_folded,
                 url_owner,
                 extra_urls,
                 extra_owner,
@@ -1732,22 +2195,53 @@ fn discover_views(
     options: DiscoverOptions,
 ) -> Result<AdapterDiscovery, AdapterError> {
     let (files, mut exclusions) = collect_py_files(repo, includes, options.include_tests)?;
-    let mut parsed = Vec::with_capacity(files.len());
+    let mut sources = Vec::with_capacity(files.len());
     for (rel, path) in files {
         let source = fs::read_to_string(&path)
             .map_err(|err| AdapterError::new(format!("python-ha: failed to read {rel}: {err}")))?;
-        parsed.push(parse_file(&rel, &source));
+        sources.push((rel, source));
     }
+    let const_maps = resolve_python_const_maps_for_repo(repo, &sources);
+    let mut parsed = Vec::with_capacity(sources.len());
+    for ((rel, source), consts) in sources.iter().zip(const_maps.iter()) {
+        parsed.push(parse_file_with_consts(rel, source, consts));
+    }
+    let schema_names: HashSet<String> = collect_schema_drafts(&parsed)
+        .into_iter()
+        .map(|draft| draft.name)
+        .collect();
+    augment_handler_schema_seeds(&mut parsed, &schema_names);
 
     let resolved = resolve_views(&parsed);
+    let dynamic_url_view_count = resolved
+        .iter()
+        .flatten()
+        .filter(|view| {
+            view.is_view
+                && matches!(view.url, UrlValue::Dynamic)
+                && !ordered_methods(&view.methods).is_empty()
+        })
+        .count();
     let mut routes = Vec::new();
     let mut seen_routes = HashSet::new();
     let mut seen_exclusions = HashSet::new();
-    for views in &resolved {
+    for (file_idx, views) in resolved.iter().enumerate() {
         for view in views.iter().filter(|view| view.is_view) {
+            let dynamic_path = if dynamic_url_view_count > 1 {
+                // Same-named views in different files must not collapse into
+                // one exclusion row: qualify the class name with its module.
+                format!(
+                    "{DYNAMIC_PATH}/{}/{}",
+                    python_module_name(&parsed[file_idx].rel),
+                    view.class_name
+                )
+            } else {
+                DYNAMIC_PATH.to_owned()
+            };
             collect_view_routes(
                 &parsed,
                 view,
+                &dynamic_path,
                 &mut routes,
                 &mut exclusions,
                 &mut seen_routes,
@@ -1835,6 +2329,7 @@ struct PathEntry<'a> {
 fn collect_view_routes(
     files: &[ParsedFile],
     view: &ResolvedView,
+    dynamic_path: &str,
     routes: &mut Vec<AdapterRoute>,
     exclusions: &mut Vec<AdapterExclusion>,
     seen_routes: &mut HashSet<RouteKey>,
@@ -1871,7 +2366,7 @@ fn collect_view_routes(
             UrlValue::Missing | UrlValue::Static { .. } => REASON_MISSING_URL,
         };
         let exclusion_path = if reason == REASON_DYNAMIC_URL {
-            DYNAMIC_PATH
+            dynamic_path
         } else {
             UNKNOWN_PATH
         };
@@ -1979,6 +2474,21 @@ fn collect_view_routes(
             }
             let owner_file = &files[method.owner.file];
             let owner_class = &owner_file.classes[method.owner.class];
+            let is_class_url = view.url.static_path() == Some(entry.path)
+                && view.url.line() == Some(entry.line)
+                && entry.owner == view.url_owner;
+            let is_extra_url = view.extra_urls.as_ref().is_some_and(|extra| {
+                extra.entries.iter().any(|candidate| {
+                    candidate.static_path() == Some(entry.path)
+                        && candidate.line() == Some(entry.line)
+                })
+            }) && entry.owner == view.extra_owner;
+            // Multi-method views (and folded constant URLs) are verified
+            // against their enclosing class block by the citation reader, so
+            // the operation citation may fall back to the handler window;
+            // extra_urls entries join that fallback for multi-method views.
+            let allow_handler_fallback = (is_class_url && (methods.len() > 1 || view.url_folded))
+                || (is_extra_url && methods.len() > 1);
             match select_operation_citation(
                 &owner_file.lines,
                 &owner_file.rel,
@@ -1986,6 +2496,7 @@ fn collect_view_routes(
                 &method.decl,
                 entry.path,
                 entry.line,
+                allow_handler_fallback,
             ) {
                 Some(operation_citation) => {
                     let key = route_key(method.decl.method, entry.path);
@@ -2033,6 +2544,7 @@ fn select_operation_citation(
     method: &MethodDecl,
     path: &str,
     path_line: usize,
+    allow_handler_fallback: bool,
 ) -> Option<Citation> {
     let mut windows: Vec<(usize, usize)> = Vec::new();
     let mut add = |a: usize, b: usize| {
@@ -2076,6 +2588,22 @@ fn select_operation_citation(
         ) {
             return Some(citation);
         }
+    }
+    if allow_handler_fallback && span_fits(method.def_line, method.sig_end_line) {
+        // Multi-method views and folded-constant URLs are verified against
+        // their enclosing class block by the citation reader even when the
+        // URL declaration and handler are farther apart than the span cap.
+        let (start, end) = if span_fits(path_line, method.sig_end_line) {
+            let (low, high) = if path_line <= method.sig_end_line {
+                (path_line, method.sig_end_line)
+            } else {
+                (method.sig_end_line, path_line)
+            };
+            (low, high)
+        } else {
+            (method.def_line, method.sig_end_line)
+        };
+        return Some(build_citation(lines, rel, start, end));
     }
     None
 }
@@ -3362,7 +3890,7 @@ fn find_vol_schema_call(text: &str, from: usize) -> Option<(usize, usize)> {
         }
         let end = scan_ident_end(text, i);
         let ident = &text[i..end];
-        if ident == "vol" || ident == "voluptuous" {
+        if ident == "vol" || ident == "voluptuous" || ident == "probatio" {
             let mut j = skip_ws(text, end);
             if bytes.get(j) == Some(&b'.') {
                 j += 1;
@@ -3441,6 +3969,57 @@ fn replace_or_push_property(properties: &mut Vec<PyPropertyInfo>, property: PyPr
     }
 }
 
+fn find_schema_dict_brace(
+    file: &ParsedFile,
+    start_line: usize,
+    start_col: usize,
+    end_line: usize,
+    end_col: usize,
+) -> Option<((usize, usize), (usize, usize))> {
+    let mut bounds = (start_line, start_col, end_line, end_col);
+    for _ in 0..8 {
+        let (line, col) = next_non_ws_pos(&file.masked, bounds.0, bounds.1, bounds.2, bounds.3)?;
+        let text = &file.masked[line].text;
+        let byte = *text.as_bytes().get(col)?;
+        if byte == b'{' {
+            let close = find_matching_bracket(&file.masked, line, col, b'{', b'}')?;
+            return Some(((line, col), close));
+        }
+        if !is_ident_start(byte) {
+            return None;
+        }
+        let mut p = scan_ident_end(text, col);
+        let mut last = &text[col..p];
+        loop {
+            let dot = skip_ws(text, p);
+            if text.as_bytes().get(dot) != Some(&b'.') {
+                break;
+            }
+            let next = skip_ws(text, dot + 1);
+            if !text
+                .as_bytes()
+                .get(next)
+                .is_some_and(|byte| is_ident_start(*byte))
+            {
+                break;
+            }
+            let end = scan_ident_end(text, next);
+            last = &text[next..end];
+            p = end;
+        }
+        if !matches!(last, "All" | "Any" | "Schema") {
+            return None;
+        }
+        let open = skip_ws(text, p);
+        if text.as_bytes().get(open) != Some(&b'(') {
+            return None;
+        }
+        let close = find_matching_bracket(&file.masked, line, open, b'(', b')')?;
+        bounds = (line, open + 1, close.0, close.1);
+    }
+    None
+}
+
 fn parse_vol_schema_call(
     file: &ParsedFile,
     call_line: usize,
@@ -3468,71 +4047,70 @@ fn parse_vol_schema_call(
         (function.name.clone(), function.def_line)
     };
 
-    let (brace_line, brace_col) =
-        next_non_ws_pos(&file.masked, call_line, open_col + 1, close_line, close_col)?;
-    if file.masked[brace_line].text.as_bytes().get(brace_col) != Some(&b'{') {
-        return None;
-    }
-    let (dict_close_line, dict_close_col) =
-        find_matching_bracket(&file.masked, brace_line, brace_col, b'{', b'}')?;
-    let joined_orig = file.lines[call_line..=close_line].join("\n");
-    let joined_masked = file.masked[call_line..=close_line]
-        .iter()
-        .map(|line| line.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let clean_orig = strip_py_comments_preserve_len(&joined_orig);
-    let brace_open_off = masked_joined_offset(&file.masked, call_line, brace_line, brace_col);
-    let brace_close_off =
-        masked_joined_offset(&file.masked, call_line, dict_close_line, dict_close_col);
-
     let mut properties = Vec::new();
-    for (start, end) in
-        split_top_level_elements(&joined_masked, brace_open_off + 1, brace_close_off)
+    if let Some(((brace_line, brace_col), (dict_close_line, dict_close_col))) =
+        find_schema_dict_brace(file, call_line, open_col + 1, close_line, close_col)
     {
-        let entry_orig = &clean_orig[start..end];
-        if entry_orig.trim().is_empty() {
-            continue;
+        let joined_orig = file.lines[call_line..=close_line].join("\n");
+        let joined_masked = file.masked[call_line..=close_line]
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let clean_orig = strip_py_comments_preserve_len(&joined_orig);
+        let brace_open_off = masked_joined_offset(&file.masked, call_line, brace_line, brace_col);
+        let brace_close_off =
+            masked_joined_offset(&file.masked, call_line, dict_close_line, dict_close_col);
+
+        for (start, end) in
+            split_top_level_elements(&joined_masked, brace_open_off + 1, brace_close_off)
+        {
+            let entry_orig = &clean_orig[start..end];
+            if entry_orig.trim().is_empty() {
+                continue;
+            }
+            let entry_masked = &joined_masked[start..end];
+            let Some(colon) = find_top_level_byte(entry_masked, b':') else {
+                continue;
+            };
+            let key_slice = &entry_orig[..colon];
+            let key_text = key_slice.trim();
+            let value_text = entry_orig[colon + 1..].trim();
+            let Some(key) = parse_vol_key(key_text) else {
+                continue;
+            };
+            let ty = parse_vol_validator(value_text);
+            let entry_trim_start = entry_orig.len() - entry_orig.trim_start().len();
+            let entry_trim_end = entry_orig.trim_end().len();
+            let key_trim_start = key_slice.len() - key_slice.trim_start().len();
+            let start_line =
+                line_for_joined_offset(call_line, &joined_orig, start + entry_trim_start);
+            let end_line = line_for_joined_offset(
+                call_line,
+                &joined_orig,
+                start + entry_trim_end.saturating_sub(1).max(entry_trim_start),
+            );
+            let anchor_line = line_for_joined_offset(
+                call_line,
+                &joined_orig,
+                start + key_trim_start + key.name_offset,
+            );
+            let citation =
+                clamped_citation(&file.lines, &file.rel, start_line, end_line, anchor_line);
+            push_unique_property(
+                &mut properties,
+                PyPropertyInfo {
+                    name: key.name,
+                    schema_type: ty.schema_type,
+                    required: key.required,
+                    optional: ty.optional,
+                    citation,
+                    item_type: ty.first_item().map(|item| item.schema_type),
+                    type_name: ty.type_name,
+                    type_refs: ty.type_refs,
+                },
+            );
         }
-        let entry_masked = &joined_masked[start..end];
-        let Some(colon) = find_top_level_byte(entry_masked, b':') else {
-            continue;
-        };
-        let key_slice = &entry_orig[..colon];
-        let key_text = key_slice.trim();
-        let value_text = entry_orig[colon + 1..].trim();
-        let Some(key) = parse_vol_key(key_text) else {
-            continue;
-        };
-        let ty = parse_vol_validator(value_text);
-        let entry_trim_start = entry_orig.len() - entry_orig.trim_start().len();
-        let entry_trim_end = entry_orig.trim_end().len();
-        let key_trim_start = key_slice.len() - key_slice.trim_start().len();
-        let start_line = line_for_joined_offset(call_line, &joined_orig, start + entry_trim_start);
-        let end_line = line_for_joined_offset(
-            call_line,
-            &joined_orig,
-            start + entry_trim_end.saturating_sub(1).max(entry_trim_start),
-        );
-        let anchor_line = line_for_joined_offset(
-            call_line,
-            &joined_orig,
-            start + key_trim_start + key.name_offset,
-        );
-        let citation = clamped_citation(&file.lines, &file.rel, start_line, end_line, anchor_line);
-        push_unique_property(
-            &mut properties,
-            PyPropertyInfo {
-                name: key.name,
-                schema_type: ty.schema_type,
-                required: key.required,
-                optional: ty.optional,
-                citation,
-                item_type: ty.first_item().map(|item| item.schema_type),
-                type_name: ty.type_name,
-                type_refs: ty.type_refs,
-            },
-        );
     }
 
     let citation = clamped_citation(&file.lines, &file.rel, name_line, close_line, name_line);
@@ -4607,15 +5185,10 @@ class MixedExtraView(HomeAssistantView):
             .iter()
             .map(|route| route.path.as_str())
             .collect();
-        assert_eq!(paths, ["/api/mixed", "/api/static"]);
+        assert_eq!(paths, ["/api/mixed", "/api/x", "/api/static"]);
 
-        // The operation anchor's Python helper reads individual literals, so a
-        // concatenated path cannot anchor yet: it is excluded as an anchor
-        // failure (never as a bogus route).
-        let concatenated = find_exclusion(&discovery, Method::Get, "/api/x");
-        assert_eq!(concatenated.reason, REASON_OPERATION_ANCHOR);
-
-        // The two dynamic elements collapse to one exclusion per method.
+        // Adjacent-literal elements are static and anchor from the class block;
+        // concatenation and ternary elements stay dynamic exclusions.
         let dynamic: Vec<&AdapterExclusion> = discovery
             .exclusions
             .iter()
@@ -4843,7 +5416,7 @@ class LateView(HomeAssistantView):
     }
 
     #[test]
-    fn parenthesized_multiline_url_is_static_but_unanchorable() {
+    fn parenthesized_multiline_url_is_static_and_anchors() {
         let source = r#"from homeassistant.components.http import HomeAssistantView
 
 
@@ -4860,17 +5433,9 @@ class ParenView(HomeAssistantView):
         assert_eq!(parsed.classes[0].url.static_path(), Some("/api/paren"));
 
         let discovery = discover(&repo, &[]);
-        assert!(discovery.routes.is_empty(), "{:?}", discovery.routes);
-        // A static path that the anchor cannot see is an anchor failure, not
-        // a dynamic-url exclusion.
-        let exclusion = find_exclusion(&discovery, Method::Get, "/api/paren");
-        assert_eq!(exclusion.reason, REASON_OPERATION_ANCHOR);
-        assert!(
-            discovery
-                .exclusions
-                .iter()
-                .all(|e| e.reason != REASON_DYNAMIC_URL)
-        );
+        assert_eq!(discovery.routes.len(), 1, "{:?}", discovery.exclusions);
+        find_route(&discovery, Method::Get, "/api/paren");
+        assert_all_citations(&repo, &discovery);
     }
 
     #[test]
@@ -5880,5 +6445,217 @@ class TestView(HomeAssistantView):
                 .iter()
                 .all(|exclusion| exclusion.reason != "test_code")
         );
+    }
+    #[test]
+    fn handler_seeds_follow_list_optional_wrappers_and_filter_framework_types() {
+        let source = r#"from typing import Optional, TypedDict
+
+from aiohttp import web
+from homeassistant.components.http import HomeAssistantView
+
+
+class CalendarEvent(TypedDict):
+    summary: str
+
+
+class ListView(HomeAssistantView):
+    url = "/api/list"
+
+    async def get(self, request: web.Request) -> list[CalendarEvent]:
+        return self.json([])
+
+
+class OptionalView(HomeAssistantView):
+    url = "/api/optional"
+
+    async def get(self, request: web.Request) -> Optional[list[CalendarEvent]]:
+        return self.json([])
+
+
+class ListOptionalView(HomeAssistantView):
+    url = "/api/list-optional"
+
+    async def get(self, request: web.Request) -> list[Optional[CalendarEvent]]:
+        return self.json([])
+"#;
+        let (_dir, repo) = write_repo(&[("components/calendar.py", source)]);
+        let discovery = discover(&repo, &[]);
+        for path in ["/api/list", "/api/optional", "/api/list-optional"] {
+            let route = find_route(&discovery, Method::Get, path);
+            assert_eq!(
+                route.schema_seeds,
+                ["CalendarEvent".to_owned()],
+                "{path}: payload type only, not wrapper/framework types"
+            );
+            assert!(!route.schema_seed_unknown);
+        }
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn handler_body_call_return_annotations_seed_payload_schema() {
+        let source = r#"from typing import TypedDict
+
+from aiohttp import web
+from homeassistant.components.http import HomeAssistantView
+
+
+class CalendarEvent(TypedDict):
+    summary: str
+
+
+class CalendarEntity:
+    async def async_get_events(self, hass, start, end) -> list[CalendarEvent]:
+        return []
+
+
+class CalendarEventView(HomeAssistantView):
+    url = "/api/calendars/{entity_id}"
+
+    async def get(self, request: web.Request, entity_id: str) -> web.Response:
+        events = await entity.async_get_events(None, None, None)
+        return self.json(events)
+"#;
+        let (_dir, repo) = write_repo(&[("components/calendar.py", source)]);
+        let discovery = discover(&repo, &[]);
+        let route = find_route(&discovery, Method::Get, "/api/calendars/{entity_id}");
+        assert_eq!(route.schema_seeds, ["CalendarEvent".to_owned()]);
+        assert!(!route.schema_seed_unknown);
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn probatio_schema_helpers_are_discovered_like_vol_schema() {
+        let source = r#"import probatio
+
+
+BASE = probatio.Schema({
+    probatio.Required("entity_id"): str,
+    probatio.Optional("count"): probatio.Coerce(int),
+    probatio.Optional("items"): [str],
+})
+
+WRAPPED = probatio.Schema(
+    probatio.All(
+        {
+            probatio.Required("start"): str,
+            probatio.Optional("end"): str,
+        },
+        lambda value: value,
+    ),
+    extra=probatio.ALLOW_EXTRA,
+)
+
+ALIAS = probatio.Schema(BASE)
+
+
+def make_schema():
+    return probatio.Schema({
+        probatio.Required("value"): probatio.Coerce(float),
+        probatio.Optional("label"): str,
+    })
+"#;
+        let (_dir, repo) = write_repo(&[("components/schema.py", source)]);
+        let discovery = discover(&repo, &[]);
+        assert_eq!(
+            schema_names(&discovery),
+            ["ALIAS", "BASE", "WRAPPED", "make_schema"]
+        );
+        let base = find_schema(&discovery, "BASE");
+        let entity_id = &base.property_metadata["entity_id"];
+        assert_eq!(entity_id.schema_type, SchemaType::String);
+        assert!(entity_id.required);
+        let count = &base.property_metadata["count"];
+        assert_eq!(count.schema_type, SchemaType::Integer);
+        assert!(!count.required);
+        let items = &base.property_metadata["items"];
+        assert_eq!(items.schema_type, SchemaType::Array);
+        assert_eq!(items.item_type, Some(SchemaType::String));
+        let wrapped = find_schema(&discovery, "WRAPPED");
+        assert!(wrapped.property_metadata["start"].required);
+        assert!(!wrapped.property_metadata["end"].required);
+        let helper = find_schema(&discovery, "make_schema");
+        assert_eq!(
+            helper.property_metadata["value"].schema_type,
+            SchemaType::Number
+        );
+        assert_schema_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn multi_method_view_emits_every_method_beyond_span_cap() {
+        let mut source = String::from(
+            "from homeassistant.components.http import HomeAssistantView\n\n\nclass StatesView(HomeAssistantView):\n    url = \"/api/states/{entity_id}\"\n\n    def get(self, request, entity_id):\n        return None\n\n",
+        );
+        for n in 0..20 {
+            source.push_str(&format!("    # filler {n}\n"));
+        }
+        source.push_str("    async def post(self, request, entity_id):\n        return None\n\n");
+        for n in 0..20 {
+            source.push_str(&format!("    # filler {n}\n"));
+        }
+        source.push_str("    def delete(self, request, entity_id):\n        return None\n");
+        let (_dir, repo) = write_repo(&[("components/states.py", &source)]);
+        let discovery = discover(&repo, &[]);
+        let methods: Vec<Method> = discovery
+            .routes
+            .iter()
+            .filter(|route| route.path == "/api/states/{entity_id}")
+            .map(|route| route.method)
+            .collect();
+        assert_eq!(methods, [Method::Get, Method::Post, Method::Delete]);
+        assert!(
+            discovery
+                .exclusions
+                .iter()
+                .all(|exclusion| exclusion.path != "/api/states/{entity_id}")
+        );
+        assert_all_citations(&repo, &discovery);
+    }
+
+    #[test]
+    fn constant_url_views_fold_to_concrete_routes() {
+        let source = r#"from homeassistant.components.http import HomeAssistantView
+from homeassistant.const import URL_API_COMPONENTS
+
+URL_API = "/api/"
+URL_API_STATES = URL_API + "states"
+URL_API_TEMPLATE = f"{URL_API}template"
+
+
+class StatesView(HomeAssistantView):
+    url = URL_API_STATES
+
+    async def get(self, request):
+        return None
+
+
+class ComponentsView(HomeAssistantView):
+    url = URL_API_COMPONENTS
+
+    async def get(self, request):
+        return None
+
+
+class TemplateView(HomeAssistantView):
+    url = URL_API_TEMPLATE
+
+    async def post(self, request):
+        return None
+"#;
+        let (_dir, repo) = write_repo(&[("components/api.py", source)]);
+        let discovery = discover(&repo, &[]);
+        find_route(&discovery, Method::Get, "/api/states");
+        find_route(&discovery, Method::Get, "/api/components");
+        find_route(&discovery, Method::Post, "/api/template");
+        assert!(
+            discovery
+                .exclusions
+                .iter()
+                .all(|exclusion| exclusion.reason != REASON_DYNAMIC_URL),
+            "constant URLs must not collapse into dynamic_url: {:?}",
+            discovery.exclusions
+        );
+        assert_all_citations(&repo, &discovery);
     }
 }
