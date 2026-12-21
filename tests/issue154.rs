@@ -19,11 +19,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use nasca::adapters::{AdapterDiscovery, FastApiAdapter, FrameworkAdapter, GoAdapter};
-use nasca::app::{App, DiscoverOptions, SchemaSelection};
-use nasca::core::fragment::{
-    Citation, DraftFragment, PropertyDraft, SchemaFragment, SchemaType, SourceKind,
+use nasca::adapters::{
+    AdapterDiscovery, AdapterProperty, FastApiAdapter, FrameworkAdapter, GoAdapter,
 };
+use nasca::app::{App, DiscoverOptions, SchemaSelection};
+use nasca::core::fragment::{Citation, DraftFragment, PropertyDraft, SchemaFragment, SourceKind};
 use nasca::io::store::TaskKind;
 use serde_json::Value;
 use tempfile::tempdir;
@@ -115,25 +115,36 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-fn property(citation: Citation, required: bool) -> PropertyDraft {
+fn property_from_metadata(meta: &AdapterProperty, citation: Citation) -> PropertyDraft {
     PropertyDraft {
-        schema_type: SchemaType::String,
-        required,
-        nullable: false,
-        citation,
+        schema_type: meta.schema_type,
+        required: meta.required,
+        nullable: meta.nullable.unwrap_or(false),
+        citation: citation.clone(),
         description: None,
         properties: Default::default(),
-        items: None,
+        items: meta.item_type.map(|item_type| {
+            Box::new(PropertyDraft {
+                schema_type: item_type,
+                required: false,
+                nullable: false,
+                citation,
+                description: None,
+                properties: Default::default(),
+                items: None,
+            })
+        }),
     }
 }
 
-/// Submit a schema fragment built from the adapter's own spans, assemble, and
-/// assert portable verification reports no stale elements.
+/// Submit a schema fragment built from the adapter's own spans and property
+/// metadata, assemble, and assert portable verification reports no stale
+/// elements.
 fn assert_portable_verify_clean(
     repo: &Path,
     discovery: &AdapterDiscovery,
     schema_name: &str,
-    properties: &[(&str, bool)],
+    properties: &[&str],
 ) {
     let schema = discovery
         .schemas
@@ -158,12 +169,19 @@ fn assert_portable_verify_clean(
         description: None,
         properties: properties
             .iter()
-            .map(|(wire, required)| {
+            .map(|wire| {
                 let span = schema
                     .property_spans
                     .get(*wire)
                     .unwrap_or_else(|| panic!("missing property span for {wire}"));
-                ((*wire).to_owned(), property(span.clone(), *required))
+                let meta = schema
+                    .property_metadata
+                    .get(*wire)
+                    .unwrap_or_else(|| panic!("missing property metadata for {wire}"));
+                (
+                    (*wire).to_owned(),
+                    property_from_metadata(meta, span.clone()),
+                )
             })
             .collect(),
     };
@@ -182,8 +200,8 @@ fn assert_portable_verify_clean(
 
     // Portable verification re-checks the anchor with no workspace: the wire
     // name must anchor on the framework's rename position in the cited span.
-    let portable = repo.parent().expect("parent").join("portable");
-    fs::create_dir_all(&portable).expect("portable dir");
+    let portable = tempfile::tempdir().expect("portable tempdir");
+    let portable = portable.path();
     fs::write(portable.join("openapi.yaml"), &assembled.yaml).expect("spec");
     fs::write(portable.join("evidence.json"), &assembled.evidence_json).expect("evidence");
     for entry in fs::read_dir(repo).expect("read repo") {
@@ -221,6 +239,11 @@ fn assert_portable_verify_clean(
         "{report}"
     );
     assert_eq!(report["orphan_evidence"], serde_json::json!([]), "{report}");
+    assert_eq!(report["valid"], report["checked"], "{report}");
+    assert!(
+        report["checked"].as_u64().unwrap_or(0) >= properties.len() as u64,
+        "{report}"
+    );
 }
 
 #[test]
@@ -241,12 +264,7 @@ fn portable_verify_anchors_go_json_tag_wire_names() {
     );
     assert_eq!(beat.property_metadata["name"].rust_name, "Name");
 
-    assert_portable_verify_clean(
-        &repo,
-        &discovery,
-        "Beat",
-        &[("character_ids", true), ("name", false)],
-    );
+    assert_portable_verify_clean(&repo, &discovery, "Beat", &["character_ids", "name"]);
 }
 
 #[test]
@@ -261,10 +279,5 @@ fn portable_verify_anchors_pydantic_field_alias_wire_names() {
     assert_eq!(order.property_metadata["fullName"].rust_name, "name");
     assert_eq!(order.property_metadata["nickName"].rust_name, "nickname");
 
-    assert_portable_verify_clean(
-        &repo,
-        &discovery,
-        "Order",
-        &[("fullName", true), ("nickName", true)],
-    );
+    assert_portable_verify_clean(&repo, &discovery, "Order", &["fullName", "nickName"]);
 }

@@ -3127,7 +3127,11 @@ fn line_ranges(text: &str) -> Vec<(usize, usize)> {
 /// - dict/JSON key position: `"<name>"` / `'<name>'` followed by `:`; or
 /// - Rust `serde` wire-name attribute context: `#[serde(rename = "<name>")]`,
 ///   `#[serde(tag = "<name>")]`, or `#[serde(content = "<name>")]`
-///   (preserved by rule 4's comment stripping).
+///   (preserved by rule 4's comment stripping); or
+/// - Go struct-tag position: `json:"<name>"` / `json:"<name>,omitempty"`
+///   inside a raw-string tag; or
+/// - Pydantic field alias position: `alias="<name>"` as a keyword argument of
+///   a `Field`/`Query`/`Path`/`Header`/`Cookie`/`Body`/`Form`/`File` call.
 #[must_use]
 pub fn identifier_anchor_matches(text: &str, name: &str) -> bool {
     identifier_anchor_matches_in(text, name, AnchorLanguage::Rust)
@@ -3166,7 +3170,7 @@ fn contains_go_parameter_lookup(text: &str, name: &str, spans: &[StringSpan]) ->
             && &text[span.content_start..span.content_end] == name
             && {
                 let before = &text[..span.content_start.saturating_sub(1)];
-                let callee = enclosing_callee(before).unwrap_or("");
+                let callee = enclosing_callee(before, spans).unwrap_or("");
                 match callee {
                     "URLParam" | "PathValue" | "FormValue" | "PostFormValue" => true,
                     "Get" => {
@@ -3182,12 +3186,21 @@ fn contains_go_parameter_lookup(text: &str, name: &str, spans: &[StringSpan]) ->
 
 /// Identifier of the call/index whose opening delimiter encloses the end of
 /// `text`: `URLParam(r, ` -> `URLParam`, `r.PathValue(` -> `PathValue`.
-fn enclosing_callee(text: &str) -> Option<&str> {
+/// String literals are skipped so delimiters inside them (`"a ( b"`) are not
+/// mistaken for the enclosing call's delimiters.
+fn enclosing_callee<'a>(text: &'a str, spans: &[StringSpan]) -> Option<&'a str> {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let mut i = bytes.len();
     while i > 0 {
         i -= 1;
+        if let Some(span) = spans
+            .iter()
+            .find(|span| i >= span.content_start.saturating_sub(1) && i <= span.content_end)
+        {
+            i = span.content_start.saturating_sub(1);
+            continue;
+        }
         match bytes[i] {
             b')' | b']' | b'}' => depth += 1,
             b'(' | b'[' | b'{' => {
@@ -5798,12 +5811,12 @@ fn contains_python_alias_wire_name(text: &str, name: &str, spans: &[StringSpan])
         while i > 0 && is_ident_byte(bytes[i - 1]) {
             i -= 1;
         }
-        if &text[i..end] != "alias" {
+        if &text[i..end] != "alias" || !left_ident_boundary_in(text, i, AnchorLanguage::Python) {
             return false;
         }
         // ... and the enclosing call must be a Pydantic field call.
         let before = &text[..span.content_start.saturating_sub(1)];
-        enclosing_callee(before).is_some_and(|callee| {
+        enclosing_callee(before, spans).is_some_and(|callee| {
             matches!(
                 callee.rsplit('.').next().unwrap_or(callee),
                 "Field" | "Query" | "Path" | "Header" | "Cookie" | "Body" | "Form" | "File"
@@ -9193,6 +9206,46 @@ pub struct RunSummary {
             py,
             "fullName",
             AnchorLanguage::Go
+        ));
+        // Negative cases: alias= on a longer identifier, nested call values,
+        // f-strings, triple-quoted strings, and alias= inside another string.
+        assert!(!identifier_anchor_matches_in(
+            "Field(my_alias=\"x\")",
+            "x",
+            AnchorLanguage::Python
+        ));
+        assert!(!identifier_anchor_matches_in(
+            "Field(alias=make(\"x\"))",
+            "x",
+            AnchorLanguage::Python
+        ));
+        assert!(!identifier_anchor_matches_in(
+            "Field(alias=f\"x\")",
+            "x",
+            AnchorLanguage::Python
+        ));
+        assert!(!identifier_anchor_matches_in(
+            "Field(alias=\"\"\"x\"\"\")",
+            "x",
+            AnchorLanguage::Python
+        ));
+        assert!(!identifier_anchor_matches_in(
+            "s = \"Field(alias=\\\"x\\\")\"",
+            "x",
+            AnchorLanguage::Python
+        ));
+        // A preceding argument string with an unbalanced delimiter must not
+        // hide the enclosing Field call.
+        assert!(identifier_anchor_matches_in(
+            "Field(description=\"a ( b\", alias=\"parenBeforeWire\")",
+            "parenBeforeWire",
+            AnchorLanguage::Python
+        ));
+        // A Unicode identifier prefix is not the `alias` keyword.
+        assert!(!identifier_anchor_matches_in(
+            "Field(éalias=\"x\")",
+            "x",
+            AnchorLanguage::Python
         ));
     }
 
