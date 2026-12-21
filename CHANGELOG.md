@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-21
+
+### Fixed
+
+- Portable verification of wire-renamed static properties (issue #154): the
+  identifier anchor now accepts the wire name in Go `json:"<name>"` struct-tag
+  position and in Pydantic `Field`/`Query`/`Path`/`Header`/`Cookie`/`Body`/
+  `Form`/`File` `alias="<name>"` keyword arguments (including implicit
+  adjacent-literal concatenation, raw prefixes, and triple-quoted literals),
+  mirroring the serde rename rule. Go tags only count in struct-field
+  position, and the `rename_all` case-spelling retry now splits
+  camelCase/PascalCase words, so `verify --spec --evidence` no longer flags
+  correct specs as `anchorMismatch` (140/3146 on the sagabreaker ingest).
+- Route coverage accounting (issue #161): `route_coverage` counts exclusion
+  rows once per canonical `(Method, path)` route and surfaces collapsed rows
+  as a new `unaccounted` bucket, so `total + unaccounted` equals the stored
+  route-operation rows; `test_code` exclusion rows never inflate coverage,
+  `excluded_reasons` sums to `excluded`, and the completeness layer skips
+  duplicate canonical exclusion rows. The human report line, demo narration,
+  HTML explorer, and report JSON reference show `unaccounted`.
+
 ## [0.5.0] - 2026-12-21
 
 ### Fixed
@@ -442,7 +463,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CLI and MCP reference, evidence and citations, adapters, probing, benchmarks,
   and the Lean proofs.
 
-[Unreleased]: https://github.com/noemaforge/nasca/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/noemaforge/nasca/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/noemaforge/nasca/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/noemaforge/nasca/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/noemaforge/nasca/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/noemaforge/nasca/compare/v0.2.0...v0.3.0

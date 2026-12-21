@@ -1,0 +1,69 @@
+---
+title: "Nasca 0.5.1"
+description: "A patch release: portable verification accepts wire-renamed static properties (Go json tags, Pydantic field aliases, camel-case rename_all), and route coverage counts exclusions per canonical route with an explicit unaccounted bucket."
+sidebar:
+  label: "0.5.1"
+  order: 0
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Nasca 0.5.1 is a patch release fixing two verification and reporting defects
+found by full-source ingests. Portable verification no longer flags
+wire-renamed static properties as stale, and `nasca report` route coverage now
+accounts for every stored route-operation row. As before, the binary makes no
+model calls: a coding agent drafts typed `DraftFragment` JSON over the CLI or
+MCP, and the deterministic Rust core verifies, drops, and emits.
+
+For the full list, see the [0.5.1 changelog entry](https://github.com/noemaforge/nasca/blob/main/CHANGELOG.md#051---2026-12-21).
+
+Install the current version from crates.io with `cargo install nasca --locked`;
+see [Installation](../installation.mdx) for source builds and prebuilt binary
+status.
+
+## Portable verification of wire-renamed properties
+
+<Badge text="Fixed" variant="danger" />
+
+`nasca verify --spec openapi.yaml --evidence evidence.json` re-checks every
+citation anchor without a workspace. A static schema property whose wire name
+differs from its source identifier (a Go `json:"character_ids"` struct tag on
+`CharacterIDs`, or a Pydantic `Field(alias="fullName")` on `name`) used to
+fail with `anchorMismatch` even though the wire name is literally present in
+the cited span — 140 of 3,146 elements on the sagabreaker ingest.
+
+The identifier anchor now accepts the wire name in each framework's rename
+position:
+
+- **Go:** `json:"<name>"` / `json:"<name>,omitempty"` inside a raw-string
+  struct tag, in struct-field position only (an assignment, call argument, or
+  statement operand never anchors).
+- **Pydantic:** `alias="<name>"` as a keyword argument of a `Field`, `Query`,
+  `Path`, `Header`, `Cookie`, `Body`, `Form`, or `File` call, including
+  implicit adjacent-literal concatenation, raw prefixes, and triple-quoted
+  literals (f-strings still never anchor).
+- **`rename_all`:** the portable case-spelling retry now splits
+  camelCase/PascalCase words, so a wire name like `runId` also retries the
+  declared `run_id` spelling.
+
+## Route coverage accounting
+
+<Badge text="Fixed" variant="danger" />
+
+`nasca report` route coverage understated the route surface when exclusions
+collapsed into few task rows. `route_coverage` now counts exclusion rows once
+per canonical `(Method, path)` route and surfaces rows already accounted by a
+route task or an earlier exclusion row as a new `unaccounted` field, so
+`total + unaccounted` equals the stored route-operation rows. `test_code`
+exclusion rows never inflate coverage, `excluded_reasons` sums to `excluded`,
+and the completeness layer skips duplicate canonical exclusion rows. The human
+report line, demo narration, HTML explorer, and report JSON reference show
+`unaccounted`.
+
+## Known limits
+
+- Operations an adapter collapses before recording any row (multiple dynamic
+  views behind one exclusion entry, or views it never recognized) remain
+  invisible to the report layer; that is an adapter-side follow-up.
+- The faithful `oneOf`/`discriminator` shape for tagged serde enums is still
+  not expressible in the flat schema contract (documented in 0.5.0).
