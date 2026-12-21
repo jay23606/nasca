@@ -1384,6 +1384,18 @@ header.header {
   }
 }
 
+/* The hero and the first-screen answer read as one block: no divider, no
+   section spacing, just the title, the buttons, the three boxes and one line. */
+.hero {
+  border-bottom: 0;
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+
+.hero + .nasca-scroll-cue {
+  padding-top: 0;
+}
+
 /* The three-line answer, before the demo and the reference dump. */
 .nasca-glance {
   display: grid;
@@ -1391,7 +1403,7 @@ header.header {
   grid-auto-rows: 1fr;
   align-items: stretch;
   gap: 1rem;
-  margin: 0 0 2rem;
+  margin: 0 0 1.5rem;
 }
 
 .nasca-glance-item {
@@ -1399,6 +1411,9 @@ header.header {
   flex-direction: column;
   justify-content: flex-start;
   box-sizing: border-box;
+  /* Starlight's markdown `* + *` spacing would give every box but the first a
+     top margin, shrinking it inside the stretched grid row. */
+  margin: 0;
   min-height: 7.5rem;
   border: 1px solid var(--nasca-border);
   border-radius: 0.5rem;
