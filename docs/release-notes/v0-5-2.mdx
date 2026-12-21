@@ -1,0 +1,48 @@
+---
+title: "Nasca 0.5.2"
+description: "A patch release: Rust parameters that a handler parses from the query string by hand now pass the citation gate."
+sidebar:
+  label: "0.5.2"
+  order: 0
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Nasca 0.5.2 is a patch release with one fix to the citation gate for Rust
+services.
+
+For the full list, see the [0.5.2 changelog entry](https://github.com/noemaforge/nasca/blob/main/CHANGELOG.md#052---2026-12-21).
+
+Install it with `brew install noemaforge/tap/nasca`, or upgrade with
+`brew upgrade nasca`. See [Installation](../installation.mdx) for the other
+options.
+
+## Query parameters parsed by hand
+
+<Badge text="Fixed" variant="danger" />
+
+Some axum handlers take `RawQuery` and split the query string themselves:
+
+```rust
+let limit = q
+    .split('&')
+    .find_map(|kv| kv.strip_prefix("max="))
+```
+
+The parameter here is `max`, but that name appears only inside a string. The
+gate dropped it with `anchorMismatch`, so the parameter went missing from the
+spec. It passed only when a local variable happened to share the name.
+
+The gate now accepts `.strip_prefix("<name>=")` as evidence for a parameter.
+The literal must be exactly `<name>=` and the only argument. The rule applies
+to parameters in Rust files, never to schema fields or headers, and other
+strings that mention the name still count for nothing. `nasca verify --spec
+--evidence` follows the same rule.
+
+## Known limits
+
+- An identifier in the cited code is still accepted as evidence for a parameter
+  of the same name. In the example above, a draft that calls the parameter
+  `limit` also passes, because the variable is called `limit`.
+- Use the same version to check a spec as to write it: 0.5.1 reports these
+  parameters as `anchorMismatch`.

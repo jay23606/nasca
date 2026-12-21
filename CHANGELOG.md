@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-21
+
+### Fixed
+
+- Rust parameters parsed by hand from the query string: the citation gate and
+  portable verification now accept `.strip_prefix("<name>=")` as evidence for
+  a parameter. Before, such a parameter was dropped with `anchorMismatch`
+  unless a local variable happened to share its name, so renaming `limit=` to
+  `max=` in an axum `RawQuery` handler left the parameter out of the refreshed
+  spec. The rule needs the exact `<name>=` literal as the only argument, and
+  never applies to schema fields or headers.
+
+### Removed
+
+- The internal implementation plan and task index (`docs/implementation.md`,
+  `docs/tasks.md`), which had gone stale, and the references to them.
+
 ## [0.5.1] - 2026-12-21
 
 ### Fixed

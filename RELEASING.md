@@ -9,7 +9,7 @@ Two paths exist today:
   there is no GitHub release for it.
 - **v0.2.0 and later** are built and published by the cargo-dist release
   workflow on tag push (v0.2.0 is the first successful cargo-dist release).
-  v0.5.1 was the last crate published by hand; from the next release the
+  v0.5.1 was the last crate published by hand; from v0.5.2 the
   workflow also publishes to crates.io.
 
 ## Automated releases (v0.2.0 and later)
