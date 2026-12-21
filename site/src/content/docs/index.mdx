@@ -20,6 +20,25 @@ import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 import InstallSwitcher from '../../components/InstallSwitcher.astro';
 import SourceToContractDemo from '../../components/SourceToContractDemo.astro';
 
+<a class="nasca-scroll-cue" href="#at-a-glance" aria-label="Scroll to the overview">
+  <span aria-hidden="true">↓</span>
+</a>
+
+<div class="nasca-glance" id="at-a-glance">
+  <div class="nasca-glance-item">
+    <strong>Agent drafts</strong>
+    <span>Your model writes typed schema and route fragments from the source spans.</span>
+  </div>
+  <div class="nasca-glance-item">
+    <strong>Nasca verifies</strong>
+    <span>A deterministic Rust core checks every claim against the repository.</span>
+  </div>
+  <div class="nasca-glance-item">
+    <strong>Nothing is guessed</strong>
+    <span>Every element carries a <code>file:line</code> citation and an evidence grade.</span>
+  </div>
+</div>
+
 Give your coding agent a repository. Nasca turns its understanding into an
 OpenAPI 3.1 contract, verifies source citations, and records what has been
 confirmed at runtime. No model calls inside Nasca. No API key required by the

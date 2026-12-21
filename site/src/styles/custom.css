@@ -1339,3 +1339,80 @@ header.header {
     --sl-nav-height: calc(4rem + var(--nasca-topbar-height));
   }
 }
+
+/* Landing: a quiet first screen. The splash hero fills the viewport (minus the
+   nav and the scroll cue), so everything else is found by scrolling. */
+.hero {
+  min-height: calc(100svh - var(--sl-nav-height) - 5rem);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.nasca-scroll-cue {
+  display: flex;
+  justify-content: center;
+  padding: 0.5rem 0 2rem;
+  color: var(--sl-color-gray-3);
+  font-size: 1.4rem;
+  line-height: 1;
+  text-decoration: none;
+  animation: nasca-bob 2.2s ease-in-out infinite;
+}
+
+.nasca-scroll-cue:hover,
+.nasca-scroll-cue:focus-visible {
+  color: var(--sl-color-accent);
+}
+
+@keyframes nasca-bob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(0.35rem);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nasca-scroll-cue {
+    animation: none;
+  }
+}
+
+/* The three-line answer, before the demo and the reference dump. */
+.nasca-glance {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 0 0 2rem;
+}
+
+.nasca-glance-item {
+  border: 1px solid var(--nasca-border);
+  border-radius: 0.5rem;
+  background: var(--nasca-surface);
+  padding: 1rem 1.15rem;
+}
+
+.nasca-glance-item strong {
+  display: block;
+  color: var(--sl-color-white);
+  font-size: var(--sl-text-lg);
+  line-height: 1.3;
+}
+
+.nasca-glance-item span {
+  display: block;
+  margin-top: 0.3rem;
+  color: var(--sl-color-gray-2);
+  font-size: var(--sl-text-sm);
+  line-height: 1.5;
+}
+
+@media (max-width: 49.99rem) {
+  .nasca-glance {
+    grid-template-columns: 1fr;
+  }
+}
