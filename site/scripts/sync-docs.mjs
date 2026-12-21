@@ -20,6 +20,7 @@ const pages = [
   'quickstart.mdx',
   'walkthrough.mdx',
   'nasca-and-vimanam.mdx',
+  'nexus-fireworks-ai.mdx',
   'contract-generation-approaches.mdx',
   'setup-guides.mdx',
   'evidence-and-citations.mdx',

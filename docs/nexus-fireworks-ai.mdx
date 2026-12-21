@@ -1,0 +1,103 @@
+---
+title: "Nexus / Fireworks AI"
+description: "Run Nasca's claim-draft-submit loop on Fireworks Nexus: why fast inference fits a deterministic verifier, the MCP setup, and the rhythms that keep an agent productive."
+---
+
+import { Badge, Aside, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+
+[Fireworks Nexus](https://nexus.fireworks.ai) is Fireworks AI's agent
+platform, and it is where Nasca was first built (in Nexus Auto). Nasca and
+Nexus fit together because the division of labour is clean: **Nexus runs the
+model, Nasca runs the verification.** Nasca has no model client and makes no
+model calls; the agent reads source spans and drafts typed fragments, and the
+deterministic Rust core checks every claim before anything is emitted.
+
+That split changes what "fast" buys you. Nasca's work per turn is tiny and
+local; the agent's turns are short and numerous. The loop is latency-bound,
+not compute-bound, so inference speed is what you feel.
+
+## Why Nasca works well with fast inference
+
+- **Short turns, many of them.** One claim is a small payload: a handful of
+  `source_spans`, a verified `$ref` index, and a typed fragment to write back.
+  Fast inference keeps `next → draft → submit` tight instead of leaving the
+  agent idling between claims.
+- **Small batches stay small.** `nasca next --batch 1` keeps each turn's
+  context focused on one schema or route. Lower latency means you can afford
+  many focused turns instead of one giant prompt.
+- **The verifier never waits on the model.** Citation checks, the anchor
+  gate, and assembly are local Rust. When a draft is dropped, the agent gets
+  the exact `DropReason` immediately and can fix and resubmit under the same
+  claim in the next turn.
+- **Nothing serializes behind a slow local model.** There is no model inside
+  the binary to compete with your inference provider; the only network
+  dependency in the loop is your agent.
+
+## Configure Nexus
+
+Serve Nasca over stdio MCP. The generic server shape maps into
+`nexus claude`, `nexus codex`, and `nexus opencode`:
+
+```json
+{
+  "mcpServers": {
+    "nasca": {
+      "command": "nasca",
+      "args": ["mcp", "--repo", "."]
+    }
+  }
+}
+```
+
+<Aside type="tip">
+Per-client config files, verification commands, and troubleshooting live in
+the [agent setup guides](/nasca/setup-guides/). The thin skill wrapper is
+`skills/nasca/SKILL.md` in the repository.
+</Aside>
+
+## A productive rhythm
+
+<Steps>
+1. **Scope the repo.** `nasca init`, then `nasca discover` (use `--include`
+   globs on large repositories; test code is excluded by default).
+2. **Claim one thing.** `nasca next --kind schema --batch 1` returns a
+   `claim_id`, the source spans, and the schema index.
+3. **Draft and submit.** The agent writes a typed `DraftFragment` and calls
+   `nasca_submit`. Every element is kept or dropped with a reason.
+4. **Fix drops in place.** A dropped element leaves the task claimed: correct
+   the citation and resubmit with the same `claim_id`.
+5. **Assemble and report.** `nasca assemble` writes `openapi.yaml` and
+   `evidence.json`; `nasca report` shows coverage, drops, and hygiene.
+6. **Probe and check.** `nasca probe` upgrades confirmed elements to
+   `observed:N`; `nasca check` runs Vimanam surface hygiene and requeues
+   findings back to the agent.
+</Steps>
+
+## Getting the best out of it
+
+- Keep `--batch` small; a fast model does better with narrow, well-cited
+  claims than with a huge context of unrelated operations.
+- Feed the agent `nasca explain` and the drop records when something is
+  rejected; the reasons are exact (`anchorMismatch`, `snippetMismatch`, ...).
+- Use `nasca doctor` to check workspace, adapters, MCP config, and Vimanam
+  before blaming the model.
+- `nasca demo` runs the whole pipeline offline in under five seconds if you
+  want to watch the loop before wiring an agent.
+
+<CardGrid>
+  <LinkCard
+    title="Agent setup guides"
+    description="Exact MCP configuration for Claude Code, Codex, Cursor, OpenCode, and Nexus."
+    href="/nasca/setup-guides/"
+  />
+  <LinkCard
+    title="CLI and MCP reference"
+    description="Every MCP tool, the nasca_spec_repo prompt, flags, payload shapes, and exit codes."
+    href="/nasca/cli-and-mcp/"
+  />
+  <LinkCard
+    title="Quickstart"
+    description="Take a small axum fixture from init to assemble and report."
+    href="/nasca/quickstart/"
+  />
+</CardGrid>
