@@ -11,6 +11,12 @@
   --sl-line-height: 1.7;
   --sl-line-height-headings: 1.18;
 
+  /* Slim section strip above the Starlight header (src/components/Header.astro).
+     The nav height grows by the same amount so the fixed header, sidebar inset
+     and content offset stay in step. */
+  --nasca-topbar-height: 2rem;
+  --sl-nav-height: calc(3.5rem + var(--nasca-topbar-height));
+
   --sl-color-accent-low: #0a2c22;
   --sl-color-accent: #10b981;
   --sl-color-accent-high: #6ee7b7;
@@ -1323,5 +1329,13 @@ header.header {
 
   .s2c-code {
     font-size: 0.66rem;
+  }
+}
+
+/* The Starlight header is taller on wide viewports; keep the topbar strip
+   accounted for at that breakpoint too. */
+@media (min-width: 50rem) {
+  :root {
+    --sl-nav-height: calc(4rem + var(--nasca-topbar-height));
   }
 }

@@ -94,6 +94,7 @@ export default defineConfig({
       customCss: ['./src/styles/custom.css'],
       components: {
         EditLink: './src/components/EditLink.astro',
+        Header: './src/components/Header.astro',
       },
       social: [
         {

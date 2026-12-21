@@ -1,0 +1,99 @@
+---
+// Site-wide top bar above the Starlight header: jump between the major Nasca
+// sections or back to the Vimanam site. `--sl-nav-height` is extended by
+// `--nasca-topbar-height` in custom.css so the fixed header, sidebar inset and
+// content offset all account for this strip.
+import Default from '@astrojs/starlight/components/Header.astro';
+
+const sections = [
+  { label: 'Docs', href: '/nasca/' },
+  { label: 'Quickstart', href: '/nasca/quickstart/' },
+  { label: 'Adapters', href: '/nasca/adapters/' },
+  { label: 'CLI & MCP', href: '/nasca/cli-and-mcp/' },
+  { label: 'Benchmarks', href: '/nasca/benchmarks/' },
+  { label: 'Releases', href: 'https://github.com/noemaforge/nasca/releases' },
+];
+---
+
+<div class="nasca-header-stack">
+  <nav class="nasca-topbar not-content" aria-label="Nasca sections">
+    <a class="nasca-topbar-back" href="https://vimanam.dev/">
+      <span aria-hidden="true">←</span> Vimanam
+    </a>
+    <div class="nasca-topbar-links">
+      {sections.map((section) => (
+        <a href={section.href}>{section.label}</a>
+      ))}
+      <a
+        class="nasca-topbar-github"
+        href="https://github.com/noemaforge/nasca"
+        rel="me">GitHub</a>
+    </div>
+  </nav>
+  <Default />
+</div>
+
+<style>
+  .nasca-header-stack {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .nasca-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sl-nav-gap);
+    height: var(--nasca-topbar-height);
+    flex: none;
+    padding-inline: var(--sl-nav-pad-x);
+    font-size: var(--sl-text-xs);
+    border-bottom: 1px solid var(--sl-color-hairline-shade);
+    overflow: hidden;
+  }
+
+  .nasca-topbar-links {
+    display: flex;
+    align-items: center;
+    gap: 1.1rem;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .nasca-topbar a {
+    color: var(--sl-color-gray-2);
+    text-decoration: none;
+    white-space: nowrap;
+    line-height: 1;
+  }
+
+  .nasca-topbar a:hover,
+  .nasca-topbar a:focus-visible {
+    color: var(--sl-color-white);
+  }
+
+  .nasca-topbar-back {
+    font-weight: 600;
+    flex: none;
+  }
+
+  /* Keep the strip from crowding the header on narrow screens: the primary
+     links stay, the rest scroll horizontally. */
+  @media (max-width: 49.99rem) {
+    .nasca-topbar-links {
+      gap: 0.85rem;
+    }
+
+    .nasca-topbar-links a:nth-child(n + 5) {
+      display: none;
+    }
+  }
+
+  .nasca-header-stack :global(.header) {
+    flex: 1;
+    min-height: 0;
+  }
+</style>
