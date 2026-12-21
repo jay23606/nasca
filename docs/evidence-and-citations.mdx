@@ -379,7 +379,7 @@ characters and `_`. Non-ASCII non-whitespace characters (combining marks,
 zero-width joiners, and similar) are treated as identifier characters
 fail-closed, so a disguised boundary cannot expose an identifier.
 
-Matching is applied in three places:
+Matching is applied in these places:
 
 1. **Code outside string literals:** `<ident>` bounded on both sides by
    non-identifier characters, for example a Rust struct field, JSON macro key,
@@ -399,6 +399,10 @@ Matching is applied in three places:
    `r.URL.Query().Get("<name>")`, `r.Header.Get("<name>")`, or
    `r.FormValue("<name>")`. Arbitrary strings that merely mention the name
    still never anchor.
+5. **Rust hand-parsed query keys (parameters only):** in `.rs` files, a string
+   literal whose entire content is `<name>=` and is the only argument of a
+   `.strip_prefix("<name>=")` call. This covers handlers that split axum's
+   `RawQuery` themselves. It never anchors a schema field or header.
 
 For schema elements, the identifier is derived from the canonical pointer:
 the schema name for the declaration, each property name, and for array item

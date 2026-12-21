@@ -456,8 +456,11 @@ pub fn run(options: &StandaloneOptions) -> Result<StandaloneReport, StandaloneEr
                         }
                         _ => {
                             let predicate = |text: &str, language: AnchorLanguage| match &target {
-                                Some(AnchorTarget::Identifier(name)) => {
-                                    identifier_anchor_with_case_spellings(text, name, language)
+                                Some(target @ AnchorTarget::Identifier(name)) => {
+                                    rules.matches_in(gate_kind, target, text, language)
+                                        || identifier_anchor_with_case_spellings(
+                                            text, name, language,
+                                        )
                                 }
                                 Some(target) => rules.matches_in(gate_kind, target, text, language),
                                 None => true,

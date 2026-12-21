@@ -207,11 +207,13 @@ impl<'a> AnchorRules<'a> {
             (ElementKind::Operation, AnchorTarget::Operation { method, path }) => {
                 operation_anchor_matches_in(text, method, path, language)
             }
+            (ElementKind::Param, AnchorTarget::Identifier(name)) => {
+                identifier_anchor_matches_in(text, name, language)
+                    || (language == AnchorLanguage::Rust
+                        && contains_rust_key_value_lookup(text, name))
+            }
             (
-                ElementKind::Param
-                | ElementKind::RequestField
-                | ElementKind::ResponseField
-                | ElementKind::Header,
+                ElementKind::RequestField | ElementKind::ResponseField | ElementKind::Header,
                 AnchorTarget::Identifier(name),
             ) => identifier_anchor_matches_in(text, name, language),
             (ElementKind::StatusCode, AnchorTarget::StatusCode(code)) => {
@@ -3180,6 +3182,39 @@ fn contains_go_parameter_lookup(text: &str, name: &str, spans: &[StringSpan]) ->
                 }
             }
     })
+}
+
+/// Rust hand-parsed `key=value` lookup: `kv.strip_prefix("max=")`.
+///
+/// Handlers that take axum's `RawQuery` split the query string themselves, so
+/// the wire name exists only inside this literal. It anchors a *parameter*
+/// (never a schema field) when the whole literal is `<name>=` and it is the
+/// sole argument of a `.strip_prefix(...)` method call. Any other string that
+/// mentions the name still never anchors.
+fn contains_rust_key_value_lookup(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    find_string_spans(text, AnchorLanguage::Rust)
+        .iter()
+        .any(|span| {
+            let is_key = span.quote == b'"'
+                && text[span.content_start..span.content_end].strip_suffix('=') == Some(name);
+            if !is_key {
+                return false;
+            }
+            let receiver = text[..span.content_start]
+                .strip_suffix('"')
+                .and_then(|before| before.trim_end().strip_suffix('('))
+                .and_then(|before| before.trim_end().strip_suffix("strip_prefix"))
+                .is_some_and(|before| before.trim_end().ends_with('.'));
+            let sole_argument = text[span.content_end..]
+                .strip_prefix('"')
+                .map(str::trim_start)
+                .map(|after| after.strip_prefix(',').map_or(after, str::trim_start))
+                .is_some_and(|after| after.starts_with(')'));
+            receiver && sole_argument
+        })
 }
 
 /// Identifier of the call/index whose opening delimiter encloses the end of
@@ -10213,6 +10248,79 @@ async fn get() {}
             Some(DropReason::AnchorMismatch)
         );
         assert!(verify_status(2, "let y = 200;").is_kept());
+    }
+
+    #[test]
+    fn rust_key_value_lookups_anchor_parameters_only() {
+        let rules = AnchorRules::empty();
+        let matches = |kind: ElementKind, text: &str, name: &str, language: AnchorLanguage| {
+            rules.matches_in(kind, &AnchorTarget::identifier(name), text, language)
+        };
+        let param =
+            |text: &str, name: &str| matches(ElementKind::Param, text, name, AnchorLanguage::Rust);
+
+        // The wire name differs from the local variable it is bound to.
+        let handler = "let limit = q\n    .split('&')\n    \
+                       .find_map(|kv| kv.strip_prefix(\"max=\"))\n    .unwrap_or(1);";
+        assert!(param(handler, "max"));
+        assert!(param("kv.strip_prefix(\"page-size=\")", "page-size"));
+        assert!(param("kv\n  .strip_prefix(\n    \"max=\",\n  )", "max"));
+
+        // Only the exact `<name>=` key of a `.strip_prefix` method call counts.
+        for text in [
+            "kv.strip_prefix(\"max\")",
+            "kv.strip_prefix(\"max==\")",
+            "kv.strip_prefix(\"climax=\")",
+            "kv.strip_prefix(\"max=1\")",
+            "kv.strip_suffix(\"max=\")",
+            "kv.my_strip_prefix(\"max=\")",
+            "strip_prefix(\"max=\")",
+            "kv.strip_prefix(\"max=\", 1)",
+            "error!(\"max=\")",
+            "error!(\"kv.strip_prefix(max=)\")",
+            "let s = r#\"kv.strip_prefix(\"max=\")\"#;",
+        ] {
+            assert!(!param(text, "max"), "{text} must not anchor");
+        }
+
+        // Never a schema field or header, and never in another language.
+        let lookup = "kv.strip_prefix(\"max=\")";
+        for kind in [
+            ElementKind::RequestField,
+            ElementKind::ResponseField,
+            ElementKind::Header,
+        ] {
+            assert!(!matches(kind, lookup, "max", AnchorLanguage::Rust));
+        }
+        for language in [
+            AnchorLanguage::Python,
+            AnchorLanguage::Go,
+            AnchorLanguage::JavaScript,
+        ] {
+            assert!(!matches(ElementKind::Param, lookup, "max", language));
+        }
+    }
+
+    #[test]
+    fn rust_key_value_lookup_in_a_comment_does_not_anchor() {
+        let source = "// kv.strip_prefix(\"max=\")\nlet v = kv.strip_prefix(\"max=\");\n";
+        let (_dir, reader) = repo_with_file("server.rs", source);
+        let kept = |line: u32, snippet: &str| {
+            reader
+                .verify_element_citation(
+                    &request(
+                        "route",
+                        ElementKind::Param,
+                        "/parameters/0",
+                        cite("server.rs", line, line, snippet),
+                        AnchorTarget::identifier("max"),
+                    ),
+                    &AnchorRules::empty(),
+                )
+                .is_kept()
+        };
+        assert!(!kept(1, "// kv.strip_prefix(\"max=\")"));
+        assert!(kept(2, "let v = kv.strip_prefix(\"max=\");"));
     }
 
     #[test]
