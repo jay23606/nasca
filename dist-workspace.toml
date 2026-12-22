@@ -45,3 +45,6 @@ install-updater = false
 "actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 "actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
 "actions/attest" = "1e69f48acb82d1966a394da916b4c1698aa569d6"
+
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-26"
