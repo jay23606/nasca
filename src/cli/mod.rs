@@ -31,10 +31,18 @@
 //!   `nasca: <message>` to stderr; `--json` mode writes one structured JSON
 //!   object `{"error":{"code":"<kind>","message":"..."}}` to stderr and keeps
 //!   stdout empty.
+//! - `2` — `verify-citations` bad input (malformed claims, unsafe paths,
+//!   missing input file, invalid revision), reported through the same error
+//!   envelope; clap usage errors also exit `2`.
+//! - `3`/`4`/`5` — `nasca changes --profile port` gate failures (structural
+//!   drift, missing evidence, fingerprint skew); the report is printed without
+//!   an error envelope.
 //!
-//! `doctor` is the one command that can exit `1` without an error: when one of
-//! its checks is a hard failure it prints the full report (human or `--json`)
-//! and exits `1`; warnings never change the exit code.
+//! `doctor`, `verify-citations`, and port-profile `changes` are commands that
+//! can exit nonzero without an error envelope: `doctor` prints its full report
+//! when a check is a hard failure, `verify-citations` prints its report when
+//! any citation fails, and `changes --profile port` prints its report on gate
+//! failures (warnings never change `doctor`'s exit code).
 
 use std::ffi::OsString;
 
@@ -48,13 +56,18 @@ pub use commands::{Cli, CliError, Command};
 /// Entry point for the `nasca` binary.
 ///
 /// Parses process arguments with `clap`, dispatches to [`App`](crate::app::App)
-/// handlers, and returns the process exit code:
-/// `0` on success, `2` on clap usage errors, `1` on runtime errors.
+/// handlers, and returns the process exit code: `0` on success, `2` on clap
+/// usage errors or `verify-citations` bad input, `1` on runtime errors or a
+/// failed `verify-citations` report / `doctor` hard failure.
 pub fn run() -> i32 {
     run_from(std::env::args_os())
 }
 
 /// Parse `args` and run the selected subcommand, returning the exit code.
+///
+/// `0` on success; `2` on clap usage errors or `verify-citations` bad input
+/// (reported through the error envelope); `1` on runtime errors, a `doctor`
+/// hard failure, or a `verify-citations` report with failed citations.
 ///
 /// Exposed for tests; `args[0]` is the program name as with clap.
 pub fn run_from<I, T>(args: I) -> i32
@@ -89,7 +102,7 @@ where
         Ok(code) => code,
         Err(err) => {
             report_error(&err, json);
-            1
+            err.exit_code()
         }
     }
 }

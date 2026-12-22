@@ -62,3 +62,28 @@ read_digest = "v1:sha256:0b5b7c6b4edaac8b7609761b9983d6a6e0908173930450b2dc79b38
 rust = [
   "src/core/probe.rs",
 ]
+
+[[model]]
+lean = "formal/NascaProofs/Brief.lean"
+read_against = "73b79766964c"
+read_digest = "v1:sha256:3b75320d8e02726d31cc572c55c376f036b4f93100d9468db231473dd4fef1fe"
+rust = [
+  "src/core/brief.rs",
+]
+
+[[model]]
+lean = "formal/NascaProofs/Fingerprint.lean"
+read_against = "cc0881f2c49f"
+read_digest = "v1:sha256:772df80cd828bd9e0a0e0332250aebd5758d383e16436e3d3f713664bb53956b"
+rust = [
+  "src/core/fingerprint.rs",
+]
+
+[[model]]
+lean = "formal/NascaProofs/PortGate.lean"
+read_against = "cc0881f2c49f"
+read_digest = "v1:sha256:2de950b6e51191ba8ca3bfd0828c75ac1b226acff774521a94d3155959f0d14d"
+rust = [
+  "src/core/port_gate.rs",
+  "src/core/fingerprint.rs",
+]

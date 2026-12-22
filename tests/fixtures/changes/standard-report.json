@@ -1,0 +1,65 @@
+{
+  "from": {
+    "reference": "b54f2a0092bc55393e8881da3c201e051bfcfc40",
+    "commit": "b54f2a0092bc55393e8881da3c201e051bfcfc40"
+  },
+  "to": {
+    "reference": "43be350ef8b7647b0605d8d16062f7e5bd63ccbd",
+    "commit": "43be350ef8b7647b0605d8d16062f7e5bd63ccbd"
+  },
+  "spec_path": "openapi.yaml",
+  "engine": "nasca",
+  "summary": {
+    "breaking": 1,
+    "non_breaking": 0,
+    "review": 0,
+    "operations_added": 0,
+    "operations_removed": 0,
+    "operations_changed": 0
+  },
+  "sides": {
+    "from": {
+      "source": "git",
+      "spec_path": "openapi.yaml",
+      "paths": 1,
+      "operations": 1,
+      "schemas": 1,
+      "evidence_elements": 4,
+      "stale_dropped": 0,
+      "requeued_tasks": 0
+    },
+    "to": {
+      "source": "git",
+      "spec_path": "openapi.yaml",
+      "paths": 1,
+      "operations": 1,
+      "schemas": 1,
+      "evidence_elements": 3,
+      "stale_dropped": 0,
+      "requeued_tasks": 0
+    }
+  },
+  "changes": [
+    {
+      "kind": "schema_property_removed",
+      "severity": "breaking",
+      "pointer": "/components/schemas/User/properties/email",
+      "before": "email: type=string",
+      "evidence_before": {
+        "pointer": "/components/schemas/User/properties/email",
+        "evidence": "observed:12",
+        "citation": {
+          "file": "src/users.rs",
+          "start_line": 18,
+          "end_line": 18
+        }
+      },
+      "affected_operations": [
+        "GET /users"
+      ]
+    }
+  ],
+  "warnings": [
+    "the configured vimanam binary was not found; install vimanam with the `diff` subcommand, pass --vimanam PATH, or set NASCA_VIMANAM_BIN (using Nasca's own diff)"
+  ]
+}

@@ -4555,6 +4555,65 @@ impl App {
         })
     }
 
+    /// Re-verify the workspace and return the effective contract data used by
+    /// port brief generation (issue #140).
+    ///
+    /// This is the read-only counterpart of assembly and probe-plan generation:
+    /// stored fragments are pruned to their currently verified kept pointers,
+    /// then emitted in memory. No OpenAPI files are written and no store rows,
+    /// drops, or requeues are mutated. Stale citations and unexpressible route
+    /// paths fail closed instead of producing an incomplete brief.
+    pub fn verified_contract_for_brief(&self) -> Result<VerifiedContract, AppError> {
+        let repo_root = self
+            .repo_root
+            .clone()
+            .ok_or_else(|| AppError::WorkspaceNotOpen { repo_root: None })?;
+        let store = self.require_store()?;
+        let report = reverify_stored_rows(store, &repo_root)?;
+        if !report.verify.stale.is_empty() {
+            return Err(AppError::StaleCitations {
+                count: report.verify.stale.len(),
+                stale: report.verify.stale.clone(),
+            });
+        }
+        let effective = collect_effective_fragments(&report)?;
+        if let Some(finding) = effective.path_findings.first() {
+            return Err(AppError::InvalidStoredFragment {
+                task_id: finding.task_id.clone(),
+                reason: format!(
+                    "cannot generate port briefs while a route is unexpressible: {}",
+                    finding.detail
+                ),
+            });
+        }
+        let metadata = resolve_assemble_metadata(
+            &repo_root,
+            &AssembleOptions::default(),
+            store.get_meta()?.as_ref(),
+        )?;
+        let nullable_pointers = collect_nullable_pointers(&effective.schemas, &effective.routes);
+        let security_schemes: Vec<SecurityScheme> = effective
+            .routes
+            .iter()
+            .filter_map(|route| route.security.as_ref())
+            .map(SecurityScheme::from_draft)
+            .collect();
+        let input = EmitInput::new(&effective.schemas, &effective.routes, &effective.evidence)
+            .with_security_schemes(&security_schemes)
+            .with_title(metadata.title)
+            .with_version(metadata.api_version)
+            .with_servers(metadata.servers)
+            .with_nullable_pointers(nullable_pointers);
+        let output = emit(&input)?;
+        Ok(VerifiedContract {
+            yaml: output.yaml,
+            commit: git_head(&repo_root),
+            schemas: effective.schemas,
+            routes: effective.routes,
+            evidence: effective.evidence,
+        })
+    }
+
     /// Explain stored provenance for one target (issue #109).
     ///
     /// Reads `state.db` only and answers why an element has its evidence
@@ -5534,6 +5593,24 @@ pub struct AssembleResult {
     /// `requeue:<target_key>` ids implied by [`Self::path_findings`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_requeue_task_ids: Vec<String>,
+}
+
+/// Re-verified workspace data for deterministic port brief generation.
+///
+/// `yaml` is emitted in memory solely to reuse the canonical OpenAPI emitter;
+/// brief generation never reads a previously emitted `openapi.yaml` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedContract {
+    /// Canonical OpenAPI YAML emitted from the effective verified fragments.
+    pub yaml: String,
+    /// Current git commit, or an empty string outside a git repository.
+    pub commit: String,
+    /// Effective shared schema fragments.
+    pub schemas: Vec<SchemaFragment>,
+    /// Effective route fragments.
+    pub routes: Vec<RouteFragment>,
+    /// Verified pointer evidence, including comment-stripped source snippets.
+    pub evidence: Vec<PointerEvidence>,
 }
 
 /// One element proposed to the citation gate for a fragment submission.
@@ -14190,6 +14267,8 @@ class ApiStatusView(HomeAssistantView):
                     PropertyDraft {
                         nullable: false,
                         schema_type: SchemaType::String,
+                        format: None,
+                        schema_ref: None,
                         required: true,
                         citation: cite_t43("src/server.rs", "pub id: String,"),
                         description: Some("Run identifier.".to_owned()),
@@ -14202,6 +14281,8 @@ class ApiStatusView(HomeAssistantView):
                     PropertyDraft {
                         nullable: false,
                         schema_type: SchemaType::Integer,
+                        format: None,
+                        schema_ref: None,
                         required: true,
                         citation: cite_t43("src/server.rs", "    pub seed: u64,"),
                         description: None,
@@ -14234,6 +14315,7 @@ class ApiStatusView(HomeAssistantView):
         RouteFragment {
             task_id: "route:GET /api/runs".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/api/runs".to_owned(),
             transport: Transport::Http,
             operation_citation,
@@ -14254,6 +14336,8 @@ class ApiStatusView(HomeAssistantView):
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::String,
+                format: None,
+                schema_ref: None,
                 required: false,
                 citation: cite_t43("src/server.rs", "\"X-Request-Id\": {}"),
                 description: None,
@@ -14276,6 +14360,7 @@ class ApiStatusView(HomeAssistantView):
         RouteFragment {
             task_id: "route:GET /api/runs".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/api/runs".to_owned(),
             transport: Transport::Http,
             operation_citation: cite_t43("src/server.rs", "        .route(\"/api/runs\""),
@@ -14293,12 +14378,14 @@ class ApiStatusView(HomeAssistantView):
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                format: None,
                 pattern: None,
                 citation: cite_t43("src/server.rs", "let limit = 10u64;"),
                 description: Some("Page size.".to_owned()),
             }],
             request_body: Some(RequestBodyDraft {
                 content_type: "application/json".to_owned(),
+                required: false,
                 schema_ref: Some("RunSummary".to_owned()),
                 properties: BTreeMap::new(),
                 citation: cite_t43("src/server.rs", "async fn get_runs() -> Json<RunSummary> {"),
@@ -14815,6 +14902,8 @@ async fn get_runs() -> Json<RunSummary> {
                 PropertyDraft {
                     nullable: false,
                     schema_type: SchemaType::String,
+                    format: None,
+                    schema_ref: None,
                     required: true,
                     citation: run_id,
                     description: None,
@@ -14877,6 +14966,8 @@ async fn get_runs() -> Json<RunSummary> {
                 PropertyDraft {
                     nullable: false,
                     schema_type: SchemaType::String,
+                    format: None,
+                    schema_ref: None,
                     required: true,
                     citation: wrong,
                     description: None,
@@ -14934,6 +15025,8 @@ async fn get_runs() -> Json<RunSummary> {
                 PropertyDraft {
                     nullable: false,
                     schema_type: SchemaType::String,
+                    format: None,
+                    schema_ref: None,
                     required: true,
                     citation: id_span,
                     description: None,
@@ -14965,6 +15058,7 @@ async fn get_runs() -> Json<RunSummary> {
         let route_fragment = RouteFragment {
             task_id: "route:GET /api/status".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/api/status".to_owned(),
             transport: Transport::Http,
             operation_citation,
@@ -15042,6 +15136,8 @@ async fn get_runs() -> Json<RunSummary> {
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::Boolean,
+                format: None,
+                schema_ref: None,
                 required: true,
                 citation: cite_t43("src/server.rs", "let ok = true;"),
                 description: None,
@@ -15054,6 +15150,8 @@ async fn get_runs() -> Json<RunSummary> {
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::Array,
+                format: None,
+                schema_ref: None,
                 required: false,
                 citation: cite_t43("src/server.rs", "let tags = vec![\"a\"];"),
                 description: None,
@@ -15061,6 +15159,8 @@ async fn get_runs() -> Json<RunSummary> {
                 items: Some(Box::new(PropertyDraft {
                     nullable: false,
                     schema_type: SchemaType::String,
+                    format: None,
+                    schema_ref: None,
                     required: false,
                     citation: cite_t43("src/server.rs", "let tags = vec![\"a\"];"),
                     description: None,
@@ -15075,6 +15175,8 @@ async fn get_runs() -> Json<RunSummary> {
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::Integer,
+                format: None,
+                schema_ref: None,
                 required: true,
                 citation: cite_t43("src/server.rs", "let value = 1u64;"),
                 description: None,
@@ -15087,6 +15189,8 @@ async fn get_runs() -> Json<RunSummary> {
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::Object,
+                format: None,
+                schema_ref: None,
                 required: false,
                 citation: cite_t43("src/server.rs", "let summary = RunSummary"),
                 description: None,
@@ -15101,6 +15205,8 @@ async fn get_runs() -> Json<RunSummary> {
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::Object,
+                format: None,
+                schema_ref: None,
                 required: false,
                 citation: cite_t43("src/server.rs", "\"X-Request-Id\": {}"),
                 description: None,
@@ -15109,6 +15215,8 @@ async fn get_runs() -> Json<RunSummary> {
                     PropertyDraft {
                         nullable: false,
                         schema_type: SchemaType::Integer,
+                        format: None,
+                        schema_ref: None,
                         required: true,
                         citation: cite_t43("src/server.rs", "let value = 1u64;"),
                         description: None,
@@ -15125,6 +15233,8 @@ async fn get_runs() -> Json<RunSummary> {
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::Integer,
+                format: None,
+                schema_ref: None,
                 required: true,
                 citation: cite_t43("src/server.rs", "    pub seed: u64,"),
                 description: None,
@@ -15135,6 +15245,7 @@ async fn get_runs() -> Json<RunSummary> {
         let route = RouteFragment {
             task_id: "route:GET /api/runs".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/api/runs".to_owned(),
             transport: Transport::Http,
             operation_citation: cite_t43("src/server.rs", "        .route(\"/api/runs\""),
@@ -15145,6 +15256,7 @@ async fn get_runs() -> Json<RunSummary> {
             parameters: Vec::new(),
             request_body: Some(RequestBodyDraft {
                 content_type: "application/json".to_owned(),
+                required: false,
                 schema_ref: None,
                 properties: request_properties,
                 citation: cite_t43("src/server.rs", "let ok = true;"),
@@ -15614,6 +15726,8 @@ async fn get_runs() -> Json<RunSummary> {
                 PropertyDraft {
                     nullable: false,
                     schema_type: SchemaType::Integer,
+                    format: None,
+                    schema_ref: None,
                     required: true,
                     // A comment-only mention of `seed` must not anchor.
                     citation: cite_t43("src/server.rs", "// pub seed: u64,"),
@@ -16232,6 +16346,7 @@ async fn get_runs() -> Json<RunSummary> {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                format: None,
                 pattern: None,
                 citation: bad_limit,
                 description: None,
@@ -16241,6 +16356,7 @@ async fn get_runs() -> Json<RunSummary> {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                format: None,
                 pattern: None,
                 citation: value_citation.clone(),
                 description: Some("Surviving first parameter.".to_owned()),
@@ -16250,6 +16366,7 @@ async fn get_runs() -> Json<RunSummary> {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Array,
+                format: None,
                 pattern: None,
                 citation: tags_citation.clone(),
                 description: Some("Surviving second parameter.".to_owned()),
@@ -16528,6 +16645,8 @@ async fn get_runs() -> Json<RunSummary> {
                     PropertyDraft {
                         nullable: false,
                         schema_type: SchemaType::String,
+                        format: None,
+                        schema_ref: None,
                         required: true,
                         citation: cite_t43("src/server.rs", "pub id: String,"),
                         description: None,
@@ -16540,6 +16659,8 @@ async fn get_runs() -> Json<RunSummary> {
                     PropertyDraft {
                         nullable: false,
                         schema_type: SchemaType::Integer,
+                        format: None,
+                        schema_ref: None,
                         required: true,
                         citation: bad_seed,
                         description: Some("Dropped child description.".to_owned()),
@@ -16767,6 +16888,7 @@ fn require_write_gate() -> bool {
             let route = RouteFragment {
                 task_id: format!("route:GET {path}"),
                 method: Method::Get,
+                operation_id: None,
                 path: path.to_owned(),
                 transport: Transport::Http,
                 operation_citation: cite_in_source(
@@ -16819,12 +16941,15 @@ fn require_write_gate() -> bool {
 
         let request_body = RequestBodyDraft {
             content_type: "application/json".to_owned(),
+            required: false,
             schema_ref: None,
             properties: BTreeMap::from([(
                 "seed".to_owned(),
                 PropertyDraft {
                     nullable: false,
                     schema_type: SchemaType::Integer,
+                    format: None,
+                    schema_ref: None,
                     required: true,
                     citation: cite_t43("src/server.rs", "    pub seed: u64,"),
                     description: None,
@@ -16844,6 +16969,8 @@ fn require_write_gate() -> bool {
                     PropertyDraft {
                         nullable: false,
                         schema_type: SchemaType::Boolean,
+                        format: None,
+                        schema_ref: None,
                         required: true,
                         citation: cite_t43("src/server.rs", "let ok = true;"),
                         description: None,
@@ -16856,6 +16983,8 @@ fn require_write_gate() -> bool {
                     PropertyDraft {
                         nullable: false,
                         schema_type: SchemaType::Array,
+                        format: None,
+                        schema_ref: None,
                         required: false,
                         citation: cite_t43("src/server.rs", "let tags = vec![\"a\"];"),
                         description: None,
@@ -16863,6 +16992,8 @@ fn require_write_gate() -> bool {
                         items: Some(Box::new(PropertyDraft {
                             nullable: false,
                             schema_type: SchemaType::String,
+                            format: None,
+                            schema_ref: None,
                             required: false,
                             citation: cite_t43("src/server.rs", "let tags = vec![\"a\"];"),
                             description: None,
@@ -16879,6 +17010,7 @@ fn require_write_gate() -> bool {
         let route = RouteFragment {
             task_id: "route:GET /api/runs".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/api/runs".to_owned(),
             transport: Transport::Http,
             operation_citation: cite_t43("src/server.rs", "        .route(\"/api/runs\""),
@@ -17395,6 +17527,8 @@ async fn get_runs() -> Json<RunSummary> {
                 PropertyDraft {
                     nullable: false,
                     schema_type: SchemaType::String,
+                    format: None,
+                    schema_ref: None,
                     required: true,
                     citation: cite_in_source(REPORT_SOURCE, "src/server.rs", "pub id: String,"),
                     description: None,
@@ -17451,6 +17585,7 @@ async fn get_runs() -> Json<RunSummary> {
         let route = RouteFragment {
             task_id: "route:GET /api/runs".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/api/runs".to_owned(),
             transport: Transport::Http,
             operation_citation: cite_in_source(
@@ -17467,6 +17602,7 @@ async fn get_runs() -> Json<RunSummary> {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                format: None,
                 pattern: None,
                 citation: Citation {
                     file: "src/server.rs".to_owned(),
@@ -18088,6 +18224,7 @@ async fn static_fallback() -> Response { Response::default() }
         let fragment = DraftFragment::Route(Box::new(RouteFragment {
             task_id: "route:GET /*".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/*".to_owned(),
             transport: Transport::StaticFallback,
             operation_citation: operation_citation.clone(),
@@ -18443,6 +18580,8 @@ mod probe_tests {
                 PropertyDraft {
                     nullable: false,
                     schema_type: *schema_type,
+                    format: None,
+                    schema_ref: None,
                     required: *required,
                     citation: citation(),
                     description: None,
@@ -18481,6 +18620,8 @@ mod probe_tests {
                 PropertyDraft {
                     nullable: false,
                     schema_type: *schema_type,
+                    format: None,
+                    schema_ref: None,
                     required: *required,
                     citation: citation(),
                     description: None,
@@ -18492,6 +18633,7 @@ mod probe_tests {
         RouteFragment {
             task_id: format!("route:{} {path}", method.as_str()),
             method,
+            operation_id: None,
             path: path.to_owned(),
             transport: Transport::Http,
             operation_citation: citation(),
@@ -19545,6 +19687,7 @@ mod probe_tests {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                format: None,
                 pattern: None,
                 citation: citation(),
                 description: None,
@@ -19554,6 +19697,7 @@ mod probe_tests {
                 location: ParameterLocation::Query,
                 required: false,
                 schema_type: SchemaType::Integer,
+                format: None,
                 pattern: None,
                 citation: citation(),
                 description: Some("Kept parameter.".to_owned()),
@@ -20090,6 +20234,7 @@ mod path_template_tests {
             location: ParameterLocation::Path,
             required: false,
             schema_type: SchemaType::String,
+            format: None,
             pattern: None,
             citation: citation(),
             description: None,
@@ -20100,6 +20245,7 @@ mod path_template_tests {
         RouteFragment {
             task_id: format!("route:GET {path}"),
             method: Method::Get,
+            operation_id: None,
             path: path.to_owned(),
             transport: Transport::Http,
             operation_citation: citation(),

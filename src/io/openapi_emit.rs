@@ -1199,10 +1199,20 @@ impl Emitter<'_> {
             self.record_description(&description_pointer)?;
         }
 
+        if let Some(target) = &property.schema_ref {
+            self.check_schema_ref(pointer, target)?;
+            return Ok(Yaml::Map(vec![(
+                "$ref".to_owned(),
+                Yaml::Str(format!("#/components/schemas/{}", escape_token(target))),
+            )]));
+        }
         let mut entries = vec![(
             "type".to_owned(),
             self.type_yaml(pointer, property.schema_type),
         )];
+        if let Some(format) = &property.format {
+            entries.push(("format".to_owned(), Yaml::Str(format.clone())));
+        }
         if let Some(description) = &property.description {
             entries.push(("description".to_owned(), Yaml::Str(description.clone())));
         }
@@ -1336,6 +1346,9 @@ impl Emitter<'_> {
         if let Some(description) = &route.description {
             entries.push(("description".to_owned(), Yaml::Str(description.clone())));
         }
+        if let Some(operation_id) = &route.operation_id {
+            entries.push(("operationId".to_owned(), Yaml::Str(operation_id.clone())));
+        }
         if !route.parameters.is_empty() {
             let params_ptr = append_token(&pointer, "parameters");
             let mut parameters = Vec::new();
@@ -1418,6 +1431,9 @@ impl Emitter<'_> {
             "type".to_owned(),
             self.type_yaml(pointer, parameter.schema_type),
         )];
+        if let Some(format) = &parameter.format {
+            schema.push(("format".to_owned(), Yaml::Str(format.clone())));
+        }
         if let Some(pattern) = &parameter.pattern {
             schema.push(("pattern".to_owned(), Yaml::Str(pattern.clone())));
         }
@@ -1443,6 +1459,9 @@ impl Emitter<'_> {
         let schema =
             self.build_body_schema(pointer, body.schema_ref.as_deref(), &body.properties)?;
         let mut entries = Vec::new();
+        if body.required {
+            entries.push(("required".to_owned(), Yaml::Bool(true)));
+        }
         if let Some(description) = &body.description {
             entries.push(("description".to_owned(), Yaml::Str(description.clone())));
         }
@@ -1555,6 +1574,9 @@ impl Emitter<'_> {
             "type".to_owned(),
             self.type_yaml(pointer, header.schema_type),
         )];
+        if let Some(format) = &header.format {
+            entries.push(("format".to_owned(), Yaml::Str(format.clone())));
+        }
         if header.schema_type == SchemaType::Object {
             let required = required_properties(&header.properties);
             if !required.is_empty() {
@@ -2084,6 +2106,8 @@ mod tests {
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::String,
+                format: None,
+                schema_ref: None,
                 required: true,
                 citation: citation("sim/src/domain.rs", 121, 121, "    pub id: String,"),
                 description: None,
@@ -2096,6 +2120,8 @@ mod tests {
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::Integer,
+                format: None,
+                schema_ref: None,
                 required: true,
                 citation: citation("sim/src/domain.rs", 122, 122, "    pub seed: u64,"),
                 description: None,
@@ -2108,6 +2134,8 @@ mod tests {
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::Array,
+                format: None,
+                schema_ref: None,
                 required: false,
                 citation: citation("sim/src/domain.rs", 123, 123, "    pub tags: Vec<String>,"),
                 description: None,
@@ -2115,6 +2143,8 @@ mod tests {
                 items: Some(Box::new(PropertyDraft {
                     nullable: false,
                     schema_type: SchemaType::String,
+                    format: None,
+                    schema_ref: None,
                     required: false,
                     citation: citation("sim/src/domain.rs", 123, 123, "    pub tags: Vec<String>,"),
                     description: None,
@@ -2145,6 +2175,8 @@ mod tests {
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::Integer,
+                format: None,
+                schema_ref: None,
                 required: true,
                 citation: citation("sim/src/protocol.rs", 12, 12, "    pub seed: u64,"),
                 description: None,
@@ -2194,6 +2226,7 @@ mod tests {
         RouteFragment {
             task_id: "route:POST /api/runs".to_owned(),
             method: Method::Post,
+            operation_id: None,
             path: "/api/runs".to_owned(),
             transport: Transport::Http,
             operation_citation: citation(
@@ -2219,6 +2252,7 @@ mod tests {
             parameters: Vec::new(),
             request_body: Some(RequestBodyDraft {
                 content_type: "application/json".to_owned(),
+                required: false,
                 schema_ref: Some("CreateRunRequest".to_owned()),
                 properties: BTreeMap::new(),
                 citation: citation(
@@ -2240,6 +2274,8 @@ mod tests {
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::Boolean,
+                format: None,
+                schema_ref: None,
                 required: true,
                 citation: citation("sim/src/server.rs", 482, 482, "json!({ \"ok\": true })"),
                 description: None,
@@ -2253,6 +2289,8 @@ mod tests {
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::String,
+                format: None,
+                schema_ref: None,
                 required: false,
                 citation: citation("sim/src/server.rs", 483, 483, "X-Request-Id"),
                 description: Some("Correlation id.".to_owned()),
@@ -2275,6 +2313,7 @@ mod tests {
         RouteFragment {
             task_id: "route:GET /api/runs/{id}".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/api/runs/{id}".to_owned(),
             transport: Transport::Http,
             operation_citation: citation(
@@ -2292,6 +2331,7 @@ mod tests {
                 location: ParameterLocation::Path,
                 required: false,
                 schema_type: SchemaType::String,
+                format: None,
                 pattern: None,
                 citation: citation("sim/src/server.rs", 521, 521, "Path(id): Path<String>"),
                 description: Some("Run identifier.".to_owned()),
@@ -2317,6 +2357,7 @@ mod tests {
         RouteFragment {
             task_id: "route:GET /api/runs/{id}/replay/stream".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/api/runs/{id}/replay/stream".to_owned(),
             transport: Transport::Sse,
             operation_citation: citation(
@@ -2339,6 +2380,7 @@ mod tests {
                 location: ParameterLocation::Path,
                 required: true,
                 schema_type: SchemaType::String,
+                format: None,
                 pattern: None,
                 citation: citation("sim/src/server.rs", 556, 556, "Path(id): Path<String>"),
                 description: None,
@@ -2870,6 +2912,8 @@ components:
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::String,
+                format: None,
+                schema_ref: None,
                 required: true,
                 citation: citation("sim/src/domain.rs", 1, 1, "pub id: String,"),
                 description: None,
@@ -2892,6 +2936,7 @@ components:
         let route = RouteFragment {
             task_id: "route:GET /secure".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/secure".to_owned(),
             transport: Transport::Http,
             operation_citation: citation("sim/src/server.rs", 1, 1, ".route(\"/secure\", get(h))"),
@@ -3198,6 +3243,8 @@ components:
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::String,
+                format: None,
+                schema_ref: None,
                 required: true,
                 citation: citation("weird file.rs", 1, 1, "field"),
                 description: Some("line1\nline2: \"quoted\" \\ backslash".to_owned()),
@@ -3219,6 +3266,8 @@ components:
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::String,
+                format: None,
+                schema_ref: None,
                 required: true,
                 citation: citation("weird file.rs", 3, 3, "header"),
                 description: None,
@@ -3241,6 +3290,7 @@ components:
         let route = RouteFragment {
             task_id: "route:GET /api/weird/{a}:{b}".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/api/weird/{a}:{b}".to_owned(),
             transport: Transport::Http,
             operation_citation: citation("weird file.rs", 5, 5, "route"),
@@ -3254,6 +3304,7 @@ components:
                     location: ParameterLocation::Path,
                     required: true,
                     schema_type: SchemaType::String,
+                    format: None,
                     pattern: None,
                     citation: citation("weird file.rs", 7, 7, "Path(a)"),
                     description: None,
@@ -3263,6 +3314,7 @@ components:
                     location: ParameterLocation::Path,
                     required: true,
                     schema_type: SchemaType::String,
+                    format: None,
                     pattern: None,
                     citation: citation("weird file.rs", 8, 8, "Path(b)"),
                     description: None,
@@ -3368,6 +3420,7 @@ components:
             .map(|method| RouteFragment {
                 task_id: format!("route:{} /items", method.as_str()),
                 method,
+                operation_id: None,
                 path: "/items".to_owned(),
                 transport: Transport::Http,
                 operation_citation: citation("sim/src/server.rs", 1, 1, "route"),
@@ -3517,6 +3570,8 @@ components:
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::String,
+                format: None,
+                schema_ref: None,
                 required: true,
                 citation: citation("src/weird.rs", 1, 1, "field"),
                 description: Some("prop\u{7f}\u{80}\u{9f}desc".to_owned()),
@@ -3538,6 +3593,8 @@ components:
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::String,
+                format: None,
+                schema_ref: None,
                 required: false,
                 citation: citation("src/weird.rs", 3, 3, "header"),
                 description: None,
@@ -3560,6 +3617,7 @@ components:
         let route = RouteFragment {
             task_id: "route:GET /ctl".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/ctl".to_owned(),
             transport: Transport::Http,
             operation_citation: citation("src/weird.rs", 5, 5, "route"),
@@ -3625,6 +3683,7 @@ components:
         let route = RouteFragment {
             task_id: "route:GET /*".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/*".to_owned(),
             transport: Transport::StaticFallback,
             operation_citation: citation("sim/src/server.rs", 1, 1, ".fallback(static_fallback)"),
@@ -3687,6 +3746,7 @@ components:
         let route = RouteFragment {
             task_id: "route:GET /*".to_owned(),
             method: Method::Get,
+            operation_id: None,
             path: "/*".to_owned(),
             transport: Transport::StaticFallback,
             operation_citation: citation("sim/src/server.rs", 1, 1, ".fallback(static_fallback)"),
@@ -3749,6 +3809,7 @@ components:
         let make_route = |path: &str, name: &str, header_name: Option<&str>| RouteFragment {
             task_id: format!("route:GET {path}"),
             method: Method::Get,
+            operation_id: None,
             path: path.to_owned(),
             transport: Transport::Http,
             operation_citation: citation("sim/src/server.rs", 1, 1, "route"),
@@ -3795,6 +3856,71 @@ components:
     }
 
     #[test]
+    fn required_request_body_emits_required_true() {
+        let schemas = vec![schema_fragment(), request_schema_fragment()];
+        let mut route = typed_route();
+        route.request_body.as_mut().expect("body").required = true;
+        let output = emit(&EmitInput::new(&schemas, &[route], &[])).expect("emit required body");
+        assert!(
+            output
+                .yaml
+                .contains("      requestBody:\n        required: true\n        content:\n"),
+            "{}",
+            output.yaml
+        );
+    }
+
+    #[test]
+    fn property_schema_ref_with_format_is_rejected_by_emitter() {
+        let mut schema = schema_fragment();
+        schema.properties.insert(
+            "child".to_owned(),
+            PropertyDraft {
+                nullable: false,
+                schema_type: SchemaType::Object,
+                format: Some("uuid".to_owned()),
+                schema_ref: Some("RunSummary".to_owned()),
+                required: false,
+                citation: citation("sim/src/domain.rs", 130, 130, "    pub child: Node,"),
+                description: None,
+                properties: BTreeMap::new(),
+                items: None,
+            },
+        );
+        let error = emit(&EmitInput::new(&[schema], &[], &[])).expect_err("rejected sibling");
+        assert!(matches!(
+            error,
+            EmitError::Fragment(FragmentError::InvalidSchemaRefSibling { ref pointer, ref field })
+                if pointer == "properties.child" && field == "format"
+        ));
+    }
+
+    #[test]
+    fn property_schema_ref_with_description_is_rejected_by_emitter() {
+        let mut schema = schema_fragment();
+        schema.properties.insert(
+            "child".to_owned(),
+            PropertyDraft {
+                nullable: false,
+                schema_type: SchemaType::Object,
+                format: None,
+                schema_ref: Some("RunSummary".to_owned()),
+                required: false,
+                citation: citation("sim/src/domain.rs", 130, 130, "    pub child: Node,"),
+                description: Some("would be dropped".to_owned()),
+                properties: BTreeMap::new(),
+                items: None,
+            },
+        );
+        let error = emit(&EmitInput::new(&[schema], &[], &[])).expect_err("rejected sibling");
+        assert!(matches!(
+            error,
+            EmitError::Fragment(FragmentError::InvalidSchemaRefSibling { ref pointer, ref field })
+                if pointer == "properties.child" && field == "description"
+        ));
+    }
+
+    #[test]
     fn body_with_schema_ref_and_inline_properties_is_rejected() {
         let mut route = typed_route();
         let body = route.request_body.as_mut().expect("body");
@@ -3803,6 +3929,8 @@ components:
             PropertyDraft {
                 nullable: false,
                 schema_type: SchemaType::Integer,
+                format: None,
+                schema_ref: None,
                 required: true,
                 citation: citation("sim/src/server.rs", 482, 482, "\"seed\": seed"),
                 description: None,
@@ -4012,6 +4140,7 @@ components:
             location: ParameterLocation::Path,
             required: true,
             schema_type: SchemaType::String,
+            format: None,
             pattern: None,
             citation: citation("sim/src/server.rs", 521, 521, "Path(id): Path<String>"),
             description: None,

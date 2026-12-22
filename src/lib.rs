@@ -16,10 +16,12 @@
 pub mod accuracy;
 pub mod adapters;
 pub mod app;
+pub mod brief;
 pub mod changes;
 pub mod cli;
 pub mod completeness;
 pub mod core;
+pub use crate::core::fingerprint;
 pub mod demo;
 pub mod doctor;
 pub mod explain;
@@ -33,3 +35,4 @@ pub mod sarif;
 pub mod semantic_checks;
 pub mod standalone;
 pub mod type_mismatch;
+pub mod verify_citations;

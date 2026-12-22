@@ -1,7 +1,28 @@
-# evidence.json JSON Schemas
+# JSON Schemas
 
 `evidence-v1.schema.json` is the JSON Schema (Draft 2020-12) for the
 `evidence.json` sidecar that `nasca assemble` writes next to `openapi.yaml`.
+
+`fingerprint-v1.schema.json` is the JSON Schema (Draft 2020-12) for the
+versioned structural fingerprint document (`"fingerprint": 1`) produced by
+`src/core/fingerprint.rs` for the port conformance gate (issues #138/#139).
+
+- `$id` / stable URL: <https://vimanam.dev/nasca/schemas/fingerprint-v1.schema.json>
+- The document ignores prose fields (`summary`, `description`,
+  `example`/`examples`, `externalDocs`, `tags`, `title`, `$schema`, `$id`,
+  `$comment`) and compares structural fields (paths, path-item refs, methods,
+  operation ids, parameters, request-body requiredness, statuses,
+  case-insensitive headers, normalized content types, security requirements,
+  schema keywords, retained unknown keywords, and `$ref` targets).
+- Schema shapes model `const`, `oneOf`/`anyOf`/`allOf`/`not`,
+  `patternProperties`, `prefixItems`, `discriminator`, and `xml`; unknown
+  keywords are retained under `x-fingerprint-unsupported`; path-item `$ref`s
+  are recorded in `path_item_refs`; and depth-capped subtrees keep a
+  `x-fingerprint-truncated-sha256` digest so hidden drift cannot compare equal.
+- Ordering is deterministic (BTree maps and sorted arrays), so identical
+  contracts serialize byte-identically.
+- The schema is shipped in the crate (`schemas/` is not excluded by
+  `Cargo.toml`) and validated in `tests/fingerprint_schema.rs`.
 
 - `$id` / stable URL: <https://vimanam.dev/nasca/schemas/evidence-v1.schema.json>
 - Format version: `format_version` is `MAJOR.MINOR` (`1.1` today).

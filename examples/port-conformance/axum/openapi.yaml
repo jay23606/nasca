@@ -1,0 +1,105 @@
+openapi: "3.1.0"
+info:
+  title: "nasca-port-conformance-axum"
+  version: "0.1.0"
+paths:
+  "/nodes":
+    get:
+      operationId: "listNodes"
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/NodeList"
+    post:
+      operationId: "createNode"
+      requestBody:
+        required: true
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/Node"
+      responses:
+        "201":
+          description: "Created"
+          headers:
+            X-Request-Id:
+              required: false
+              schema:
+                type: "string"
+                format: "uuid"
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/Node"
+  "/nodes/{id}":
+    get:
+      operationId: "getNode"
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/Node"
+        "401":
+          description: "Unauthorized"
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: "Not Found"
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/Error"
+      security:
+        - bearerAuth: []
+components:
+  schemas:
+    Error:
+      type: "object"
+      required:
+        - "detail"
+      properties:
+        detail:
+          type: "string"
+    Node:
+      type: "object"
+      required:
+        - "children"
+        - "id"
+        - "label"
+      properties:
+        children:
+          type: "array"
+          items:
+            $ref: "#/components/schemas/Node"
+        id:
+          type: "string"
+          format: "uuid"
+        label:
+          type: "string"
+    NodeList:
+      type: "object"
+      required:
+        - "items"
+      properties:
+        items:
+          type: "array"
+          items:
+            $ref: "#/components/schemas/Node"
+  securitySchemes:
+    bearerAuth:
+      type: "http"
+      scheme: "bearer"

@@ -8,13 +8,16 @@
 //! - `nasca init [REPO] [--repin]`
 //! - `nasca discover [REPO] [--include GLOB]... [--include-tests]`
 //! - `nasca refresh [--since REF] ...`
-//! - `nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH]`
+//! - `nasca changes --from REF [--to REF] [--spec PATH] [--vimanam PATH] [--profile standard|port]` or `nasca changes --spec-a PATH --spec-b PATH [--evidence-a PATH] [--evidence-b PATH]`; the port profile also takes `[--sarif [PATH]]`
 //! - `nasca next [--kind schema|route|requeue] [--batch N] [--lease-secs N]`
 //! - `nasca submit <FILE|-> --claim-id ID`
 //! - `nasca renew --claim-id ID [--lease-secs N]`
 //! - `nasca verify [--policy PATH [--baseline PATH]] [--sarif [PATH]]`
 //! - `nasca verify --spec PATH [--evidence PATH] [--strict] [--sarif [PATH]]` (portable
 //!   verification of an assembled pair without a workspace)
+//! - `nasca verify-citations CLAIMS [--rev REF] [--max-span N] [--ignore-indent]`
+//!   (read-only verification of a citation list against git commits, without a
+//!   workspace)
 //! - `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]`
 //! - `nasca check [--spec PATH] [--vimanam PATH] [--sarif [PATH]]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
@@ -48,13 +51,16 @@
 //!
 //! - `0`: success.
 //! - `2`: clap usage/validation error (unknown flag, missing argument,
-//!   invalid `--kind`, `--batch` below 1, ...).
+//!   invalid `--kind`, `--batch` below 1, ...), or `verify-citations` bad
+//!   input (malformed/empty claims, invalid claim shape, unsafe path,
+//!   invalid/unresolvable revision).
 //! - `1`: runtime or [`crate::app::AppError`]. Human mode prints
 //!   `nasca: <message>` to stderr. With `--json`, stderr receives one
 //!   structured JSON object
 //!   `{"error":{"code":"<kind>","message":"<message>"}}` and stdout stays
-//!   empty. Error messages never echo submitted fragment payloads or
-//!   environment secrets.
+//!   empty. `doctor` hard failures and failed `verify-citations` reports also
+//!   exit `1` after printing their full report (no error envelope); error
+//!   messages never echo submitted fragment payloads or environment secrets.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -123,6 +129,8 @@ pub enum Command {
     Next(NextArgs),
     /// Verify citations for a DraftFragment JSON payload and store kept elements.
     Submit(SubmitArgs),
+    /// Verify a JSON list of citations against git commits without a workspace.
+    VerifyCitations(VerifyCitationsArgs),
     /// Refresh `claimed_at` for tasks still claimed under a claim id.
     Renew(RenewArgs),
     /// Re-verify stored citations, or an assembled spec/evidence pair, without writing.
@@ -148,6 +156,8 @@ pub enum Command {
     Demo(DemoArgs),
     /// Diagnose repository, workspace, and integration readiness.
     Doctor(DoctorArgs),
+    /// Generate per-operation artifacts for a cross-language port.
+    Port(PortArgs),
     /// Execute a live probe plan, upgrade cited→observed, and enqueue mismatches.
     Probe(ProbeArgs),
     /// Serve the Nasca MCP tools and nasca_spec_repo prompt over stdio (newline-delimited JSON-RPC 2.0).
@@ -261,30 +271,182 @@ pub struct RefreshArgs {
     pub repin: bool,
 }
 
-/// Arguments for `nasca changes --from REF [--to REF] [--spec PATH]
-/// [--vimanam PATH]`.
+/// Profile selected by `nasca changes --profile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProfileArg {
+    /// Existing breaking/review/non-breaking change report.
+    Standard,
+    /// Strict port conformance gate over structural fingerprints.
+    Port,
+}
+
+impl From<ProfileArg> for crate::changes::ChangeProfile {
+    fn from(value: ProfileArg) -> Self {
+        match value {
+            ProfileArg::Standard => Self::Standard,
+            ProfileArg::Port => Self::Port,
+        }
+    }
+}
+
+/// Parse `--accept-fingerprint-skew X:Y`.
+fn parse_fingerprint_skew(value: &str) -> Result<crate::changes::FingerprintSkew, String> {
+    crate::changes::FingerprintSkew::parse(value)
+}
+
+/// Arguments for `nasca changes` (git revisions or plain-files comparison,
+/// standard report or port conformance gate).
 #[derive(Debug, Args)]
 pub struct ChangesArgs {
-    /// Older git revision (commit, branch, tag, or remote ref).
-    #[arg(long = "from", value_name = "REF")]
-    pub from: String,
+    /// Older git revision (commit, branch, tag, or remote ref). Required in
+    /// git mode; mutually exclusive with --spec-a/--spec-b.
+    #[arg(
+        long = "from",
+        value_name = "REF",
+        required_unless_present_any = ["spec_a", "spec_b"],
+        conflicts_with_all = ["spec_a", "spec_b", "evidence_a", "evidence_b"]
+    )]
+    pub from: Option<String>,
 
     /// Newer git revision (default: HEAD). Only committed revisions are
     /// compared; uncommitted working-tree changes are ignored with a warning.
-    #[arg(long = "to", value_name = "REF", default_value = crate::changes::DEFAULT_TO_REF)]
-    pub to: String,
+    #[arg(
+        long = "to",
+        value_name = "REF",
+        conflicts_with_all = ["spec_a", "spec_b", "evidence_a", "evidence_b"]
+    )]
+    pub to: Option<String>,
 
     /// Committed spec path read at both revisions (its sibling
     /// `evidence.json` is read alongside it) instead of assembling the
     /// workspace into throwaway worktrees.
-    #[arg(long = "spec", value_name = "PATH")]
+    #[arg(
+        long = "spec",
+        value_name = "PATH",
+        conflicts_with_all = ["spec_a", "spec_b", "evidence_a", "evidence_b"]
+    )]
     pub spec: Option<PathBuf>,
+
+    /// Plain-files mode: older standalone spec path (read-only, no git).
+    #[arg(
+        long = "spec-a",
+        value_name = "PATH",
+        requires = "spec_b",
+        conflicts_with_all = ["from", "to", "spec"]
+    )]
+    pub spec_a: Option<PathBuf>,
+
+    /// Plain-files mode: newer standalone spec path (read-only, no git).
+    #[arg(
+        long = "spec-b",
+        value_name = "PATH",
+        requires = "spec_a",
+        conflicts_with_all = ["from", "to", "spec"]
+    )]
+    pub spec_b: Option<PathBuf>,
+
+    /// Plain-files mode: older evidence sidecar (default: sibling
+    /// `evidence.json` next to --spec-a).
+    #[arg(
+        long = "evidence-a",
+        value_name = "PATH",
+        requires = "spec_a",
+        conflicts_with_all = ["from", "to", "spec"]
+    )]
+    pub evidence_a: Option<PathBuf>,
+
+    /// Plain-files mode: newer evidence sidecar (default: sibling
+    /// `evidence.json` next to --spec-b).
+    #[arg(
+        long = "evidence-b",
+        value_name = "PATH",
+        requires = "spec_b",
+        conflicts_with_all = ["from", "to", "spec"]
+    )]
+    pub evidence_b: Option<PathBuf>,
 
     /// Path or name of the `vimanam` CLI binary for the structural diff
     /// (default: `NASCA_VIMANAM_BIN`, then `vimanam` on `PATH`). Degrades to
     /// Nasca's own diff when the binary or its `diff` subcommand is missing.
     #[arg(long = "vimanam", value_name = "PATH")]
     pub vimanam: Option<PathBuf>,
+
+    /// Diff profile: `standard` (default) reports breaking/review/non-breaking
+    /// changes; `port` is the strict fingerprint conformance gate.
+    #[arg(
+        long = "profile",
+        value_enum,
+        default_value = "standard",
+        value_name = "PROFILE"
+    )]
+    pub profile: ProfileArg,
+
+    /// Port profile: permit added fingerprint deltas (PORT-ADDED).
+    #[arg(long = "allow-added")]
+    pub allow_added: bool,
+
+    /// Port profile: permit missing fingerprint deltas (PORT-MISSING).
+    #[arg(long = "allow-missing")]
+    pub allow_missing: bool,
+
+    /// Port profile: downgrade missing evidence.json to a loud warning.
+    #[arg(long = "skip-evidence")]
+    pub skip_evidence: bool,
+
+    /// Port profile: accept one exact fingerprint version pair (X:Y, for
+    /// example 1:2); warns and diffs best-effort instead of failing on skew.
+    #[arg(
+        long = "accept-fingerprint-skew",
+        value_name = "X:Y",
+        value_parser = parse_fingerprint_skew
+    )]
+    pub accept_fingerprint_skew: Option<crate::changes::FingerprintSkew>,
+
+    /// Port brief bundle whose manifest operation list scopes the gate.
+    #[arg(long = "briefs", value_name = "DIR")]
+    pub briefs: Option<PathBuf>,
+
+    /// Write port-gate records as SARIF 2.1.0 to PATH (`-` = stdout, which
+    /// suppresses the ordinary report). Requires --profile port.
+    #[arg(
+        long = "sarif",
+        value_name = "PATH",
+        num_args = 0..=1,
+        default_missing_value = "-"
+    )]
+    pub sarif: Option<PathBuf>,
+}
+
+/// Arguments for `nasca port`.
+#[derive(Debug, Args)]
+pub struct PortArgs {
+    /// Port artifact command.
+    #[command(subcommand)]
+    pub command: PortCommand,
+}
+
+/// Supported `nasca port` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum PortCommand {
+    /// Generate deterministic JSON + Markdown operation briefs.
+    Brief(PortBriefArgs),
+}
+
+/// Arguments for `nasca port brief`.
+#[derive(Debug, Args)]
+pub struct PortBriefArgs {
+    /// Select an operation by operationId, `METHOD /path`, canonical pointer,
+    /// or slug. Repeatable; the default selects every operation.
+    #[arg(long = "operation", value_name = "SELECTOR")]
+    pub operations: Vec<String>,
+
+    /// Embed the generated probe step for each selected operation.
+    #[arg(long = "probe-steps")]
+    pub probe_steps: bool,
+
+    /// New or empty output directory for the port brief bundle.
+    #[arg(long = "out", value_name = "DIR", required = true)]
+    pub out: PathBuf,
 }
 
 /// Task-kind filter accepted by `nasca next --kind`.
@@ -399,6 +561,31 @@ pub struct VerifyArgs {
         default_missing_value = "-"
     )]
     pub sarif: Option<PathBuf>,
+}
+
+/// Arguments for `nasca verify-citations CLAIMS [--rev REF] [--max-span N] [--ignore-indent]`.
+#[derive(Debug, Args)]
+pub struct VerifyCitationsArgs {
+    /// JSON array of citations (`id`, `file`, `start_line`, `end_line`,
+    /// `snippet` and/or `symbols`, and optional per-entry `rev`).
+    #[arg(value_name = "CLAIMS")]
+    pub claims: PathBuf,
+
+    /// Default git revision (commit, branch, tag, or remote ref) for claims
+    /// without their own `rev`. Each claim needs an effective revision from
+    /// this flag or its own `rev`; content is read from git, never the
+    /// working tree.
+    #[arg(long = "rev", value_name = "REF")]
+    pub rev: Option<String>,
+
+    /// Maximum end_line - start_line (default 15, matching the citation gate;
+    /// 0 disables the cap for this command only).
+    #[arg(long = "max-span", value_name = "N", default_value_t = crate::io::citation_reader::MAX_SPAN_LINE_DIFF)]
+    pub max_span: u32,
+
+    /// Also strip leading ASCII whitespace when matching and relocating snippets.
+    #[arg(long = "ignore-indent")]
+    pub ignore_indent: bool,
 }
 
 /// Arguments for `nasca assemble`.
@@ -842,15 +1029,29 @@ pub struct CliError {
     pub code: &'static str,
     /// Human-readable message (never includes submitted payloads/secrets).
     pub message: String,
+    /// Process exit code for this error (default `1`; bad input may use `2`).
+    exit_code: i32,
 }
 
 impl CliError {
-    /// Construct a CLI error with the given code and message.
+    /// Construct a CLI error with the given code and message (exit code `1`).
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self::with_exit_code(code, message, 1)
+    }
+
+    /// Construct a CLI error with an explicit process exit code.
+    pub fn with_exit_code(code: &'static str, message: impl Into<String>, exit_code: i32) -> Self {
         Self {
             code,
             message: message.into(),
+            exit_code,
         }
+    }
+
+    /// Process exit code for this error (`1` by default; `2` for bad input).
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
     }
 }
 
@@ -967,7 +1168,9 @@ fn resolve_repo(global: Option<&Path>, positional: Option<&Path>) -> PathBuf {
 /// Dispatch an already-parsed [`Cli`], returning the process exit code.
 ///
 /// Most commands return `0` on success; `doctor` returns `1` when a check is a
-/// hard failure (the report is still printed).
+/// hard failure and `verify-citations` returns `1` when any citation fails
+/// (both print their full report without an error envelope). `verify-citations`
+/// bad input returns `Err` with exit code `2`.
 pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
     let json = cli.json;
     let global_repo = cli.repo;
@@ -1001,20 +1204,77 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
         }
         Command::Changes(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
-            let mut options = crate::changes::ChangesOptions::new(&args.from, &args.to);
+            let profile: crate::changes::ChangeProfile = args.profile.into();
+            if profile == crate::changes::ChangeProfile::Standard
+                && (args.allow_added
+                    || args.allow_missing
+                    || args.skip_evidence
+                    || args.accept_fingerprint_skew.is_some()
+                    || args.briefs.is_some())
+            {
+                return Err(CliError::with_exit_code(
+                    "usage_error",
+                    "--allow-added, --allow-missing, --skip-evidence, --accept-fingerprint-skew, and --briefs require --profile port",
+                    2,
+                ));
+            }
+            if profile == crate::changes::ChangeProfile::Standard && args.sarif.is_some() {
+                return Err(CliError::with_exit_code(
+                    "usage_error",
+                    "changes --sarif requires --profile port; standard-profile findings have no SARIF mapping",
+                    2,
+                ));
+            }
+            validate_sarif_stdout(args.sarif.as_deref(), json)?;
+            let sarif_stdout = sarif_writes_stdout(args.sarif.as_deref());
+            let from = args.from.unwrap_or_default();
+            let to = args
+                .to
+                .unwrap_or_else(|| crate::changes::DEFAULT_TO_REF.to_owned());
+            let mut options = crate::changes::ChangesOptions::new(from, to).with_profile(profile);
             if let Some(spec) = args.spec {
                 options = options.with_spec(spec);
+            }
+            if let (Some(spec_a), Some(spec_b)) = (args.spec_a, args.spec_b) {
+                options = options.with_plain_specs(spec_a, spec_b);
+            }
+            if let Some(evidence_a) = args.evidence_a {
+                options = options.with_evidence_a(evidence_a);
+            }
+            if let Some(evidence_b) = args.evidence_b {
+                options = options.with_evidence_b(evidence_b);
             }
             if let Some(vimanam) = args.vimanam {
                 options = options.with_vimanam(vimanam);
             }
+            options = options
+                .with_allow_added(args.allow_added)
+                .with_allow_missing(args.allow_missing)
+                .with_skip_evidence(args.skip_evidence);
+            if let Some(skew) = args.accept_fingerprint_skew {
+                options = options.with_accept_fingerprint_skew(skew);
+            }
+            if let Some(briefs) = args.briefs {
+                options = options.with_briefs(briefs);
+            }
             let report = crate::changes::run(&repo, &options)
                 .map_err(|err| CliError::new(err.code(), err.to_string()))?;
-            if json {
-                print_json(&report)?;
-            } else {
-                write_stdout(&report.render_markdown())?;
+            if let Some(path) = &args.sarif {
+                write_sarif(
+                    &SarifFinding::all_from_port_at(&report, &repo),
+                    &repo,
+                    path,
+                    json,
+                )?;
             }
+            if !sarif_stdout {
+                if json {
+                    print_json(&report)?;
+                } else {
+                    write_stdout(&report.render_markdown())?;
+                }
+            }
+            return Ok(report.exit_code());
         }
         Command::Next(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
@@ -1139,6 +1399,22 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     }
                 }
             }
+        }
+        Command::VerifyCitations(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let options =
+                crate::verify_citations::VerifyCitationsOptions::new(args.claims, args.rev)
+                    .with_max_span(args.max_span)
+                    .with_ignore_indent(args.ignore_indent);
+            let report = crate::verify_citations::run(&repo, &options).map_err(|err| {
+                CliError::with_exit_code(err.code(), err.to_string(), err.exit_code())
+            })?;
+            if json {
+                print_json(&report)?;
+            } else {
+                print_verify_citations_human(&report)?;
+            }
+            return Ok(report.exit_code);
         }
         Command::Assemble(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
@@ -1356,6 +1632,38 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
             }
             if report.has_failures() {
                 return Ok(1);
+            }
+        }
+        Command::Port(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            match args.command {
+                PortCommand::Brief(args) => {
+                    let out = if args.out.is_absolute() {
+                        args.out
+                    } else {
+                        repo.join(args.out)
+                    };
+                    let options = crate::brief::BriefOptions {
+                        out,
+                        operations: args.operations,
+                        probe_steps: args.probe_steps,
+                    };
+                    let result = crate::brief::run(&repo, &options).map_err(|err| match err {
+                        crate::brief::BriefError::App(err) => CliError::from(err),
+                        other => CliError::new(other.code(), other.to_string()),
+                    })?;
+                    if json {
+                        print_json(&result)?;
+                    } else {
+                        write_stdout(&format!(
+                            "wrote {} files for {} operation(s) to {}\nshared schemas: {}\n",
+                            result.files,
+                            result.manifest.operations.len(),
+                            result.out_dir.display(),
+                            result.shared_schemas
+                        ))?;
+                    }
+                }
             }
         }
         Command::Probe(args) => {
@@ -2241,6 +2549,131 @@ fn print_standalone_human(report: &crate::standalone::StandaloneReport) -> Resul
     };
     out.push_str(&format!("result: {result} (exit {})\n", report.exit_code));
     write_stdout(&out)
+}
+
+fn print_verify_citations_human(
+    report: &crate::verify_citations::VerifyCitationsReport,
+) -> Result<(), CliError> {
+    let mut out = String::new();
+    out.push_str("verify-citations (no workspace)\n");
+    out.push_str(&format!(
+        "checked citations: {}\nvalid: {}\nfailed: {}\n",
+        report.summary.checked, report.summary.valid, report.summary.failed
+    ));
+    for result in &report.results {
+        let range = format_line_range(result.start_line, result.end_line);
+        let commit = result
+            .commit
+            .get(..result.commit.len().min(7))
+            .unwrap_or(&result.commit);
+        let id = escape_human_id(&result.id);
+        if result.valid {
+            out.push_str(&format!(
+                "  {} {}:{} @ {} ({}): valid",
+                id, result.file, range, result.rev, commit
+            ));
+            if let Some(matched_with) = &result.matched_with {
+                out.push_str(&format!(" (matched_with {matched_with})"));
+            }
+            out.push('\n');
+            print_symbol_results(&mut out, &result.symbols);
+            continue;
+        }
+        out.push_str(&format!(
+            "  {} {}:{} @ {} ({}): {}",
+            id,
+            result.file,
+            range,
+            result.rev,
+            commit,
+            result.reason.as_deref().unwrap_or("failed")
+        ));
+        if let Some(detail) = &result.detail {
+            out.push_str(&format!(" - {detail}"));
+        }
+        out.push('\n');
+        if let Some(relocation) = &result.relocation {
+            let spans: Vec<String> = relocation
+                .candidates
+                .iter()
+                .map(|span| format_line_range(span.start_line, span.end_line))
+                .collect();
+            let status = if relocation.ambiguous {
+                "ambiguous"
+            } else {
+                "unique"
+            };
+            out.push_str(&format!(
+                "    relocation candidates ({status}, nearest first): {}\n",
+                spans.join(", ")
+            ));
+            if let Some(suggested) = &relocation.suggested {
+                out.push_str(&format!(
+                    "    suggested: {}\n",
+                    format_line_range(suggested.start_line, suggested.end_line)
+                ));
+            }
+        }
+        print_symbol_results(&mut out, &result.symbols);
+    }
+    let label = if report.exit_code == 0 {
+        "pass"
+    } else {
+        "fail"
+    };
+    out.push_str(&format!("result: {label} (exit {})\n", report.exit_code));
+    write_stdout(&out)
+}
+
+fn print_symbol_results(
+    out: &mut String,
+    symbols: &Option<Vec<crate::verify_citations::SymbolResult>>,
+) {
+    for symbol in symbols.iter().flatten() {
+        out.push_str(&format!(
+            "    symbol {}: {}",
+            escape_human_id(&symbol.symbol),
+            symbol.outcome
+        ));
+        match (&symbol.file, symbol.line) {
+            (Some(file), Some(line)) => {
+                out.push_str(&format!(" at {}:{line}", escape_human_id(file)));
+            }
+            (None, Some(line)) => out.push_str(&format!(" at line {line}")),
+            _ => {}
+        }
+        out.push('\n');
+    }
+}
+
+fn format_line_range(start: u32, end: u32) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    }
+}
+
+/// Escape control characters in opaque claim ids for human output so a
+/// newline or escape sequence cannot break or spoof report lines. JSON output
+/// keeps the original id byte-for-byte.
+fn escape_human_id(id: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(id.len());
+    for ch in id.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') => {
+                let _ = write!(out, "\\u{{{:x}}}", ch as u32);
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 fn print_verify_human(result: &VerifyResult) -> Result<(), CliError> {

@@ -1745,6 +1745,7 @@ mod tests {
         RouteFragment {
             task_id: format!("route:{} {}", method.as_str(), path),
             method,
+            operation_id: None,
             path: path.to_owned(),
             transport: Transport::Http,
             operation_citation: citation(1),
@@ -1845,6 +1846,8 @@ mod tests {
                         PropertyDraft {
                             nullable: false,
                             schema_type: SchemaType::String,
+                            format: None,
+                            schema_ref: None,
                             required: true,
                             citation: citation(21),
                             description: None,
@@ -1976,12 +1979,14 @@ mod tests {
             location: ParameterLocation::Path,
             required: true,
             schema_type: SchemaType::String,
+            format: None,
             pattern: None,
             citation: citation(4),
             description: None,
         }];
         fragment.request_body = Some(RequestBodyDraft {
             content_type: "application/json".to_owned(),
+            required: false,
             schema_ref: Some("CreateRunRequest".to_owned()),
             properties: BTreeMap::new(),
             citation: citation(5),
@@ -2712,6 +2717,7 @@ mod tests {
                 location: ParameterLocation::Path,
                 required: true,
                 schema_type: SchemaType::String,
+                format: None,
                 pattern: None,
                 citation: citation(4),
                 description: None,
@@ -2721,6 +2727,7 @@ mod tests {
                 location: ParameterLocation::Path,
                 required: true,
                 schema_type: SchemaType::String,
+                format: None,
                 pattern: None,
                 citation: citation(5),
                 description: None,
@@ -2897,12 +2904,15 @@ mod tests {
         let mut fragment = route_fragment(Method::Post, "/api/runs");
         fragment.request_body = Some(RequestBodyDraft {
             content_type: "application/json".to_owned(),
+            required: false,
             schema_ref: None,
             properties: BTreeMap::from([(
                 "seed".to_owned(),
                 PropertyDraft {
                     nullable: false,
                     schema_type: SchemaType::Integer,
+                    format: None,
+                    schema_ref: None,
                     required: true,
                     citation: citation(6),
                     description: None,
@@ -2923,6 +2933,8 @@ mod tests {
                     PropertyDraft {
                         nullable: false,
                         schema_type: SchemaType::String,
+                        format: None,
+                        schema_ref: None,
                         required: true,
                         citation: citation(7),
                         description: None,
@@ -3001,12 +3013,15 @@ mod tests {
         let mut fragment = route_fragment(Method::Post, "/api/runs");
         fragment.request_body = Some(RequestBodyDraft {
             content_type: "application/json".to_owned(),
+            required: false,
             schema_ref: None,
             properties: BTreeMap::from([(
                 "tags".to_owned(),
                 PropertyDraft {
                     nullable: false,
                     schema_type: SchemaType::Array,
+                    format: None,
+                    schema_ref: None,
                     required: false,
                     citation: citation(6),
                     description: None,
@@ -3014,6 +3029,8 @@ mod tests {
                     items: Some(Box::new(PropertyDraft {
                         nullable: false,
                         schema_type: SchemaType::String,
+                        format: None,
+                        schema_ref: None,
                         required: false,
                         citation: citation(7),
                         description: None,
@@ -3035,6 +3052,8 @@ mod tests {
                     PropertyDraft {
                         nullable: false,
                         schema_type: SchemaType::String,
+                        format: None,
+                        schema_ref: None,
                         required: true,
                         citation: citation(9),
                         description: None,
@@ -3047,6 +3066,8 @@ mod tests {
                     PropertyDraft {
                         nullable: false,
                         schema_type: SchemaType::Integer,
+                        format: None,
+                        schema_ref: None,
                         required: false,
                         citation: citation(8),
                         description: None,

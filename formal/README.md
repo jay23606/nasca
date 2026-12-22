@@ -13,10 +13,10 @@ Lean only: no Mathlib, no Lake dependencies, toolchain pinned in
 with no `sorry`, no `native_decide`, and every theorem must rest on Lean's
 standard axioms alone.
 
-> **Status:** Complete (T1.2–T1.11). Evidence, Citation, Discovery, Merge and
-> Probe models and proofs, the axiom audit, the differential oracle exporter,
-> the committed oracle vectors, and the axiom/oracle/drift check scripts are
-> all in place.
+> **Status:** Complete for Evidence, Citation, Discovery, Merge, Probe,
+> Brief, Fingerprint, and PortGate. Their models and proofs, the axiom audit,
+> the differential oracle exporter, the committed oracle vectors, and the
+> axiom/oracle/drift check scripts are all in place.
 
 From the repository root:
 
@@ -49,6 +49,9 @@ python3 -I ../scripts/formal/check-model-drift.py
 | `NascaProofs/Discovery.lean` | Canonical `(Method, Path)`, `DiscoverySource`, `Transport`, `mergeDiscovered` — mirrors `src/core/discovery.rs`. |
 | `NascaProofs/Merge.lean` | Flat canonical pointer table and `assembleSpec` — mirrors `src/core/merge.rs`. |
 | `NascaProofs/Probe.lean` | `PrimType`, `ObservedPresence`, `ProbeVerdict`, `reconcile` — mirrors `src/core/probe.rs`. |
+| `NascaProofs/Brief.lean` | Finite reference closure, fixed-point/membership characterization, cycle/backedge detection, checklist identity, and manifest scope — mirrors `src/core/brief.rs` and the brief cycle-marker decision. |
+| `NascaProofs/Fingerprint.lean` | Structural-vs-prose canonical split, deterministic/permutation-invariant fingerprinting, prose-edit invariance, anchored schema diff/rename detection with cascade/swap/ref suppression, and structural completeness — mirrors `src/core/fingerprint.rs`. |
+| `NascaProofs/PortGate.lean` | Delta classification and relaxation flags, missing-evidence and version-skew rules, failure priority/exit mapping, and zero-flag pass iff equality — mirrors `src/core/port_gate.rs`. |
 | `NascaProofs/Audit.lean` | `#print axioms` for every public theorem. |
 | `OracleExport/` | `lake exe oracle`: writes `oracle/*.json` from the model definitions. |
 | `oracle/` | The committed oracle vectors, replayed by `src/core/formal_oracle.rs`. |
@@ -71,7 +74,7 @@ silence is not read as a guarantee.
 
 The tables below name the top-level guarantees and group the supporting
 lemmas; `Audit.lean` has one `#print axioms` line for every public theorem
-(80 in total), including all supporting lemmas, and
+(145 in total), including all supporting lemmas, and
 `scripts/formal/check-axiom-audit.sh` fails if any theorem is missing from the
 audit or uses an axiom outside Lean's standard set.
 
@@ -123,6 +126,42 @@ audit or uses an axiom outside Lean's standard set.
 | `confirmed_preserves_citation` | Live confirmation strengthens evidence to `observed` while keeping the original `file:line` citation. |
 | `confirmed_no_requeue` | Clean runs terminate: confirmed verdicts enqueue no requeue task. |
 
+### `Brief.lean` (`src/core/brief.rs`)
+
+| Theorem | Rust behaviour |
+| --- | --- |
+| `closure_fixed` | A closure step with fuel at least `edges.length` reaches a fixed point, including over cyclic schemas. |
+| `closure_sound` / `reachable_mem_closure` / `closure_membership` | Closure membership is characterized exactly by the finite reachability relation (roots plus edge steps). |
+| `closesCycle_eq_true_iff` | `closesCycle` is true exactly when the edge source is reachable from its target, so adding the edge closes a cycle. |
+| `isBackedge_sound` | A detected backedge is an actual edge whose target reaches its source. |
+| `checklist_equals_fingerprint_view` | The acceptance checklist is exactly the fingerprint per-operation view. |
+| `manifest_scope_sound` / `manifest_scope_complete` / `manifest_scope_membership` | Scoped comparison admits exactly the available operations declared by the manifest. |
+| Supporting lemmas (`mem_insertNat`, `insertNat_of_mem`, `mem_stepEdge_of_mem`, `mem_foldl_stepEdge`, `closureStep_monotone`, `mem_foldl_stepEdge_of_edge`, `closureStep_closed`, `foldl_stepEdge_eq_of_targets`, `closureStep_eq_self_of_targets`, `closureStep_eq_or_new`, `filter_length_le_of_imp`, `filter_length_lt_of_imp`, `pending_closureStep_lt`, `closureFuel_fixed_aux`, `reachable_trans`, `mem_foldl_insertNat`, `mem_foldl_insertNat_of_mem`, `foldl_insertNat_mem_of_mem`, `closureFuel_monotone`, `foldl_stepEdge_reachable`, `closureFuel_reachable`, `closure_fixed`, `closure_closed`) | Monotonicity, pending-edge measure decrease, reachability preservation, and fuel-sufficiency lemmas used to prove the guarantees above; all are audited. |
+
+### `Fingerprint.lean` (`src/core/fingerprint.rs`)
+
+| Theorem | Rust behaviour |
+| --- | --- |
+| `deterministic` | The same contract yields the same fingerprint. |
+| `fingerprint_perm_invariant` / `fingerprint_operations_perm` / `fingerprint_schemas_perm` | Reordering operations and/or schemas (with unique keys) leaves the fingerprint unchanged. |
+| `sortOperations_sorted` / `sortSchemas_sorted` | Operation and schema sorting produces key-sorted output. |
+| `sortOperations_perm_invariant` / `sortSchemas_perm_invariant` | Sorting is invariant under permutation of unique-key input. |
+| `prose_edit_invariant` | A prose-only edit per the canonical structural/prose split yields an identical fingerprint. |
+| `rename_is_remove_add` | A changed schema name surfaces as a missing delta plus an added delta, never a silent pass or collapsed rename. Anchored rename chains, cascade/swap reuse suppression, and ref-follows-rename suppression mirror the production diff. |
+| `structural_complete` | Two shapes have the same canonical fingerprint exactly when every field in the structural field list has the same value. |
+| Supporting lemmas (`fieldValue_append_other`, `map_eq_map_iff_forall_mem`, `canonicalShape_append_prose`, `canonicalOperation_proseEdit`, `canonicalSchema_proseEdit`, `map_canonicalOperation_proseEdit`, `map_canonicalSchema_proseEdit`, `hasSchemaName_true_iff`, `hasSchemaName_false_iff`, `diffOperationList_eq_nil_iff`, `diffSchemaList_eq_nil_iff`, `diffPathRefs_eq_nil_iff`, `diffFingerprints_eq_nil_iff`, `mem_diffFingerprints_of_mem_schema`) | Canonicalization, prose-invariance, schema-name membership, and diff completeness/rename-membership lemmas used to prove the guarantees above; all are audited. |
+
+### `PortGate.lean` (`src/core/port_gate.rs`)
+
+| Theorem | Rust behaviour |
+| --- | --- |
+| `zero_flag_pass_iff_fingerprints_equal` | With no relaxation flags and evidence present, the port gate passes exactly when the two fingerprints are equal. |
+| `rename_needs_both_flags` | A rename (remove+add pair) passes only under both `--allow-added` and `--allow-missing`. |
+| `every_delta_classified` | Conservation: every fingerprint delta is classified exactly once, so delta count equals added + missing + changed. |
+| `missing_evidence_fails` | Missing evidence fails unless `--skip-evidence` is set. |
+| `skew_fails_by_default` | Version skew fails by default and is accepted only for the exact directional version pair. |
+| Supporting lemmas (`deltasAllowed_zeroFlags`, `skewAccepted_eq_true_iff`, `delta_count_conservation`) | Strict-default delta allowance, exact version-pair matching, and delta count conservation used to prove the guarantees above; all are audited. |
+
 ## Model boundaries
 
 **What Lean proves.** The finite and shallowly inductive decision logic of the
@@ -138,7 +177,18 @@ trust boundary:
   table;
 - probe verdict handling: requeue on mismatch, no `observed` upgrade on
   mismatch, citation preservation on confirmation, and termination on clean
-  runs.
+  runs;
+- finite port-brief reference closure with fixed-point fuel sufficiency and an
+  exact reachability/membership characterization, cycle/backedge detection,
+  exact checklist projection, and sound/complete manifest operation scope;
+- the structural-vs-prose canonical split, deterministic/permutation-invariant
+  fingerprinting, prose-edit invariance, anchored schema rename as remove+add
+  (cascade/swap reuse and ref-follows-rename suppression), and structural field
+  completeness; the production/model bridge test checks representative
+  production `FingerprintDocument` deltas against the abstract model;
+- port-gate delta classification and allow flags, missing-evidence and
+  version-skew rules, failure priority/exit mapping, and strict zero-flag
+  pass iff fingerprint equality.
 
 **What Rust and HTTP handle.** Everything outside those finite decision
 functions, mirrored rule-for-rule in `src/core/`:
@@ -160,8 +210,9 @@ decision functions rule-for-rule.
 
 ## Differential oracle
 
-`lake exe oracle` evaluates `Evidence`, `Citation`, `Discovery`, `Merge` and
-`Probe` over exhaustive/representative generated inputs and writes
+`lake exe oracle` evaluates `Evidence`, `Citation`, `Discovery`, `Merge`,
+`Probe`, `Brief`, `Fingerprint`, and `PortGate` over exhaustive/representative
+generated inputs and writes
 `formal/oracle/*.json`. `src/core/formal_oracle.rs` replays every vector
 through the Rust `src/core/` functions under `cargo test --lib formal_oracle`
 and asserts exact equality. The exporter is a pure function of the Lean

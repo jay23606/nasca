@@ -7,6 +7,131 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Structural fingerprint module and published schema (issue #138):
+  `src/core/fingerprint.rs` defines the versioned (`"fingerprint": 1`)
+  deterministic structural-vs-prose split of an assembled OpenAPI 3.1 contract
+  (`summary`, `description`, examples, `externalDocs`, `tags`, `title`,
+  `$schema`, `$id`, and `$comment` ignored; paths, methods, operation ids,
+  parameters, request-body required, statuses, headers, content types,
+  security, schema keywords including composition/const/discriminator/xml,
+  path-item `$ref`s, retained unknown keywords, and `$ref` targets compared),
+  with per-operation
+  views, a `schemas` map, depth-capped recursion, a version field changelog,
+  and remove+add rename diffs with likely-rename hints.
+  `schemas/fingerprint-v1.schema.json` is validated by
+  `tests/fingerprint_schema.rs`.
+- `nasca changes` plain-files comparison mode (issue #137):
+  `--spec-a PATH --spec-b PATH [--evidence-a PATH] [--evidence-b PATH]`
+  compares two standalone spec+evidence pairs read-only with no git
+  subprocess, worktree, or workspace copy; evidence defaults to sibling
+  `evidence.json`; `ChangeReport.mode` is `plain` and side provenance records
+  paths plus `spec_sha256`/`evidence_sha256`; combining the flags with
+  `--from`/`--to`/`--spec` is a usage error (exit `2`).
+- `nasca changes --profile port` port conformance gate (issue #139): strict
+  fingerprint equality with `--allow-added`, `--allow-missing`,
+  `--skip-evidence`, and version-pair-scoped `--accept-fingerprint-skew X:Y`;
+  works in git and plain-files modes, reports
+  per-delta grades (`PORT-DRIFT`, `PORT-ADDED`, `PORT-MISSING`,
+  `EVIDENCE-MISSING`, `FINGERPRINT-SKEW`), supports an optional
+  `fingerprint.json` sidecar for skew testing, and uses distinct exit codes
+  `3` (drift), `4` (missing evidence), and `5` (skew) with priority skew >
+  evidence > drift while still printing the report. Standard profile output
+  is unchanged.
+- `nasca port brief [--operation SELECTOR]... [--probe-steps] --out DIR`
+  (issue #140): deterministic per-operation JSON and complete Markdown briefs
+  from re-verified workspace fragments, with revision pins, canonical pointers,
+  full cited snippets, exact fingerprint acceptance checklists, transitive
+  cycle-marked shared schemas, and optional per-operation probe steps.
+  `nasca changes --profile port --briefs DIR` now scopes comparison to the
+  manifest operations and their schema closure, reporting other operations as
+  non-failing `OUT-OF-SCOPE` records for staged ports.
+- Axum + FastAPI conformance fixture pair (issue #143) under
+  `examples/port-conformance/`, with committed OpenAPI/evidence artifacts,
+  recursive/shared schemas, request bodies, UUID formats, headers and security;
+  end-to-end tests cover the clean gate, planted drift classes, evidence
+  missing/skip behavior, real adapter discovery, and cycle-marked brief export.
+  The new `docs/porting.mdx` walkthrough links source, briefs, self-test, and
+  the staged gate.
+- Port-gate CI ergonomics (issue #141): `changes --profile port --sarif [PATH]`
+  exports one schema-valid SARIF result per unpaged record with stable
+  `nasca/port/*` rules, relaxation-aware levels, port-spec locations, original
+  citations, and stable fingerprints; plain-mode JSON now has committed clean
+  and drift snapshots. The composite Action adds `port-gate`, `spec-a`,
+  `spec-b`, `briefs`, allow/skip/skew inputs, SARIF upload support, port summary
+  tables and annotations, and the stable `exit-code-class` output (`pass`,
+  `drift`, `missing-evidence`, `fingerprint-skew`, `usage`, or `error`). The
+  Action self-test and CI workflow exercise clean green and mutated red gates.
+- `nasca verify-citations CLAIMS [--rev REF]` (issue #165): verify a JSON array
+  of citations against committed git blobs without a spec, adapter, or
+  `.nasca/` workspace. Paths are confined to repo-root-relative git tree
+  entries (`ls-tree --full-tree`, blobs read by object id); failures use the
+  existing drop reasons with nearest-first relocation candidates for
+  `snippetMismatch`/`rangeInvalid`; bad input (including explicit `rev: null`)
+  exits `2` and git runtime failures exit `1` with the structured error
+  envelope (`git_error`).
+- `verify-citations` symbol claims (issue #167): claims may name `symbols`
+  instead of quoting a snippet (or supply both, validating both). Every symbol
+  is matched as a code identifier after language-aware comment/string removal
+  and reported as `in_span`, `elsewhere_in_file` (nearest line),
+  `elsewhere_in_repo` (deterministic file/line), or `absent`; all must be in the
+  cited span. Symbol-only failures use `symbolMismatch`.
+- `verify-citations --max-span N` (issue #168): configure the line-difference
+  cap (default `15`, `0` for unlimited) without changing the fixed submission
+  and verification gate. Every result now reports inclusive `span_lines`.
+- `verify-citations --ignore-indent` (issue #169): opt into leading-space/tab
+  normalization for snippet matching and moved-code relocation. Results that
+  pass only under this option report `matched_with: "ignore_indent"`; exact
+  matching remains the default everywhere.
+
+### Changed
+
+- Port-conformance hardening from the port-gate/brief/fixture review:
+  self-referential and cascading schema renames pair through normalized `$ref`
+  targets and only actually vacated names can pair (suppressing rename-following
+  ref deltas without hiding same-name drift); port-profile parameter delta
+  pointers resolve to raw per-side contract pointers (including path-item
+  `/paths/<path>/parameters/N` evidence); fingerprints model
+  composition/const/pattern/prefix/discriminator/xml keywords, retain unknown
+  keywords under `x-fingerprint-unsupported`, record path-item `$ref`s, hash
+  depth-capped subtrees, normalize response-header case and sorted media-type
+  parameters, and join evidence for all new schema keywords with header case
+  folding scoped to the header-name token; `request_body.required` is modeled,
+  validated, and emitted; `PropertyDraft` rejects `format`/`nullable` siblings
+  on `schema_ref`; brief manifest pins (`spec_sha256` and git `commit`),
+  original-side manifest operations, and sidecar trust warnings are validated;
+  shared-schema filenames are case-insensitively unique; brief Markdown escapes
+  pipes in every table cell while retaining full JSON-field coverage; `port
+  brief` writes atomically via a sibling staging directory and rejects symlink
+  outputs; plain-mode human output no longer duplicates `mode: plain`.
+- The #143 axum/FastAPI conformance fixture is now discovered through the real
+  adapters and submitted/assembled by the full `init -> discover -> next ->
+  submit -> assemble` pipeline (reverse-fitted source markers removed), with an
+  integration test asserting both assembled contracts/evidence still match the
+  committed artifacts. The standard-profile
+  report snapshot is a true regression capture from base `779e0ab`.
+- Formal Brief model strengthened with fuel-sufficiency/fixed-point and
+  membership-characterization proofs plus modelled cycle/backedge detection,
+  expanded oracle vectors, and updated axiom audit. Added the Lean formal
+  models for the #138 structural fingerprint (`formal/NascaProofs/Fingerprint.lean`,
+  mirrored in `src/core/fingerprint.rs`: deterministic permutation-invariant
+  sorting, prose-edit invariance, anchored rename as remove+add with
+  cascade/swap reuse and ref-follows-rename suppression, structural
+  completeness, plus a production/model bridge test) and the #139 port gate
+  (`formal/NascaProofs/PortGate.lean`, mirrored in `src/core/port_gate.rs`:
+  zero-flag pass iff equality, rename needs both allow flags, delta
+  classification conservation, missing-evidence and version-skew rules),
+  with axiom-audit entries, oracle vectors replayed by the Rust core, and
+  model-drift entries; the formal README, porting docs, and this changelog
+  now describe them as modelled.
+
+### Fixed
+
+- rust-axum implicit 200 anchors now accept the bare `Json` constructor passed
+  to `.map(Json)`/`map(Json)` (issue #166), outside string literals. Non-200
+  statuses still require an explicit numeric literal or `StatusCode::` symbol.
+
 ## [0.5.2] - 2026-12-21
 
 ### Fixed
