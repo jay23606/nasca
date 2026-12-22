@@ -37,6 +37,34 @@ Two paths exist today:
       The check needs org admin access; without it the token cannot be
       verified from here, and the publish job is the first real proof.
 
+### 0a. Start the Apple Silicon runner
+
+`aarch64-apple-darwin` builds on a self-hosted runner labelled
+`nasca-release-arm64` (the hosted macOS arm64 pool repeatedly never assigned a
+runner). The repository is public, so the runner is registered as ephemeral
+and only runs while you release: it takes one job, then deregisters.
+
+One-time setup on the Mac (a separate macOS user account is recommended; the
+release job writes `core.longpaths` to that user's global git config):
+
+```bash
+xcode-select --install                       # if not installed
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+mkdir -p ~/actions-runner && cd ~/actions-runner
+# Download and unpack the macOS ARM64 runner from
+# Settings > Actions > Runners > New self-hosted runner (macOS, ARM64).
+```
+
+Each release, before pushing the tag:
+
+```bash
+cd ~/actions-runner
+# Token: Settings > Actions > Runners > New self-hosted runner (valid 1 hour).
+./config.sh --url https://github.com/noemaforge/nasca --token <TOKEN> \
+  --labels nasca-release-arm64 --ephemeral --unattended --replace
+./run.sh                                     # leave running until the build job ends
+```
+
 ### 1. Verify
 
 ```bash
