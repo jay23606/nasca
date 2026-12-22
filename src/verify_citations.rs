@@ -1,14 +1,20 @@
 //! Read-only verification of a list of citations against git commits
-//! (issues #165 and #167–#169).
+//! (issues #165, #167–#169, #172–#174).
 //!
 //! `nasca verify-citations claims.json [--rev REF] [--max-span N]
-//! [--ignore-indent]` checks repository confinement, line range, and span cap
-//! for every claim, plus normalized snippet equality and/or in-span identifier
-//! presence as requested. It reads file content from the git object database
-//! at the requested commit, never from the working tree, and never opens or
-//! creates `.nasca/` or any workspace database. An empty claims array is
-//! rejected as bad input, and an explicitly supplied `--rev` is validated up
-//! front even when every claim overrides it.
+//! [--ignore-indent] [--per-claim-errors] [--relocate-across-files]
+//! [--from REV] [--relocation-limit N]` checks repository confinement, line
+//! range, and span cap for every claim, plus normalized snippet equality
+//! and/or in-span identifier presence as requested. It reads file content from
+//! the git object database at the requested commit, never from the working
+//! tree, and never opens or creates `.nasca/` or any workspace database. An
+//! empty claims array is rejected as bad input, and an explicitly supplied
+//! `--rev` is validated up front even when every claim overrides it.
+//! `--per-claim-errors` turns malformed claims into per-claim `invalidClaim`
+//! results with zero-based `index` values; `--relocate-across-files` adds
+//! cross-file snippet relocation candidates (rename hints from `--from`, then
+//! one batch tree scan shared with unresolved symbols). Without those flags the
+//! output is unchanged.
 //!
 //! # Input
 //!
@@ -33,9 +39,11 @@
 //! identifiers (alphanumeric characters or `_`, with at least one letter or
 //! `_`); every one must occur in the cited span outside comments and strings.
 //! Per-symbol results distinguish in-span, nearest same-file, deterministic
-//! other-file, and absent outcomes. The other-file fallback scans regular
-//! blobs up to a per-blob size cap, skips binary blobs, and keeps only a
-//! bounded cache of lexed file text.
+//! other-file, and absent outcomes. The other-file fallback collects all
+//! unresolved symbols for each resolved commit into one path-sorted scan of
+//! regular blobs up to a per-blob size cap, skips binary blobs, reads through a
+//! persistent `git cat-file --batch` child, and keeps only a bounded cache of
+//! lexed file text.
 //!
 //! `--rev` is an optional default revision. Each claim must have an effective
 //! revision: its own `rev` when present, otherwise `--rev`. `rev` must be a
@@ -52,13 +60,19 @@
 //! path: absolute paths, backslashes, empty/`.`/`..` components, control
 //! characters, and drive-prefixed paths are rejected as bad input. At the
 //! resolved commit, `git --literal-pathspecs ls-tree -z --full-tree` resolves
-//! the cited path from the repository root (even when `repo_root` is a
-//! subdirectory of the work tree) and must find exactly that path as a regular
-//! blob (`100644`/`100755`). Directories, symlinks
+//! the cited path relative to the workspace root and must find exactly that
+//! path as a regular blob (`100644`/`100755`). The root is resolved once with
+//! [`GitRepo::for_root`] (issue #153): when it is a tracked subdirectory of a
+//! larger repository, cited paths are read under its prefix
+//! (`commit:prefix/path`), repo-wide scans and rename maps are restricted to
+//! that subtree, and reported paths are relative to the root again; a root
+//! that the enclosing repository does not track is refused with
+//! `repo_root_untracked` instead of reading that repository. Directories, symlinks
 //! (`120000`), submodules/gitlinks (`160000`), and missing paths fail that
-//! citation with `fileMissing`. Blob content is read by object id with
-//! `git cat-file blob`, so no user-supplied path is ever interpreted as a git
-//! option or revision expression.
+//! citation with `fileMissing`. Cited blob content is read by object id with
+//! `git cat-file blob`; repo-wide scans use object ids through `git cat-file
+//! --batch`. No user-supplied path is ever interpreted as a git option or
+//! revision expression.
 //!
 //! # Rules and relocation
 //!
@@ -87,32 +101,44 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::app::git_command;
 use crate::core::citation::{DropReason, SourceKind, VerifyResult, verify_element};
+use crate::core::claim_scan::{normalized_extension, symbol_scan_eligible};
 use crate::core::fragment::Citation;
 use crate::io::citation_reader::{
     CitationFailure, MAX_SPAN_LINE_DIFF, anchor_language, anchor_text_for_span,
-    identifier_occurs_in_code, relocate_citation_content_with_options,
+    citation_spans_in_normalized_lines, identifier_occurs_in_code, normalized_content_lines,
+    normalized_snippet_lines, relocate_citation_content_with_options,
     verify_citation_content_with_options, verify_citation_location_with_options,
 };
+use crate::io::git_repo::{GitRepo, RootRefused};
 
 /// Report mode tag emitted in JSON.
 pub const MODE: &str = "verify_citations";
 
 /// Largest regular blob searched by the repo-wide symbol fallback. Larger
-/// blobs are skipped before `git cat-file` runs.
+/// blobs are skipped before `git cat-file` runs when `ls-tree -l` supplied a
+/// size, and drained without allocation if a batch response reports one.
 const MAX_SCAN_BLOB_BYTES: u64 = 1024 * 1024;
+
+/// Maximum response header accepted from `git cat-file --batch`.
+const MAX_BATCH_HEADER_BYTES: usize = 256;
 
 /// Memory budget for the per-file lexed-text cache used by symbol checks.
 const MAX_CODE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Entry cap for the per-file lexed-text cache, in addition to the byte budget.
 const MAX_CODE_CACHE_ENTRIES: usize = 4096;
+
+/// Default maximum number of cross-file relocation candidates returned for one
+/// claim. The total match count is still reported separately.
+pub const DEFAULT_RELOCATION_CANDIDATE_LIMIT: usize = 20;
 
 /// One input citation claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +202,15 @@ pub struct VerifyCitationsOptions {
     pub max_span: u32,
     /// Ignore leading ASCII whitespace during snippet matching and relocation.
     pub ignore_indent: bool,
+    /// Report malformed claims individually instead of rejecting the list.
+    pub per_claim_errors: bool,
+    /// Suggest relocation candidates from other files for failed snippet claims.
+    pub relocate_across_files: bool,
+    /// Optional base revision where a cited file was last valid, used for
+    /// rename hints with `relocate_across_files`.
+    pub from: Option<String>,
+    /// Maximum cross-file relocation candidates returned per claim.
+    pub relocation_limit: usize,
 }
 
 impl VerifyCitationsOptions {
@@ -187,6 +222,10 @@ impl VerifyCitationsOptions {
             rev,
             max_span: MAX_SPAN_LINE_DIFF,
             ignore_indent: false,
+            per_claim_errors: false,
+            relocate_across_files: false,
+            from: None,
+            relocation_limit: DEFAULT_RELOCATION_CANDIDATE_LIMIT,
         }
     }
 
@@ -201,6 +240,40 @@ impl VerifyCitationsOptions {
     #[must_use]
     pub const fn with_ignore_indent(mut self, ignore_indent: bool) -> Self {
         self.ignore_indent = ignore_indent;
+        self
+    }
+
+    /// Report malformed claims individually instead of rejecting the list.
+    #[must_use]
+    pub const fn with_per_claim_errors(mut self, per_claim_errors: bool) -> Self {
+        self.per_claim_errors = per_claim_errors;
+        self
+    }
+
+    /// Enable cross-file relocation candidates for failed snippet claims.
+    #[must_use]
+    pub const fn with_relocate_across_files(mut self, relocate_across_files: bool) -> Self {
+        self.relocate_across_files = relocate_across_files;
+        self
+    }
+
+    /// Set the base revision used for rename hints.
+    #[must_use]
+    pub fn with_from(mut self, from: Option<String>) -> Self {
+        self.from = from;
+        self
+    }
+
+    /// Set the maximum number of cross-file relocation candidates per claim.
+    /// Zero is clamped to one so `relocation.total` and ambiguity remain
+    /// meaningful; the CLI rejects zero as a usage error.
+    #[must_use]
+    pub const fn with_relocation_limit(mut self, relocation_limit: usize) -> Self {
+        self.relocation_limit = if relocation_limit == 0 {
+            1
+        } else {
+            relocation_limit
+        };
         self
     }
 }
@@ -250,6 +323,14 @@ pub enum VerifyCitationsError {
         /// Why it was rejected.
         detail: String,
     },
+    /// A query option for `nasca citations` is malformed.
+    InvalidQuery {
+        /// Human-readable detail.
+        detail: String,
+    },
+    /// The root is inside a git work tree that tracks nothing under it
+    /// (issue #153); its commits are never read for this root.
+    RepoRootUntracked(RootRefused),
     /// A git subprocess failed after input validation.
     Git {
         /// What was being run.
@@ -267,8 +348,10 @@ impl VerifyCitationsError {
             Self::ReadClaims { .. }
             | Self::ParseClaims { .. }
             | Self::InvalidClaim { .. }
-            | Self::InvalidPath { .. } => "invalid_input",
+            | Self::InvalidPath { .. }
+            | Self::InvalidQuery { .. } => "invalid_input",
             Self::InvalidGitRef { .. } => "invalid_git_ref",
+            Self::RepoRootUntracked(err) => err.code(),
             Self::Git { .. } => "git_error",
         }
     }
@@ -282,7 +365,9 @@ impl VerifyCitationsError {
             | Self::ParseClaims { .. }
             | Self::InvalidClaim { .. }
             | Self::InvalidPath { .. }
-            | Self::InvalidGitRef { .. } => 2,
+            | Self::InvalidQuery { .. }
+            | Self::InvalidGitRef { .. }
+            | Self::RepoRootUntracked(_) => 2,
             Self::Git { .. } => 1,
         }
     }
@@ -313,6 +398,8 @@ impl fmt::Display for VerifyCitationsError {
             Self::InvalidGitRef { reference, detail } => {
                 write!(f, "invalid git reference {reference:?}: {detail}")
             }
+            Self::InvalidQuery { detail } => f.write_str(detail),
+            Self::RepoRootUntracked(err) => write!(f, "{err}"),
             Self::Git { operation, message } => {
                 write!(f, "git {operation} failed: {message}")
             }
@@ -328,7 +415,9 @@ impl std::error::Error for VerifyCitationsError {
             | Self::InvalidClaim { .. }
             | Self::InvalidPath { .. }
             | Self::InvalidGitRef { .. }
+            | Self::InvalidQuery { .. }
             | Self::Git { .. } => None,
+            Self::RepoRootUntracked(err) => Some(err),
         }
     }
 }
@@ -336,23 +425,39 @@ impl std::error::Error for VerifyCitationsError {
 /// One relocated span candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelocatedSpan {
+    /// Matching file for a cross-file candidate; omitted for same-file
+    /// relocation candidates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// First matching line (1-based).
     pub start_line: u32,
     /// Last matching line (1-based, inclusive).
     pub end_line: u32,
+    /// How a cross-file candidate was found (`rename` or `search`); omitted
+    /// for same-file relocation candidates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_by: Option<String>,
 }
 
-/// Relocation information for a `snippetMismatch` or `rangeInvalid` failure.
+/// Relocation information for a failed snippet claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CitationRelocation {
-    /// Other matching spans in the same file, nearest-first relative to the
-    /// cited start line.
+    /// Other matching spans. Same-file candidates are nearest-first relative
+    /// to the cited start line; cross-file candidates follow in path and line
+    /// order when `--relocate-across-files` is enabled.
     pub candidates: Vec<RelocatedSpan>,
     /// True when more than one candidate exists (the target is ambiguous).
     pub ambiguous: bool,
-    /// The only candidate when unambiguous; omitted when ambiguous.
+    /// The only candidate when unambiguous and eligible to be suggested
+    /// (same-file or a unique rename match); omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested: Option<RelocatedSpan>,
+    /// Total candidate count before applying the cross-file candidate cap.
+    /// Present whenever `--relocate-across-files` is enabled and relocation
+    /// candidates exist (including same-file-only candidates); omitted without
+    /// that flag or when there are no candidates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
 }
 
 /// Verification outcome for one requested symbol.
@@ -406,19 +511,36 @@ pub struct SymbolResult {
 /// Verification result for one input claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CitationResult {
-    /// Original opaque id from the input claim.
-    pub id: String,
-    /// Effective requested revision (claim `rev`, otherwise `--rev`).
-    pub rev: String,
-    /// Resolved commit SHA for `rev`.
-    pub commit: String,
-    /// Cited file path as supplied.
-    pub file: String,
-    /// First cited line (1-based).
-    pub start_line: u32,
-    /// Last cited line (1-based, inclusive).
-    pub end_line: u32,
-    /// Inclusive span width; zero for a reversed range.
+    /// Original opaque id from the input claim. Omitted for an invalid claim
+    /// whose `id` is missing, non-string, or empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Zero-based input index; present for every result when
+    /// `--per-claim-errors` is enabled and omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    /// Effective requested revision (claim `rev`, otherwise `--rev`); omitted
+    /// for an invalid claim without a usable revision string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    /// Resolved commit SHA for `rev`; omitted when no revision could be
+    /// resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Cited file path as supplied; omitted for an invalid claim without a
+    /// usable file string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// First cited line (1-based); omitted when unavailable on an invalid
+    /// claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    /// Last cited line (1-based, inclusive); omitted when unavailable on an
+    /// invalid claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
+    /// Inclusive span width; zero for a reversed range or invalid claim
+    /// without usable line numbers.
     pub span_lines: u64,
     /// Whether the citation passed all requested checks.
     pub valid: bool,
@@ -459,6 +581,13 @@ pub struct ReasonCounts {
     /// `symbolMismatch` count.
     #[serde(rename = "symbolMismatch")]
     pub symbol_mismatch: usize,
+    /// `invalidClaim` count; present only when `--per-claim-errors` is enabled.
+    #[serde(
+        rename = "invalidClaim",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub invalid_claim: Option<usize>,
 }
 
 /// Aggregated counts for a verification report.
@@ -502,9 +631,98 @@ impl VerifyCitationsReport {
 }
 
 struct ValidatedClaim {
+    index: usize,
     claim: CitationClaim,
     rev: String,
     commit: String,
+}
+
+enum ClaimEntry {
+    Valid(ValidatedClaim),
+    Invalid(CitationResult),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelocationFound {
+    Rename,
+    Search,
+}
+
+impl RelocationFound {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rename => "rename",
+            Self::Search => "search",
+        }
+    }
+}
+
+struct PendingRelocation {
+    result_index: usize,
+    citation: Citation,
+    snippet_lines: Vec<Vec<u8>>,
+    max_span: u32,
+    ignore_indent: bool,
+    limit: usize,
+    cross_candidates: Vec<RelocatedSpan>,
+    cross_total: usize,
+    found: Option<RelocationFound>,
+    rename_target: Option<String>,
+}
+
+impl PendingRelocation {
+    fn new(
+        result_index: usize,
+        citation: Citation,
+        max_span: u32,
+        ignore_indent: bool,
+        limit: usize,
+    ) -> Self {
+        let snippet_lines = normalized_snippet_lines(&citation.snippet);
+        Self {
+            result_index,
+            citation,
+            snippet_lines,
+            max_span,
+            ignore_indent,
+            limit: limit.max(1),
+            cross_candidates: Vec::new(),
+            cross_total: 0,
+            found: None,
+            rename_target: None,
+        }
+    }
+
+    fn find_spans(&self, file_lines: &[&[u8]]) -> Vec<(u32, u32)> {
+        citation_spans_in_normalized_lines(
+            file_lines,
+            &self.snippet_lines,
+            self.max_span,
+            self.ignore_indent,
+        )
+    }
+
+    fn push_matches(&mut self, file: &str, found: RelocationFound, spans: Vec<(u32, u32)>) {
+        if spans.is_empty() {
+            return;
+        }
+        if self.found.is_none() {
+            self.found = Some(found);
+        }
+        self.cross_total = self.cross_total.saturating_add(spans.len());
+        let found_by = found.as_str().to_owned();
+        for (start_line, end_line) in spans {
+            if self.cross_candidates.len() >= self.limit {
+                break;
+            }
+            self.cross_candidates.push(RelocatedSpan {
+                file: Some(file.to_owned()),
+                start_line,
+                end_line,
+                found_by: Some(found_by.clone()),
+            });
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -557,6 +775,206 @@ impl GitCache {
     }
 }
 
+struct ClaimVerification {
+    result: CitationResult,
+    pending_symbols: Vec<usize>,
+}
+
+#[derive(Default)]
+struct PendingRepoSymbol {
+    /// Files already searched by the claims that requested this symbol.
+    cited_files: BTreeSet<String>,
+    /// `(result index, symbol index)` positions awaiting this repo scan.
+    positions: Vec<(usize, usize)>,
+}
+
+impl PendingRepoSymbol {
+    /// Whether the repository-wide scan may report this symbol in `entry`:
+    /// a regular file other than the cited ones, eligible for the cited
+    /// files' extensions ([`symbol_scan_eligible`], `ClaimScan.lean`).
+    fn may_hit(&self, entry: &TreeEntry) -> bool {
+        if !is_scannable_entry(entry) || self.cited_files.contains(&entry.path) {
+            return false;
+        }
+        let cited: Vec<Option<String>> = self
+            .cited_files
+            .iter()
+            .map(|file| normalized_extension(file))
+            .collect();
+        let cited: Vec<Option<&str>> = cited.iter().map(Option::as_deref).collect();
+        symbol_scan_eligible(normalized_extension(&entry.path).as_deref(), &cited)
+    }
+}
+
+/// One persistent `git cat-file --batch` connection for all repo-wide scans.
+/// Blob bytes are bounded by the response size and the scan limit; the child is
+/// killed and reaped on every return path.
+struct BatchBlobReader {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl BatchBlobReader {
+    fn spawn(repo: &GitRepo) -> Result<Self, VerifyCitationsError> {
+        let mut child = repo
+            .command()
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // A long-running child cannot have its stderr drained only after a
+            // failed response without risking a full-pipe deadlock. Protocol
+            // errors below carry the deterministic failure detail instead.
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| VerifyCitationsError::Git {
+                operation: "cat-file",
+                message: bound_git_message(format!("could not run git cat-file --batch: {err}")),
+            })?;
+        let stdin = child.stdin.take().expect("batch stdin was piped");
+        let stdout = child.stdout.take().expect("batch stdout was piped");
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    fn read_blob(
+        &mut self,
+        object: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, VerifyCitationsError> {
+        let stdin = self.stdin.as_mut().expect("batch stdin remains open");
+        stdin
+            .write_all(object.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+            .map_err(|err| batch_git_error(format!("could not request object {object}: {err}")))?;
+        read_batch_blob(&mut self.stdout, object, max_bytes)
+    }
+}
+
+impl Drop for BatchBlobReader {
+    fn drop(&mut self) {
+        // Closing stdin lets real git exit normally; kill also handles a broken
+        // or malicious replacement. Always wait so no zombie survives a scan.
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn batch_git_error(message: String) -> VerifyCitationsError {
+    VerifyCitationsError::Git {
+        operation: "cat-file",
+        message: bound_git_message(format!("git cat-file --batch: {message}")),
+    }
+}
+
+/// Read one `--batch` response. Oversize payloads are drained into a sink so
+/// the next response stays aligned without ever allocating the blob.
+fn read_batch_blob(
+    reader: &mut impl BufRead,
+    object: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, VerifyCitationsError> {
+    let header = read_batch_header(reader)?;
+    let header = std::str::from_utf8(&header)
+        .map_err(|_| batch_git_error("response header is not UTF-8".to_owned()))?;
+    let mut fields = header.split_ascii_whitespace();
+    let response_object = fields.next().unwrap_or_default();
+    if response_object != object {
+        return Err(batch_git_error(format!(
+            "response object {response_object:?} does not match requested object {object:?}"
+        )));
+    }
+    let kind = fields
+        .next()
+        .ok_or_else(|| batch_git_error("response header has no object type".to_owned()))?;
+    if kind == "missing" {
+        return Err(batch_git_error(format!("object {object} is missing")));
+    }
+    if kind != "blob" {
+        return Err(batch_git_error(format!(
+            "object {object} has unexpected type {kind:?}"
+        )));
+    }
+    let size = fields
+        .next()
+        .ok_or_else(|| batch_git_error("response header has no blob size".to_owned()))?
+        .parse::<u64>()
+        .map_err(|_| batch_git_error("response header has an invalid blob size".to_owned()))?;
+    if fields.next().is_some() {
+        return Err(batch_git_error(
+            "response header has unexpected fields".to_owned(),
+        ));
+    }
+
+    if size > max_bytes {
+        let copied = io::copy(&mut reader.by_ref().take(size), &mut io::sink())
+            .map_err(|err| batch_git_error(format!("could not skip oversize blob: {err}")))?;
+        if copied != size {
+            return Err(batch_git_error(format!(
+                "truncated oversize blob: expected {size} bytes, read {copied}"
+            )));
+        }
+        read_batch_content_newline(reader)?;
+        return Ok(None);
+    }
+
+    let size = usize::try_from(size)
+        .map_err(|_| batch_git_error("blob size does not fit in memory".to_owned()))?;
+    let mut content = vec![0; size];
+    reader
+        .read_exact(&mut content)
+        .map_err(|err| batch_git_error(format!("truncated blob content: {err}")))?;
+    read_batch_content_newline(reader)?;
+    Ok(Some(content))
+}
+
+fn read_batch_content_newline(reader: &mut impl BufRead) -> Result<(), VerifyCitationsError> {
+    let mut newline = [0];
+    reader
+        .read_exact(&mut newline)
+        .map_err(|err| batch_git_error(format!("missing blob terminator: {err}")))?;
+    if newline != *b"\n" {
+        return Err(batch_git_error(format!(
+            "invalid blob terminator byte {:?}",
+            newline[0]
+        )));
+    }
+    Ok(())
+}
+
+fn read_batch_header(reader: &mut impl BufRead) -> Result<Vec<u8>, VerifyCitationsError> {
+    let mut header = Vec::new();
+    loop {
+        let (consumed, complete) = {
+            let available = reader
+                .fill_buf()
+                .map_err(|err| batch_git_error(format!("could not read response: {err}")))?;
+            if available.is_empty() {
+                return Err(batch_git_error(
+                    "unexpected end of output while reading response header".to_owned(),
+                ));
+            }
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let consumed = newline.map_or(available.len(), |index| index + 1);
+            if header.len().saturating_add(consumed) > MAX_BATCH_HEADER_BYTES {
+                return Err(batch_git_error("response header is too long".to_owned()));
+            }
+            header.extend_from_slice(&available[..consumed]);
+            (consumed, newline.is_some())
+        };
+        reader.consume(consumed);
+        if complete {
+            header.pop();
+            return Ok(header);
+        }
+    }
+}
+
 /// Verify a JSON list of citations against commits in `repo_root`.
 ///
 /// `Err` is returned for bad input (unreadable/malformed claims, invalid
@@ -566,69 +984,67 @@ pub fn run(
     repo_root: &Path,
     options: &VerifyCitationsOptions,
 ) -> Result<VerifyCitationsReport, VerifyCitationsError> {
+    let repo = &GitRepo::for_root(repo_root).map_err(VerifyCitationsError::RepoRootUntracked)?;
     let bytes = fs::read(&options.claims).map_err(|source| VerifyCitationsError::ReadClaims {
         path: options.claims.clone(),
         source,
     })?;
-    let claims: Vec<CitationClaim> =
-        serde_json::from_slice(&bytes).map_err(|err| VerifyCitationsError::ParseClaims {
-            path: options.claims.clone(),
-            message: err.to_string(),
-        })?;
-    if claims.is_empty() {
-        return Err(VerifyCitationsError::ParseClaims {
-            path: options.claims.clone(),
-            message: "claims array must not be empty".to_owned(),
-        });
-    }
-
     let mut resolved: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(rev) = options.rev.as_deref() {
-        let commit = resolve_commit(repo_root, rev)?;
-        resolved.insert(rev.to_owned(), commit);
-    }
-
-    let mut validated = Vec::with_capacity(claims.len());
-    let mut seen_ids = BTreeSet::new();
-    for (index, claim) in claims.into_iter().enumerate() {
-        validate_claim(&claim, index)?;
-        if !seen_ids.insert(claim.id.clone()) {
-            return Err(VerifyCitationsError::InvalidClaim {
-                index,
-                id: Some(claim.id.clone()),
-                detail: "duplicate claim id".to_owned(),
+    let (entries, from_commit) = if options.per_claim_errors {
+        let raw_claims = parse_raw_claim_array(&bytes, &options.claims)?;
+        if let Some(rev) = options.rev.as_deref() {
+            let commit = resolve_commit(repo, rev)?;
+            resolved.insert(rev.to_owned(), commit);
+        }
+        let from_commit = resolve_from(repo, options)?;
+        let entries = build_per_claim_entries(repo, options, raw_claims, &mut resolved)?;
+        (entries, from_commit)
+    } else {
+        let claims: Vec<CitationClaim> =
+            serde_json::from_slice(&bytes).map_err(|err| VerifyCitationsError::ParseClaims {
+                path: options.claims.clone(),
+                message: err.to_string(),
+            })?;
+        if claims.is_empty() {
+            return Err(VerifyCitationsError::ParseClaims {
+                path: options.claims.clone(),
+                message: "claims array must not be empty".to_owned(),
             });
         }
-        let rev = match claim.rev.as_deref().or(options.rev.as_deref()) {
-            Some(rev) => rev.to_owned(),
-            None => {
-                return Err(VerifyCitationsError::InvalidClaim {
-                    index,
-                    id: Some(claim.id.clone()),
-                    detail: "no revision: set the claim's `rev` or pass --rev".to_owned(),
-                });
-            }
-        };
-        let commit = match resolved.get(&rev) {
-            Some(commit) => commit.clone(),
-            None => {
-                let commit = resolve_commit(repo_root, &rev)?;
-                resolved.insert(rev.clone(), commit.clone());
-                commit
-            }
-        };
-        validated.push(ValidatedClaim { claim, rev, commit });
-    }
+        if let Some(rev) = options.rev.as_deref() {
+            let commit = resolve_commit(repo, rev)?;
+            resolved.insert(rev.to_owned(), commit);
+        }
+        let from_commit = resolve_from(repo, options)?;
+        let entries = build_strict_entries(repo, options, claims, &mut resolved)?;
+        (entries, from_commit)
+    };
 
-    let mut summary = VerifyCitationsSummary::default();
-    let mut results = Vec::with_capacity(validated.len());
+    let mut results = Vec::with_capacity(entries.len());
     let mut cache = GitCache::default();
+    let mut pending_symbols: BTreeMap<String, BTreeMap<String, PendingRepoSymbol>> =
+        BTreeMap::new();
+    let mut pending_relocations: BTreeMap<String, Vec<PendingRelocation>> = BTreeMap::new();
 
-    for validated in validated {
-        let ValidatedClaim { claim, rev, commit } = validated;
+    // Check every cited file locally before starting any repo-wide scan. This
+    // collects all unresolved symbols and cross-file relocations for a resolved
+    // commit even when claims use different revisions that name the same commit.
+    for entry in entries {
+        let ValidatedClaim {
+            index,
+            claim,
+            rev,
+            commit,
+        } = match entry {
+            ClaimEntry::Invalid(result) => {
+                results.push(result);
+                continue;
+            }
+            ClaimEntry::Valid(validated) => validated,
+        };
         let key = (commit.clone(), claim.file.clone());
         if !cache.blobs.contains_key(&key) {
-            let lookup = lookup_blob(repo_root, &commit, &claim.file)?;
+            let lookup = lookup_blob(repo, &commit, &claim.file)?;
             cache.blobs.insert(key.clone(), lookup);
         }
         let lookup = cache
@@ -636,35 +1052,96 @@ pub fn run(
             .get(&key)
             .expect("blob lookup inserted above")
             .clone();
-        let mut result = match lookup {
+        let verification = match lookup {
             BlobLookup::Missing(detail) => {
                 let reason = DropReason::FileMissing;
-                CitationResult {
-                    id: claim.id.clone(),
-                    rev: rev.clone(),
-                    commit: commit.clone(),
-                    file: claim.file.clone(),
-                    start_line: claim.start_line,
-                    end_line: claim.end_line,
-                    span_lines: span_lines(claim.start_line, claim.end_line),
-                    valid: false,
-                    reason: Some(reason.as_str().to_owned()),
-                    detail: Some(detail),
-                    relocation: None,
-                    symbols: None,
-                    matched_with: None,
+                ClaimVerification {
+                    result: CitationResult {
+                        id: Some(claim.id.clone()),
+                        index: options.per_claim_errors.then_some(index),
+                        rev: Some(rev.clone()),
+                        commit: Some(commit.clone()),
+                        file: Some(claim.file.clone()),
+                        start_line: Some(claim.start_line),
+                        end_line: Some(claim.end_line),
+                        span_lines: span_lines(claim.start_line, claim.end_line),
+                        valid: false,
+                        reason: Some(reason.as_str().to_owned()),
+                        detail: Some(detail),
+                        relocation: None,
+                        symbols: None,
+                        matched_with: None,
+                    },
+                    pending_symbols: Vec::new(),
                 }
             }
             BlobLookup::Blob(content) => verify_blob_claim(
-                repo_root,
                 &claim,
                 &rev,
                 &commit,
                 content.as_ref(),
                 options,
                 &mut cache,
+                index,
             )?,
         };
+        let result_index = results.len();
+        for symbol_index in verification.pending_symbols {
+            let symbol =
+                claim.symbols.as_ref().expect("pending symbols exist")[symbol_index].clone();
+            let pending = pending_symbols
+                .entry(commit.clone())
+                .or_default()
+                .entry(symbol)
+                .or_default();
+            pending.cited_files.insert(claim.file.clone());
+            pending.positions.push((result_index, symbol_index));
+        }
+        let should_relocate = options.relocate_across_files
+            && !verification.result.valid
+            && matches!(
+                verification.result.reason.as_deref(),
+                Some("fileMissing" | "rangeInvalid" | "snippetMismatch")
+            )
+            && claim
+                .snippet
+                .as_ref()
+                .is_some_and(|snippet| !snippet.is_empty());
+        results.push(verification.result);
+        if should_relocate {
+            let citation = Citation {
+                file: claim.file.clone(),
+                start_line: claim.start_line,
+                end_line: claim.end_line,
+                snippet: claim.snippet.clone().unwrap_or_default(),
+            };
+            pending_relocations
+                .entry(commit.clone())
+                .or_default()
+                .push(PendingRelocation::new(
+                    result_index,
+                    citation,
+                    options.max_span,
+                    options.ignore_indent,
+                    options.relocation_limit,
+                ));
+        }
+    }
+
+    resolve_pending_work(
+        repo,
+        from_commit.as_deref(),
+        pending_symbols,
+        pending_relocations,
+        &mut results,
+        &mut cache,
+    )?;
+
+    let mut summary = VerifyCitationsSummary::default();
+    if options.per_claim_errors {
+        summary.by_reason.invalid_claim = Some(0);
+    }
+    for result in &mut results {
         if result.valid
             && result.symbols.as_ref().is_some_and(|symbols| {
                 symbols
@@ -699,6 +1176,10 @@ pub fn run(
                 Some("spanTooWide") => summary.by_reason.span_too_wide += 1,
                 Some("snippetMismatch") => summary.by_reason.snippet_mismatch += 1,
                 Some("symbolMismatch") => summary.by_reason.symbol_mismatch += 1,
+                Some("invalidClaim") => {
+                    let count = summary.by_reason.invalid_claim.get_or_insert(0);
+                    *count += 1;
+                }
                 _ => {}
             }
         }
@@ -708,7 +1189,6 @@ pub fn run(
                 summary.ambiguous_relocations += 1;
             }
         }
-        results.push(result);
     }
 
     let exit_code = i32::from(summary.failed > 0);
@@ -720,15 +1200,416 @@ pub fn run(
     })
 }
 
+struct RawClaimElement {
+    value: serde_json::Value,
+    duplicate_field: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for RawClaimElement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RawClaimVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RawClaimVisitor {
+            type Value = RawClaimElement;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON claim value")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(RawClaimElement {
+                    value: serde_json::Value::Bool(value),
+                    duplicate_field: None,
+                })
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(RawClaimElement {
+                    value: serde_json::Value::Number(value.into()),
+                    duplicate_field: None,
+                })
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(RawClaimElement {
+                    value: serde_json::Value::Number(value.into()),
+                    duplicate_field: None,
+                })
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let number = serde_json::Number::from_f64(value)
+                    .ok_or_else(|| E::custom("invalid JSON number"))?;
+                Ok(RawClaimElement {
+                    value: serde_json::Value::Number(number),
+                    duplicate_field: None,
+                })
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(RawClaimElement {
+                    value: serde_json::Value::String(value.to_owned()),
+                    duplicate_field: None,
+                })
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(RawClaimElement {
+                    value: serde_json::Value::String(value),
+                    duplicate_field: None,
+                })
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(RawClaimElement {
+                    value: serde_json::Value::Null,
+                    duplicate_field: None,
+                })
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RawClaimElement {
+                    value: serde_json::Value::Null,
+                    duplicate_field: None,
+                })
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                RawClaimElement::deserialize(deserializer)
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut values = Vec::new();
+                while let Some(value) = sequence.next_element::<serde_json::Value>()? {
+                    values.push(value);
+                }
+                Ok(RawClaimElement {
+                    value: serde_json::Value::Array(values),
+                    duplicate_field: None,
+                })
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut object = serde_json::Map::new();
+                let mut duplicate_field = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = map.next_value::<serde_json::Value>()?;
+                    if object.contains_key(&key) && duplicate_field.is_none() {
+                        duplicate_field = Some(key.clone());
+                    }
+                    object.insert(key, value);
+                }
+                Ok(RawClaimElement {
+                    value: serde_json::Value::Object(object),
+                    duplicate_field,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(RawClaimVisitor)
+    }
+}
+
+fn parse_raw_claim_array(
+    bytes: &[u8],
+    path: &Path,
+) -> Result<Vec<RawClaimElement>, VerifyCitationsError> {
+    let claims: Vec<RawClaimElement> = match serde_json::from_slice(bytes) {
+        Ok(claims) => claims,
+        Err(err) => {
+            let message = match serde_json::from_slice::<serde_json::Value>(bytes) {
+                Ok(value) if !value.is_array() => format!(
+                    "claims JSON must be an array, found {}",
+                    json_value_type(&value)
+                ),
+                _ => err.to_string(),
+            };
+            return Err(VerifyCitationsError::ParseClaims {
+                path: path.to_path_buf(),
+                message,
+            });
+        }
+    };
+    if claims.is_empty() {
+        return Err(VerifyCitationsError::ParseClaims {
+            path: path.to_path_buf(),
+            message: "claims array must not be empty".to_owned(),
+        });
+    }
+    Ok(claims)
+}
+
+fn json_value_type(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+fn resolve_from(
+    repo: &GitRepo,
+    options: &VerifyCitationsOptions,
+) -> Result<Option<String>, VerifyCitationsError> {
+    if !options.relocate_across_files {
+        return Ok(None);
+    }
+    match options.from.as_deref() {
+        Some(rev) => resolve_commit(repo, rev).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn build_strict_entries(
+    repo: &GitRepo,
+    options: &VerifyCitationsOptions,
+    claims: Vec<CitationClaim>,
+    resolved: &mut BTreeMap<String, String>,
+) -> Result<Vec<ClaimEntry>, VerifyCitationsError> {
+    let mut entries = Vec::with_capacity(claims.len());
+    let mut seen_ids = BTreeSet::new();
+    for (index, claim) in claims.into_iter().enumerate() {
+        validate_claim(&claim, index)?;
+        if !seen_ids.insert(claim.id.clone()) {
+            return Err(VerifyCitationsError::InvalidClaim {
+                index,
+                id: Some(claim.id.clone()),
+                detail: "duplicate claim id".to_owned(),
+            });
+        }
+        let rev = match claim.rev.as_deref().or(options.rev.as_deref()) {
+            Some(rev) => rev.to_owned(),
+            None => {
+                return Err(VerifyCitationsError::InvalidClaim {
+                    index,
+                    id: Some(claim.id.clone()),
+                    detail: "no revision: set the claim's `rev` or pass --rev".to_owned(),
+                });
+            }
+        };
+        let commit = match resolved.get(&rev) {
+            Some(commit) => commit.clone(),
+            None => {
+                let commit = resolve_commit(repo, &rev)?;
+                resolved.insert(rev.clone(), commit.clone());
+                commit
+            }
+        };
+        entries.push(ClaimEntry::Valid(ValidatedClaim {
+            index,
+            claim,
+            rev,
+            commit,
+        }));
+    }
+    Ok(entries)
+}
+
+fn build_per_claim_entries(
+    repo: &GitRepo,
+    options: &VerifyCitationsOptions,
+    raw_claims: Vec<RawClaimElement>,
+    resolved: &mut BTreeMap<String, String>,
+) -> Result<Vec<ClaimEntry>, VerifyCitationsError> {
+    let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for raw in &raw_claims {
+        if let Some(id) = raw.value.get("id").and_then(serde_json::Value::as_str)
+            && !id.is_empty()
+        {
+            *id_counts.entry(id.to_owned()).or_default() += 1;
+        }
+    }
+    let mut entries = Vec::with_capacity(raw_claims.len());
+    for (index, raw) in raw_claims.into_iter().enumerate() {
+        if let Some(field) = raw.duplicate_field {
+            let detail = format!("duplicate field `{field}`");
+            entries.push(ClaimEntry::Invalid(invalid_result_from_raw(
+                index, &raw.value, None, &detail, options,
+            )));
+            continue;
+        }
+        if let Some(id) = raw
+            .value
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            && id_counts.get(id).copied().unwrap_or(0) > 1
+        {
+            let detail = VerifyCitationsError::InvalidClaim {
+                index,
+                id: Some(id.to_owned()),
+                detail: "duplicate claim id".to_owned(),
+            }
+            .to_string();
+            entries.push(ClaimEntry::Invalid(invalid_result_from_raw(
+                index, &raw.value, None, &detail, options,
+            )));
+            continue;
+        }
+        let claim = match serde_json::from_value::<CitationClaim>(raw.value.clone()) {
+            Ok(claim) => claim,
+            Err(err) => {
+                let detail = err.to_string();
+                entries.push(ClaimEntry::Invalid(invalid_result_from_raw(
+                    index, &raw.value, None, &detail, options,
+                )));
+                continue;
+            }
+        };
+        if let Err(err) = validate_claim(&claim, index) {
+            let detail = err.to_string();
+            entries.push(ClaimEntry::Invalid(invalid_result_from_raw(
+                index,
+                &raw.value,
+                Some(&claim),
+                &detail,
+                options,
+            )));
+            continue;
+        }
+        let rev = match claim.rev.as_deref().or(options.rev.as_deref()) {
+            Some(rev) => rev.to_owned(),
+            None => {
+                let detail = VerifyCitationsError::InvalidClaim {
+                    index,
+                    id: Some(claim.id.clone()),
+                    detail: "no revision: set the claim's `rev` or pass --rev".to_owned(),
+                }
+                .to_string();
+                entries.push(ClaimEntry::Invalid(invalid_result_from_raw(
+                    index,
+                    &raw.value,
+                    Some(&claim),
+                    &detail,
+                    options,
+                )));
+                continue;
+            }
+        };
+        let commit = match resolved.get(&rev) {
+            Some(commit) => commit.clone(),
+            None => match resolve_commit(repo, &rev) {
+                Ok(commit) => {
+                    resolved.insert(rev.clone(), commit.clone());
+                    commit
+                }
+                Err(err @ VerifyCitationsError::InvalidGitRef { .. }) => {
+                    let detail = err.to_string();
+                    entries.push(ClaimEntry::Invalid(invalid_result_from_raw(
+                        index,
+                        &raw.value,
+                        Some(&claim),
+                        &detail,
+                        options,
+                    )));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            },
+        };
+        entries.push(ClaimEntry::Valid(ValidatedClaim {
+            index,
+            claim,
+            rev,
+            commit,
+        }));
+    }
+    Ok(entries)
+}
+
+fn invalid_result_from_raw(
+    index: usize,
+    raw: &serde_json::Value,
+    claim: Option<&CitationClaim>,
+    detail: &str,
+    options: &VerifyCitationsOptions,
+) -> CitationResult {
+    let id = claim
+        .map(|claim| claim.id.clone())
+        .or_else(|| {
+            raw.get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|id| !id.is_empty());
+    let file = claim
+        .map(|claim| claim.file.clone())
+        .or_else(|| {
+            raw.get("file")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|file| !file.is_empty());
+    let rev_present = raw.get("rev").is_some();
+    let raw_rev = claim.and_then(|claim| claim.rev.clone()).or_else(|| {
+        raw.get("rev")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    });
+    let rev = if rev_present || raw_rev.is_some() {
+        raw_rev.filter(|rev| !rev.is_empty())
+    } else {
+        options.rev.clone().filter(|rev| !rev.is_empty())
+    };
+    let start_line = claim.map(|claim| claim.start_line).or_else(|| {
+        raw.get("start_line")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|line| u32::try_from(line).ok())
+    });
+    let end_line = claim.map(|claim| claim.end_line).or_else(|| {
+        raw.get("end_line")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|line| u32::try_from(line).ok())
+    });
+    let span_lines = match (start_line, end_line) {
+        (Some(start), Some(end)) => span_lines(start, end),
+        _ => 0,
+    };
+    CitationResult {
+        id,
+        index: Some(index),
+        rev,
+        commit: None,
+        file,
+        start_line,
+        end_line,
+        span_lines,
+        valid: false,
+        reason: Some("invalidClaim".to_owned()),
+        detail: Some(detail.to_owned()),
+        relocation: None,
+        symbols: None,
+        matched_with: None,
+    }
+}
+
 fn verify_blob_claim(
-    repo_root: &Path,
     claim: &CitationClaim,
     rev: &str,
     commit: &str,
     content: &[u8],
     options: &VerifyCitationsOptions,
     cache: &mut GitCache,
-) -> Result<CitationResult, VerifyCitationsError> {
+    index: usize,
+) -> Result<ClaimVerification, VerifyCitationsError> {
     let citation = Citation {
         file: claim.file.clone(),
         start_line: claim.start_line,
@@ -757,23 +1638,26 @@ fn verify_blob_claim(
         && check.failure.is_none())
     .then(|| "ignore_indent".to_owned());
     let location_valid = check.facts.range_valid && check.facts.span_within_cap;
-    let symbols = if location_valid {
+    let symbol_check = if location_valid {
         claim
             .symbols
             .as_ref()
-            .map(|symbols| verify_symbols(repo_root, claim, commit, content, symbols, cache))
-            .transpose()?
+            .map(|symbols| verify_symbols(claim, commit, content, symbols, cache))
     } else {
         None
     };
+    let (symbols, pending_symbols) = symbol_check
+        .map(|check| (Some(check.results), check.pending))
+        .unwrap_or((None, Vec::new()));
 
     let mut result = CitationResult {
-        id: claim.id.clone(),
-        rev: rev.to_owned(),
-        commit: commit.to_owned(),
-        file: claim.file.clone(),
-        start_line: claim.start_line,
-        end_line: claim.end_line,
+        id: Some(claim.id.clone()),
+        index: options.per_claim_errors.then_some(index),
+        rev: Some(rev.to_owned()),
+        commit: Some(commit.to_owned()),
+        file: Some(claim.file.clone()),
+        start_line: Some(claim.start_line),
+        end_line: Some(claim.end_line),
         span_lines: span_lines(claim.start_line, claim.end_line),
         valid: true,
         reason: None,
@@ -810,17 +1694,25 @@ fn verify_blob_claim(
                 relocation_for(&citation, content, options.max_span, options.ignore_indent);
         }
     }
-    Ok(result)
+    Ok(ClaimVerification {
+        result,
+        pending_symbols,
+    })
+}
+
+struct SymbolCheck {
+    results: Vec<SymbolResult>,
+    /// Indices into the claim's symbols that need the per-commit repo scan.
+    pending: Vec<usize>,
 }
 
 fn verify_symbols(
-    repo_root: &Path,
     claim: &CitationClaim,
     commit: &str,
     content: &[u8],
     symbols: &[String],
     cache: &mut GitCache,
-) -> Result<Vec<SymbolResult>, VerifyCitationsError> {
+) -> SymbolCheck {
     let path = Path::new(&claim.file);
     let language = anchor_language(path);
     let code_text = cache.cited_code_text(commit, &claim.file, content);
@@ -866,52 +1758,466 @@ fn verify_symbols(
             }));
             continue;
         }
-        results.push(None);
+        results.push(Some(SymbolResult {
+            symbol: symbol.clone(),
+            outcome: SymbolOutcome::Absent,
+            file: None,
+            line: None,
+        }));
         pending.push(index);
     }
 
-    if !pending.is_empty() {
-        let pending_symbols: Vec<String> = pending
+    SymbolCheck {
+        results: results
+            .into_iter()
+            .map(|result| result.expect("every symbol result is filled"))
+            .collect(),
+        pending,
+    }
+}
+
+fn resolve_pending_work(
+    repo: &GitRepo,
+    from_commit: Option<&str>,
+    mut pending_symbols: BTreeMap<String, BTreeMap<String, PendingRepoSymbol>>,
+    mut pending_relocations: BTreeMap<String, Vec<PendingRelocation>>,
+    results: &mut [CitationResult],
+    cache: &mut GitCache,
+) -> Result<(), VerifyCitationsError> {
+    if pending_symbols.is_empty() && pending_relocations.is_empty() {
+        return Ok(());
+    }
+    if pending_relocations.is_empty() {
+        return resolve_pending_symbols(repo, pending_symbols, results, cache);
+    }
+    let mut commits: BTreeSet<String> = BTreeSet::new();
+    commits.extend(pending_symbols.keys().cloned());
+    commits.extend(pending_relocations.keys().cloned());
+    let expected_updates: usize = pending_symbols
+        .values()
+        .flat_map(|symbols| symbols.values())
+        .map(|pending| pending.positions.len())
+        .sum();
+    let mut overwritten_positions = 0usize;
+    let mut batch = BatchBlobReader::spawn(repo)?;
+    for commit in commits {
+        let symbols = pending_symbols.remove(&commit).unwrap_or_default();
+        let mut relocations = pending_relocations.remove(&commit).unwrap_or_default();
+        if symbols.is_empty() && relocations.is_empty() {
+            continue;
+        }
+        if !cache.trees.contains_key(&commit) {
+            cache
+                .trees
+                .insert(commit.clone(), list_tree(repo, &commit)?);
+        }
+        let rename_map = if relocations.is_empty() {
+            BTreeMap::new()
+        } else if let Some(from) = from_commit {
+            rename_map_between(repo, from, &commit)?
+        } else {
+            BTreeMap::new()
+        };
+        if !rename_map.is_empty() {
+            for relocation in &mut relocations {
+                relocation.rename_target = rename_map.get(&relocation.citation.file).cloned();
+            }
+        }
+
+        let GitCache {
+            trees,
+            code,
+            code_bytes,
+            ..
+        } = cache;
+        let tree = trees.get(&commit).expect("tree inserted above");
+        let entries_by_path: BTreeMap<&str, &TreeEntry> = tree
             .iter()
-            .map(|index| symbols[*index].clone())
+            .filter(|entry| is_scannable_entry(entry))
+            .map(|entry| (entry.path.as_str(), entry))
             .collect();
-        let found = find_symbols_elsewhere_in_repo(
-            repo_root,
-            commit,
-            &claim.file,
-            &pending_symbols,
-            cache,
-        )?;
-        for index in pending {
-            let symbol = &symbols[index];
-            results[index] = Some(match found.get(symbol) {
-                Some((file, line)) => SymbolResult {
-                    symbol: symbol.clone(),
-                    outcome: SymbolOutcome::ElsewhereInRepo,
-                    file: Some(file.clone()),
-                    line: Some(*line),
-                },
-                None => SymbolResult {
-                    symbol: symbol.clone(),
-                    outcome: SymbolOutcome::Absent,
-                    file: None,
-                    line: None,
-                },
-            });
+        // Renames first: search the file git says each cited path became.
+        // Group by target so only one target's normalized content is live at a
+        // time instead of retaining an unbounded per-commit content cache.
+        let mut rename_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (index, relocation) in relocations.iter().enumerate() {
+            if let Some(target) = &relocation.rename_target
+                && target != &relocation.citation.file
+            {
+                rename_groups.entry(target.clone()).or_default().push(index);
+            }
+        }
+        for (target, indices) in rename_groups {
+            let Some(entry) = entries_by_path.get(target.as_str()).copied() else {
+                continue;
+            };
+            let Some(content) = read_scan_content(&mut batch, entry)? else {
+                continue;
+            };
+            let file_lines = normalized_content_lines(&content);
+            for index in indices {
+                let relocation = &mut relocations[index];
+                let spans = relocation.find_spans(&file_lines);
+                relocation.push_matches(&target, RelocationFound::Rename, spans);
+            }
+        }
+
+        let mut found_symbols: BTreeMap<String, (String, u32)> = BTreeMap::new();
+        let mut remaining_symbols: BTreeSet<String> = symbols.keys().cloned().collect();
+        let needs_scan = relocations
+            .iter()
+            .any(|relocation| relocation.found != Some(RelocationFound::Rename))
+            || !remaining_symbols.is_empty();
+        if needs_scan {
+            for entry in tree.iter().filter(|entry| is_scannable_entry(entry)) {
+                let needs_snippet = relocations.iter().any(|relocation| {
+                    relocation.found != Some(RelocationFound::Rename)
+                        && relocation.citation.file != entry.path
+                });
+                let symbol_candidates: Vec<&str> = symbols
+                    .iter()
+                    .filter_map(|(symbol, pending)| {
+                        (remaining_symbols.contains(symbol) && pending.may_hit(entry))
+                            .then_some(symbol.as_str())
+                    })
+                    .collect();
+                let needs_symbol = !symbol_candidates.is_empty();
+                if !needs_snippet && !needs_symbol {
+                    continue;
+                }
+                let code_key = needs_symbol.then(|| (commit.clone(), entry.path.clone()));
+                let cached_code = code_key.as_ref().and_then(|key| code.get(key).cloned());
+                let mut content_arc: Option<Arc<[u8]>> = None;
+                if needs_snippet || (needs_symbol && cached_code.is_none()) {
+                    content_arc = read_scan_content(&mut batch, entry)?;
+                }
+                if needs_snippet && let Some(content) = content_arc.as_ref() {
+                    let file_lines = normalized_content_lines(content);
+                    for relocation in &mut relocations {
+                        if relocation.found == Some(RelocationFound::Rename)
+                            || relocation.citation.file == entry.path
+                        {
+                            continue;
+                        }
+                        let spans = relocation.find_spans(&file_lines);
+                        relocation.push_matches(&entry.path, RelocationFound::Search, spans);
+                    }
+                }
+                if needs_symbol {
+                    let text: Option<Arc<str>> = if let Some(cached) = cached_code {
+                        Some(cached)
+                    } else if let Some(content) = content_arc.as_ref() {
+                        let text =
+                            Arc::<str>::from(lexed_code_text(Path::new(&entry.path), content));
+                        if let Some(key) = code_key
+                            && code.len() < MAX_CODE_CACHE_ENTRIES
+                            && code_bytes.saturating_add(text.len()) <= MAX_CODE_CACHE_BYTES
+                        {
+                            *code_bytes += text.len();
+                            code.insert(key, Arc::clone(&text));
+                        }
+                        Some(text)
+                    } else {
+                        None
+                    };
+                    if let Some(text) = text {
+                        let language = anchor_language(Path::new(&entry.path));
+                        for symbol in symbol_candidates {
+                            if let Some(line) =
+                                first_identifier_line_in_code(&text, language, symbol)
+                                && remaining_symbols.remove(symbol)
+                            {
+                                found_symbols.insert(symbol.to_owned(), (entry.path.clone(), line));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (symbol, pending) in &symbols {
+            for (result_index, symbol_index) in &pending.positions {
+                let result = results[*result_index]
+                    .symbols
+                    .as_mut()
+                    .expect("pending result has symbols")
+                    .get_mut(*symbol_index)
+                    .expect("pending symbol index is valid");
+                *result = match found_symbols.get(symbol) {
+                    Some((file, line)) => SymbolResult {
+                        symbol: symbol.clone(),
+                        outcome: SymbolOutcome::ElsewhereInRepo,
+                        file: Some(file.clone()),
+                        line: Some(*line),
+                    },
+                    None => SymbolResult {
+                        symbol: symbol.clone(),
+                        outcome: SymbolOutcome::Absent,
+                        file: None,
+                        line: None,
+                    },
+                };
+                overwritten_positions += 1;
+            }
+        }
+        for relocation in relocations {
+            apply_pending_relocation(results, relocation);
         }
     }
+    debug_assert_eq!(
+        overwritten_positions, expected_updates,
+        "every pending symbol placeholder must be resolved"
+    );
+    Ok(())
+}
 
-    Ok(results
+fn is_scannable_entry(entry: &TreeEntry) -> bool {
+    entry.kind == "blob" && matches!(entry.mode.as_str(), "100644" | "100755")
+}
+
+fn read_scan_content(
+    batch: &mut BatchBlobReader,
+    entry: &TreeEntry,
+) -> Result<Option<Arc<[u8]>>, VerifyCitationsError> {
+    if entry.size.is_some_and(|size| size > MAX_SCAN_BLOB_BYTES) {
+        return Ok(None);
+    }
+    let Some(content) = batch.read_blob(&entry.object, MAX_SCAN_BLOB_BYTES)? else {
+        return Ok(None);
+    };
+    if content.contains(&0) {
+        return Ok(None);
+    }
+    Ok(Some(Arc::from(content)))
+}
+
+fn apply_pending_relocation(results: &mut [CitationResult], relocation: PendingRelocation) {
+    if relocation.cross_candidates.is_empty() {
+        if let Some(existing) = results[relocation.result_index].relocation.as_mut() {
+            existing.total = Some(existing.candidates.len());
+        }
+        return;
+    }
+    let result = &mut results[relocation.result_index];
+    let mut candidates = result
+        .relocation
+        .take()
+        .map(|existing| existing.candidates)
+        .unwrap_or_default();
+    let same_file_count = candidates.len();
+    let total = same_file_count.saturating_add(relocation.cross_total);
+    candidates.extend(relocation.cross_candidates);
+    let ambiguous = total > 1;
+    let suggested = if total == 1 {
+        candidates.first().cloned().filter(|candidate| {
+            candidate.found_by.as_deref() == Some(RelocationFound::Rename.as_str())
+                || candidate.file.is_none()
+        })
+    } else {
+        None
+    };
+    result.relocation = Some(CitationRelocation {
+        candidates,
+        ambiguous,
+        suggested,
+        total: Some(total),
+    });
+}
+
+fn rename_map_between(
+    repo: &GitRepo,
+    from: &str,
+    target: &str,
+) -> Result<BTreeMap<String, String>, VerifyCitationsError> {
+    if from == target {
+        return Ok(BTreeMap::new());
+    }
+    let ancestry = repo
+        .command()
+        .args(["merge-base", "--is-ancestor", from, target])
+        .output()
+        .map_err(|err| VerifyCitationsError::Git {
+            operation: "merge-base",
+            message: bound_git_message(format!("could not run git: {err}")),
+        })?;
+    if !ancestry.status.success() {
+        return match ancestry.status.code() {
+            Some(1) => Ok(BTreeMap::new()),
+            _ => Err(VerifyCitationsError::Git {
+                operation: "merge-base",
+                message: bound_git_message(format!(
+                    "git exited with {}: {}",
+                    ancestry.status,
+                    String::from_utf8_lossy(&ancestry.stderr).trim()
+                )),
+            }),
+        };
+    }
+    let output = repo
+        .command()
+        .args([
+            "--literal-pathspecs",
+            "diff",
+            "--find-renames",
+            "--name-status",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            from,
+            target,
+        ])
+        .args(repo.pathspec())
+        .output()
+        .map_err(|err| VerifyCitationsError::Git {
+            operation: "diff",
+            message: bound_git_message(format!("could not run git: {err}")),
+        })?;
+    if !output.status.success() {
+        return Err(VerifyCitationsError::Git {
+            operation: "diff",
+            message: bound_git_message(format!(
+                "git exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+        });
+    }
+    // Both sides lie under the prefix (the pathspec restricts the diff);
+    // translate them to root-relative paths.
+    Ok(parse_rename_status(&output.stdout)?
         .into_iter()
-        .map(|result| result.expect("every symbol result is filled"))
+        .filter_map(|(old, new)| Some((repo.to_root_path(&old)?, repo.to_root_path(&new)?)))
         .collect())
 }
 
+fn malformed_rename_status(detail: impl Into<String>) -> VerifyCitationsError {
+    VerifyCitationsError::Git {
+        operation: "diff",
+        message: bound_git_message(format!("malformed rename status output: {}", detail.into())),
+    }
+}
+
+fn parse_rename_status(stdout: &[u8]) -> Result<BTreeMap<String, String>, VerifyCitationsError> {
+    let mut renames = BTreeMap::new();
+    if stdout.is_empty() {
+        return Ok(renames);
+    }
+    let mut fields: Vec<&[u8]> = stdout.split(|byte| *byte == 0).collect();
+    if !fields.last().is_some_and(|last| last.is_empty()) {
+        return Err(malformed_rename_status("missing NUL terminator"));
+    }
+    fields.pop();
+    let mut fields = fields.into_iter();
+    while let Some(status_bytes) = fields.next() {
+        if status_bytes.is_empty() {
+            return Err(malformed_rename_status("empty status record"));
+        }
+        let status = std::str::from_utf8(status_bytes)
+            .map_err(|_| malformed_rename_status("status is not UTF-8"))?;
+        let kind = status
+            .chars()
+            .next()
+            .ok_or_else(|| malformed_rename_status("empty status"))?;
+        match kind {
+            'A' | 'D' | 'M' | 'T' => {
+                if status.len() != 1 {
+                    return Err(malformed_rename_status(format!(
+                        "unexpected status {status:?}"
+                    )));
+                }
+                let path = fields
+                    .next()
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| malformed_rename_status(format!("truncated {status} record")))?;
+                let _ = path;
+            }
+            'R' | 'C' => {
+                if !status[1..].chars().all(|ch| ch.is_ascii_digit()) {
+                    return Err(malformed_rename_status(format!(
+                        "unexpected status {status:?}"
+                    )));
+                }
+                let old = fields
+                    .next()
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| malformed_rename_status(format!("truncated {status} record")))?;
+                let new = fields
+                    .next()
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| malformed_rename_status(format!("truncated {status} record")))?;
+                if kind == 'R' {
+                    renames.insert(
+                        String::from_utf8_lossy(old).into_owned(),
+                        String::from_utf8_lossy(new).into_owned(),
+                    );
+                }
+            }
+            _ => {
+                return Err(malformed_rename_status(format!(
+                    "unknown status {status:?}"
+                )));
+            }
+        }
+    }
+    Ok(renames)
+}
+
+fn resolve_pending_symbols(
+    repo: &GitRepo,
+    pending: BTreeMap<String, BTreeMap<String, PendingRepoSymbol>>,
+    results: &mut [CitationResult],
+    cache: &mut GitCache,
+) -> Result<(), VerifyCitationsError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let expected_updates: usize = pending
+        .values()
+        .flat_map(|symbols| symbols.values())
+        .map(|pending| pending.positions.len())
+        .sum();
+    let mut overwritten_positions = 0usize;
+    let mut batch = BatchBlobReader::spawn(repo)?;
+    for (commit, symbols) in pending {
+        let found = find_symbols_elsewhere_in_repo(repo, &commit, &symbols, &mut batch, cache)?;
+        for (symbol, pending) in symbols {
+            for (result_index, symbol_index) in pending.positions {
+                let result = results[result_index]
+                    .symbols
+                    .as_mut()
+                    .expect("pending result has symbols")
+                    .get_mut(symbol_index)
+                    .expect("pending symbol index is valid");
+                *result = match found.get(&symbol) {
+                    Some((file, line)) => SymbolResult {
+                        symbol: symbol.clone(),
+                        outcome: SymbolOutcome::ElsewhereInRepo,
+                        file: Some(file.clone()),
+                        line: Some(*line),
+                    },
+                    None => SymbolResult {
+                        symbol: symbol.clone(),
+                        outcome: SymbolOutcome::Absent,
+                        file: None,
+                        line: None,
+                    },
+                };
+                overwritten_positions += 1;
+            }
+        }
+    }
+    debug_assert_eq!(
+        overwritten_positions, expected_updates,
+        "every pending symbol placeholder must be resolved"
+    );
+    Ok(())
+}
+
 fn find_symbols_elsewhere_in_repo(
-    repo_root: &Path,
+    repo: &GitRepo,
     commit: &str,
-    cited_file: &str,
-    symbols: &[String],
+    symbols: &BTreeMap<String, PendingRepoSymbol>,
+    batch: &mut BatchBlobReader,
     cache: &mut GitCache,
 ) -> Result<BTreeMap<String, (String, u32)>, VerifyCitationsError> {
     let GitCache {
@@ -921,26 +2227,38 @@ fn find_symbols_elsewhere_in_repo(
         ..
     } = cache;
     if !trees.contains_key(commit) {
-        trees.insert(commit.to_owned(), list_tree(repo_root, commit)?);
+        trees.insert(commit.to_owned(), list_tree(repo, commit)?);
     }
     let tree = trees.get(commit).expect("tree inserted above");
-    let mut unresolved: BTreeSet<&str> = symbols.iter().map(String::as_str).collect();
+    let mut unresolved: BTreeSet<&str> = symbols.keys().map(String::as_str).collect();
     let mut found = BTreeMap::new();
-    for entry in tree.iter().filter(|entry| {
-        entry.path != cited_file
-            && entry.kind == "blob"
-            && matches!(entry.mode.as_str(), "100644" | "100755")
-    }) {
+    for entry in tree.iter().filter(|entry| is_scannable_entry(entry)) {
         if unresolved.is_empty() {
             break;
         }
-        let Some(text) = scanned_code_text(repo_root, commit, entry, code, code_bytes)? else {
+        // A pending symbol has already been proven absent from every cited
+        // file that requested it. Skip only those known-absent combinations
+        // and files ineligible for that symbol; other claims may still need
+        // this path for the same symbol.
+        let candidates: Vec<&str> = unresolved
+            .iter()
+            .copied()
+            .filter(|symbol| {
+                symbols
+                    .get(*symbol)
+                    .expect("unresolved symbol is pending")
+                    .may_hit(entry)
+            })
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        let Some(text) = scanned_code_text(batch, commit, entry, code, code_bytes)? else {
             continue;
         };
         let language = anchor_language(Path::new(&entry.path));
-        let resolved: Vec<(&str, u32)> = unresolved
-            .iter()
-            .copied()
+        let resolved: Vec<(&str, u32)> = candidates
+            .into_iter()
             .filter_map(|symbol| {
                 first_identifier_line_in_code(&text, language, symbol).map(|line| (symbol, line))
             })
@@ -954,7 +2272,7 @@ fn find_symbols_elsewhere_in_repo(
 }
 
 fn scanned_code_text(
-    repo_root: &Path,
+    batch: &mut BatchBlobReader,
     commit: &str,
     entry: &TreeEntry,
     code: &mut BTreeMap<(String, String), Arc<str>>,
@@ -967,10 +2285,10 @@ fn scanned_code_text(
     if entry.size.is_some_and(|size| size > MAX_SCAN_BLOB_BYTES) {
         return Ok(None);
     }
-    let content = read_blob_object(repo_root, &entry.object)?;
-    if u64::try_from(content.len()).unwrap_or(u64::MAX) > MAX_SCAN_BLOB_BYTES
-        || content.contains(&0)
-    {
+    let Some(content) = batch.read_blob(&entry.object, MAX_SCAN_BLOB_BYTES)? else {
+        return Ok(None);
+    };
+    if content.contains(&0) {
         return Ok(None);
     }
     let text = Arc::<str>::from(lexed_code_text(Path::new(&entry.path), &content));
@@ -1020,7 +2338,10 @@ fn span_lines(start: u32, end: u32) -> u64 {
     }
 }
 
-fn validate_claim(claim: &CitationClaim, index: usize) -> Result<(), VerifyCitationsError> {
+pub(crate) fn validate_claim(
+    claim: &CitationClaim,
+    index: usize,
+) -> Result<(), VerifyCitationsError> {
     if claim.id.is_empty() {
         return Err(VerifyCitationsError::InvalidClaim {
             index,
@@ -1084,7 +2405,7 @@ fn is_valid_symbol(symbol: &str) -> bool {
 }
 
 /// Validate a citation path against git tree semantics.
-fn validate_claim_path(file: &str) -> Result<(), String> {
+pub(crate) fn validate_claim_path(file: &str) -> Result<(), String> {
     if file.trim().is_empty() {
         return Err("path is empty".to_owned());
     }
@@ -1112,7 +2433,8 @@ fn validate_claim_path(file: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_commit(repo_root: &Path, reference: &str) -> Result<String, VerifyCitationsError> {
+/// Validate a git reference spelling without invoking git.
+pub(crate) fn validate_git_ref_syntax(reference: &str) -> Result<(), VerifyCitationsError> {
     if reference.trim().is_empty() {
         return Err(VerifyCitationsError::InvalidGitRef {
             reference: reference.to_owned(),
@@ -1131,7 +2453,33 @@ fn resolve_commit(repo_root: &Path, reference: &str) -> Result<String, VerifyCit
                     .to_owned(),
         });
     }
-    let output = git_command(repo_root)
+    Ok(())
+}
+
+/// Resolve `reference` to a commit the root may be read at
+/// ([`GitRepo::admit_revision`]).
+pub(crate) fn resolve_commit(
+    repo: &GitRepo,
+    reference: &str,
+) -> Result<String, VerifyCitationsError> {
+    let commit = resolve_commit_id(repo, reference)?;
+    // An unindexed root is read only at revisions that contain it
+    // (`RepoScope.lean`, `unindexed_reads_only_revisions_with_root`).
+    repo.admit_revision(&commit)
+        .map_err(VerifyCitationsError::RepoRootUntracked)?;
+    Ok(commit)
+}
+
+/// Resolve `reference` to a commit id without admitting a read of the root
+/// at it: for revisions that are only compared (a claim's `rev` against
+/// base `A`) or read as one side of a diff ([`GitRepo::admit_diff`]).
+pub(crate) fn resolve_commit_id(
+    repo: &GitRepo,
+    reference: &str,
+) -> Result<String, VerifyCitationsError> {
+    validate_git_ref_syntax(reference)?;
+    let output = repo
+        .command()
         .args([
             "rev-parse",
             "--verify",
@@ -1153,11 +2501,13 @@ fn resolve_commit(repo_root: &Path, reference: &str) -> Result<String, VerifyCit
 }
 
 fn lookup_blob(
-    repo_root: &Path,
+    repo: &GitRepo,
     commit: &str,
     path: &str,
 ) -> Result<BlobLookup, VerifyCitationsError> {
-    let output = git_command(repo_root)
+    let git_path = repo.to_git_path(path);
+    let output = repo
+        .command()
         .args([
             "--literal-pathspecs",
             "ls-tree",
@@ -1165,7 +2515,7 @@ fn lookup_blob(
             "--full-tree",
             commit,
             "--",
-            path,
+            &git_path,
         ])
         .output()
         .map_err(|err| VerifyCitationsError::Git {
@@ -1183,15 +2533,16 @@ fn lookup_blob(
         });
     }
     let entries = parse_ls_tree(&output.stdout);
-    let Some(entry) = entries.iter().find(|entry| entry.path == path) else {
+    let Some(entry) = entries.iter().find(|entry| entry.path == git_path) else {
         return Ok(BlobLookup::Missing(format!(
             "cited file does not exist at commit {}",
             short_commit(commit)
         )));
     };
     match (entry.mode.as_str(), entry.kind.as_str()) {
-        ("100644" | "100755", "blob") => read_blob_object(repo_root, &entry.object)
-            .map(|bytes| BlobLookup::Blob(Arc::from(bytes))),
+        ("100644" | "100755", "blob") => {
+            read_blob_object(repo, &entry.object).map(|bytes| BlobLookup::Blob(Arc::from(bytes)))
+        }
         ("120000", _) => Ok(BlobLookup::Missing(format!(
             "cited path is a symbolic link at commit {}",
             short_commit(commit)
@@ -1211,9 +2562,22 @@ fn lookup_blob(
     }
 }
 
-fn list_tree(repo_root: &Path, commit: &str) -> Result<Vec<TreeEntry>, VerifyCitationsError> {
-    let output = git_command(repo_root)
-        .args(["ls-tree", "-r", "-l", "-z", "--full-tree", commit])
+/// Every entry of `commit`'s tree under the workspace root, with paths
+/// relative to the root (issue #153: a tracked-subdirectory root never
+/// scans, or reports, paths outside its prefix).
+fn list_tree(repo: &GitRepo, commit: &str) -> Result<Vec<TreeEntry>, VerifyCitationsError> {
+    let output = repo
+        .command()
+        .args([
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-l",
+            "-z",
+            "--full-tree",
+            commit,
+        ])
+        .args(repo.pathspec())
         .output()
         .map_err(|err| VerifyCitationsError::Git {
             operation: "ls-tree",
@@ -1229,13 +2593,21 @@ fn list_tree(repo_root: &Path, commit: &str) -> Result<Vec<TreeEntry>, VerifyCit
             )),
         });
     }
-    let mut entries = parse_ls_tree(&output.stdout);
+    let mut entries: Vec<TreeEntry> = parse_ls_tree(&output.stdout)
+        .into_iter()
+        .filter_map(|mut entry| {
+            let path = repo.scope_paths([entry.path.as_str()]).pop()?;
+            entry.path = path;
+            Some(entry)
+        })
+        .collect();
     entries.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(entries)
 }
 
-fn read_blob_object(repo_root: &Path, object: &str) -> Result<Vec<u8>, VerifyCitationsError> {
-    let blob = git_command(repo_root)
+fn read_blob_object(repo: &GitRepo, object: &str) -> Result<Vec<u8>, VerifyCitationsError> {
+    let blob = repo
+        .command()
         .args(["cat-file", "blob", object])
         .output()
         .map_err(|err| VerifyCitationsError::Git {
@@ -1297,8 +2669,10 @@ fn relocation_for(
         relocate_citation_content_with_options(citation, content, max_span, ignore_indent)
             .into_iter()
             .map(|candidate| RelocatedSpan {
+                file: None,
                 start_line: candidate.start_line,
                 end_line: candidate.end_line,
+                found_by: None,
             })
             .collect();
     if candidates.is_empty() {
@@ -1314,6 +2688,7 @@ fn relocation_for(
         candidates,
         ambiguous,
         suggested,
+        total: None,
     })
 }
 
@@ -1381,5 +2756,107 @@ mod tests {
         let gitlink = parse_ls_tree(b"160000 commit abc123 -\tsub\0");
         assert_eq!(gitlink.len(), 1);
         assert_eq!(gitlink[0].size, None);
+    }
+
+    #[test]
+    fn batch_reader_preserves_exact_blob_bytes() {
+        let mut response = io::Cursor::new(b"abc blob 5\na\0\xffb\n\nempty blob 0\n\n".to_vec());
+        let content = read_batch_blob(&mut response, "abc", 5)
+            .expect("valid batch response")
+            .expect("blob within limit");
+        assert_eq!(content, b"a\0\xffb\n");
+        let empty = read_batch_blob(&mut response, "empty", 5)
+            .expect("valid empty batch response")
+            .expect("empty blob within limit");
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn batch_reader_drains_oversize_blob_without_losing_alignment() {
+        let mut response = io::Cursor::new(b"abc blob 5\n12345\ndef blob 1\nx\n".to_vec());
+        assert_eq!(
+            read_batch_blob(&mut response, "abc", 4).expect("oversize response"),
+            None
+        );
+        assert_eq!(
+            read_batch_blob(&mut response, "def", 4).expect("next response"),
+            Some(b"x".to_vec())
+        );
+    }
+
+    #[test]
+    fn relocation_limit_zero_is_clamped_for_library_callers() {
+        let options = VerifyCitationsOptions::new("claims.json", None).with_relocation_limit(0);
+        assert_eq!(options.relocation_limit, 1);
+        let explicit = VerifyCitationsOptions::new("claims.json", None).with_relocation_limit(7);
+        assert_eq!(explicit.relocation_limit, 7);
+    }
+
+    #[test]
+    fn rename_status_parser_accepts_git_statuses_and_empty_output() {
+        assert!(parse_rename_status(b"").expect("empty output").is_empty());
+        let parsed = parse_rename_status(
+            b"R100\0old.rs\0new.rs\0C100\0copy_src.rs\0copy_dst.rs\0A\0added.rs\0D\0deleted.rs\0M\0modified.rs\0T\0type.rs\0",
+        )
+        .expect("valid status records");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.get("old.rs").map(String::as_str), Some("new.rs"));
+        assert!(!parsed.contains_key("copy_src.rs"));
+        let bare = parse_rename_status(b"R\0old.rs\0new.rs\0").expect("bare R score");
+        assert_eq!(bare.get("old.rs").map(String::as_str), Some("new.rs"));
+    }
+
+    #[test]
+    fn rename_status_parser_rejects_truncated_and_unknown_records() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"R100\0old.rs\0", "truncated R"),
+            (b"R100\0old.rs\0new.rs\0C100\0a.rs\0", "truncated C"),
+            (b"R100\0old.rs", "missing NUL"),
+            (b"R100\0old.rs\0new.rs", "missing NUL terminator"),
+            (b"X\0path.rs\0", "unknown status"),
+            (b"Rbad\0old.rs\0new.rs\0", "unexpected status"),
+            (b"M100\0path.rs\0", "unexpected status"),
+            (b"M\0\0", "truncated M"),
+            (b"R100\0old.rs\0\0new.rs\0", "truncated R"),
+            (b"\0", "empty status"),
+        ];
+        for (input, expected) in cases {
+            let error = parse_rename_status(input)
+                .expect_err("malformed rename status must fail")
+                .to_string();
+            assert!(
+                error.contains(expected),
+                "expected {expected:?} in error {error:?} for input {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_reader_rejects_missing_truncated_and_malformed_responses() {
+        let cases: Vec<(&[u8], &str)> = vec![
+            (b"abc missing\n", "missing"),
+            (b"abc blob 4\nab", "truncated"),
+            (b"abc blob 1\nx!", "terminator"),
+            (b"def blob 1\nx\n", "does not match"),
+            (b"abc tree 1\nx\n", "unexpected type"),
+            (b"abc blob nope\n", "invalid blob size"),
+            (b"\xff\n", "not UTF-8"),
+        ];
+        for (response, expected) in cases {
+            let mut response = io::Cursor::new(response);
+            let error = read_batch_blob(&mut response, "abc", 16)
+                .expect_err("malformed response must fail")
+                .to_string();
+            assert!(
+                error.contains(expected),
+                "expected {expected:?} in error {error:?}"
+            );
+        }
+
+        let mut long_header = io::Cursor::new(vec![b'a'; MAX_BATCH_HEADER_BYTES + 1]);
+        let error = read_batch_blob(&mut long_header, "abc", 16)
+            .expect_err("unterminated long header must fail")
+            .to_string();
+        assert!(error.contains("too long"), "{error}");
     }
 }

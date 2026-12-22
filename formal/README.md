@@ -14,7 +14,7 @@ with no `sorry`, no `native_decide`, and every theorem must rest on Lean's
 standard axioms alone.
 
 > **Status:** Complete for Evidence, Citation, Discovery, Merge, Probe,
-> Brief, Fingerprint, and PortGate. Their models and proofs, the axiom audit,
+> Brief, Fingerprint, PortGate, RepoScope, and ClaimScan. Their models and proofs, the axiom audit,
 > the differential oracle exporter, the committed oracle vectors, and the
 > axiom/oracle/drift check scripts are all in place.
 
@@ -52,6 +52,8 @@ python3 -I ../scripts/formal/check-model-drift.py
 | `NascaProofs/Brief.lean` | Finite reference closure, fixed-point/membership characterization, cycle/backedge detection, checklist identity, and manifest scope — mirrors `src/core/brief.rs` and the brief cycle-marker decision. |
 | `NascaProofs/Fingerprint.lean` | Structural-vs-prose canonical split, deterministic/permutation-invariant fingerprinting, prose-edit invariance, anchored schema diff/rename detection with cascade/swap/ref suppression, and structural completeness — mirrors `src/core/fingerprint.rs`. |
 | `NascaProofs/PortGate.lean` | Delta classification and relaxation flags, missing-evidence and version-skew rules, failure priority/exit mapping, and zero-flag pass iff equality — mirrors `src/core/port_gate.rs`. |
+| `NascaProofs/RepoScope.lean` | Workspace-root classification against the enclosing git work tree, the pin and read decisions, and root/repository path translation (issue #153) — mirrors `src/core/repo_scope.rs`. |
+| `NascaProofs/ClaimScan.lean` | Claims-query status and summary accounting, and repository-wide symbol-scan eligibility — mirrors `src/core/claim_scan.rs`. |
 | `NascaProofs/Audit.lean` | `#print axioms` for every public theorem. |
 | `OracleExport/` | `lake exe oracle`: writes `oracle/*.json` from the model definitions. |
 | `oracle/` | The committed oracle vectors, replayed by `src/core/formal_oracle.rs`. |
@@ -74,7 +76,7 @@ silence is not read as a guarantee.
 
 The tables below name the top-level guarantees and group the supporting
 lemmas; `Audit.lean` has one `#print axioms` line for every public theorem
-(145 in total), including all supporting lemmas, and
+(190 in total), including all supporting lemmas, and
 `scripts/formal/check-axiom-audit.sh` fails if any theorem is missing from the
 audit or uses an axiom outside Lean's standard set.
 
@@ -162,6 +164,46 @@ audit or uses an axiom outside Lean's standard set.
 | `skew_fails_by_default` | Version skew fails by default and is accepted only for the exact directional version pair. |
 | Supporting lemmas (`deltasAllowed_zeroFlags`, `skewAccepted_eq_true_iff`, `delta_count_conservation`) | Strict-default delta allowance, exact version-pair matching, and delta count conservation used to prove the guarantees above; all are audited. |
 
+### `RepoScope.lean` (`src/core/repo_scope.rs`)
+
+Written before the Rust it describes (issue #153), and widened before the
+Rust again after the PR #175 review. Rust asks git whether it runs, whether a
+work tree encloses the root, the root's prefix (or that it could not read
+one), what the enclosing index has under the root (a regular entry, a
+gitlink at the root, nothing, or a failed probe) and whether the root is
+ignored; the model decides the location, what each read target (working
+tree, a revision with or without the root, a diff) may read, and the
+refusal.
+
+| Theorem | Rust behaviour |
+| --- | --- |
+| `classify_total` | Every root is exactly one of own repository, tracked subdirectory, unindexed, ignored, uninitialized submodule or tracking unknown (each with a non-empty prefix, or unknown), no repository, or unavailable. |
+| `own_repo_empty_prefix` | An own repository has an empty prefix and is read with paths as given. |
+| `never_reads_unprefixed_inside_work_tree` / `no_repository_only_outside_work_tree` | Review F1: inside a work tree every admitted read applies the prefix git reported; an unreadable index or prefix is never treated as "no repository" (which read the enclosing repository unprefixed). |
+| `tracking_unknown_never_reads` / `ignored_never_reads` | A root whose tracking cannot be read, or that is ignored, never reads the enclosing repository, for any target. |
+| `unindexed_reads_only_revisions_with_root` | Review F7: a root that left the index (not ignored) is read only at revisions, or diffs, where at least one side has it; never the working tree. |
+| `uninitialized_submodule_refused` | Review F8: a gitlink at the root is refused for every target, never read as a superproject subdirectory. |
+| `revision_with_root_most_permissive` / `target_matters_only_for_unindexed` | Any target a location admits, a revision that has the root admits too; only unindexed roots depend on the target. |
+| `untracked_copy_never_pins_outer_head` | Issue #153 `init`: a copy inside another repository that tracks nothing under it pins nothing although git, run from the copy, reports the outer `HEAD`. |
+| `pinned_only_if_tracked` | A pinned commit always comes from an own repository or a tracked subdirectory. |
+| `subdir_claim_read_under_prefix` | Issue #153 `verify-citations`/`citations --changed`: in a tracked subdirectory a claim path is read under the prefix, never at the top level. |
+| `path_round_trip` / `fromGit_rejects_outside` | Root-relative paths round-trip through the repository spelling; repository paths outside the prefix are rejected. |
+| `scope_paths_inside` / `scope_paths_complete` | A scan or diff restricted to the root reports exactly the non-empty paths git listed under the prefix, each translated back, and nothing outside the workspace. |
+| Supporting lemmas (`fromGit_toGit`, `toGit_of_fromGit`, `fromGit_some_iff`, `fromGit_eq_none_iff`, `toGit_ne_self`, `classify_ownRepo_iff`, `classify_trackedSubdir_iff`, `classify_inside`, `readScope_scoped_prefix`) | Path-translation inverses and classification characterizations used above; all are audited. |
+
+### `ClaimScan.lean` (`src/core/claim_scan.rs`)
+
+| Theorem | Rust behaviour |
+| --- | --- |
+| `summary_conservation` | `citations --claims`: every claim is counted once, and `checked = matched + not_comparable + unchanged + filtered`. |
+| `filtered_never_unchanged` / `filtered_changed_claim_not_unchanged` | A claim excluded by `--file`/`--lines` is `filtered`, never `unchanged`, even when its lines changed (the old count's bug). |
+| `unchanged_means_considered` / `file_mode_no_unchanged` | `unchanged` means considered in `--changed` mode, comparable, with no overlap; a `--file` query has none. |
+| `filtered_ignores_rev` | Review F12: a claim excluded by `--file`/`--lines` is `filtered` whether or not its `rev` resolves, so its `rev` is never resolved. |
+| `symbol_hit_is_eligible` / `ineligible_never_hits` | A repository-wide `elsewhere_in_repo` hit is always an eligible file containing the symbol; ineligible files never affect the result. |
+| `prose_never_eligible` / `prose_not_eligible` / `markdown_only_occurrence_is_absent` | Prose/data extensions (unless cited in the query) and extensionless files are never eligible: a symbol only in `README.md` prose is `absent`. |
+| `other_languages_eligible` / `java_sibling_is_found` / `cited_extension_eligible` | Review F6: any extension outside the prose/data denylist is searched (a symbol moved to a Java sibling is found), and so is the cited file's own extension. |
+| Supporting lemmas (`summary_add_balanced`, `summarize_foldl_balanced`, `summarize_foldl_unchanged_zero`, `summarize_foldl_checked`, `firstSymbolHit_mem`) | Fold invariants and hit membership used above; all are audited. |
+
 ## Model boundaries
 
 **What Lean proves.** The finite and shallowly inductive decision logic of the
@@ -188,7 +230,12 @@ trust boundary:
   production `FingerprintDocument` deltas against the abstract model;
 - port-gate delta classification and allow flags, missing-evidence and
   version-skew rules, failure priority/exit mapping, and strict zero-flag
-  pass iff fingerprint equality.
+  pass iff fingerprint equality;
+- workspace-root repository scope: classification, the pin and read
+  decisions, and path translation/restriction to the root's prefix (running
+  git and canonicalising paths stay in `src/io/git_repo.rs`);
+- claims-query status/summary accounting and source-only symbol-scan
+  eligibility (diff parsing, lexing and blob reads stay in Rust).
 
 **What Rust and HTTP handle.** Everything outside those finite decision
 functions, mirrored rule-for-rule in `src/core/`:
@@ -211,7 +258,7 @@ decision functions rule-for-rule.
 ## Differential oracle
 
 `lake exe oracle` evaluates `Evidence`, `Citation`, `Discovery`, `Merge`,
-`Probe`, `Brief`, `Fingerprint`, and `PortGate` over exhaustive/representative
+`Probe`, `Brief`, `Fingerprint`, `PortGate`, `RepoScope`, and `ClaimScan` over exhaustive/representative
 generated inputs and writes
 `formal/oracle/*.json`. `src/core/formal_oracle.rs` replays every vector
 through the Rust `src/core/` functions under `cargo test --lib formal_oracle`

@@ -332,8 +332,10 @@ structural change to the evidence element on both sides.
 ## Workspace queries: what the MCP query tools establish
 
 The issue #130 tools (`nasca_find_operation`, `nasca_impact`,
-`nasca_unknowns`, `nasca_evidence`, and `nasca_changes`) are read-only views
-over the same stored state (or, for `nasca_changes`, committed git revisions):
+`nasca_unknowns`, `nasca_evidence`, and `nasca_changes`) and issue #144
+extensions (`nasca_find_schema`, `nasca_usages`, and `nasca_citations`) are
+read-only views over the same stored state (or, for `nasca_changes`, committed
+git revisions):
 
 **What they establish:**
 
@@ -343,7 +345,7 @@ over the same stored state (or, for `nasca_changes`, committed git revisions):
 | Dependents are the recorded ones | `nasca_impact` follows stored `$ref` targets, handler schema seeds, declared dependencies (#103), stored citations, and requeue payloads; it never re-derives from source. |
 | Unknown is not absent | `nasca_unknowns` lists only completeness rows classified `unknown`, plus parked schemas, unresolved exclusions, and seed-unknown routes; `absent` stays separate. |
 | Output is bounded | Every list is truncated to `limit` (max 200) and reports total/returned/`truncated`, so an omitted item is visible as a count, not silently missing. |
-| Evidence is the stored evidence | `nasca_evidence` reuses `nasca explain`; grades, citations, stages, and probe-run attribution are quoted from stored rows. |
+| Evidence is the stored evidence | `nasca_evidence` reuses `nasca explain`; grades, citations, stages, and probe-run attribution are quoted from stored rows. `nasca_citations` is its exact inverse (file/range to canonical pointers); `nasca_find_schema` reads stored schema fragments; `nasca_usages` follows stored `$ref` edges only. |
 
 **What they do not establish:**
 
@@ -385,12 +387,12 @@ The Rust mirrors are covered by matching unit tests - for example
 [`resolved_refs_closed_no_dangling_pointers`](https://github.com/noemaforge/nasca/blob/main/src/core/merge.rs#L898),
 and
 [`trust_isolation_gate_always_pending_and_evidence_never_observed`](https://github.com/noemaforge/nasca/blob/main/src/core/discovery.rs#L889)
-- and by the committed differential oracle: 8 models, 52 function entries and
-2,831 cases in `formal/oracle/*.json`, replayed by `cargo test --lib
+- and by the committed differential oracle: 10 models, 63 function entries and
+3,822 cases in `formal/oracle/*.json`, replayed by `cargo test --lib
 formal_oracle`
-([`oracle_files_contain_all_52_function_entries_and_2831_cases`](https://github.com/noemaforge/nasca/blob/main/src/core/formal_oracle.rs#L1957)).
+([`oracle_files_contain_all_63_function_entries_and_3822_cases`](https://github.com/noemaforge/nasca/blob/main/src/core/formal_oracle.rs#L2394)).
 `check-model-drift.py` additionally fingerprints the modelled Rust, and the
-axiom audit covers all 145 public theorems with only Lean's standard axioms.
+axiom audit covers all 190 public theorems with only Lean's standard axioms.
 
 **What Lean does not prove** is everything outside those finite rules: HTTP
 execution, URL joining, framework and source parsing, citation mechanics

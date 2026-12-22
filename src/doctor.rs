@@ -239,6 +239,10 @@ struct GitFacts {
     inside_work_tree: bool,
     /// Work-tree root reported by git.
     top_level: Option<PathBuf>,
+    /// How the workspace root relates to that work tree (issue #153).
+    location: Option<crate::io::git_repo::GitLocation>,
+    /// Why Nasca will not read this root's working tree, if it will not.
+    refusal: Option<crate::io::git_repo::RootRefused>,
     /// Current `HEAD`, when the repository has a commit.
     head: Option<String>,
     /// Porcelain status lines with `.nasca/` entries filtered out, or
@@ -268,13 +272,32 @@ fn git_checks(git: &GitFacts) -> Vec<DoctorCheck> {
         || "(unknown root)".to_owned(),
         |path| path.display().to_string(),
     );
+    if let Some(refusal) = &git.refusal {
+        let hint = match refusal.reason {
+            crate::core::repo_scope::Refusal::UninitializedSubmodule => {
+                "run `git submodule update --init` for this path in the superproject"
+            }
+            crate::core::repo_scope::Refusal::TrackingUnknown => {
+                "run `git status` in the enclosing repository and repair its index"
+            }
+            _ => "run `git init` in the workspace root, or add it to the enclosing repository",
+        };
+        checks.push(DoctorCheck::warn("git.repository", refusal.to_string()).with_hint(hint));
+        return checks;
+    }
     let commit = match &git.head {
         Some(head) => format!("HEAD {}", short_commit(head)),
         None => "no commits yet".to_owned(),
     };
+    let scope = match &git.location {
+        Some(crate::io::git_repo::GitLocation::Subdirectory { prefix, .. }) => {
+            format!("; workspace is the tracked subdirectory {prefix}")
+        }
+        _ => String::new(),
+    };
     checks.push(DoctorCheck::ok(
         "git.repository",
-        format!("git repository at {root} ({commit})"),
+        format!("git repository at {root} ({commit}){scope}"),
     ));
     match &git.dirty {
         Some(dirty) if dirty.is_empty() => {
@@ -327,6 +350,9 @@ fn git_facts(repo: &Path) -> GitFacts {
         return facts;
     }
     facts.inside_work_tree = true;
+    let location = crate::io::git_repo::GitLocation::of(repo);
+    facts.refusal = location.work_tree_refusal(repo);
+    facts.location = Some(location);
     facts.top_level = git_capture(repo, &["rev-parse", "--show-toplevel"])
         .filter(|(success, _)| *success)
         .map(|(_, text)| PathBuf::from(text.trim()));
@@ -352,26 +378,18 @@ fn git_facts(repo: &Path) -> GitFacts {
 }
 
 /// `git status` limited to the repository root, with every content filter
-/// neutralized and index refresh disabled.
-///
-/// A repository's `.gitattributes` and `filter.<driver>.clean|process` config
-/// are untrusted input: a plain `git status` runs the configured clean filter
-/// on stat-dirty files (arbitrary code) and refreshes `.git/index`. The driver
-/// names are read first, then each is overridden (`clean` to `cat`, `process`
-/// to the empty value), global attributes are disabled, and
-/// `--no-optional-locks` keeps status from writing the index.
+/// neutralized, index refresh disabled
+/// ([`crate::io::git_repo::neutralize_content_filters`]), and submodules
+/// ignored (git would otherwise run `status` inside each one, under the
+/// submodule's own, un-neutralized filter config).
 fn git_status(repo: &Path) -> Option<(bool, String)> {
     let mut command = crate::app::git_command(repo);
-    command.env("GIT_ATTR_NOSYSTEM", "1");
-    for (key, value) in filter_overrides(repo) {
-        command.args(["-c", &format!("{key}={value}")]);
-    }
-    command.args(["-c", "core.attributesFile=/dev/null"]);
+    crate::io::git_repo::neutralize_content_filters(&mut command, repo);
     command.args([
-        "--no-optional-locks",
         "status",
         "--porcelain=v1",
         "--untracked-files=normal",
+        "--ignore-submodules=all",
         "--",
         ".",
     ]);
@@ -380,29 +398,6 @@ fn git_status(repo: &Path) -> Option<(bool, String)> {
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
     ))
-}
-
-/// Repository-configured content-filter keys with a value that disables
-/// them: `clean` becomes `cat`, `process` becomes the empty value.
-fn filter_overrides(repo: &Path) -> Vec<(String, String)> {
-    let Some((true, config)) = git_capture(
-        repo,
-        &["config", "--get-regexp", r"^filter\..*\.(clean|process)$"],
-    ) else {
-        return Vec::new();
-    };
-    let mut overrides = Vec::new();
-    for line in config.lines() {
-        let Some((key, _)) = line.split_once(' ') else {
-            continue;
-        };
-        if key.ends_with(".clean") {
-            overrides.push((key.to_owned(), "cat".to_owned()));
-        } else if key.ends_with(".process") {
-            overrides.push((key.to_owned(), String::new()));
-        }
-    }
-    overrides
 }
 
 /// Run git with Nasca's hardened repository-location handling.

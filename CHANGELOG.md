@@ -7,6 +7,161 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Typed query extensions (issue #144): three read-only MCP tools and CLI
+  counterparts, with deterministic ordering, bounded `limit`/`offset` paging
+  (default 20, max 200), `total`/`returned`/`truncated` metadata, and an
+  explicit no-query-DSL rule. `nasca_find_schema` / `nasca find-schema`
+  searches stored schemas by schema/property name substring, type, format, and
+  grade/observed status, returning canonical pointers, matched properties, and
+  their citations. `nasca_usages` / `nasca usages` resolves schema names or
+  pointers to every operation referencing the schema directly or transitively
+  through `$ref` chains, with `schema_chain`/`reference_path`, deterministic
+  shortest paths, cycle termination, and a 32-hop nesting cap.
+  `nasca_citations` / `nasca citations --file ...` is the exact inverse of
+  `nasca_evidence` (file/range to kept evidence elements and canonical
+  pointers). The CLI also widens `nasca citations` with a no-workspace
+  `--claims` mode reading the same claims format as `verify-citations`:
+  `--file PATH [--lines START-END]` filters claims by file/line overlap, and
+  `--changed A..B [--context N]` reports claims whose lines at A changed,
+  were removed, or moved to a renamed file (one `git diff --find-renames
+  --raw -z --patch` process; raw NUL metadata preserves spaces/quotes and
+  binary statuses, hunk bodies are parsed by line counts, binary
+  modifications are file-level `binary` hits, a file <-> symlink type
+  change reports its old lines as removed; absent `rev` compares at A, a
+  different `rev` is reported as `not_comparable`, and malformed/unresolvable
+  present `rev` is bad input), with direct vs `nearby` context hits and
+  overlap-only reporting. Claims use the shared shape/symbol/path validation
+  from `verify-citations` plus stricter claims-mode line-range sanity
+  (`1 <= start_line <= end_line`; zero/reversed ranges are rejected as bad
+  input); nested lists are bounded
+  (`matched_properties`/`changed_ranges` at 200, `changed_lines` at 10,000)
+  with total/truncation metadata, and workspace citations are built directly
+  from loaded kept evidence. Docs include the tools, CLI modes,
+  filters/paging/ordering, and no-DSL rationale.
+- `verify-citations --per-claim-errors` (issue #173): malformed claims no
+  longer reject the whole list; every claim gets a result with its zero-based
+  `index`, and bad claims fail with `reason: "invalidClaim"` and the error in
+  `detail` (duplicate ids fail every claim sharing them; malformed or unknown
+  per-claim `rev` fails only that claim). Counts appear in `summary.failed` and
+  `by_reason.invalidClaim`, exit code is `1`, and invalid JSON, a non-array top
+  level, an empty array, or an invalid `--rev` still exit `2`. Default behavior
+  and output are unchanged.
+- `verify-citations --relocate-across-files` with optional `--from REV` and
+  `--relocation-limit N` (issue #174): failed snippet citations still fail but
+  gain cross-file relocation candidates naming `file`, line range, and
+  `found_by` (`rename` or `search`), with a total count and a configurable cap
+  (default 20). `--from` uses `git diff --find-renames` per target commit
+  (falling back to search when not an ancestor/comparable), then whole-tree
+  search shares one batch `git cat-file --batch` process and one tree pass with
+  unresolved symbol scans. `suggested` appears only for a unique rename match
+  (or existing unique same-file candidate); search matches are never suggested.
+  Default output is unchanged.
+
+### Changed
+
+- Rust API note for #173/#174: `verify_citations::CitationResult` identity
+  fields (`id`, `rev`, `commit`, `file`, `start_line`, `end_line`) are now
+  `Option` so per-claim `invalidClaim` results can omit unavailable values;
+  `ReasonCounts::invalid_claim` is an `Option<usize>` serialized as
+  `invalidClaim` only with `--per-claim-errors`; `RelocatedSpan` gained
+  optional `file` and `found_by`; `CitationRelocation` gained optional `total`.
+  Existing JSON output without the new flags is unchanged.
+
+### Fixed
+
+- Git repository resolution for workspace roots (issue #153). Every
+  git-reading command used `git -C <root>`, so git read the nearest
+  enclosing repository: `init` in an untracked copy inside another
+  repository pinned that repository's `HEAD`, and `verify-citations`,
+  `citations --claims --changed`, `refresh` and `changes` run from a
+  monorepo subdirectory read claim paths at the repository top level
+  (`fileMissing`, or every claim silently "unchanged"). The root is now
+  resolved once, centrally: its own repository is read as before; a tracked
+  subdirectory reads the enclosing repository's commits under its prefix,
+  restricts tree scans, rename maps, diffs and status to that subtree, and
+  reports root-relative paths; a root the enclosing repository does not
+  track (decided from the index) never pins it or reads its working tree: `init` pins nothing and warns, `doctor` warns, and
+  commit-reading commands fail with the new error code `repo_root_untracked`
+  (exit `2` for `verify-citations`/`citations --claims`, `1` elsewhere).
+  `init`/`nasca_init` report the classification as `git_location`.
+  `refresh` and `changes` (both modes) now work from a tracked
+  subdirectory instead of failing or reading the wrong paths. The decisions
+  are modelled first in `formal/NascaProofs/RepoScope.lean` (theorems
+  including `untracked_copy_never_pins_outer_head`, `pinned_only_if_tracked`,
+  `subdir_claim_read_under_prefix`, `path_round_trip`,
+  `scope_paths_inside`) and mirrored by `src/core/repo_scope.rs` with oracle
+  replay.
+- `citations --claims` summary counts now add up:
+  `checked = matched + not_comparable + unchanged + filtered`. Claims
+  excluded by `--file`/`--lines` are counted in the new `filtered` field
+  instead of `unchanged` (even when their lines changed), and `unchanged` is
+  `0` for a `--file` query (`ClaimScan.lean`, `summary_conservation`,
+  `filtered_never_unchanged`).
+- The `verify-citations` repository-wide symbol scan never reports
+  `elsewhere_in_repo` from prose or data files (markdown, text, JSON, YAML,
+  ... unless the cited file has that extension) or extensionless files, so a
+  symbol mentioned only in `README.md` prose is `absent` (`ClaimScan.lean`,
+  `prose_never_eligible`).
+- Security: working-tree git reads (`git diff <rev>` for `refresh` and the
+  `verify`/`assemble` touched-file optimization, `git status` for `changes`,
+  and the `changes` assembly checkout) ran
+  repository-configured clean/smudge filters, i.e. commands from an
+  untrusted repository's `.git/config` and `.gitattributes`. They now run
+  with filters neutralized, as `doctor` already did.
+- Review of the issue #153 fix (PR #175), modelled first in `RepoScope.lean`
+  and `ClaimScan.lean`:
+  - A work tree whose index (or prefix) git cannot read is refused with the
+    new code `repo_root_unknown`; it used to fall back to "no repository"
+    and read the enclosing repository's top level unprefixed
+    (`never_reads_unprefixed_inside_work_tree`).
+  - "Untracked" is split by why: an `ignored` root is never read; an
+    `unindexed` root (removed from the index, files moved away) is read at
+    revisions and diffs that contain it, so `verify-citations --rev <old>`
+    and `citations --changed <old>..HEAD` work after a service moves
+    (`unindexed_reads_only_revisions_with_root`); an
+    `uninitialized_submodule` root is refused with a
+    `git submodule update --init` hint instead of being read as a
+    superproject subdirectory (`uninitialized_submodule_refused`).
+  - `refresh` reports a refused root before a missing base, and refusals
+    name the canonical root instead of `.`.
+  - `verify-citations` symbol scan: eligibility is now a case-insensitive
+    denylist of prose/data extensions, plus the cited file's own extension,
+    so a symbol moved to a Java, Kotlin, C#, Ruby, ... sibling is found
+    (`other_languages_eligible`, `prose_never_eligible`).
+  - `citations --claims`: a claim excluded by `--file`/`--lines` no longer
+    has its `rev` resolved, so a bad `rev` there does not abort the query
+    (`filtered_ignores_rev`).
+  - Security: filter drivers whose names contain `=` escaped the `-c`
+    override; drivers are now listed with `git config -z` and overridden
+    through `GIT_CONFIG_COUNT`, with `required=false`. A submodule's own
+    filters no longer run during the superproject's diff/status
+    (`--ignore-submodules=all`). `changes` assembly mode no longer creates
+    linked worktrees (whose `includeIf gitdir:**/worktrees/**` config could
+    enable a smudge filter); it exports only the root's subtree with
+    `ls-tree` + `cat-file --batch`, and refuses a `.scratch` symbolic link.
+    Every git call also sets `--no-pager`, `protocol.allow=never`,
+    `submodule.recurse=false` and `GIT_NO_LAZY_FETCH=1`.
+  - A globally installed LFS-style `process` + `required` driver no longer
+    makes `refresh`/`changes` fail; LFS files read as their pointer text.
+    `refresh` reports git failures as `git_error` with git's stderr instead
+    of `invalid_git_ref`.
+- Inherited `GIT_LITERAL_PATHSPECS`/`GIT_GLOB_PATHSPECS`/
+  `GIT_NOGLOB_PATHSPECS`/`GIT_ICASE_PATHSPECS` no longer change how Nasca's
+  literal path arguments are matched (a glob mode combined with
+  `--literal-pathspecs` made git fail outright).
+- `verify-citations` symbol results previously reported
+  `elsewhere_in_repo` paths relative to the repository top level even when
+  `--repo` named a subdirectory; they are root-relative now.
+- `verify-citations` repository-wide symbol fallback now collects all
+  unresolved symbols per resolved commit into one path-sorted scan and reads
+  blobs through a persistent `git cat-file --batch` process (issue #172).
+  Process count no longer grows with repository file count, repeated absent
+  symbols do not rescan a commit, and symbol outcomes and deterministic
+  file/line results are unchanged. Process-count wrapper tests run on Unix
+  (Linux/macOS CI); batch protocol and result tests remain platform-independent.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added

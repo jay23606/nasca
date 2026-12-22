@@ -15,9 +15,17 @@
 //! - `nasca verify [--policy PATH [--baseline PATH]] [--sarif [PATH]]`
 //! - `nasca verify --spec PATH [--evidence PATH] [--strict] [--sarif [PATH]]` (portable
 //!   verification of an assembled pair without a workspace)
-//! - `nasca verify-citations CLAIMS [--rev REF] [--max-span N] [--ignore-indent]`
+//! - `nasca verify-citations CLAIMS [--rev REF] [--max-span N] [--ignore-indent] [--per-claim-errors] [--relocate-across-files] [--from REV] [--relocation-limit N]`
 //!   (read-only verification of a citation list against git commits, without a
 //!   workspace)
+//! - `nasca find-schema [--schema TEXT] [--property TEXT] [--type TYPE] [--format FORMAT] [--grade GRADE] [--observed] [--limit N] [--offset N]`
+//!   (schema-centric stored query; MCP `nasca_find_schema` counterpart)
+//! - `nasca usages (--schema NAME | --pointer POINTER | --target NAME_OR_POINTER) [--limit N] [--offset N]`
+//!   (direct/transitive `$ref` operation usage graph; MCP `nasca_usages` counterpart)
+//! - `nasca citations [--file PATH] [--lines START-END] [--claims CLAIMS] [--changed A..B] [--context N] [--limit N] [--offset N]`
+//!   (workspace contract citations when `--claims` is omitted; no-workspace
+//!   claims-file file/line or changed/context query with `--claims`; MCP
+//!   `nasca_citations` counterpart for workspace mode)
 //! - `nasca assemble [--inline-evidence] [--strict] [--out DIR] [--title TITLE] [--api-version VERSION] [--server URL]... [--force]`
 //! - `nasca check [--spec PATH] [--vimanam PATH] [--sarif [PATH]]`
 //! - `nasca register-route --method M --path P --file F --start-line N --end-line N --snippet S ...`
@@ -52,15 +60,27 @@
 //! - `0`: success.
 //! - `2`: clap usage/validation error (unknown flag, missing argument,
 //!   invalid `--kind`, `--batch` below 1, ...), or `verify-citations` bad
-//!   input (malformed/empty claims, invalid claim shape, unsafe path,
-//!   invalid/unresolvable revision).
+//!   input (malformed/empty claims JSON, non-array top level, empty claims
+//!   array, invalid `--rev`/`--from`, or without `--per-claim-errors` invalid
+//!   claim shape, duplicate id/JSON key, unsafe path, or missing/invalid
+//!   per-claim `rev`), or claims-mode `nasca citations --claims` bad input
+//!   (same claim shape/snippet-or-symbols/symbols/path/duplicate-id checks,
+//!   `1 <= start_line <= end_line` sanity, invalid/unresolvable present
+//!   `rev`, invalid `--lines`, or invalid `A..B`; errors use
+//!   `invalid_input`, `invalid_git_ref`, or `usage_error`). With
+//!   `--per-claim-errors`, claim shape, duplicate id/JSON key, unsafe path,
+//!   and per-claim `rev` problems become exit `1` `invalidClaim` results
+//!   instead, while malformed JSON, non-array/empty arrays, invalid `--rev`,
+//!   and invalid `--from` remain exit `2`.
 //! - `1`: runtime or [`crate::app::AppError`]. Human mode prints
 //!   `nasca: <message>` to stderr. With `--json`, stderr receives one
 //!   structured JSON object
 //!   `{"error":{"code":"<kind>","message":"<message>"}}` and stdout stays
 //!   empty. `doctor` hard failures and failed `verify-citations` reports also
-//!   exit `1` after printing their full report (no error envelope); error
-//!   messages never echo submitted fragment payloads or environment secrets.
+//!   exit `1` after printing their full report (no error envelope), including
+//!   `--per-claim-errors` `invalidClaim` results and failed claims with
+//!   `--relocate-across-files` suggestions; error messages never echo
+//!   submitted fragment payloads or environment secrets.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -131,6 +151,12 @@ pub enum Command {
     Submit(SubmitArgs),
     /// Verify a JSON list of citations against git commits without a workspace.
     VerifyCitations(VerifyCitationsArgs),
+    /// Search stored schemas by schema/property name, type, format, or grade.
+    FindSchema(FindSchemaArgs),
+    /// Find operations referencing a schema directly or transitively.
+    Usages(UsagesArgs),
+    /// Find evidence or claims citing a file, line range, or changed lines.
+    Citations(CitationsArgs),
     /// Refresh `claimed_at` for tasks still claimed under a claim id.
     Renew(RenewArgs),
     /// Re-verify stored citations, or an assembled spec/evidence pair, without writing.
@@ -563,7 +589,7 @@ pub struct VerifyArgs {
     pub sarif: Option<PathBuf>,
 }
 
-/// Arguments for `nasca verify-citations CLAIMS [--rev REF] [--max-span N] [--ignore-indent]`.
+/// Arguments for `nasca verify-citations CLAIMS [--rev REF] [--max-span N] [--ignore-indent] [--per-claim-errors] [--relocate-across-files] [--from REV] [--relocation-limit N]`.
 #[derive(Debug, Args)]
 pub struct VerifyCitationsArgs {
     /// JSON array of citations (`id`, `file`, `start_line`, `end_line`,
@@ -586,6 +612,139 @@ pub struct VerifyCitationsArgs {
     /// Also strip leading ASCII whitespace when matching and relocating snippets.
     #[arg(long = "ignore-indent")]
     pub ignore_indent: bool,
+
+    /// Report malformed claims as per-claim `invalidClaim` results instead of
+    /// rejecting the whole claims list. Invalid JSON, a non-array top level,
+    /// an empty array, an invalid `--rev`, and an invalid `--from` still exit 2.
+    #[arg(long = "per-claim-errors")]
+    pub per_claim_errors: bool,
+
+    /// Suggest relocation candidates in other files for failed snippet claims.
+    /// The citation still fails; rename matches are checked first, then all
+    /// eligible regular blobs at the target commit share one batch scan.
+    #[arg(long = "relocate-across-files")]
+    pub relocate_across_files: bool,
+
+    /// Base revision where cited files were last valid, used with
+    /// `--relocate-across-files` for git rename detection (`git diff
+    /// --find-renames`). Ignored for targets where it is not an ancestor.
+    #[arg(long = "from", value_name = "REV", requires = "relocate_across_files")]
+    pub from: Option<String>,
+
+    /// Maximum cross-file relocation candidates returned per claim (default
+    /// 20); the total match count is still reported. Limits only cross-file
+    /// candidates and has no effect without `--relocate-across-files`.
+    #[arg(
+        long = "relocation-limit",
+        value_name = "N",
+        default_value_t = crate::verify_citations::DEFAULT_RELOCATION_CANDIDATE_LIMIT as u32,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub relocation_limit: u32,
+}
+
+/// Arguments for `nasca find-schema`.
+#[derive(Debug, Args)]
+pub struct FindSchemaArgs {
+    /// Schema name substring filter (case-insensitive).
+    #[arg(long = "schema", alias = "name", value_name = "TEXT")]
+    pub schema: Option<String>,
+
+    /// Property name/path substring filter (case-insensitive).
+    #[arg(long = "property", value_name = "TEXT")]
+    pub property: Option<String>,
+
+    /// Exact JSON schema type filter.
+    #[arg(long = "type", value_name = "TYPE")]
+    pub schema_type: Option<String>,
+
+    /// Exact property format filter (for example uuid).
+    #[arg(long = "format", value_name = "FORMAT")]
+    pub format: Option<String>,
+
+    /// Evidence grade filter (`static`, `cited`, `inferred`, `observed`,
+    /// `observed:<n>`, or `unknown`).
+    #[arg(long = "grade", value_name = "GRADE")]
+    pub grade: Option<String>,
+
+    /// Require an observed (`observed:<n>`) evidence grade.
+    #[arg(long = "observed")]
+    pub observed: bool,
+
+    /// Maximum schema matches returned (default 20; values above 200 are
+    /// clamped).
+    #[arg(long = "limit", default_value_t = 20, value_parser = parse_query_limit)]
+    pub limit: usize,
+
+    /// Schema matches to skip before the returned page.
+    #[arg(long = "offset", default_value_t = 0)]
+    pub offset: usize,
+}
+
+/// Arguments for `nasca usages`.
+#[derive(Debug, Args)]
+pub struct UsagesArgs {
+    /// Schema name (`User`, `schema:User`) or schema pointer.
+    #[arg(long = "schema", alias = "name", value_name = "SCHEMA")]
+    pub schema: Option<String>,
+
+    /// Canonical schema pointer (`/components/schemas/User`).
+    #[arg(long = "pointer", value_name = "POINTER")]
+    pub pointer: Option<String>,
+
+    /// Generic schema name or pointer spelling.
+    #[arg(long = "target", value_name = "TARGET")]
+    pub target: Option<String>,
+
+    /// Maximum operation usages returned (default 20; values above 200 are
+    /// clamped).
+    #[arg(long = "limit", default_value_t = 20, value_parser = parse_query_limit)]
+    pub limit: usize,
+
+    /// Operation usages to skip before the returned page.
+    #[arg(long = "offset", default_value_t = 0)]
+    pub offset: usize,
+}
+
+/// Arguments for `nasca citations`.
+///
+/// Without `--claims`, queries stored workspace contract evidence (same result
+/// as the `nasca_citations` MCP tool). With `--claims`, reads a
+/// `verify-citations` claims file without requiring a spec, workspace, or
+/// `.nasca/`.
+#[derive(Debug, Args)]
+pub struct CitationsArgs {
+    /// JSON claims file (same format as `verify-citations`). When omitted,
+    /// queries stored workspace contract evidence.
+    #[arg(long = "claims", value_name = "CLAIMS")]
+    pub claims: Option<PathBuf>,
+
+    /// Repo-relative file to find claims/evidence citing.
+    #[arg(long = "file", value_name = "PATH")]
+    pub file: Option<String>,
+
+    /// Optional inclusive line range `START-END` (or a single `LINE`).
+    #[arg(long = "lines", value_name = "START-END")]
+    pub lines: Option<String>,
+
+    /// Git range `A..B`; returns claims citing lines changed, removed, or
+    /// moved to a renamed file between A and B. Requires `--claims`.
+    #[arg(long = "changed", value_name = "A..B")]
+    pub changed: Option<String>,
+
+    /// Also report claims when a change lands within N lines of the cited
+    /// range, marked nearby (not direct). Requires `--changed`; an explicit
+    /// `--context 0` is still validated against `--changed`.
+    #[arg(long = "context", value_name = "N")]
+    pub context: Option<u32>,
+
+    /// Maximum results returned (default 20; values above 200 are clamped).
+    #[arg(long = "limit", default_value_t = 20, value_parser = parse_query_limit)]
+    pub limit: usize,
+
+    /// Results to skip before the returned page.
+    #[arg(long = "offset", default_value_t = 0)]
+    pub offset: usize,
 }
 
 /// Arguments for `nasca assemble`.
@@ -1020,6 +1179,11 @@ pub struct InitResult {
     pub created_at: String,
     /// Whether `.nasca/` was added to the git `info/exclude` file.
     pub git_exclude: GitExcludeStatus,
+    /// How the root relates to the enclosing git work tree: `top_level`,
+    /// `subdirectory` (a tracked directory of a larger repository, with its
+    /// `prefix`), `untracked` (inside a repository that tracks nothing under
+    /// it: no commit is pinned), `not_a_repository`, or `unavailable`.
+    pub git_location: crate::io::git_repo::GitLocation,
 }
 
 /// Runtime (non-usage) CLI failure with a stable machine-readable code.
@@ -1093,6 +1257,8 @@ impl From<AppError> for CliError {
             AppError::OutputExists { .. } => "output_exists",
             AppError::RefreshBaseMissing { .. } => "refresh_base_missing",
             AppError::InvalidGitRef { .. } => "invalid_git_ref",
+            AppError::RepoRootUntracked(err) => err.code(),
+            AppError::Git { .. } => "git_error",
         };
         Self::new(code, err.to_string())
     }
@@ -1126,6 +1292,18 @@ fn parse_batch(value: &str) -> Result<usize, String> {
         return Err("batch size must be at least 1".to_owned());
     }
     Ok(batch)
+}
+
+/// Parse a query `--limit` value, rejecting zero and non-integers as clap
+/// usage errors (exit code 2). Values above 200 are clamped by the query.
+fn parse_query_limit(value: &str) -> Result<usize, String> {
+    let limit: usize = value
+        .parse()
+        .map_err(|_| format!("invalid limit {value:?}: expected an integer >= 1"))?;
+    if limit == 0 {
+        return Err("limit must be at least 1".to_owned());
+    }
+    Ok(limit)
 }
 
 /// Parse a `--lease-secs` value, rejecting zero, out-of-range values
@@ -1405,7 +1583,11 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
             let options =
                 crate::verify_citations::VerifyCitationsOptions::new(args.claims, args.rev)
                     .with_max_span(args.max_span)
-                    .with_ignore_indent(args.ignore_indent);
+                    .with_ignore_indent(args.ignore_indent)
+                    .with_per_claim_errors(args.per_claim_errors)
+                    .with_relocate_across_files(args.relocate_across_files)
+                    .with_from(args.from)
+                    .with_relocation_limit(args.relocation_limit as usize);
             let report = crate::verify_citations::run(&repo, &options).map_err(|err| {
                 CliError::with_exit_code(err.code(), err.to_string(), err.exit_code())
             })?;
@@ -1415,6 +1597,149 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 print_verify_citations_human(&report)?;
             }
             return Ok(report.exit_code);
+        }
+        Command::FindSchema(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let query = crate::query::FindSchemaQuery {
+                schema: args
+                    .schema
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+                property: args
+                    .property
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+                schema_type: args
+                    .schema_type
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+                format: args
+                    .format
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+                grade: args
+                    .grade
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+                observed: args.observed.then_some(true),
+                limit: args.limit.min(crate::query::MAX_QUERY_LIMIT),
+                offset: args.offset,
+            };
+            let app = App::open(&repo)?;
+            let result = crate::query::find_schemas(&app, &query)?;
+            if json {
+                print_json(&result)?;
+            } else {
+                print_find_schema_human(&result)?;
+            }
+        }
+        Command::Usages(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let mut targets = Vec::new();
+            for value in [args.schema, args.pointer, args.target] {
+                if let Some(value) = value
+                    && !value.trim().is_empty()
+                {
+                    targets.push(value.trim().to_owned());
+                }
+            }
+            targets.sort();
+            targets.dedup();
+            let target = match targets.len() {
+                0 => {
+                    return Err(CliError::with_exit_code(
+                        "usage_error",
+                        "one of --schema, --pointer, or --target is required",
+                        2,
+                    ));
+                }
+                1 => targets.remove(0),
+                _ => {
+                    return Err(CliError::with_exit_code(
+                        "usage_error",
+                        "pass only one of --schema, --pointer, or --target",
+                        2,
+                    ));
+                }
+            };
+            let query = crate::query::UsagesQuery {
+                target,
+                limit: args.limit.min(crate::query::MAX_QUERY_LIMIT),
+                offset: args.offset,
+            };
+            let app = App::open(&repo)?;
+            let result = crate::query::usages(&app, &query)?;
+            if json {
+                print_json(&result)?;
+            } else {
+                print_usages_human(&result)?;
+            }
+        }
+        Command::Citations(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let lines = match args.lines.as_deref() {
+                Some(raw) => Some(
+                    crate::query::parse_line_range(raw)
+                        .map_err(|message| CliError::with_exit_code("usage_error", message, 2))?,
+                ),
+                None => None,
+            };
+            if let Some(claims) = args.claims {
+                let mut options = crate::citations::ClaimsCitationsOptions::new(claims);
+                options.file = args
+                    .file
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty());
+                options.lines = lines;
+                options.changed = args
+                    .changed
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty());
+                options.context = args.context;
+                options.limit = args.limit;
+                options.offset = args.offset;
+                let report = crate::citations::run_claims(&repo, &options).map_err(|err| {
+                    CliError::with_exit_code(err.code(), err.to_string(), err.exit_code())
+                })?;
+                if json {
+                    print_json(&report)?;
+                } else {
+                    print_claims_citations_human(&report)?;
+                }
+                return Ok(0);
+            }
+            if args.changed.is_some() || args.context.is_some() {
+                return Err(CliError::with_exit_code(
+                    "usage_error",
+                    "--changed and --context require --claims",
+                    2,
+                ));
+            }
+            let Some(file) = args
+                .file
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+            else {
+                return Err(CliError::with_exit_code(
+                    "usage_error",
+                    "--file is required for workspace citations (or pass --claims PATH)",
+                    2,
+                ));
+            };
+            let query = crate::query::CitationsQuery {
+                file,
+                line_start: lines.map(|(start, _)| start),
+                line_end: lines.map(|(_, end)| end),
+                limit: args.limit.min(crate::query::MAX_QUERY_LIMIT),
+                offset: args.offset,
+            };
+            let app = App::open(&repo)?;
+            let result = crate::query::citations(&app, &query)?;
+            if json {
+                print_json(&result)?;
+            } else {
+                print_citations_human(&result)?;
+            }
         }
         Command::Assemble(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
@@ -1756,6 +2081,7 @@ fn run_init(repo: &Path, repin: bool) -> Result<InitResult, CliError> {
     let current_commit = outcome.current_commit;
     let drifted = outcome.drifted;
     let repinned = outcome.repinned;
+    let git_location = outcome.git_location;
     let app = outcome.app;
     let repo_root = app
         .repo_root()
@@ -1781,6 +2107,7 @@ fn run_init(repo: &Path, repin: bool) -> Result<InitResult, CliError> {
         adapters,
         created_at: meta.created_at,
         git_exclude,
+        git_location,
     })
 }
 
@@ -2130,6 +2457,22 @@ fn print_init_human(result: &InitResult) -> Result<(), CliError> {
         result.repo_root.display(),
         result.workspace_path.display(),
     );
+    match &result.git_location {
+        crate::io::git_repo::GitLocation::Subdirectory { top_level, prefix } => {
+            out.push_str(&format!(
+                "  git repository: {} (tracked subdirectory {prefix})\n",
+                top_level.display()
+            ));
+        }
+        location => {
+            if let Some(warning) = location.untracked_warning(&result.repo_root) {
+                eprintln!("nasca: warning: {warning}");
+                out.push_str(
+                    "  git repository: (the enclosing repository does not track this root; no commit pinned)\n",
+                );
+            }
+        }
+    }
     if result.drifted {
         let previous = result.previous_commit.as_deref().unwrap_or("(none)");
         if result.repinned {
@@ -2551,6 +2894,142 @@ fn print_standalone_human(report: &crate::standalone::StandaloneReport) -> Resul
     write_stdout(&out)
 }
 
+fn print_find_schema_human(result: &crate::query::SchemaSearchResult) -> Result<(), CliError> {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "schemas: {} matched, {} returned (offset {}{})\n",
+        result.total,
+        result.returned,
+        result.offset,
+        if result.truncated { ", truncated" } else { "" }
+    ));
+    for schema in &result.matches {
+        out.push_str(&format!(
+            "  {} [{}] {} ({})\n",
+            schema.schema, schema.status, schema.pointer, schema.task_id
+        ));
+        for property in &schema.matched_properties {
+            out.push_str(&format!(
+                "    {} {} {}",
+                property.pointer, property.schema_type, property.name
+            ));
+            if let Some(format) = &property.format {
+                out.push_str(&format!(" format={format}"));
+            }
+            if let Some(grade) = &property.grade {
+                out.push_str(&format!(" grade={grade}"));
+            }
+            out.push('\n');
+        }
+    }
+    write_stdout(&out)
+}
+
+fn print_usages_human(result: &crate::query::UsagesResult) -> Result<(), CliError> {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "usages of schema {} (resolved: {}): {} matched, {} returned (offset {}{})\n",
+        result.schema,
+        result.resolved,
+        result.total,
+        result.returned,
+        result.offset,
+        if result.truncated { ", truncated" } else { "" }
+    ));
+    for usage in &result.operations {
+        out.push_str(&format!(
+            "  {} ({}) chain={} path={}\n",
+            usage.operation,
+            usage.task_id,
+            usage.schema_chain.join(" -> "),
+            usage.reference_path.join(" -> ")
+        ));
+    }
+    for note in &result.notes {
+        out.push_str(&format!("note: {note}\n"));
+    }
+    write_stdout(&out)
+}
+
+fn print_citations_human(result: &crate::query::CitationsResult) -> Result<(), CliError> {
+    let mut out = String::new();
+    let range = match (result.line_start, result.line_end) {
+        (Some(start), Some(end)) => format!(":{start}-{end}"),
+        _ => String::new(),
+    };
+    out.push_str(&format!(
+        "citations for {}{}: {} matched, {} returned (offset {}{})\n",
+        result.file,
+        range,
+        result.total,
+        result.returned,
+        result.offset,
+        if result.truncated { ", truncated" } else { "" }
+    ));
+    for entry in &result.matches {
+        let location = entry
+            .citation
+            .as_ref()
+            .map(|citation| {
+                format!(
+                    "{}:{}-{}",
+                    citation.file, citation.start_line, citation.end_line
+                )
+            })
+            .unwrap_or_else(|| "?".to_owned());
+        out.push_str(&format!(
+            "  {} [{}] {} ({}) {}\n",
+            entry.pointer,
+            entry.element_kind.as_deref().unwrap_or("?"),
+            entry.grade,
+            entry.task_id,
+            location
+        ));
+    }
+    write_stdout(&out)
+}
+
+fn print_claims_citations_human(
+    report: &crate::citations::ClaimsCitationsReport,
+) -> Result<(), CliError> {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "citations --claims (no workspace): {} checked, {} direct, {} nearby, {} not comparable\n",
+        report.summary.checked,
+        report.summary.direct,
+        report.summary.nearby,
+        report.summary.not_comparable
+    ));
+    for result in &report.results {
+        let id = escape_human_id(&result.id);
+        out.push_str(&format!(
+            "  {id} {}:{}-{}: {}",
+            escape_human_id(&result.file),
+            result.start_line,
+            result.end_line,
+            result.status
+        ));
+        if let Some(reason) = &result.reason {
+            out.push_str(&format!(" ({reason})"));
+        }
+        if let Some(renamed_to) = &result.renamed_to {
+            out.push_str(&format!(" -> {}", escape_human_id(renamed_to)));
+        }
+        if !result.changed_lines.is_empty() {
+            let lines: Vec<String> = result.changed_lines.iter().map(u32::to_string).collect();
+            out.push_str(&format!(" changed lines: {}", lines.join(",")));
+        }
+        if let Some(detail) = &result.detail {
+            out.push_str(&format!(" - {}", escape_human_id(detail)));
+        }
+        out.push('\n');
+    }
+    for note in &report.notes {
+        out.push_str(&format!("note: {note}\n"));
+    }
+    write_stdout(&out)
+}
+
 fn print_verify_citations_human(
     report: &crate::verify_citations::VerifyCitationsReport,
 ) -> Result<(), CliError> {
@@ -2561,16 +3040,46 @@ fn print_verify_citations_human(
         report.summary.checked, report.summary.valid, report.summary.failed
     ));
     for result in &report.results {
-        let range = format_line_range(result.start_line, result.end_line);
+        let index_prefix = result
+            .index
+            .map(|index| format!("[{index}] "))
+            .unwrap_or_default();
+        if result.reason.as_deref() == Some("invalidClaim") {
+            let label = match (&result.id, result.index) {
+                (Some(id), _) => format!("{index_prefix}{}", escape_human_id(id)),
+                (None, Some(index)) => format!("[{index}]"),
+                (None, None) => "claim".to_owned(),
+            };
+            out.push_str(&format!("  {label}: invalidClaim"));
+            if let Some(detail) = &result.detail {
+                out.push_str(&format!(" - {}", escape_human_id(detail)));
+            }
+            out.push('\n');
+            continue;
+        }
+        let range = match (result.start_line, result.end_line) {
+            (Some(start), Some(end)) => format_line_range(start, end),
+            _ => "?".to_owned(),
+        };
         let commit = result
             .commit
-            .get(..result.commit.len().min(7))
-            .unwrap_or(&result.commit);
-        let id = escape_human_id(&result.id);
+            .as_deref()
+            .map(|commit| commit.get(..commit.len().min(7)).unwrap_or(commit))
+            .unwrap_or("?");
+        let id = result
+            .id
+            .as_deref()
+            .map(escape_human_id)
+            .unwrap_or_else(|| "?".to_owned());
+        let file = result
+            .file
+            .as_deref()
+            .map(escape_human_id)
+            .unwrap_or_else(|| "?".to_owned());
+        let rev = result.rev.as_deref().unwrap_or("?");
         if result.valid {
             out.push_str(&format!(
-                "  {} {}:{} @ {} ({}): valid",
-                id, result.file, range, result.rev, commit
+                "  {index_prefix}{id} {file}:{range} @ {rev} ({commit}): valid"
             ));
             if let Some(matched_with) = &result.matched_with {
                 out.push_str(&format!(" (matched_with {matched_with})"));
@@ -2580,12 +3089,7 @@ fn print_verify_citations_human(
             continue;
         }
         out.push_str(&format!(
-            "  {} {}:{} @ {} ({}): {}",
-            id,
-            result.file,
-            range,
-            result.rev,
-            commit,
+            "  {index_prefix}{id} {file}:{range} @ {rev} ({commit}): {}",
             result.reason.as_deref().unwrap_or("failed")
         ));
         if let Some(detail) = &result.detail {
@@ -2593,24 +3097,52 @@ fn print_verify_citations_human(
         }
         out.push('\n');
         if let Some(relocation) = &result.relocation {
-            let spans: Vec<String> = relocation
+            let has_cross = relocation
                 .candidates
                 .iter()
-                .map(|span| format_line_range(span.start_line, span.end_line))
-                .collect();
-            let status = if relocation.ambiguous {
-                "ambiguous"
+                .any(|span| span.file.is_some() || span.found_by.is_some());
+            if !has_cross && relocation.total.is_none() {
+                let spans: Vec<String> = relocation
+                    .candidates
+                    .iter()
+                    .map(|span| format_line_range(span.start_line, span.end_line))
+                    .collect();
+                let status = if relocation.ambiguous {
+                    "ambiguous"
+                } else {
+                    "unique"
+                };
+                out.push_str(&format!(
+                    "    relocation candidates ({status}, nearest first): {}\n",
+                    spans.join(", ")
+                ));
             } else {
-                "unique"
-            };
-            out.push_str(&format!(
-                "    relocation candidates ({status}, nearest first): {}\n",
-                spans.join(", ")
-            ));
+                let spans: Vec<String> = relocation
+                    .candidates
+                    .iter()
+                    .map(format_relocation_candidate)
+                    .collect();
+                let status = if relocation.ambiguous {
+                    "ambiguous"
+                } else {
+                    "unique"
+                };
+                let total = match relocation.total {
+                    Some(total) if total > relocation.candidates.len() => {
+                        format!(", showing {} of {total}", relocation.candidates.len())
+                    }
+                    Some(total) => format!(", total {total}"),
+                    None => String::new(),
+                };
+                out.push_str(&format!(
+                    "    relocation candidates ({status}{total}): {}\n",
+                    spans.join(", ")
+                ));
+            }
             if let Some(suggested) = &relocation.suggested {
                 out.push_str(&format!(
                     "    suggested: {}\n",
-                    format_line_range(suggested.start_line, suggested.end_line)
+                    format_relocation_candidate(suggested)
                 ));
             }
         }
@@ -2623,6 +3155,18 @@ fn print_verify_citations_human(
     };
     out.push_str(&format!("result: {label} (exit {})\n", report.exit_code));
     write_stdout(&out)
+}
+
+fn format_relocation_candidate(span: &crate::verify_citations::RelocatedSpan) -> String {
+    let range = format_line_range(span.start_line, span.end_line);
+    match (&span.file, &span.found_by) {
+        (Some(file), Some(found_by)) => {
+            format!("{}:{range} ({found_by})", escape_human_id(file))
+        }
+        (Some(file), None) => format!("{}:{range}", escape_human_id(file)),
+        (None, Some(found_by)) => format!("{range} ({found_by})"),
+        (None, None) => range,
+    }
 }
 
 fn print_symbol_results(
