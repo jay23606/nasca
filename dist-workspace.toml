@@ -46,10 +46,11 @@ install-updater = false
 "actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
 "actions/attest" = "1e69f48acb82d1966a394da916b4c1698aa569d6"
 
-# Apple Silicon builds on a self-hosted runner with the custom label
-# `nasca-release-arm64`: the hosted macOS arm64 pool (macos-15 for v0.6.0,
-# macos-26 twice for v0.7.0) repeatedly never assigned a runner. Start the
-# runner only while releasing (see RELEASING.md). Intel stays hosted.
+# Apple Silicon builds on the noemaforge organization's self-hosted runner,
+# selected by its custom label `noemaforge-macos-arm64`: the hosted macOS arm64
+# pool (macos-15 for v0.6.0, macos-26 twice for v0.7.0) repeatedly never
+# assigned a runner. Start the runner while releasing (see RELEASING.md).
+# Intel stays hosted.
 [dist.github-custom-runners]
-aarch64-apple-darwin = "nasca-release-arm64"
+aarch64-apple-darwin = "noemaforge-macos-arm64"
 x86_64-apple-darwin = "macos-26-intel"

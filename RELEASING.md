@@ -39,31 +39,38 @@ Two paths exist today:
 
 ### 0a. Start the Apple Silicon runner
 
-`aarch64-apple-darwin` builds on a self-hosted runner labelled
-`nasca-release-arm64` (the hosted macOS arm64 pool repeatedly never assigned a
-runner). The repository is public, so the runner is registered as ephemeral
-and only runs while you release: it takes one job, then deregisters.
+`aarch64-apple-darwin` builds on the noemaforge organization's self-hosted
+macOS runner, selected by its custom label `noemaforge-macos-arm64` (the hosted
+macOS arm64 pool repeatedly never assigned a runner). The runner is shared by
+every noemaforge repository that releases macOS binaries.
 
-One-time setup on the Mac (a separate macOS user account is recommended; the
-release job writes `core.longpaths` to that user's global git config):
+Organization settings it relies on (Org Settings > Actions):
 
-```bash
-xcode-select --install                       # if not installed
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-mkdir -p ~/actions-runner && cd ~/actions-runner
-# Download and unpack the macOS ARM64 runner from
-# Settings > Actions > Runners > New self-hosted runner (macOS, ARM64).
-```
+- **Runner groups > Default:** "Allow public repositories" is on. Every
+  noemaforge repository is public; without it, jobs queue forever.
+- **General > Fork pull request workflows:** approval is required for all
+  outside contributors, so a fork's workflow cannot reach the runner unreviewed.
+- **Runners:** the runner carries the custom label `noemaforge-macos-arm64`
+  (added after registration). A runner registered later needs the same label:
+  `./config.sh ... --labels noemaforge-macos-arm64`.
 
-Each release, before pushing the tag:
+Before pushing a release tag, start the runner on the Mac and leave it running
+until the `build-local-artifacts (aarch64-apple-darwin)` job finishes:
 
 ```bash
 cd ~/actions-runner
-# Token: Settings > Actions > Runners > New self-hosted runner (valid 1 hour).
-./config.sh --url https://github.com/noemaforge/nasca --token <TOKEN> \
-  --labels nasca-release-arm64 --ephemeral --unattended --replace
-./run.sh                                     # leave running until the build job ends
+./run.sh                                     # "Listening for Jobs"
 ```
+
+Check it is online before tagging:
+
+```bash
+gh api orgs/noemaforge/actions/runners \
+  --jq '.runners[] | select(.labels[].name == "noemaforge-macos-arm64") | .status'
+```
+
+The release job writes `core.longpaths` to the runner user's global git config;
+run the runner under a dedicated macOS user account if that matters.
 
 ### 1. Verify
 
