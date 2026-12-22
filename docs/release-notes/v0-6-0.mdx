@@ -1,0 +1,128 @@
+---
+title: "Nasca 0.6.0"
+description: "A feature release: standalone citation verification at git commits, a cross-repo port conformance gate with briefs, SARIF and Action CI support, and complete Lean models for fingerprint, port gate, and briefs."
+sidebar:
+  label: "0.6.0"
+  order: 0
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Nasca 0.6.0 is a feature release. It adds a standalone citation verifier that
+needs no OpenAPI spec or workspace, and a full port-conformance workflow for
+checking a reimplementation against an original contract in CI. The trust
+boundary now also has Lean models for structural fingerprints, the port gate,
+and port briefs. As before, the binary makes no model calls.
+
+For the full list, see the [0.6.0 changelog entry](https://github.com/noemaforge/nasca/blob/main/CHANGELOG.md#060---2026-12-22).
+
+Install or upgrade with `brew install noemaforge/tap/nasca` /
+`brew upgrade nasca`, or `cargo install nasca --locked`. See
+[Installation](../installation.mdx) for other options.
+
+## Verify citations anywhere
+
+<Badge text="Added" variant="success" />
+
+`nasca verify-citations CLAIMS [--rev REF]` checks a JSON array of citations
+against committed git blobs without a spec, adapter, or `.nasca/` workspace:
+
+- **Exact snippets:** each claim cites a file, line range, and snippet; the
+  gate checks repository confinement, range validity, the default 16-line span
+  cap, and normalized snippet equality. Failures use the existing drop reasons
+  and moved code reports nearest-first relocation candidates.
+- **Symbols without snippets (#167):** claims can name `symbols` instead of
+  quoting code. Each symbol is reported as `in_span`, `elsewhere_in_file`,
+  `elsewhere_in_repo`, or `absent`; all must be in the cited span after
+  language-aware comment/string removal.
+- **Configurable span cap (#168):** `--max-span N` changes only this command
+  (`0` disables the cap); the submission and portable-verification gates keep
+  the fixed 15-line difference cap. Every result reports `span_lines`.
+- **Dedented snippets (#169):** `--ignore-indent` opts into per-line leading
+  whitespace normalization for matching and relocation, reporting
+  `matched_with: "ignore_indent"` when the looser match was needed.
+- **CI exit codes:** `0` all valid, `1` some failed (or a git runtime error),
+  `2` bad input. IDs are echoed unchanged in JSON and escaped in human output.
+
+## Port conformance workflow
+
+<Badge text="Added" variant="success" />
+
+The port profile compares structural fingerprints rather than raw documents,
+so prose rewrites in another language do not drown out wire drift:
+
+- **Structural fingerprint (#138):** a versioned deterministic split of
+  structural fields from prose, with a published
+  [`fingerprint-v1.schema.json`](https://vimanam.dev/nasca/schemas/fingerprint-v1.schema.json),
+  depth-capped recursion, retained unknown keywords, and likely-rename hints.
+- **Plain-files comparison (#137):** `nasca changes --spec-a/--spec-b` compares
+  two standalone spec+evidence pairs read-only with no git or workspace.
+- **Strict port gate (#139):** `nasca changes --profile port` fails on any
+  structural delta, missing evidence, or fingerprint version skew by default.
+  Relaxations are explicit: `--allow-added`, `--allow-missing`,
+  `--skip-evidence`, and version-pair-scoped `--accept-fingerprint-skew X:Y`.
+  Exit codes are `3` (drift), `4` (missing evidence), and `5` (skew), with
+  priority skew > evidence > drift.
+- **Per-operation port briefs (#140):** `nasca port brief` emits deterministic
+  JSON + Markdown briefs with source excerpts, acceptance checklists, and
+  cycle-marked `$ref` closures; `--briefs DIR` scopes the gate to the manifest
+  operations for staged ports.
+- **Conformance fixture pair (#143):** a small axum + FastAPI service under
+  `examples/port-conformance/`, regenerated through the real
+  `init -> discover -> next -> submit -> assemble` pipeline and asserted
+  against the committed contracts.
+- **CI ergonomics (#141):** port-gate JSON snapshots, schema-valid SARIF
+  output, and an `action.yml` port-gate mode with `exit-code-class`, briefs
+  scoping, and SARIF upload. See the
+  [porting walkthrough](../porting.mdx#4-run-the-gate-in-ci).
+
+## Lean formal models
+
+<Badge text="Added" variant="success" />
+
+The deterministic trust boundary now has Lean models for the new decision
+logic:
+
+- `formal/NascaProofs/Fingerprint.lean`: deterministic permutation-invariant
+  ordering, prose-edit invariance, anchored rename as remove+add with
+  cascade/swap/ref-follows-rename handling, and structural completeness.
+- `formal/NascaProofs/PortGate.lean`: zero-flag pass iff fingerprints equal,
+  rename requires both allow flags, delta-classification conservation,
+  missing-evidence failure, and skew failing by default.
+- `formal/NascaProofs/Brief.lean`: strengthened closure fixed-point,
+  reachability, cycle/backedge, checklist identity, and manifest-scope proofs.
+
+There are now **145 audited theorems**, **8 models**, and **52 oracle functions
+/ 2,831 cases**, with production/model bridge tests for the fingerprint rename
+and gate decisions.
+
+## Fixes and hardening
+
+<Badge text="Fixed" variant="danger" />
+
+- **rust-axum `.map(Json)` (#166):** the bare `Json` constructor passed as a
+  function now anchors an implicit `200` response; non-200 statuses still need
+  an explicit literal or `StatusCode::` symbol.
+- **Request bodies and `$ref` siblings:** `RequestBodyDraft.required` is
+  modeled, validated, and emitted; `PropertyDraft` rejects dropped
+  `format`/`nullable`/`description` siblings on `schema_ref`.
+- **Port-gate evidence joins:** parameter delta pointers resolve to raw
+  per-side contract pointers (including path-item `$ref` parameters), schema
+  keyword evidence joins cover the expanded fingerprint, and header case
+  folding is scoped to response-header tokens.
+- **Packaged fixture layout:** the axum conformance manifest ships as
+  `Cargo.toml.fixture` so Cargo packages the fixture and the unpacked-crate
+  test suite can read it.
+
+## Known limits
+
+- The Lean fingerprint and port-gate models cover the finite decision core
+  (field split, canonical ordering, anchored rename/cascade classification,
+  delta classification, evidence/skew rules). Raw OpenAPI parsing, pointer
+  spelling, media-type/header normalization, depth-cap SHA-256 digests, and
+  rendering stay in Rust and are covered by tests and the differential oracle.
+- `verify-citations` proves that quoted code exists at the cited commit, not
+  that a claim about it is right. Symbol matching is identifier-based and
+  inherits the plain-identifier caveat documented for the citation gate.
+- The port-gate Action example pins `noemaforge/nasca@v0.6.0`; release assets
+  are produced by the cargo-dist workflow on tag push.
