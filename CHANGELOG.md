@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
 ### Added
 
 - Typed query extensions (issue #144): three read-only MCP tools and CLI
@@ -68,6 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `invalidClaim` only with `--per-claim-errors`; `RelocatedSpan` gained
   optional `file` and `found_by`; `CitationRelocation` gained optional `total`.
   Existing JSON output without the new flags is unchanged.
+- `verify-citations` and `citations --claims` read claim paths relative to
+  the workspace/`--repo` root, not the git top level, when that root is a
+  tracked subdirectory (issue #153). This reverses the 0.6.0 rule that
+  claim paths were repository-relative; claims written against the top
+  level from a subdirectory `--repo` must drop the prefix.
 
 ### Fixed
 
@@ -93,6 +100,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `subdir_claim_read_under_prefix`, `path_round_trip`,
   `scope_paths_inside`) and mirrored by `src/core/repo_scope.rs` with oracle
   replay.
+- `nasca usages` / `nasca_usages` prefers an exact schema-name spelling over
+  a case-insensitive match, so `user` no longer resolves to a distinct
+  `User` schema that sorts first.
 - `citations --claims` summary counts now add up:
   `checked = matched + not_comparable + unchanged + filtered`. Claims
   excluded by `--file`/`--lines` are counted in the new `filtered` field

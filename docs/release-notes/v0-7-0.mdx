@@ -1,0 +1,140 @@
+---
+title: "Nasca 0.7.0"
+description: "Typed query tools, per-claim errors and cross-file relocation for verify-citations, correct git handling for monorepo subdirectories and untracked copies, and hardening against repository-configured git commands."
+sidebar:
+  label: "0.7.0"
+  order: 0
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Nasca 0.7.0 adds typed query tools for agents, makes `verify-citations`
+tolerant of bad claims and able to follow code that moved to another file,
+and fixes how every command finds its git repository. It also closes several
+ways a repository's own git configuration could run commands while Nasca read
+it. New decisions are modelled in Lean first: two new models (`RepoScope` and
+`ClaimScan`) bring the audit to 190 theorems. As before, the binary makes no
+model calls.
+
+For the full list, see the [0.7.0 changelog entry](https://github.com/noemaforge/nasca/blob/main/CHANGELOG.md#070---2026-12-22).
+
+Install or upgrade with `brew install noemaforge/tap/nasca` /
+`brew upgrade nasca`, or `cargo install nasca --locked`. See
+[Installation](../installation.mdx) for other options.
+
+## Query tools (#144)
+
+<Badge text="Added" variant="success" />
+
+Three read-only MCP tools, each with a CLI command, deterministic ordering,
+and bounded paging (`limit` default 20, max 200):
+
+- **`nasca_find_schema` / `nasca find-schema`:** search stored schemas by
+  schema or property name, type, format, and grade or observed status.
+- **`nasca_usages` / `nasca usages`:** every operation that references a
+  schema, directly or through `$ref` chains, with the chain and reference
+  path. Cycles end, and traversal stops at 32 hops.
+- **`nasca_citations` / `nasca citations --file`:** the inverse of
+  `nasca_evidence`: which kept elements cite a file or line range.
+
+`nasca citations --claims CLAIMS` works without a workspace, on the same
+claims format as `verify-citations`:
+
+- `--file PATH [--lines START-END]` filters claims by file and line overlap.
+- `--changed A..B [--context N]` reports claims whose lines at `A` were
+  changed, removed, or moved to a renamed file, as direct or nearby hits. A
+  claim with a different `rev` is reported as not comparable. The summary
+  counts add up: `checked = matched + not_comparable + unchanged + filtered`.
+
+The query tools deliberately have no query language; the docs explain why.
+
+## verify-citations
+
+<Badge text="Added" variant="success" />
+
+- **Per-claim errors (#173):** with `--per-claim-errors`, a malformed claim
+  fails on its own as `invalidClaim` with its index, and the rest are still
+  checked.
+- **Cross-file relocation (#174):** with `--relocate-across-files`, a snippet
+  that moved to another or renamed file gets candidates naming the file and
+  how it was found (`rename` or `search`). `--from REV` enables rename
+  detection, and `--relocation-limit N` caps the list. Only a unique rename
+  match is suggested.
+- **Faster symbol fallback (#172):** symbols missing from the cited file are
+  searched in one pass per commit through a single `git cat-file --batch`
+  process, instead of one git process per file.
+- **No prose matches:** the repository-wide symbol search skips prose and
+  data files (Markdown, text, JSON, YAML and similar), so a name mentioned
+  only in a README is `absent`. Source files in any language still count.
+
+## Git repositories and subdirectories (#153)
+
+<Badge text="Fixed" variant="note" />
+
+Every command used to run git from the workspace root and let git walk up to
+the nearest repository. A copy inside another repository pinned that
+repository's commit, and a monorepo subdirectory read claim paths at the
+repository top level. The root is now classified once, for every command:
+
+- **Its own repository:** read as before.
+- **A tracked subdirectory of a larger repository:** commits come from the
+  enclosing repository, reads and diffs are limited to the subdirectory, and
+  paths stay relative to the root. `refresh` and `changes` now work there.
+- **Inside a repository that does not track it:** an ignored copy is never
+  read or pinned (`repo_root_untracked`). A directory that was removed from
+  the index can still be read at older revisions that contain it, so
+  `--rev <old>` and `--changed <old>..HEAD` keep working after a service
+  moves. An uninitialized submodule is refused with a
+  `git submodule update --init` hint.
+- **Unknown:** if git cannot read the index, the root is refused
+  (`repo_root_unknown`) instead of read at the top level.
+
+`init` and `nasca_init` report the result as `git_location`.
+
+<Badge text="Changed" variant="caution" />
+
+When `--repo` is a tracked subdirectory, `verify-citations` and
+`citations --claims` read claim paths relative to that directory, not the
+repository top level. This reverses the 0.6.0 rule: claims written against
+the top level need the prefix removed.
+
+## Security hardening
+
+<Badge text="Fixed" variant="note" />
+
+Reading a working tree could run commands from an untrusted repository's
+configuration. Nasca now:
+
+- neutralizes every configured clean, smudge, and process filter, including
+  driver names that contain `=`, and marks them not required, so LFS-style
+  drivers no longer fail reads (LFS files read as pointer text);
+- ignores submodules in diffs and status, so a submodule's own filters do not
+  run;
+- builds the `changes` assembly tree from git objects instead of a checkout,
+  so worktree-conditional configuration cannot apply, and writes only the
+  root's subtree;
+- runs every git call with no pager, no network transport, no submodule
+  recursion, and no lazy fetch.
+
+## Other fixes
+
+<Badge text="Fixed" variant="note" />
+
+- `citations --changed` no longer fails on a range where a file became a
+  symbolic link (or the reverse); the old lines are reported as removed.
+- `usages` prefers an exact schema name, so `user` no longer resolves to a
+  different `User` schema.
+- Inherited `GIT_*_PATHSPECS` environment variables no longer change how
+  Nasca matches paths.
+- `refresh` reports git failures as `git_error` with git's message instead of
+  `invalid_git_ref`.
+
+## Known limits
+
+- The Lean models cover Nasca's decisions about repository scope, claim
+  accounting, and symbol eligibility. They do not model git itself; the git
+  configuration hardening is covered by integration tests instead.
+- Symbol matching is still by identifier name (#162): a local variable with
+  the claimed name passes.
+- Completeness pointers in `report` still use the raw route spelling rather
+  than the normalized one in the spec (#158).
