@@ -168,3 +168,22 @@ read_digest = "v1:sha256:3e6bcfbba2c56687c9e5be2fcb6a634f6e1e58b9fa85d84cc885d18
 rust = [
   "src/core/param_key.rs",
 ]
+
+[[model]]
+lean = "formal/NascaProofs/Lock.lean"
+read_against = "c014aa41768b"
+read_digest = "v1:sha256:0e6bed72c84b28aa5b03a5d6fccfa532b7f4433b0c1b6c5e4e479e7d93a58f3d"
+# Hashing and the lockfile format (`src/lock.rs`) are outside the model.
+rust = [
+  "src/core/lock.rs",
+]
+
+[[model]]
+lean = "formal/NascaProofs/BundleTrust.lean"
+read_against = "c014aa41768b"
+read_digest = "v1:sha256:689a019c54bfbda494ee8ca859ec3dd5427305d84c63234b34d4146577af7d23"
+# Keys, signatures, canonical bytes and walking the directory
+# (`src/signing.rs`) are outside the model.
+rust = [
+  "src/core/bundle_trust.rs",
+]
