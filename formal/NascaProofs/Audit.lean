@@ -20,6 +20,7 @@ import NascaProofs.Lexical
 import NascaProofs.RouteAnchor
 import NascaProofs.Bundle
 import NascaProofs.ProbeReplay
+import NascaProofs.ParamKey
 
 #print axioms merge_comm
 #print axioms merge_assoc
@@ -376,3 +377,22 @@ import NascaProofs.ProbeReplay
 #print axioms Nasca.ProbeReplay.mem_compare
 #print axioms Nasca.ProbeReplay.attempt_is_reported
 #print axioms Nasca.ProbeReplay.unanswered_is_not_agreement
+
+#print axioms Nasca.ParamKey.reads_iff
+#print axioms Nasca.ParamKey.holds_iff
+#print axioms Nasca.ParamKey.access_has_form
+#print axioms Nasca.ParamKey.afterOpening_mem
+#print axioms Nasca.ParamKey.labelledKey_spelled
+#print axioms Nasca.ParamKey.readKey_spelled
+#print axioms Nasca.ParamKey.read_key_is_spelled
+#print axioms Nasca.ParamKey.accesses_suffix
+#print axioms Nasca.ParamKey.every_lookup_is_found
+#print axioms Nasca.ParamKey.walk_append
+#print axioms Nasca.ParamKey.given_name_is_bound
+#print axioms Nasca.ParamKey.anchors_iff
+#print axioms Nasca.ParamKey.read_key_anchors
+#print axioms Nasca.ParamKey.newly_refused_iff
+#print axioms Nasca.ParamKey.variable_name_refused
+#print axioms Nasca.ParamKey.no_lookup_keeps_identifier_rule
+#print axioms Nasca.ParamKey.anchor_needs_evidence
+#print axioms Nasca.ParamKey.other_locations_do_not_count
