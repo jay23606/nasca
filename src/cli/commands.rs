@@ -182,6 +182,9 @@ pub enum Command {
     Demo(DemoArgs),
     /// Diagnose repository, workspace, and integration readiness.
     Doctor(DoctorArgs),
+    /// Write a self-contained contract bundle: spec, evidence, source map and
+    /// operation index.
+    Export(ExportArgs),
     /// Generate per-operation artifacts for a cross-language port.
     Port(PortArgs),
     /// Execute a live probe plan, upgrade cited→observed, and enqueue mismatches.
@@ -415,7 +418,8 @@ pub struct ChangesArgs {
     #[arg(long = "allow-missing")]
     pub allow_missing: bool,
 
-    /// Port profile: downgrade missing evidence.json to a loud warning.
+    /// Port profile: downgrade missing evidence (no evidence.json, or port
+    /// elements it does not support) to a loud warning.
     #[arg(long = "skip-evidence")]
     pub skip_evidence: bool,
 
@@ -432,6 +436,11 @@ pub struct ChangesArgs {
     #[arg(long = "briefs", value_name = "DIR")]
     pub briefs: Option<PathBuf>,
 
+    /// Port profile, plain-files mode: the port's source checkout. Verifies
+    /// the port's citations there; without it citations are not checked.
+    #[arg(long = "port-source", value_name = "DIR", requires = "spec_b")]
+    pub port_source: Option<PathBuf>,
+
     /// Write port-gate records as SARIF 2.1.0 to PATH (`-` = stdout, which
     /// suppresses the ordinary report). Requires --profile port.
     #[arg(
@@ -441,6 +450,23 @@ pub struct ChangesArgs {
         default_missing_value = "-"
     )]
     pub sarif: Option<PathBuf>,
+}
+
+/// Arguments for `nasca export`.
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// New or empty output directory for the bundle.
+    #[arg(long = "out", value_name = "DIR", required = true)]
+    pub out: PathBuf,
+
+    /// Export this OpenAPI document instead of the workspace. No workspace or
+    /// source checkout is needed, and citations are not re-verified.
+    #[arg(long = "spec", value_name = "PATH")]
+    pub spec: Option<PathBuf>,
+
+    /// Evidence sidecar of --spec (default: sibling `evidence.json`).
+    #[arg(long = "evidence", value_name = "PATH", requires = "spec")]
+    pub evidence: Option<PathBuf>,
 }
 
 /// Arguments for `nasca port`.
@@ -456,6 +482,34 @@ pub struct PortArgs {
 pub enum PortCommand {
     /// Generate deterministic JSON + Markdown operation briefs.
     Brief(PortBriefArgs),
+    /// Check that a port's contract covers a probe plan, without a server.
+    CheckPlan(PortCheckPlanArgs),
+    /// Compare the latest probe runs of two workspaces (advisory).
+    CompareProbes(PortCompareProbesArgs),
+}
+
+/// Arguments for `nasca port check-plan`.
+#[derive(Debug, Args)]
+pub struct PortCheckPlanArgs {
+    /// Probe plan TOML, usually generated from the original.
+    #[arg(long = "config", value_name = "PATH", default_value = DEFAULT_PROBE_CONFIG)]
+    pub config: PathBuf,
+
+    /// The port's OpenAPI document.
+    #[arg(long = "spec", value_name = "PATH", required = true)]
+    pub spec: PathBuf,
+}
+
+/// Arguments for `nasca port compare-probes`.
+#[derive(Debug, Args)]
+pub struct PortCompareProbesArgs {
+    /// Repository root of the original, with its Nasca workspace.
+    #[arg(long = "original", value_name = "DIR", required = true)]
+    pub original: PathBuf,
+
+    /// Repository root of the port, with its Nasca workspace.
+    #[arg(long = "port", value_name = "DIR", required = true)]
+    pub port: PathBuf,
 }
 
 /// Arguments for `nasca port brief`.
@@ -1388,11 +1442,12 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     || args.allow_missing
                     || args.skip_evidence
                     || args.accept_fingerprint_skew.is_some()
-                    || args.briefs.is_some())
+                    || args.briefs.is_some()
+                    || args.port_source.is_some())
             {
                 return Err(CliError::with_exit_code(
                     "usage_error",
-                    "--allow-added, --allow-missing, --skip-evidence, --accept-fingerprint-skew, and --briefs require --profile port",
+                    "--allow-added, --allow-missing, --skip-evidence, --accept-fingerprint-skew, --briefs, and --port-source require --profile port",
                     2,
                 ));
             }
@@ -1434,6 +1489,9 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
             }
             if let Some(briefs) = args.briefs {
                 options = options.with_briefs(briefs);
+            }
+            if let Some(port_source) = args.port_source {
+                options = options.with_port_source(port_source);
             }
             let report = crate::changes::run(&repo, &options)
                 .map_err(|err| CliError::new(err.code(), err.to_string()))?;
@@ -1959,9 +2017,63 @@ pub fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 return Ok(1);
             }
         }
+        Command::Export(args) => {
+            let repo = resolve_repo(global_repo.as_deref(), None);
+            let (source, out) = match args.spec {
+                Some(spec) => {
+                    let evidence = args
+                        .evidence
+                        .unwrap_or_else(|| spec.with_file_name(crate::app::EVIDENCE_FILENAME));
+                    (
+                        crate::export::ExportSource::Files { spec, evidence },
+                        args.out,
+                    )
+                }
+                None => {
+                    let out = repo.join(args.out);
+                    (crate::export::ExportSource::Workspace(repo), out)
+                }
+            };
+            let result = crate::export::run(&source, &out).map_err(|err| match err {
+                crate::export::ExportError::App(err) => CliError::from(err),
+                other => CliError::new(other.code(), other.to_string()),
+            })?;
+            if json {
+                print_json(&result)?;
+            } else {
+                write_stdout(&format!(
+                    "wrote {} files for {} operation(s) and {} element(s) to {}\n",
+                    result.files.len(),
+                    result.operations,
+                    result.elements,
+                    result.out_dir.display()
+                ))?;
+            }
+        }
         Command::Port(args) => {
             let repo = resolve_repo(global_repo.as_deref(), None);
+            let probe_error =
+                |err: crate::port_probe::PortProbeError| CliError::new(err.code(), err.to_string());
             match args.command {
+                PortCommand::CheckPlan(args) => {
+                    let check = crate::port_probe::check_plan(&args.config, &args.spec)
+                        .map_err(probe_error)?;
+                    if json {
+                        print_json(&check)?;
+                    } else {
+                        write_stdout(&check.render())?;
+                    }
+                    return Ok(i32::from(!check.compatible));
+                }
+                PortCommand::CompareProbes(args) => {
+                    let comparison = crate::port_probe::compare_probes(&args.original, &args.port)
+                        .map_err(probe_error)?;
+                    if json {
+                        print_json(&comparison)?;
+                    } else {
+                        write_stdout(&comparison.render())?;
+                    }
+                }
                 PortCommand::Brief(args) => {
                     let out = if args.out.is_absolute() {
                         args.out

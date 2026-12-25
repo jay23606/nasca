@@ -7,6 +7,7 @@
 //! no I/O and are not part of the I/O layer's runtime behavior.
 
 pub mod brief;
+pub mod bundle;
 pub mod citation;
 pub mod claim_scan;
 pub mod dependency;
@@ -15,8 +16,11 @@ pub mod evidence;
 pub mod fingerprint;
 pub mod formal_oracle;
 pub mod fragment;
+pub mod lexical;
 pub mod merge;
 pub mod path_template;
 pub mod port_gate;
 pub mod probe;
+pub mod probe_replay;
 pub mod repo_scope;
+pub mod route_anchor;

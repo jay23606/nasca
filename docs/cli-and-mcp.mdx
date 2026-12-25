@@ -35,7 +35,7 @@ Exit codes:
 | `1` | Runtime or application error (`AppError` or CLI I/O failure). Human mode prints `nasca: <message>` to stderr; with `--json`, stdout stays empty and stderr receives one JSON object. `nasca doctor` also exits `1` when a check is a hard failure, after printing its full report (no error envelope). `nasca policy check` and `nasca verify --policy` exit `1` on policy violations, also after printing the full `PolicyReport` (no error envelope). `nasca verify-citations` also exits `1` when at least one citation fails, after printing its full report (no error envelope); with `--per-claim-errors`, invalid claim shape, duplicate ids, duplicate JSON object keys, missing or invalid per-claim `rev` values, and unsafe citation paths become failed `invalidClaim` results and exit `1`. Cross-file and same-file relocation suggestions from `--relocate-across-files` leave the citation failed (exit `1`). A git runtime failure after input validation exits `1` as an error: human mode prints `nasca: <message>` to stderr, and `--json` mode emits the structured error envelope with code `git_error` on stderr (stdout stays empty). |
 | `2` | Clap usage/validation error: unknown flag or subcommand, missing required argument, invalid `--kind`, `--batch` below 1, `--lease-secs` outside `1..=86400`, `--timeout-secs` below 1, invalid `--transport`, partial handler citation flags, an unknown `completions` shell, and so on. `nasca verify-citations` also exits `2` for bad input (unreadable/empty/malformed claims JSON, non-array top level, empty claims array, invalid claim shape or duplicate id, missing effective revision, invalid/unresolvable revision including an unused explicit `--rev`, invalid `--from`, or unsafe citation path), using the same error envelope; `--per-claim-errors` moves claim shape, duplicate id, duplicate JSON key, per-claim `rev`, and unsafe-path failures into exit `1` results, while malformed JSON, non-array/empty arrays, invalid `--rev`, and invalid `--from` remain exit `2`. `nasca citations --claims` also exits `2` for bad claims input (same claim shape/snippet-or-symbols/symbols/path/duplicate-id validation plus `1 <= start_line <= end_line` line-range sanity, invalid/unresolvable present `rev`, invalid `--lines`, or invalid `A..B`), using `invalid_input`, `invalid_git_ref`, or `usage_error`. Both commands also exit `2` with `repo_root_untracked` when they must read commits and the root is inside a git repository that does not track it. See the `verify-citations` and `citations` sections for the full flag and exit-code tables. |
 | `3` | `nasca changes --profile port` structural fingerprint drift: any changed fingerprint delta, or an added/missing delta not relaxed by `--allow-added`/`--allow-missing`. The full report is still printed (no error envelope). |
-| `4` | `nasca changes --profile port` missing `evidence.json` on either side (without `--skip-evidence`). The full report is still printed (no error envelope). |
+| `4` | `nasca changes --profile port` missing `evidence.json` on either side, or port contract elements it does not support (without `--skip-evidence`). The full report is still printed (no error envelope). |
 | `5` | `nasca changes --profile port` fingerprint version skew between sides (without a matching `--accept-fingerprint-skew FROM:TO`). The full report is still printed (no error envelope), and the failure message names the changed fields from the fingerprint version changelog. |
 
 Port-profile gate failures print their report on stdout (JSON with `--json`) and exit with `3`, `4`, or `5`; they never emit the stderr error envelope. When more than one failure class applies, the exit code is chosen by deterministic priority: fingerprint skew (`5`) first, then missing evidence (`4`), then structural drift (`3`). Standard-profile `changes` still exits `0` for a completed report even when it contains breaking changes.
@@ -464,6 +464,56 @@ details: task id, target key, pointer, element kind, drop reason, optional
 citation, old/new bounded snippets, and for `dependencyStale` the optional
 `dependency` object plus `dependency_reason`).
 
+### `nasca export [--spec PATH [--evidence PATH]] --out DIR`
+
+Write a contract bundle that can be used without Nasca, a workspace, or the
+source checkout (issue #136):
+
+```text
+nasca-contract/
+  README.md         how to use the bundle, and what is not in it
+  manifest.json     versions, repo name, commit, assembly time, SHA-256 hashes
+  openapi.yaml      the contract
+  evidence.json     the evidence sidecar
+  source-map.json   pointer -> element_kind, grade, file, start_line, end_line
+  operations.json   operation id -> method, path, task_id, pointers, schemas,
+                    parameters, request_body, responses, security
+```
+
+```bash
+nasca export --out nasca-contract
+nasca export --spec openapi.yaml --evidence evidence.json --out nasca-contract
+```
+
+- Without `--spec`, the bundle comes from the workspace. Every stored citation is
+  re-verified, and a stale one fails with `stale_citations`. The command does not
+  write `openapi.yaml` to the repository or change the workspace. Relative
+  `--out` paths resolve under `--repo`.
+- With `--spec`, the two files are copied unchanged and no workspace is needed.
+  `--evidence` defaults to the `evidence.json` next to the spec. Citations are not
+  checked against source; run `nasca verify --strict` for that.
+- In both forms the contract and the sidecar must agree. A contract element
+  without evidence, or evidence for an element that is not in the contract, fails
+  with `inconsistent_evidence`. An entry without a citation, such as an uncited
+  `inferred` description, has no location in `source-map.json`. `grade` is spelled
+  as in `evidence.json`, for example `observed:2`.
+- An operation's `pointers` are its own elements. Shared components are named in
+  `schemas` and found in the source map as `/components/schemas/<name>`. An
+  operation is keyed `METHOD /path` when its `operationId` is missing, not
+  unique, or the `METHOD /path` of an operation.
+- An operation's `parameters` and `security` are what applies to it: they include
+  parameters stated on its path item, unless it overrides them, and the
+  document's `security`, unless it states its own (`[]` included). `security` is
+  null only when neither states one. Evidence covers operations and components,
+  so inherited parameters and document security have no pointer.
+- The output directory must be new or empty. Exporting the same pair twice gives
+  identical bytes. Two exports of an unchanged workspace differ only in
+  `generated_at` and the evidence hash that covers it.
+
+The JSON files follow
+[`schemas/bundle-v1.schema.json`](https://github.com/noemaforge/nasca/blob/main/schemas/bundle-v1.schema.json),
+served at `https://vimanam.dev/nasca/schemas/bundle-v1.schema.json`.
+
 ### `nasca port brief [--operation SELECTOR]... [--probe-steps] --out DIR`
 
 Generate a deterministic, self-contained porting bundle from the current
@@ -521,6 +571,55 @@ a rename is remove+add under the gate.
 `--probe-steps` runs the existing probe-plan generator and embeds only each
 operation's own structured steps, including inactive/commented steps and their
 TOML, placeholder JSON, expected statuses, save hints, and review comments.
+
+### `nasca port check-plan [--config PATH] --spec PATH`
+
+Check that a port's contract covers a probe plan before probing the port (issue
+#142). No server and no workspace are needed, and no request is sent.
+
+For every active step, the contract must declare the operation, each query
+parameter, each header the step sets, every `expect_status`, and a request body if
+the step sends one. A `{{variable}}` or a concrete value fits a path parameter. A
+status is also covered by its class (`4XX`) or by `default`. API-key names count as
+declared, and headers that OpenAPI does not describe as parameters, such as
+`Accept` and `Authorization`, are ignored.
+
+`--config` defaults to `nasca.probe.toml`; both paths are relative to the current
+directory. A covered plan exits `0`. Otherwise the report names each step and what
+the contract lacks, and the exit code is `1`:
+
+```text
+incompatible: 1 problem(s) in 2 step(s)
+  step "search" (GET /nodes?limit=5): the operation declares no query parameter "limit"
+```
+
+JSON: `compatible`, `steps`, and `problems[]` with `step_index`, `step`, `method`,
+`path`, `problem` (`undeclared_operation`, `undeclared_parameter`,
+`undeclared_status`, `undeclared_body`) and `message`.
+
+### `nasca port compare-probes --original DIR --port DIR`
+
+Compare the latest finished probe run of two workspaces (issue #142). It sends no
+request and changes neither workspace. The report is advisory: differences do not
+affect the exit code, which is `0` whenever the report was made.
+
+| Section | One row per | Compared |
+| --- | --- | --- |
+| `steps` | Plan step | Response status, and the status without credentials when that was probed |
+| `elements` | Contract element that a run observed | Verdict, and the JSON type, status or media type seen. Never a value. |
+| `operations` | Operation in either contract | Whether each run got a response for it (`null`: not in that contract) |
+
+A step or element has one `result`: `agreement`, `mismatch`, `original_only`,
+`port_only` or `unobserved`. A step that got no response has no observation, so
+two dead servers are `unobserved`, not an agreement. The human report lists
+everything except agreements, which it counts. `warnings` says when a run has
+steps without a response, when only one run probed a step without
+credentials (that status is then not compared), and when the two runs used
+different plan steps or the same `base_url`.
+
+Errors exit `1`: `workspace_not_initialized`, `invalid_arguments` (the same
+workspace twice), and `no_probe_run` (no finished run, a run that failed before its
+first step, or one recorded by a Nasca version without per-element observations).
 
 ### `nasca changes` — git revisions, plain files, standard report, or port gate
 
@@ -588,7 +687,8 @@ silent. The real workspace is never mutated.
 | `--profile standard\|port` | `standard` | `standard` is the breaking/review/non-breaking change report; `port` is the strict fingerprint conformance gate. |
 | `--allow-added` | off | Port profile: permit `PORT-ADDED` fingerprint deltas (otherwise fail). Requires `--profile port`. |
 | `--allow-missing` | off | Port profile: permit `PORT-MISSING` fingerprint deltas (otherwise fail). Requires `--profile port`. |
-| `--skip-evidence` | off | Port profile: downgrade missing `evidence.json` on either side from failure to a loud warning. Requires `--profile port`. |
+| `--skip-evidence` | off | Port profile: downgrade missing evidence (no `evidence.json` on either side, or unsupported or stale port elements) from failure to a loud warning. Requires `--profile port`. |
+| `--port-source DIR` | none | Port profile, plain-files mode: verify the port's citations against its source checkout. Without it citations are not checked and the report says so. An unusable directory fails with `invalid_port_source`. |
 | `--accept-fingerprint-skew X:Y` | none | Port profile: accept one exact directional version pair (`FROM:TO`, for example `1:2`) and warn + diff best-effort; any other pair still fails. Requires `--profile port`. |
 | `--briefs DIR` | none | Port profile: read `DIR/manifest.json` and compare only its operation list and their transitive schema closure. Requires `--profile port`; missing/invalid manifests, mismatched revision pins (`spec_sha256`/git `commit`), or manifest operations absent from the original contract fail with `invalid_briefs`. |
 | `--sarif [PATH]` | none | Port profile: export every report record as SARIF 2.1.0. `PATH` defaults to `-` (stdout), suppressing the ordinary report; a file path keeps the ordinary JSON/Markdown report on stdout. Requires `--profile port`; standard-profile use is a usage error (exit `2`). |
@@ -658,6 +758,9 @@ fingerprint diff (`engine: "nasca"`) in both git and plain-files modes.
 | --- | --- | --- |
 | Any structural fingerprint delta (added / missing / changed) | **fail** (`PORT-DRIFT` / `PORT-ADDED` / `PORT-MISSING`) | `--allow-added` permits added, `--allow-missing` permits missing; changed always fails |
 | Missing `evidence.json` on either side | **fail** (`EVIDENCE-MISSING`) | `--skip-evidence` downgrades to a loud warning |
+| Port contract element with no admissible, cited entry in the port's `evidence.json` | **fail** (`EVIDENCE-MISSING`, kind `evidence_uncovered`) | `--skip-evidence` |
+| Malformed `evidence.json` on the port's side: a wrong or missing document field, or an invalid entry that is not about a required element (one that is makes the element `evidence_uncovered`) | **fail** (`EVIDENCE-MISSING`, kind `evidence_malformed`) | `--skip-evidence` |
+| Port citation that no longer verifies; checked only with `--port-source` | **fail** (`EVIDENCE-MISSING`, kind `evidence_stale`) | `--skip-evidence` |
 | Fingerprint version skew between sides | **fail** (`FINGERPRINT-SKEW`) | `--accept-fingerprint-skew FROM:TO` warns + best-effort |
 | Prose delta (`summary`, `description`, `example`/`examples`, `externalDocs`, `tags`, `title`, `$schema`, `$id`, `$comment`) | ignored | - |
 | Schema `format` delta | **fail** | none yet; `--relax-format` is deliberately not built |
@@ -706,7 +809,8 @@ fingerprint-level records (each with a `grade`: `PORT-DRIFT`, `PORT-ADDED`,
 `PORT-MISSING`, `EVIDENCE-MISSING`, `FINGERPRINT-SKEW`, or `OUT-OF-SCOPE`), so the existing
 MCP paging over `changes` mirrors the same shape. The report also carries
 `profile: "port"` and `port_gate { passed, exit_code, added, missing, changed,
-allowed_added, allowed_missing, evidence_missing, skip_evidence,
+allowed_added, allowed_missing, evidence_missing, evidence_uncovered,
+evidence_stale?, evidence_malformed, skip_evidence,
 fingerprint_skew, accepted_skew?, from_fingerprint?, to_fingerprint?,
 failure_class?, briefs?, scope_operations?, out_of_scope_operations }`.
 

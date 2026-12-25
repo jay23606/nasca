@@ -289,9 +289,10 @@ rule 5 only.
 
 ### Rule 4: comment stripping
 
-Before anchor checks, the gate strips `//` and `#` comments from the cited
-span so a field or status mentioned only in a comment can never pass as code
-evidence. The algorithm is deliberately minimal and **fail-closed**:
+Before anchor checks, the gate strips comments from the cited span so a field
+or status mentioned only in a comment can never pass as code evidence. The
+rules depend on the language of the cited file. For Rust and Python the
+algorithm is deliberately minimal and **fail-closed**:
 
 - Each line is cut at the **earliest** occurrence of `//` or `#`.
 - The single exception is a Rust (`.rs`) line-leading, bracket-balanced
@@ -305,15 +306,104 @@ evidence. The algorithm is deliberately minimal and **fail-closed**:
   `#[allow(...)]`) are stripped like comments, so doc text never anchors.
 - Unbalanced or multi-line serde attributes are not preserved and are stripped
   at their leading `#`.
-- Everything else, in `.rs` and every non-`.rs` file including Python, is cut
-  at the earliest `//` or `#` unconditionally.
-- **Go (`.go`) is the exception on the other side:** it uses the shared Go
+- Everything else in `.rs` and Python files is cut at the earliest `//` or
+  `#` unconditionally.
+
+Other languages have their own rules:
+
+- **Go (`.go`)** uses the shared Go
   lexer, so `//` line comments and `/* ... */` block comments are removed only
   outside interpreted strings (`"..."`), raw strings (`` `...` ``) and rune
   literals (`'x'`). A `//` inside a raw string or a URL literal is string
   content, not a comment.
+- **JavaScript and TypeScript** strip `//` and `/* ... */` outside string,
+  template and regex literals.
+- **Every other file** uses the comment markers of its language family, chosen
+  from the file name (`Makefile`, `Dockerfile`, `CMakeLists.txt`, `.env`) or
+  the extension:
 
-All consequences are over-stripping (fail-closed) examples:
+  | Files | Line comment | Block comment |
+  | --- | --- | --- |
+  | Java, C, C++, C#, Groovy, protobuf, CSS, JSON | `//` | `/* */` |
+  | Kotlin, Scala, Swift, Dart, V | `//` | `/* */`, nested |
+  | D | `//` | `/* */`; `/+ +/`, nested |
+  | Zig, Gleam, Blood | `//` | none |
+  | PHP | `//`, `#` (`#[` opens an attribute, not a comment) | `/* */` |
+  | Ruby | `#` | `=begin` ... `=end`, each at the start of a line |
+  | Perl | `#` | POD: `=pod`, `=head1` or another `=word` at the start of a line, to `=cut` |
+  | Elixir, shell, make, Dockerfile, `.env`, `.conf`, YAML, TOML, R, Crystal, GraphQL, Starlark, plain text | `#` | none |
+  | PowerShell | `#` | `<# #>` |
+  | CMake | `#` | `#[[ ]]`, `#[=[ ]=]` and higher levels |
+  | Markdown, MDX | `#` | `<!-- -->`, `{/* */}` |
+  | Erlang | `%` | none |
+  | Haskell, Elm, PureScript | `--` | `{- -}`, nested |
+  | Lua | `--` | `--[[ ]]`, `--[=[ ]=]` and higher levels |
+  | SQL | `--`, `#` followed by a space | `/* */`, nested |
+  | Clojure and other Lisps | `;`, `#_` | `#\| \|#`, nested |
+  | OCaml, F# | `//` (F# only) | `(* *)`, nested |
+  | HTML, XML, SVG | none | `<!-- -->` |
+  | Emacs Lisp | `;` | none |
+  | Anything else | `//`, `#` | `/* */`, `<!-- -->`, where the opener starts the line or follows a blank |
+
+  Languages that are not listed, such as Ada, Fortran, Julia, MATLAB, Nim and
+  TeX, use the last row, so their own line and block comments are not
+  recognised. In HTML, `//` and `/* */` comments inside `<script>` and `<style>`
+  are read as code. In Ruby and
+  Perl, everything after `__END__` (or Perl's `__DATA__`) is data. In a PHP file
+  that contains `?>`, text outside the PHP tags is not code.
+
+  A line-comment marker cuts the line even inside a string, as in Rust. Text in
+  a string that spans lines is never evidence, comment markers included. These
+  strings may span lines:
+
+  | Language | Strings that span lines |
+  | --- | --- |
+  | Gleam, Clojure and other Lisps, Erlang | `"` |
+  | V, Elixir | `"`, `'`; also Elixir sigils (`~s( )`) |
+  | OCaml, F#, D | `"`; also OCaml `{\| \|}` and `{id\| \|id}`, F# `@"`, D `` ` `` |
+  | PHP, R | `"`, `'`; also PHP heredocs, R `r"( )"` |
+  | SQL | `'`, `"` |
+  | C# | `@"`; `"""` and longer |
+  | C, C++ | `R"( )"`, `R"id( )id"` |
+  | Swift, Blood | `#" "#`, `#""" """#` and more `#` |
+  | Ruby, Perl | heredocs |
+  | Lua, CMake | `[[ ]]`, `[=[ ]=]` and higher levels |
+  | Zig | `\\` lines |
+  | Java, Kotlin, Scala, Swift, Dart, Groovy, Blood, Elixir, Erlang, Haskell, F#, TOML, GraphQL, Starlark and unlisted languages | `"""` |
+
+  Every other quoted string ends with its line. A block comment, a string that
+  spans lines or a heredoc opens only when its end occurs later in the file.
+  Otherwise the opener is read as code, so a stray quote, a glob such as
+  `dist/*` or a shift such as `1 <<BITS` with no end below it hides nothing.
+  When such text does have an end below it, the lines between them are read as
+  a comment or a string, and a correct citation there can be refused.
+
+  An expression inside a string, as in `"${x ?: "y"}/*"`, belongs to the string
+  in Kotlin, Scala, Swift, C# (`$"`), Dart, Groovy, V, Blood, Elixir, Ruby and
+  PHP (`{$`), when it ends on the same line.
+
+  These rules are proved in `formal/NascaProofs/Lexical.lean`. The following
+  are not recognised, and their text is read as code:
+
+  - code disabled by the preprocessor (`#if 0`), and a `//` comment continued
+    by a backslash;
+  - a form that `#_` or `(comment ...)` discards, beyond the line with `#_`;
+  - ordinary `"` and `'` strings that span lines in Ruby, Perl, shell, `.env`,
+    PowerShell, CMake, Crystal, Haskell, Blood and unlisted languages such as
+    Julia, YAML quoted scalars, HTML and XML attribute values, and Erlang quoted
+    atoms;
+  - a string continued by a backslash at the end of the line, as in C, C++, CSS,
+    Groovy, Lua and Starlark;
+  - Ruby and Perl quote operators (`%q()`, `q{}`), commands in backquotes, Groovy
+    `/ /` and `$/ /$` strings, shell and PowerShell heredocs, YAML block text and
+    D `q{}` strings.
+
+  Regular expression literals, Ruby and Perl quote operators, SQL `$$ $$`
+  strings, and Dart, D and V raw strings that end in a backslash (`r'C:\'`) are not
+  recognised either, so a quote or a comment marker in one can be read as the
+  start of a string or a comment.
+
+Most consequences are over-stripping (fail-closed), for example:
 
 ```rust
 // A URL literal loses everything from //:
@@ -339,8 +429,10 @@ as code.
 Anchor checks run over the comment-stripped span text. String-literal handling
 is language-aware: `.rs` files use Rust string/raw-string/char/lifetime
 scanning, `.go` files use Go interpreted/raw/rune scanning, JavaScript and
-TypeScript files use JS string/template/regex scanning, and every other file
-uses Python-style same-line single/double-quoted strings. A mismatched
+TypeScript files use JS string/template/regex scanning, Python files use Python
+string scanning, and every other file uses same-line quoted strings with the
+single-quote rule of its language family (`'x'` is a character in Java, a
+string in PHP, and an ordinary character in Clojure). A mismatched
 kind/target pair fails closed.
 
 #### `Operation`
@@ -358,6 +450,10 @@ The span must anchor the route in the same declaration or class block:
 - **Rust fallback:** a balanced `.fallback(...)` or `.fallback_service(...)`
   declaration anchors only the canonical `GET /*` static-fallback operation.
   Any other method or path requires the normal route or handler rules.
+- **Other languages:** one declaration names the path, as a whole string
+  literal, and the method: `get("/x")`, `@GetMapping("/x")`,
+  `{"/x", handler, [get]}`. Flask's `methods=["GET"]` is accepted in Python. See
+  [accepted declarations](./adapters.mdx#accepted-declarations).
 - **Go registrations:** a balanced `mux.HandleFunc("GET /x", h)` /
   `mux.Handle(...)` / `http.HandleFunc(...)` call, a chi `r.Get(...)`-style
   call, `r.Handle`/`HandleFunc`, or `r.Method("GET", "/x", h)` must carry the

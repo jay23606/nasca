@@ -8,4 +8,8 @@ import NascaProofs.Fingerprint
 import NascaProofs.PortGate
 import NascaProofs.RepoScope
 import NascaProofs.ClaimScan
+import NascaProofs.Lexical
+import NascaProofs.RouteAnchor
+import NascaProofs.Bundle
+import NascaProofs.ProbeReplay
 import NascaProofs.Audit

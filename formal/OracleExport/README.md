@@ -13,6 +13,10 @@ models under `formal/NascaProofs/` and writes:
 - `formal/oracle/PortGate.json`
 - `formal/oracle/RepoScope.json`
 - `formal/oracle/ClaimScan.json`
+- `formal/oracle/Lexical.json`
+- `formal/oracle/RouteAnchor.json`
+- `formal/oracle/Bundle.json`
+- `formal/oracle/ProbeReplay.json`
 
 The generator is a pure function of the Lean model definitions: inputs are
 enumerated exhaustively where the domain is finite/small and otherwise come
@@ -67,7 +71,8 @@ T2.7 decoder must map:
 - PortGate `Flags.acceptSkew` is `null` or
   `{"fromVersion": Nat, "toVersion": Nat}`; `PortGrade` and
   `PortFailureClass` use their Lean constructor names; `GateDecision` is
-  `{"failureClass": null or PortFailureClass, "exitCode": Nat, "passed": Bool}`.
+  `{"failureClass": null or PortFailureClass, "exitCode": Nat, "passed": Bool}`;
+  `PortEvidence.stale` is `null` when citations were not checked.
 
 ## Coverage
 
@@ -104,8 +109,10 @@ T2.7 decoder must map:
   `evidenceMissingFails` (4 booleans), `skewAccepted` / `skewFails`
   (4 accept-skew options x 5 version pairs), `deltasAllowed` (6 delta lists x
   4 flag combos including rename), `decideGate` (all 8 priority/exit-signal
-  triples), and `gatePass` (25 full-gate cases covering every semantics-table
-  row).
+  triples), `gatePass` (25 full-gate cases covering every semantics-table
+  row), `uncovered` / `evidenceGap` (60 port sidecars: absent, empty, partial,
+  complete, unchecked, stale and malformed), and `portGatePass` (those sidecars x
+  skip-evidence x drift x original presence).
 - **RepoScope**: `classify` (every git-runs x inside x unknown/empty/two
   prefixes x 4 track probes x ignored), `pinnedCommit` (every location
   shape, with and without a `HEAD`), `readScope` (every location x all 7 read
@@ -118,3 +125,19 @@ T2.7 decoder must map:
   `symbolScanEligible` (lexer languages, other languages, every prose/data
   extension, none, with and without cited extensions), and `firstSymbolHit` (markdown-only,
   prose-before-source, ineligible-only and multi-hit scans).
+- **Lexical**: `familyOf` (every listed file name and extension plus unlisted
+  ones and none) and `scanText` (33 families x 120 texts covering each comment
+  style, nesting, unclosed comments, triple quotes, escapes, globs, whole-line
+  sections, strings that span lines, heredocs, PHP tags, interpolation and raw
+  strings).
+- **RouteAnchor**: `anchorMatches` (84 declarations and near misses, and every
+  token sequence of length two or less as call arguments, after a method, as
+  later arguments, before a call, and after the path of a call on a value; each
+  under both rules).
+- **Bundle**: `gaps`, `orphans`, `sourceMap`, `operationPointers` (every pairing
+  of 9 element lists and 11 entry lists), `effectiveParameters`,
+  `effectiveSecurity`, and `operationKeys` (up to three operations whose ids are
+  missing, unique, shared or equal to a route).
+- **ProbeReplay**: `planProblems` (every plan of up to two of 10 steps against 4
+  contracts), `classify` (every pairing of 7 observation lists), `compare`
+  (every pairing of 11 runs, some with attempts that got no answer).

@@ -1208,9 +1208,9 @@ and `expvar.Handler(`.
 ## Fallback `register-route`
 
 The citation-gated fallback (`nasca register-route` or MCP
-`nasca_register_route`) is always available for frameworks without a built-in
-adapter (Next.js, Django, Flask, Spring, Rails, and others) and dynamically computed
-routes. It does not use a framework adapter; it registers one route after the
+`nasca_register_route`) is always available for routes that no built-in adapter
+finds, provided the source has a declaration it can check (see
+[Accepted declarations](#accepted-declarations)). It does not use a framework adapter; it registers one route after the
 citation gate and conflict checks pass. See the
 [CLI and MCP reference](./cli-and-mcp.mdx) for flags and payloads.
 
@@ -1244,6 +1244,52 @@ Behavior:
   handler citations as source spans, the current verified schema index, and
   canonical task id `route:<METHOD> <path>`. The `RegisterRouteResult`
   reports `discovery_source` `"agent_registered"` and status `"pending"`.
+
+### Accepted declarations
+
+The cited span must contain one declaration that names both the method and the
+path. Rust, JavaScript/TypeScript, Go and Python files use the shapes their
+adapters use. Python also accepts Flask's `methods=[...]`. Files in every other
+language accept these forms:
+
+| Form | Examples |
+| --- | --- |
+| The method applied to the path | `get "/nodes"` (Rails, Phoenix, Sinatra), `get("/nodes")` (Ktor), `router.get("/nodes", h)` (Zig), `Route::get("/nodes", ...)` (Laravel), `@GetMapping("/nodes")` (Spring), `app.MapGet("/nodes", ...)`, `[HttpGet("/nodes")]` (ASP.NET), `#[Get("/nodes")]` (PHP), `@http.get(path: "/nodes")` (Blood) |
+| A call or tuple that holds the path and names the method | `@RequestMapping(value = "/nodes", method = RequestMethod.GET)` (Spring), `{"/nodes", handler, [get]}` (Erlang), `#[Route("/nodes", methods: ["GET"])]` (Symfony), `match("/nodes", via: [:get])` (Rails) |
+
+- The path is a whole string literal: the first argument, or labelled `path` or
+  `value` with no unlabelled argument before it. A concatenated or interpolated
+  path is refused. A list of whole string literals there declares each of its
+  paths, as in Spring's `@GetMapping({"/nodes", "/nodes/"})` or Kotlin's
+  `@GetMapping(value = ["/nodes"])`; a list that holds anything else is refused.
+- The method is spelled `get`, `GET` or `Get`, alone or as `GetMapping`,
+  `MapGet` or `HttpGet`. In the second form it is under a `method`, `methods` or
+  `via` label, or an item of a list, and it is a plain name (`RequestMethod.GET`,
+  `:get`) or a literal. An expression such as `!get` is refused, and a handler
+  that happens to be called `get` does not count.
+- When the method is called on a value (`router.get("/nodes", h)`), or its result
+  is used (`x = get("/nodes")`, `return get("/nodes")`, `new HttpGet("/nodes")`),
+  it needs a sign that it declares a route: a further argument, a block (`{` or
+  `do`) directly after it, or an annotation (`@http.get(...)`).
+- Register the path as the declaration spells it. A prefix declared elsewhere,
+  such as a class-level `@RequestMapping("/api")`, is not joined.
+
+The check is lexical. It refuses `client.get("/nodes")`, but it cannot tell a
+client call with a further argument or a block, such as
+`client.get("/nodes", headers)`, or a call without a receiver, such as
+`get("/nodes")` in a test, from a declaration. Review registered routes.
+
+It also refuses these declarations, because they look like client calls:
+
+- a fluent `router.get("/nodes").handler(h)`;
+- `Router.get "/nodes" handler` without parentheses around the handler
+  (`Dream.get "/nodes" (fun _ -> ...)` is accepted);
+- a qualified C# attribute, `[Mvc.HttpGet("/nodes")]`.
+
+These declarations are refused, because the method or the path is not in the
+declaration: Django `path("nodes", view)`, Next.js `export async function GET()`
+in `app/nodes/route.ts`, Gleam `Get, ["nodes"] -> ...`, a Flask `@app.route`
+without `methods`, and a Rails `match` without parentheses.
 
 The fallback's trust position mirrors `Discovery.lean`: it can only produce
 an `agent_registered` claim graded `cited` with gate status `pending`, and it

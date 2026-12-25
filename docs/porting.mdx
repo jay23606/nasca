@@ -42,6 +42,37 @@ for the operation contract, source excerpts, naming mandate, exact fingerprint
 acceptance checklist, and this operation's probe step. The JSON file is the
 machine-readable source of truth.
 
+### Hand over the whole contract
+
+A brief covers the operations you select and quotes their source. To give a
+porting team or agent the whole contract without your repository, export a bundle:
+
+```bash
+nasca export \
+  --spec examples/port-conformance/axum/openapi.yaml \
+  --out nasca-contract
+jq '.operations.getNode | {method, path, pointers, schemas}' nasca-contract/operations.json
+jq '.elements["/paths/GET ~1nodes~1{id}/responses/404"]' nasca-contract/source-map.json
+```
+
+The first query lists the elements of `getNode`. The second says where the
+original states its 404 response:
+
+```json
+{
+  "element_kind": "response",
+  "grade": "cited",
+  "file": "src/main.rs",
+  "start_line": 58,
+  "end_line": 58
+}
+```
+
+Run `nasca export --out DIR` without `--spec` to export the current workspace. The
+bundle holds locations, not source text, and says nothing about behaviour. Its
+`openapi.yaml` and `evidence.json` can be used as the `--spec-a` side of the gate
+in step 4. See [`nasca export`](./cli-and-mcp.mdx) for the file formats.
+
 ## 2. Port and self-test
 
 Implement `getNode` in the target language without changing `getNode`, `Node`,
@@ -55,7 +86,23 @@ it against the new local implementation before running the gate. Inactive
 steps remain commented because they need a value, authentication, or a
 state-changing review; do not silently enable them.
 
-## 3. Gate the staged port
+## 3. Verify the port's evidence
+
+The gate compares contracts. First check that the port's own contract is backed
+by the port's own source:
+
+```bash
+nasca verify --strict \
+  --spec examples/port-conformance/fastapi/openapi.yaml \
+  --evidence examples/port-conformance/fastapi/evidence.json \
+  --repo examples/port-conformance/fastapi
+```
+
+`--strict` fails on a stale citation, on an element without evidence, on
+evidence for an element that does not exist, and on a recorded commit that is
+not the checkout's `HEAD`.
+
+## 4. Gate the staged port
 
 The manifest is the gate scope. This is what allows the rest of the service to
 remain unported without weakening checks on `getNode`:
@@ -73,8 +120,8 @@ with the step 1 `nasca port brief ... --out ../port-briefs` command, or point
 
 Only `getNode` and its transitive schema closure are compared. Other operations
 are reported as `OUT-OF-SCOPE`, not as additions or removals. Missing evidence
-still fails unless explicitly relaxed with `--skip-evidence`; structural drift
-and fingerprint skew keep their existing exit codes and relaxation rules. The
+for the operations and schemas in scope still fails unless explicitly relaxed
+with `--skip-evidence`; structural drift and fingerprint skew keep their existing exit codes and relaxation rules. The
 manifest's `spec_sha256` (and, in git mode, `commit`) is checked against the
 original side before diffing, and manifest operations absent from the original
 contract fail `invalid_briefs`; regenerate the briefs after committing source
@@ -91,11 +138,93 @@ nasca changes --profile port \
 ```
 
 That unscoped check compares all three operations and passes with zero flags.
+
+### What the gate checks in `evidence.json`
+
+| Check | When |
+| --- | --- |
+| `evidence.json` exists on both sides | always |
+| Every structural element of the port's contract in scope has an entry with an admissible grade and a citation | always |
+| `evidence.json` is well formed: its required fields, grades, file paths and line ranges are valid | always |
+| Each of those citations still verifies in the port's source | only with `--port-source DIR` (plain-files mode) |
+
+A failed check is an `EVIDENCE-MISSING` record and exit `4`. An empty
+`evidence.json` therefore fails. A sidecar copied from the original has an entry
+for every element, so it fails only when the citations are checked:
+
+```bash
+nasca changes --profile port \
+  --spec-a examples/port-conformance/axum/openapi.yaml \
+  --spec-b examples/port-conformance/fastapi/openapi.yaml \
+  --port-source examples/port-conformance/fastapi
+```
+
+Without `--port-source`, the report says `citations not checked against source`,
+and `port_gate.evidence_stale` is absent from the JSON.
+
+If the two `evidence.json` files are identical, the report has a warning. It does
+not change the exit code. A copied sidecar also passes when `--port-source` names
+the original's source, so check that the option names the port's.
+
+The gate does not check the entries in the original's sidecar, evidence for
+summaries and descriptions, or how the running port behaves. Under `--briefs` it
+ignores malformed entries for elements outside the scope, and
+also skips security scheme declarations, which belong to no single operation.
 The integration tests mutate the FastAPI side to remove a field, add an
 endpoint, and change the UUID format; each fails with its corresponding
 `PORT-MISSING`, `PORT-ADDED`, or `PORT-DRIFT` record.
 
-## 4. Run the gate in CI
+## 5. Compare behaviour (advisory)
+
+Two services can have the same contract and still answer the same request
+differently. Run one probe plan against both and compare what came back.
+
+First check that the port's contract covers the plan. In the original's checkout:
+
+```bash
+nasca probe --plan-from-spec --out nasca.probe.toml
+nasca port check-plan --config nasca.probe.toml --spec ../port/openapi.yaml
+```
+
+Then probe each implementation from its own workspace. Copy the plan to the port
+and change only `base_url`; the servers need different localhost ports, and the
+runs are made one after the other:
+
+```bash
+nasca --repo original probe
+nasca --repo port probe
+nasca port compare-probes --original original --port port
+```
+
+For the example pair, a plan that creates a node with an all-zero id and reads it
+back, expecting `404`, finds a difference that the gate cannot see. Only the axum
+service has that check:
+
+```text
+steps: 4 agree, 1 differ, 0 on the original only, 0 on the port only
+  MISMATCH read-nil (GET /nodes/{{nil_id}}): original 404; port 200
+```
+
+**This comparison is not a conformance check.** The gate in step 4 is. Matching
+probes do not show that a port is correct:
+
+- A generated plan covers part of the contract. It comments out steps that change
+  state and steps whose path parameter no earlier step supplies. The `operations`
+  section lists what was not reached.
+- A step that got no response observes nothing. It is reported on the
+  side that answered, or as `unobserved`, and a warning names it.
+- Only the statuses that the plan provoked were observed. Error paths need steps
+  of their own.
+- Element rows compare JSON types, not values. An optional field that one side left
+  out is a mismatch even if both contracts allow it.
+- Elements are observed only for steps that `nasca probe` can match to a verified
+  route. Write path parameters as `{{variables}}`; a step with a concrete id is
+  compared by status only.
+
+A mismatch is a reason to look, not a verdict. It can come from different data in
+the two servers.
+
+## 6. Run the gate in CI
 
 The CLI is strict by default: do not add relaxation flags just to make a port
 green. Fix `PORT-DRIFT` first. Use `--allow-added` or `--allow-missing` only for
@@ -114,7 +243,7 @@ is machine-stable:
 | `1` | Runtime or I/O error; no conformance verdict was completed. |
 | `2` | CLI usage or argument-validation error (clap and pre-run port-gate argument checks; `--json` combined with `--sarif -` is an `invalid_arguments` error that exits `1`, not `2`). |
 | `3` | Structural drift: a changed delta, or an added/missing delta not explicitly allowed. |
-| `4` | Missing `evidence.json` without `--skip-evidence`. |
+| `4` | Missing `evidence.json`, a malformed one, or port elements it does not support, without `--skip-evidence`. |
 | `5` | Fingerprint version skew without a matching acceptance pair. |
 
 When several failure classes occur together, priority is **skew (`5`) > missing
@@ -158,6 +287,7 @@ compared. Relative spec and brief paths are resolved from the caller before
 | `briefs` | empty | Manifest directory that scopes a staged port. |
 | `allow-added` | `false` | Permit `PORT-ADDED` records. |
 | `allow-missing` | `false` | Permit `PORT-MISSING` records. |
+| `port-source` | empty | Port source checkout; verifies the port's citations there. Plain-files mode only. |
 | `skip-evidence` | `false` | Downgrade missing evidence to a warning. |
 | `accept-fingerprint-skew` | empty | Accept one exact directional `FROM:TO` version pair. |
 | `sarif` | `false` | Write a SARIF 2.1.0 document and expose `sarif-file`. |
@@ -190,7 +320,7 @@ and cycle/backedge detection are modelled and proved in
 `formal/NascaProofs/Brief.lean`. The structural-vs-prose fingerprint split,
 deterministic canonicalization, schema diff/rename detection, and structural
 field completeness are modelled in `formal/NascaProofs/Fingerprint.lean`; the
-port-gate delta classification/allow flags, missing-evidence and version-skew
+port-gate delta classification/allow flags, port-evidence and version-skew
 rules, failure priority/exit mapping, and strict zero-flag pass iff
 fingerprint equality are modelled in `formal/NascaProofs/PortGate.lean` (see
 `formal/README.md`). Raw OpenAPI JSON/YAML extraction, canonical media-type

@@ -14,6 +14,10 @@ mod tests {
     use crate::core::brief::{
         acceptance_checklist, closes_cycle, is_backedge, manifest_contains, reference_closure,
     };
+    use crate::core::bundle::{
+        Element, Entry, Name, Row, effective_parameters, effective_security, gaps, operation_keys,
+        operation_pointers, orphans, source_map,
+    };
     use crate::core::citation::{
         CitationFacts, DropReason, ProposedElement, SourceKind, VerifyResult, batch_counts,
         filter_batch, verify_element,
@@ -35,24 +39,27 @@ mod tests {
         model_diff_fingerprints, model_field_value, model_fingerprint, model_is_prose_field,
         model_is_structural_field,
     };
+    use crate::core::lexical::{Family, family_of, scan_text};
     use crate::core::merge::{
         AssembledSpec, Pointer, PointerEntry, SidecarEntry, SpecElement, admissible_entry,
         assemble_spec, canonicalize, claim_lt, insert_entry, kind_rank, merge_entry, ref_rank,
         resolves,
     };
     use crate::core::port_gate::{
-        DeltaDecision, FingerprintSkew, GateDecision, PortFailureClass, PortFlags, PortGrade,
-        classify_delta, decide_gate, deltas_allowed, evidence_missing_fails, gate_pass,
-        skew_accepted, skew_fails,
+        DeltaDecision, FingerprintSkew, GateDecision, PortEvidence, PortFailureClass, PortFlags,
+        PortGrade, classify_delta, decide_gate, deltas_allowed, evidence_gap,
+        evidence_missing_fails, gate_pass, port_gate_pass, skew_accepted, skew_fails, uncovered,
     };
     use crate::core::probe::{
         Observation, ObservedPresence, PrimType, ProbeOutcome, ProbeState, ProbeVerdict,
         apply_verdict, confirm, emits_task, reconcile, verdict_of,
     };
+    use crate::core::probe_replay::{self as replay_core, Problem, Segment, plan_problems};
     use crate::core::repo_scope::{
         Location, ReadScope, ReadTarget, Refusal, RepoPath, RootFacts, TrackProbe, classify,
         from_git, pinned_commit, read_path, read_scope, scope_paths, to_git,
     };
+    use crate::core::route_anchor::{Label, Token, anchor_matches};
     use serde_json::{Value, json};
 
     const EVIDENCE_JSON: &str = include_str!("../../formal/oracle/Evidence.json");
@@ -65,6 +72,139 @@ mod tests {
     const PORT_GATE_JSON: &str = include_str!("../../formal/oracle/PortGate.json");
     const REPO_SCOPE_JSON: &str = include_str!("../../formal/oracle/RepoScope.json");
     const CLAIM_SCAN_JSON: &str = include_str!("../../formal/oracle/ClaimScan.json");
+    const LEXICAL_JSON: &str = include_str!("../../formal/oracle/Lexical.json");
+    const ROUTE_ANCHOR_JSON: &str = include_str!("../../formal/oracle/RouteAnchor.json");
+    const PROBE_REPLAY_JSON: &str = include_str!("../../formal/oracle/ProbeReplay.json");
+    const BUNDLE_JSON: &str = include_str!("../../formal/oracle/Bundle.json");
+
+    fn parse_segments(value: &Value) -> Vec<Segment<u64>> {
+        parse_vec(value, "ProbeReplay path", |segment| {
+            if segment.is_null() {
+                Segment::Hole
+            } else {
+                Segment::Literal(expect_u64(segment, "ProbeReplay segment"))
+            }
+        })
+    }
+
+    fn parse_statuses(value: &Value) -> Vec<u16> {
+        parse_u64s(value)
+            .into_iter()
+            .map(|status| u16::try_from(status).expect("status"))
+            .collect()
+    }
+
+    fn parse_replay_operation(value: &Value) -> replay_core::Operation<u64> {
+        let context = "ProbeReplay operation";
+        let object = expect_object(value, context);
+        replay_core::Operation {
+            method: expect_u64(get(object, "method", context), context),
+            path: parse_segments(get(object, "path", context)),
+            params: parse_u64s(get(object, "params", context)),
+            statuses: parse_statuses(get(object, "statuses", context)),
+            classes: parse_statuses(get(object, "classes", context)),
+            has_default: expect_bool(get(object, "hasDefault", context), context),
+            has_body: expect_bool(get(object, "hasBody", context), context),
+        }
+    }
+
+    fn parse_replay_step(value: &Value) -> replay_core::Step<u64> {
+        let context = "ProbeReplay step";
+        let object = expect_object(value, context);
+        replay_core::Step {
+            method: expect_u64(get(object, "method", context), context),
+            path: parse_segments(get(object, "path", context)),
+            params: parse_u64s(get(object, "params", context)),
+            statuses: parse_statuses(get(object, "statuses", context)),
+            has_body: expect_bool(get(object, "hasBody", context), context),
+        }
+    }
+
+    fn encode_problem((step, problem): &(usize, Problem<u64>)) -> Value {
+        match problem {
+            Problem::NoOperation => json!({"step": step, "problem": "noOperation"}),
+            Problem::UndeclaredParam(name) => {
+                json!({"step": step, "problem": "undeclaredParam", "value": name})
+            }
+            Problem::UndeclaredStatus(status) => {
+                json!({"step": step, "problem": "undeclaredStatus", "value": status})
+            }
+            Problem::UndeclaredBody => json!({"step": step, "problem": "undeclaredBody"}),
+        }
+    }
+
+    fn parse_run(value: &Value) -> BTreeMap<u64, BTreeSet<u64>> {
+        let mut run: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        for pair in expect_array(value, "ProbeReplay run") {
+            let pair = expect_array(pair, "ProbeReplay pair");
+            let key = expect_u64(&pair[0], "ProbeReplay element");
+            // A null observation is an attempt without an answer.
+            run.entry(key)
+                .or_default()
+                .extend(parse_nullable_u64(&pair[1], "ProbeReplay observation"));
+        }
+        run
+    }
+
+    type BundleElements = Vec<Element<u64>>;
+    type BundleEntries = Vec<Entry<u64, u64, u64>>;
+
+    fn parse_nullable_u64(value: &Value, context: &str) -> Option<u64> {
+        (!value.is_null()).then(|| expect_u64(value, context))
+    }
+
+    fn parse_bundle_element(value: &Value) -> Element<u64> {
+        let context = "Bundle element";
+        let object = expect_object(value, context);
+        Element {
+            pointer: expect_u64(get(object, "pointer", context), context),
+            owner: parse_nullable_u64(get(object, "owner", context), context),
+            required: expect_bool(get(object, "required", context), context),
+        }
+    }
+
+    fn parse_bundle_entry(value: &Value) -> Entry<u64, u64, u64> {
+        let context = "Bundle entry";
+        let object = expect_object(value, context);
+        Entry {
+            pointer: expect_u64(get(object, "pointer", context), context),
+            grade: expect_u64(get(object, "grade", context), context),
+            citation: parse_nullable_u64(get(object, "citation", context), context),
+        }
+    }
+
+    fn parse_bundle_row(value: &Value) -> Row<u64, u64, u64> {
+        let context = "Bundle row";
+        let object = expect_object(value, context);
+        Row {
+            pointer: expect_u64(get(object, "pointer", context), context),
+            owner: parse_nullable_u64(get(object, "owner", context), context),
+            grade: expect_u64(get(object, "grade", context), context),
+            citation: parse_nullable_u64(get(object, "citation", context), context),
+        }
+    }
+
+    fn parse_bundle_pair(value: &Value) -> (BundleElements, BundleEntries) {
+        let object = expect_object(value, "Bundle input");
+        (
+            parse_vec(
+                get(object, "elements", "Bundle input"),
+                "Bundle.elements",
+                parse_bundle_element,
+            ),
+            parse_vec(
+                get(object, "entries", "Bundle input"),
+                "Bundle.entries",
+                parse_bundle_entry,
+            ),
+        )
+    }
+
+    fn parse_u64s(value: &Value) -> Vec<u64> {
+        parse_vec(value, "Bundle pointers", |item| {
+            expect_u64(item, "Bundle pointer")
+        })
+    }
 
     // ---------------------------------------------------------------------
     // JSON decoding helpers (documented Lean -> Rust encoding)
@@ -798,6 +938,58 @@ mod tests {
             "missingEvidence" => PortFailureClass::MissingEvidence,
             "fingerprintSkew" => PortFailureClass::FingerprintSkew,
             other => panic!("unknown PortFailureClass {other:?}"),
+        }
+    }
+
+    fn parse_token(value: &Value) -> Token {
+        if let Some(object) = value.as_object() {
+            return match object.get("word") {
+                Some(method) => Token::Word(parse_opt_nat(method, "Token.word")),
+                None => Token::Literal(
+                    expect_u64(get(object, "literal", "Token"), "Token.literal"),
+                    parse_opt_nat(get(object, "method", "Token"), "Token.method"),
+                ),
+            };
+        }
+        match expect_str(value, "Token") {
+            "labelPath" => Token::Label(Label::Path),
+            "labelMethod" => Token::Label(Label::Method),
+            "labelOther" => Token::Label(Label::Other),
+            "opener" => Token::Opener { brace: false },
+            "openerBrace" => Token::Opener { brace: true },
+            "closer" => Token::Closer,
+            "comma" => Token::Comma,
+            "join" => Token::Join,
+            "scope" => Token::Scope,
+            "decorator" => Token::Decorator,
+            "block" => Token::Block,
+            "keyword" => Token::Keyword,
+            "symbol" => Token::Symbol,
+            other => panic!("unknown token {other}"),
+        }
+    }
+
+    fn parse_port_evidence(value: &Value) -> PortEvidence<u64> {
+        let object = expect_object(value, "PortEvidence");
+        let stale = get(object, "stale", "PortEvidence");
+        PortEvidence {
+            present: expect_bool(
+                get(object, "present", "PortEvidence"),
+                "PortEvidence.present",
+            ),
+            required: parse_u64_list(
+                get(object, "required", "PortEvidence"),
+                "PortEvidence.required",
+            ),
+            covered: parse_u64_list(
+                get(object, "covered", "PortEvidence"),
+                "PortEvidence.covered",
+            ),
+            stale: (!stale.is_null()).then(|| parse_u64_list(stale, "PortEvidence.stale")),
+            malformed: parse_u64_list(
+                get(object, "malformed", "PortEvidence"),
+                "PortEvidence.malformed",
+            ),
         }
     }
 
@@ -2086,6 +2278,48 @@ mod tests {
                     |value| json!(value),
                 ),
 
+                ("PortGate", "uncovered") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    parse_port_evidence,
+                    |evidence| uncovered(&evidence),
+                    |value| parse_u64_list(value, "uncovered output"),
+                    |value| json!(value),
+                ),
+                ("PortGate", "evidence_gap") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    parse_port_evidence,
+                    |evidence| evidence_gap(&evidence),
+                    |value| expect_bool(value, "evidenceGap output"),
+                    |value| json!(value),
+                ),
+                ("PortGate", "port_gate_pass") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    |value| {
+                        let object = expect_object(value, "portGatePass input");
+                        (
+                            parse_port_flags(get(object, "flags", "portGatePass input")),
+                            parse_model_fingerprint(get(object, "from", "portGatePass input")),
+                            parse_model_fingerprint(get(object, "to", "portGatePass input")),
+                            expect_bool(
+                                get(object, "originalPresent", "portGatePass input"),
+                                "portGatePass.originalPresent",
+                            ),
+                            parse_port_evidence(get(object, "evidence", "portGatePass input")),
+                        )
+                    },
+                    |(flags, from, to, original_present, evidence)| {
+                        port_gate_pass(flags, &from, &to, original_present, &evidence)
+                    },
+                    |value| expect_bool(value, "portGatePass output"),
+                    |value| json!(value),
+                ),
+
                 // RepoScope
                 ("RepoScope", "classify") => replay(
                     model,
@@ -2251,6 +2485,263 @@ mod tests {
                     |value| json!(value),
                 ),
 
+                // Lexical
+                ("Lexical", "family_of") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    |value| {
+                        let object = expect_object(value, "familyOf input");
+                        ["stem", "extension"]
+                            .map(|key| parse_opt_string(get(object, key, "familyOf input")))
+                    },
+                    |[stem, extension]| family_of(stem.as_deref(), extension.as_deref()),
+                    parse_family,
+                    |family| json!(family_name(*family)),
+                ),
+                ("Lexical", "scan_text") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    |value| {
+                        let object = expect_object(value, "scanText input");
+                        (
+                            parse_family(get(object, "family", "scanText input")),
+                            parse_lines(get(object, "lines", "scanText input")),
+                        )
+                    },
+                    |(family, lines)| {
+                        scan_text(
+                            family,
+                            &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+                        )
+                    },
+                    parse_lines,
+                    |lines| json!(lines),
+                ),
+
+                // RouteAnchor
+                ("RouteAnchor", "anchor_matches") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    |value| {
+                        let object = expect_object(value, "anchorMatches input");
+                        (
+                            expect_bool(
+                                get(object, "labelledOnly", "anchorMatches input"),
+                                "anchorMatches.labelledOnly",
+                            ),
+                            expect_u64(
+                                get(object, "method", "anchorMatches input"),
+                                "anchorMatches.method",
+                            ),
+                            expect_u64(
+                                get(object, "path", "anchorMatches input"),
+                                "anchorMatches.path",
+                            ),
+                            parse_vec(
+                                get(object, "tokens", "anchorMatches input"),
+                                "anchorMatches.tokens",
+                                parse_token,
+                            ),
+                        )
+                    },
+                    |(labelled_only, method, path, tokens)| {
+                        anchor_matches(labelled_only, method, path, &tokens)
+                    },
+                    |value| expect_bool(value, "anchorMatches output"),
+                    |value| json!(value),
+                ),
+
+                // ProbeReplay
+                ("ProbeReplay", "plan_problems") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    |value| {
+                        let object = expect_object(value, "planProblems input");
+                        (
+                            parse_vec(
+                                get(object, "operations", "planProblems input"),
+                                "planProblems.operations",
+                                parse_replay_operation,
+                            ),
+                            parse_vec(
+                                get(object, "steps", "planProblems input"),
+                                "planProblems.steps",
+                                parse_replay_step,
+                            ),
+                        )
+                    },
+                    |(operations, steps)| {
+                        plan_problems(&operations, &steps)
+                            .iter()
+                            .map(encode_problem)
+                            .collect::<Value>()
+                    },
+                    Value::clone,
+                    Value::clone,
+                ),
+                ("ProbeReplay", "classify") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    |value| {
+                        let object = expect_object(value, "classify input");
+                        let seen = |key| {
+                            parse_u64s(get(object, key, "classify input"))
+                                .into_iter()
+                                .collect::<BTreeSet<u64>>()
+                        };
+                        (seen("original"), seen("port"))
+                    },
+                    |(original, port)| json!(replay_core::classify(&original, &port)),
+                    Value::clone,
+                    Value::clone,
+                ),
+                ("ProbeReplay", "compare") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    |value| {
+                        let object = expect_object(value, "compare input");
+                        (
+                            parse_run(get(object, "original", "compare input")),
+                            parse_run(get(object, "port", "compare input")),
+                        )
+                    },
+                    |(original, port)| {
+                        replay_core::compare(&original, &port)
+                            .into_iter()
+                            .map(|(element, result)| json!({"element": element, "result": result}))
+                            .collect::<Value>()
+                    },
+                    Value::clone,
+                    Value::clone,
+                ),
+
+                // Bundle
+                ("Bundle", "gaps") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    parse_bundle_pair,
+                    |(elements, entries)| gaps(&elements, &entries),
+                    parse_u64s,
+                    |value| json!(value),
+                ),
+                ("Bundle", "orphans") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    parse_bundle_pair,
+                    |(elements, entries)| orphans(&elements, &entries),
+                    parse_u64s,
+                    |value| json!(value),
+                ),
+                ("Bundle", "source_map") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    parse_bundle_pair,
+                    |(elements, entries)| source_map(&elements, &entries),
+                    |value| {
+                        (!value.is_null())
+                            .then(|| parse_vec(value, "sourceMap output", parse_bundle_row))
+                    },
+                    |rows| {
+                        rows.as_ref().map_or(Value::Null, |rows| {
+                            rows.iter()
+                                .map(|row| {
+                                    json!({
+                                        "pointer": row.pointer,
+                                        "owner": row.owner,
+                                        "grade": row.grade,
+                                        "citation": row.citation,
+                                    })
+                                })
+                                .collect()
+                        })
+                    },
+                ),
+                ("Bundle", "operation_pointers") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    |value| {
+                        let object = expect_object(value, "operationPointers input");
+                        (
+                            expect_u64(
+                                get(object, "operation", "operationPointers input"),
+                                "operationPointers.operation",
+                            ),
+                            parse_vec(
+                                get(object, "map", "operationPointers input"),
+                                "operationPointers.map",
+                                parse_bundle_row,
+                            ),
+                        )
+                    },
+                    |(operation, map)| operation_pointers(&operation, &map),
+                    parse_u64s,
+                    |value| json!(value),
+                ),
+
+                ("Bundle", "effective_parameters") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    |value| {
+                        let object = expect_object(value, "effectiveParameters input");
+                        ["operation", "path"].map(|side| {
+                            parse_parameters(get(object, side, "effectiveParameters input"))
+                        })
+                    },
+                    |[operation, path]| effective_parameters(&operation, &path, |(key, _)| *key),
+                    parse_parameters,
+                    |parameters| {
+                        parameters
+                            .iter()
+                            .map(|(key, value)| json!({"key": key, "value": value}))
+                            .collect()
+                    },
+                ),
+                ("Bundle", "effective_security") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    |value| {
+                        let object = expect_object(value, "effectiveSecurity input");
+                        ["operation", "document"].map(|side| {
+                            parse_opt_nat(
+                                get(object, side, "effectiveSecurity input"),
+                                "effectiveSecurity input",
+                            )
+                        })
+                    },
+                    |[operation, document]| effective_security(operation, document),
+                    |value| parse_opt_nat(value, "effectiveSecurity output"),
+                    |value| json!(value),
+                ),
+                ("Bundle", "operation_keys") => replay(
+                    model,
+                    rust_name,
+                    cases,
+                    |value| {
+                        parse_vec(value, "operationKeys input", |value| {
+                            let object = expect_object(value, "Name");
+                            Name {
+                                route: expect_u64(get(object, "route", "Name"), "Name.route"),
+                                id: parse_opt_nat(get(object, "id", "Name"), "Name.id"),
+                            }
+                        })
+                    },
+                    |names| operation_keys(&names),
+                    parse_u64s,
+                    |value| json!(value),
+                ),
+
                 _ => panic!(
                     "{model} function {function_index} ({lean_name} -> {rust_name}) has no replay arm"
                 ),
@@ -2263,6 +2754,73 @@ mod tests {
             total_cases += count;
         }
         (functions.len(), total_cases)
+    }
+
+    fn parse_parameters(value: &Value) -> Vec<(u64, u64)> {
+        parse_vec(value, "parameters", |value| {
+            let object = expect_object(value, "Parameter");
+            let field = |name| expect_u64(get(object, name, "Parameter"), name);
+            (field("key"), field("value"))
+        })
+    }
+
+    const FAMILIES: [(&str, Family); 33] = [
+        ("cLike", Family::CLike),
+        ("cpp", Family::Cpp),
+        ("csharp", Family::Csharp),
+        ("dlang", Family::Dlang),
+        ("vlang", Family::Vlang),
+        ("cNested", Family::CNested),
+        ("swift", Family::Swift),
+        ("cQuoted", Family::CQuoted),
+        ("groovy", Family::Groovy),
+        ("dart", Family::Dart),
+        ("zig", Family::Zig),
+        ("gleam", Family::Gleam),
+        ("blood", Family::Blood),
+        ("php", Family::Php),
+        ("hash", Family::Hash),
+        ("toml", Family::Toml),
+        ("powershell", Family::Powershell),
+        ("cmake", Family::Cmake),
+        ("elixir", Family::Elixir),
+        ("r", Family::R),
+        ("perl", Family::Perl),
+        ("markdown", Family::Markdown),
+        ("ruby", Family::Ruby),
+        ("erlang", Family::Erlang),
+        ("haskell", Family::Haskell),
+        ("lua", Family::Lua),
+        ("sql", Family::Sql),
+        ("lisp", Family::Lisp),
+        ("elisp", Family::Elisp),
+        ("ocaml", Family::Ocaml),
+        ("fsharp", Family::Fsharp),
+        ("markup", Family::Markup),
+        ("fallback", Family::Fallback),
+    ];
+
+    fn parse_family(value: &Value) -> Family {
+        let name = value.as_str().expect("family must be a string");
+        FAMILIES
+            .iter()
+            .find(|(known, _)| *known == name)
+            .unwrap_or_else(|| panic!("unknown family {name}"))
+            .1
+    }
+
+    fn family_name(family: Family) -> &'static str {
+        FAMILIES
+            .iter()
+            .find(|(_, known)| *known == family)
+            .expect("every family is listed")
+            .0
+    }
+
+    fn parse_lines(value: &Value) -> Vec<String> {
+        parse_vec(value, "lines", |line| {
+            line.as_str().expect("line must be a string").to_owned()
+        })
     }
 
     fn parse_cycle_input(value: &Value) -> (BTreeMap<u64, Vec<u64>>, u64, u64) {
@@ -2375,7 +2933,7 @@ mod tests {
     #[test]
     fn replays_port_gate_oracle_vectors() {
         let (functions, cases) = replay_model("PortGate", PORT_GATE_JSON);
-        assert_eq!((functions, cases), (7, 113));
+        assert_eq!((functions, cases), (10, 713));
     }
 
     #[test]
@@ -2391,7 +2949,31 @@ mod tests {
     }
 
     #[test]
-    fn oracle_files_contain_all_63_function_entries_and_3822_cases() {
+    fn replays_lexical_oracle_vectors() {
+        let (functions, cases) = replay_model("Lexical", LEXICAL_JSON);
+        assert_eq!((functions, cases), (2, 4090));
+    }
+
+    #[test]
+    fn replays_route_anchor_oracle_vectors() {
+        let (functions, cases) = replay_model("RouteAnchor", ROUTE_ANCHOR_JSON);
+        assert_eq!((functions, cases), (1, 3598));
+    }
+
+    #[test]
+    fn replays_bundle_oracle_vectors() {
+        let (functions, cases) = replay_model("Bundle", BUNDLE_JSON);
+        assert_eq!((functions, cases), (7, 719));
+    }
+
+    #[test]
+    fn replays_probe_replay_oracle_vectors() {
+        let (functions, cases) = replay_model("ProbeReplay", PROBE_REPLAY_JSON);
+        assert_eq!((functions, cases), (3, 614));
+    }
+
+    #[test]
+    fn oracle_files_contain_all_79_function_entries_and_13443_cases() {
         let models = [
             ("Evidence", EVIDENCE_JSON, 5usize, 176usize),
             ("Citation", CITATION_JSON, 4, 136),
@@ -2400,9 +2982,13 @@ mod tests {
             ("Probe", PROBE_JSON, 5, 734),
             ("Brief", BRIEF_JSON, 5, 33),
             ("Fingerprint", FINGERPRINT_JSON, 6, 136),
-            ("PortGate", PORT_GATE_JSON, 7, 113),
+            ("PortGate", PORT_GATE_JSON, 10, 713),
             ("RepoScope", REPO_SCOPE_JSON, 7, 769),
             ("ClaimScan", CLAIM_SCAN_JSON, 4, 222),
+            ("Lexical", LEXICAL_JSON, 2, 4090),
+            ("RouteAnchor", ROUTE_ANCHOR_JSON, 1, 3598),
+            ("Bundle", BUNDLE_JSON, 7, 719),
+            ("ProbeReplay", PROBE_REPLAY_JSON, 3, 614),
         ];
         let mut total_functions = 0usize;
         let mut total_cases = 0usize;
@@ -2416,7 +3002,7 @@ mod tests {
             total_functions += functions;
             total_cases += cases;
         }
-        assert_eq!(total_functions, 63);
-        assert_eq!(total_cases, 3822);
+        assert_eq!(total_functions, 79);
+        assert_eq!(total_cases, 13443);
     }
 }

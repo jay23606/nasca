@@ -14,7 +14,8 @@ with no `sorry`, no `native_decide`, and every theorem must rest on Lean's
 standard axioms alone.
 
 > **Status:** Complete for Evidence, Citation, Discovery, Merge, Probe,
-> Brief, Fingerprint, PortGate, RepoScope, and ClaimScan. Their models and proofs, the axiom audit,
+> Brief, Fingerprint, PortGate, RepoScope, ClaimScan, Lexical,
+> RouteAnchor, Bundle, and ProbeReplay. Their models and proofs, the axiom audit,
 > the differential oracle exporter, the committed oracle vectors, and the
 > axiom/oracle/drift check scripts are all in place.
 
@@ -51,9 +52,13 @@ python3 -I ../scripts/formal/check-model-drift.py
 | `NascaProofs/Probe.lean` | `PrimType`, `ObservedPresence`, `ProbeVerdict`, `reconcile` — mirrors `src/core/probe.rs`. |
 | `NascaProofs/Brief.lean` | Finite reference closure, fixed-point/membership characterization, cycle/backedge detection, checklist identity, and manifest scope — mirrors `src/core/brief.rs` and the brief cycle-marker decision. |
 | `NascaProofs/Fingerprint.lean` | Structural-vs-prose canonical split, deterministic/permutation-invariant fingerprinting, prose-edit invariance, anchored schema diff/rename detection with cascade/swap/ref suppression, and structural completeness — mirrors `src/core/fingerprint.rs`. |
-| `NascaProofs/PortGate.lean` | Delta classification and relaxation flags, missing-evidence and version-skew rules, failure priority/exit mapping, and zero-flag pass iff equality — mirrors `src/core/port_gate.rs`. |
+| `NascaProofs/PortGate.lean` | Delta classification and relaxation flags, port-evidence and version-skew rules, failure priority/exit mapping, and zero-flag pass iff equality — mirrors `src/core/port_gate.rs`. |
 | `NascaProofs/RepoScope.lean` | Workspace-root classification against the enclosing git work tree, the pin and read decisions, and root/repository path translation (issue #153) — mirrors `src/core/repo_scope.rs`. |
 | `NascaProofs/ClaimScan.lean` | Claims-query status and summary accounting, and repository-wide symbol-scan eligibility — mirrors `src/core/claim_scan.rs`. |
+| `NascaProofs/Lexical.lean` | Comment and quote rules per language family for files without a dedicated lexer (issue #184) — mirrors `src/core/lexical.rs`. |
+| `NascaProofs/RouteAnchor.lean` | Which token spans declare a route, for `register-route` in files without an adapter (issue #185) — mirrors `src/core/route_anchor.rs`. |
+| `NascaProofs/Bundle.lean` | What an exported contract bundle may claim (issue #136) — mirrors `src/core/bundle.rs`. |
+| `NascaProofs/ProbeReplay.lean` | Whether a contract covers a probe plan, and how two probe runs compare (issue #142) — mirrors `src/core/probe_replay.rs`. |
 | `NascaProofs/Audit.lean` | `#print axioms` for every public theorem. |
 | `OracleExport/` | `lake exe oracle`: writes `oracle/*.json` from the model definitions. |
 | `oracle/` | The committed oracle vectors, replayed by `src/core/formal_oracle.rs`. |
@@ -76,7 +81,7 @@ silence is not read as a guarantee.
 
 The tables below name the top-level guarantees and group the supporting
 lemmas; `Audit.lean` has one `#print axioms` line for every public theorem
-(190 in total), including all supporting lemmas, and
+(345 in total), including all supporting lemmas, and
 `scripts/formal/check-axiom-audit.sh` fails if any theorem is missing from the
 audit or uses an axiom outside Lean's standard set.
 
@@ -158,6 +163,10 @@ audit or uses an axiom outside Lean's standard set.
 | Theorem | Rust behaviour |
 | --- | --- |
 | `zero_flag_pass_iff_fingerprints_equal` | With no relaxation flags and evidence present, the port gate passes exactly when the two fingerprints are equal. |
+| `port_gate_pass_iff` | With no relaxation flags the gate passes exactly when both sidecars exist, the port's evidence has no gap, and the fingerprints are equal. |
+| `evidenceGap_eq_false_iff` | There is no gap exactly when the port's sidecar exists, is well formed, supports every required element, and has no stale checked citation. |
+| `evidence_gap_fails`, `empty_evidence_fails`, `stale_evidence_fails`, `malformed_evidence_fails` | Without `--skip-evidence`, any gap fails the gate whatever the other flags allow: an empty sidecar for a non-empty contract, one stale citation, or one structural problem, which needs no source to find (issue #186). |
+| `source_check_only_tightens` | Checking citations against the port's source never turns a failing gate into a passing one. |
 | `rename_needs_both_flags` | A rename (remove+add pair) passes only under both `--allow-added` and `--allow-missing`. |
 | `every_delta_classified` | Conservation: every fingerprint delta is classified exactly once, so delta count equals added + missing + changed. |
 | `missing_evidence_fails` | Missing evidence fails unless `--skip-evidence` is set. |
@@ -203,6 +212,67 @@ refusal.
 | `prose_never_eligible` / `prose_not_eligible` / `markdown_only_occurrence_is_absent` | Prose/data extensions (unless cited in the query) and extensionless files are never eligible: a symbol only in `README.md` prose is `absent`. |
 | `other_languages_eligible` / `java_sibling_is_found` / `cited_extension_eligible` | Review F6: any extension outside the prose/data denylist is searched (a symbol moved to a Java sibling is found), and so is the cited file's own extension. |
 | Supporting lemmas (`summary_add_balanced`, `summarize_foldl_balanced`, `summarize_foldl_unchanged_zero`, `summarize_foldl_checked`, `firstSymbolHit_mem`) | Fold invariants and hit membership used above; all are audited. |
+
+### `Lexical.lean` (`src/core/lexical.rs`)
+
+| Theorem | Rust behaviour |
+| --- | --- |
+| `quote_never_crosses_line` / `single_line_families` | Issue #184, refused citations: in the 20 families whose strings end with their line, no quote is still open on the next line, whatever the line contains. Triple quotes and raw strings are separate constructs. |
+| `carried_string_origin` / `kept_string_ends_with_line` / `apostrophe_spans_only_in` | In every family, only a quote that the language lets span lines is carried to the next line, and a string kept as code never is. An apostrophe spans lines only in Elixir, PHP, R, SQL and V. |
+| `carried_string_blank` / `carried_string_ignores_comments` / `carried_string_ends_at_quote` | Text in a string that spans lines is blank, a comment marker in it is text, and only its own quote ends it. |
+| `multiline_opens_only_if_terminated` / `every_family_has_openers` | A comment, triple-quoted text or string that spans lines opens only when its terminator occurs later in the file; otherwise its opener is code. |
+| `file_ends_outside_comments` / `closing_families` | In every family but OCaml and F#, no file ends inside a comment, raw text or heredoc that the scanner opened, so a misread opener never hides the rest of a file. PHP text after `?>` needs no end. |
+| `nested_quote_keeps_the_string` / `glob_is_not_a_comment` / `unclosed_opener_is_code` / `heredoc_tags` / `quote_characters_open_nothing` / `elixir_interpolation` / `sql_backslash` | Openers that are not openers: a quote in an interpolation, a glob in a makefile, a shift that looks like a heredoc, `?"`, and a SQL string that ends in a backslash. |
+| `lines_independent` / `zig_is_line_local` / `gleam_and_blood_are_not_line_local` | In a family with no construct that reaches the next line (Zig), every line is scanned on its own. Gleam and Blood are not such families: their strings span lines. |
+| `marker_blanks_rest` / `line_comment_blank` / `cut_blank` | From a line-comment marker to the end of the line everything is blank, even when the marker is inside a kept string. |
+| `block_step_blank` / `triple_step_blank` / `whole_line_blank` | Block comments, triple-quoted text, Ruby and Perl sections and heredoc bodies emit only blanks. |
+| `section_opens_at_line_start` | `=begin` and Perl POD open only at the start of a line, so `@result=begin` hides nothing. |
+| `scanFrom_only_blanks` / `scanLine_length` / `scanLines_length` | Scanning invents nothing: every character is the original or a blank, in its original line and column. |
+| `apostrophe_in_comment_is_harmless` / `commented_field_is_blank` / `commented_block_is_blank` / `glob_in_string_is_not_a_comment` / `lookalikes_are_code` / `text_in_carried_string_is_blank` / `stray_quote_is_harmless` | The reported cases: each comment form is blank, and a route glob (`"/api/*"`), `x=begin`, a PHP attribute and F# `(*)` open no comment. |
+| `family_extensions_unique` / `family_names_unique` / `name_decides_first` / `unknown_file_is_fallback` | Every extension and every known file name has one family, and the name decides first (`CMakeLists.txt` is CMake). Other files use the fallback rules. |
+| Supporting lemmas (`step_char`, `scanFrom_length`, `strNext_ne_text`, `tail_ne_text`, `opensText_spec`, `verbatimBody_rules`, `stepText_state`, `stepTriple_state`, `stepBlock_state`, `step_text_origin`, `scanFrom_text_origin`, `awaits_state`, `wholeLine_inline`, `opensBlock_terminated`, `occurrences_drop_le`, `ahead_drop_le`, `opensRaw_length`, `opensBlock_length`, `verbatimBody_drop`, `tail_closable`, `strNext_closable`, `stepBlock_closable`, `stepCode_closable`, `step_closable`, `scanFrom_closable`, `strNext_inline`, `tail_inline`, `step_inline`, `scanFrom_inline`, `wholeLine_none`, `awaits_settled`, `scanLine_settled`, `endState_settled`, `startState_settled`, `strNext_local`, `step_local`, `scanFrom_local`, `tagsFrom_nil`, `carry_local`, `scanLine_local`, `step_ignores_later`, `scanFrom_ignores_later`) | State-shape lemmas used above; all are audited. |
+
+### `RouteAnchor.lean` (`src/core/route_anchor.rs`)
+
+| Theorem | Rust behaviour |
+| --- | --- |
+| `anchor_needs_path` / `anchor_needs_method` | An anchored span contains the path as a whole string literal and a name or literal that spells the method. |
+| `other_method_head_never_matches` | A group headed by one method never anchors another: `post("/nodes", [get])` is not `GET /nodes`. |
+| `bound_call_needs_declaration` | A call on a value, such as `client.get("/nodes")`, anchors only with a decorator, a further argument, or a block of its own. |
+| `first_literal_is_the_path` / `closed_slot_never_matches` | A path label counts only when no argument without a label precedes it: `post("/login", path = "/nodes")` is not `/nodes`. |
+| `spent_value_names_nothing` | A method value that is more than a plain name or literal, such as `!get`, names no method. |
+| `list_of_other_items_is_refused` / `path_list_form` / `computed_path_list_is_refused` | Spring's `@GetMapping({"/nodes", "/nodes/"})` declares each path in the list. A list that holds anything but whole string literals declares none. |
+| `declarations_do_not_mix` / `handler_name_is_not_a_method` / `concatenated_path_is_refused` / `no_method_is_refused` / `client_calls_are_refused` / `label_after_positional_is_refused` / `computed_method_is_refused` | Near misses that must stay refused. |
+| `command_form` / `call_form` / `labelled_path_form` / `labelled_method_form` / `tuple_form` / `flask_form` / `block_forms` | The declarations of issue #185 that are accepted. |
+| Supporting lemmas (`hasPath_cons`, `hasMethod_cons`, `listsPath_hasPath`, `pathArgument_hasPath`, `methodArgument_hasMethod`, `commandMatches_spec`, `after_head`, `anchorFrom_spec`) | Used above; all are audited. |
+
+### `Bundle.lean` (`src/core/bundle.rs`)
+
+| Theorem | Rust behaviour |
+| --- | --- |
+| `sourceMap_isSome_iff` | `nasca export` succeeds exactly when no required element lacks evidence and no evidence names an unknown element. |
+| `row_comes_from_evidence` | Every source-map row restates one contract element and one sidecar entry for the same pointer. |
+| `required_element_has_row` / `entry_has_row` | No required element and no sidecar entry is left out. |
+| `operation_pointer_in_source_map` | Every pointer in `operations.json` is a source-map row of that operation. |
+| `operations_share_no_pointer` | No element is listed for two operations. |
+| `path_parameter_in_force` / `own_parameter_wins` | `operations.json` lists every path-item parameter unless the operation overrides it. |
+| `effectiveSecurity_eq_none_iff` | `security` is null exactly when neither the operation nor the document states one. |
+| `operationKeys_nodup` | Operations with different routes get different keys, whatever their `operationId`s, so none is overwritten. |
+| Supporting lemmas (`lookup_spec`, `sourceMap_eq_rows`, `mem_effectiveParameters`, `filter_length_one_unique`, `operationKey_injective`, `route_determines_name`) | Used above; all are audited. |
+
+### `ProbeReplay.lean` (`src/core/probe_replay.rs`)
+
+| Theorem | Rust behaviour |
+| --- | --- |
+| `planProblems_eq_nil_iff` / `stepProblems_eq_nil_iff` | `nasca port check-plan` accepts a plan exactly when every step has an operation that declares its parameters, statuses and body. |
+| `problem_names_its_step` | Every reported problem names the step that has it, and every step's problems are reported. |
+| `identical_path_wins` | `/nodes/search` is checked against `/nodes/search`, not `/nodes/{id}`. |
+| `classify_agreement_iff` | Agreement means that both runs observed the element and observed the same. |
+| `classify_one_side` | An element that one run did not observe is never an agreement or a mismatch. |
+| `classify_swap` | Swapping the two sides only swaps `original_only` and `port_only`. |
+| `classify_unobserved_iff` / `unanswered_is_not_agreement` | A step that neither run got an answer for is `unobserved`, never an agreement. |
+| `mem_compare` / `attempt_is_reported` | A row is the comparison of what the runs observed, and nothing that either run tried is left out. |
+| Supporting lemmas (`selectOperation_spec`, `planProblemsFrom_mem`, `mem_observed`, `sameMembers_iff`) | Used above; all are audited. |
 
 ## Model boundaries
 
@@ -258,7 +328,7 @@ decision functions rule-for-rule.
 ## Differential oracle
 
 `lake exe oracle` evaluates `Evidence`, `Citation`, `Discovery`, `Merge`,
-`Probe`, `Brief`, `Fingerprint`, `PortGate`, `RepoScope`, and `ClaimScan` over exhaustive/representative
+`Probe`, `Brief`, `Fingerprint`, `PortGate`, `RepoScope`, `ClaimScan`, `Lexical`, `RouteAnchor`, `Bundle`, and `ProbeReplay` over exhaustive/representative
 generated inputs and writes
 `formal/oracle/*.json`. `src/core/formal_oracle.rs` replays every vector
 through the Rust `src/core/` functions under `cargo test --lib formal_oracle`
