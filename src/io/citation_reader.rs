@@ -227,8 +227,11 @@ impl<'a> AnchorRules<'a> {
                 );
                 parameter_anchor_matches_in(text, name, *location, identifier, language)
             }
+            (ElementKind::Header, AnchorTarget::Identifier(name)) => {
+                header_anchor_matches_in(text, name, language)
+            }
             (
-                ElementKind::RequestField | ElementKind::ResponseField | ElementKind::Header,
+                ElementKind::RequestField | ElementKind::ResponseField,
                 AnchorTarget::Identifier(name),
             ) => identifier_anchor_matches_in(text, name, language),
             (ElementKind::StatusCode, AnchorTarget::StatusCode(code)) => {
@@ -3257,6 +3260,51 @@ pub fn identifier_anchor_matches_in(text: &str, name: &str, language: AnchorLang
         || (language == AnchorLanguage::Go && contains_go_json_tag_wire_name(text, name, &strings))
         || (language == AnchorLanguage::Python
             && contains_python_alias_wire_name(text, name, &strings))
+}
+
+/// Rule-5 anchor for [`ElementKind::Header`].
+///
+/// A response header is anchored by everything [`identifier_anchor_matches_in`]
+/// accepts, plus, in Go, a string literal that is the first argument of a
+/// `Header().Set(...)` or `Header().Add(...)` call (the writer side of the
+/// header, e.g. `w.Header().Set("Retry-After", "1")`).
+#[must_use]
+pub fn header_anchor_matches_in(text: &str, name: &str, language: AnchorLanguage) -> bool {
+    if identifier_anchor_matches_in(text, name, language) {
+        return true;
+    }
+    if language != AnchorLanguage::Go || name.is_empty() {
+        return false;
+    }
+    let strings = find_string_spans(text, language);
+    contains_go_header_setter_literal(text, name, &strings)
+}
+
+/// Whether `name` is the whole content of a string literal that is the first
+/// argument of a `Header().Set(...)` or `Header().Add(...)` call.
+fn contains_go_header_setter_literal(text: &str, name: &str, spans: &[StringSpan]) -> bool {
+    spans.iter().any(|span| {
+        (span.quote == b'"' || span.quote == b'`')
+            && &text[span.content_start..span.content_end] == name
+            && {
+                let quote_idx = span.content_start.saturating_sub(1);
+                // The literal must open the argument list: `Set(` directly
+                // before it, with only whitespace in between.
+                let Some(before_paren) = text[..quote_idx].trim_end().strip_suffix('(') else {
+                    return false;
+                };
+                let before_paren = before_paren.trim_end();
+                let setter_suffix = before_paren
+                    .strip_suffix(".Set")
+                    .or_else(|| before_paren.strip_suffix(".Add"));
+                setter_suffix.is_some_and(|receiver| {
+                    receiver
+                        .trim_end()
+                        .strip_suffix("Header()")
+                        .is_some_and(|base| base.trim_end().ends_with('.'))
+                })
+            }
+    })
 }
 
 /// Whether `text` anchors the parameter `name` in `location`, where
@@ -14495,6 +14543,69 @@ mod go_parameter_anchor_tests {
             10,
             "\tid := chi.URLParam(r, \"id\")",
             "chi"
+        ));
+    }
+
+    fn verify_header(reader: &CitationReader, line: u32, snippet: &str, name: &str) -> bool {
+        reader
+            .verify_element_citation(
+                &ElementRequest::new(
+                    "route:GET /healthz",
+                    ElementKind::Header,
+                    "/responses/403/headers/Retry-After",
+                    SourceKind::LlmDraft,
+                    Citation {
+                        file: "main.go".to_owned(),
+                        start_line: line,
+                        end_line: line,
+                        snippet: snippet.to_owned(),
+                    },
+                    AnchorTarget::identifier(name),
+                ),
+                &AnchorRules::empty(),
+            )
+            .is_kept()
+    }
+
+    #[test]
+    fn go_header_setter_literal_anchors_response_header() {
+        let source = "package main\n\nimport \"net/http\"\n\nfunc h(w http.ResponseWriter, r *http.Request) {\n\tw.Header().Set(\"Retry-After\", \"1\")\n\tw.Header().Add(\"X-Trace\", \"abc\")\n\tw.WriteHeader(http.StatusForbidden)\n\tlog(\"Retry-After\")\n\tv := r.Header.Get(\"X-Token\")\n\t_ = v\n}\n";
+        let (_dir, reader) = repo_with_file(source);
+        // The setter literal anchors the response header it writes.
+        assert!(verify_header(
+            &reader,
+            6,
+            "\tw.Header().Set(\"Retry-After\", \"1\")",
+            "Retry-After"
+        ));
+        assert!(verify_header(
+            &reader,
+            7,
+            "\tw.Header().Add(\"X-Trace\", \"abc\")",
+            "X-Trace"
+        ));
+        // A header set through a different receiver method, or a literal that
+        // is not the first argument, does not anchor.
+        assert!(!verify_header(
+            &reader,
+            6,
+            "\tw.Header().Set(\"Retry-After\", \"1\")",
+            "1"
+        ));
+        assert!(!verify_header(
+            &reader,
+            8,
+            "\tw.WriteHeader(http.StatusForbidden)",
+            "Retry-After"
+        ));
+        // A plain string mention never anchors.
+        assert!(!verify_header(&reader, 9, "\tlog(\"Retry-After\")", "Retry-After"));
+        // Existing request-header lookups still anchor.
+        assert!(verify_header(
+            &reader,
+            10,
+            "\tv := r.Header.Get(\"X-Token\")",
+            "X-Token"
         ));
     }
 }

@@ -499,7 +499,11 @@ Matching is applied in these places:
    `URLParam(r, "<name>")`, `r.PathValue("<name>")`, `Vars(r)["<name>"]`,
    `r.URL.Query().Get("<name>")`, `r.Header.Get("<name>")`, or
    `r.FormValue("<name>")`. Arbitrary strings that merely mention the name
-   still never anchor.
+   still never anchor. For a `header` element in a `.go` file, the literal may
+   also be the first argument of a response-header setter:
+   `w.Header().Set("<name>", ...)` or `w.Header().Add("<name>", ...)`, so a
+   response header written on the cited line anchors. The same literal in any
+   other position still does not anchor.
 5. **Rust hand-parsed query keys (parameters only):** in `.rs` files, a string
    literal whose entire content is `<name>=` and is the only argument of a
    `.strip_prefix("<name>=")` call. This covers handlers that split axum's

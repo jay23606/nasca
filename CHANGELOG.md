@@ -45,6 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Go response headers set with `w.Header().Set(...)` or `w.Header().Add(...)` are
+  no longer dropped with `anchorMismatch` when the cited line is the setter call
+  (issue #193). In `.go` files the header name literal, as the first argument of
+  the setter, now anchors a `header` element. `docs/evidence-and-citations.mdx`
+  rule 4 lists the setters.
 - A parameter is anchored by the key that the code reads, not by the variable
   that holds the value (issue #162). `limit := r.URL.Query().Get("max")` was
   evidence for a parameter `limit`, which the service does not have, and often not
